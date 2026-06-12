@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Model artifacts (downloaded / exported, not source)
+*.onnx
+*.engine
+checkpoints/
+models/*.pth
+
+# Paper build artifacts (sources .tex/.bib/.tikz are tracked)
+paper/*.pdf
+paper/figures/*.pdf
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+
+# Editor / OS
+.vscode/
+*.swp
+.DS_Store

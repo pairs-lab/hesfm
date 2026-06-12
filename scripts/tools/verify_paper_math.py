@@ -5,7 +5,7 @@ Numerical verification of the HESFM C++ map-side math (Sec. III).
 Because the ROS package is not built in every environment, this script
 re-implements the equations added to the C++ core in NumPy and asserts the
 properties the paper claims, so the formulas can be checked independently of a
-compiler. Run: python3 scripts/verify_paper_math.py
+compiler. Run: python3 scripts/tools/verify_paper_math.py
 """
 import math
 import numpy as np
