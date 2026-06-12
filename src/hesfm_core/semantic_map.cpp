@@ -69,6 +69,8 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
     const auto& trav_classes = kernel.getConfig().traversable_classes;
     const double lo_min = config_.log_odds_min;
     const double lo_max = config_.log_odds_max;
+    // Paper Wendland quintic κ_s(r)=(1−r)₊⁴(4r+1) vs legacy Gan trig kernel.
+    const bool use_quintic = kernel.getConfig().use_paper_sparse_kernel;
 
     for (const auto& prim : primitives) {
         // Skip high uncertainty primitives
@@ -78,18 +80,23 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
 
         // ==== PRECOMPUTE per-primitive (ONCE, not per-cell) ====
 
-        // Use uncertainty-adaptive length scale (consistent for bounding box AND kernel)
-        double length_scale = kernel.computeUncertaintyAdaptiveLengthScale(
+        // Length scale shared by the bounding box AND the kernel. Under FA
+        // gating this is the extent-adaptive trace-based ℓ_j (Eq. adaptive_length).
+        double length_scale = kernel.effectiveLengthScale(
             prim.covariance, max_trace, prim.uncertainty);
 
-        // Inverse covariance — precomputed ONCE instead of SVD per cell
-        Matrix3d cov_inv = (prim.covariance + 0.001 * Matrix3d::Identity()).inverse();
+        // Inverse of the FA-gated kernel covariance Σ̃ (Eq. fa_gate), computed
+        // ONCE per primitive — the same Σ̃ AdaptiveKernel::compute() would use.
+        Matrix3d cov_inv =
+            (kernel.kernelCovariance(prim) + 0.001 * Matrix3d::Identity()).inverse();
 
-        // Uncertainty-related weights (constant per primitive)
+        // Uncertainty-related weights (constant per primitive). κ_unc already
+        // attenuates unreliable primitives (Eq. unc_factor), so no separate
+        // confidence weight is applied — a (1−u)^β factor here would count the
+        // same vacuity twice and diverge from AdaptiveKernel::compute().
         double k_unc = kernel.uncertaintyKernel(prim.uncertainty);
         double k_dyn = prim.is_dynamic ? 0.5 : 1.0;
-        double w = kernel.computeConfidenceWeight(prim.uncertainty);
-        double kw = k_unc * k_dyn * w;  // combined per-primitive multiplier
+        double kw = k_unc * k_dyn;  // combined per-primitive multiplier
 
         bool is_traversable = trav_classes.count(prim.semantic_class) > 0;
 
@@ -123,14 +130,16 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
         int iz_max = static_cast<int>(std::floor((max_bound.z() - config_.origin_z) / config_.resolution));
 
         // ==== CELL LOOP (optimized: inline kernel, no per-cell SVD) ====
+        // Kernel is evaluated at the CELL CENTER (origin + (i+0.5)·res), the
+        // same point indexToPosition() reports and AdaptiveKernel is fed.
         for (int ix = ix_min; ix <= ix_max; ++ix) {
-            double x = config_.origin_x + ix * config_.resolution;
+            double x = config_.origin_x + (ix + 0.5) * config_.resolution;
             double dx = x - prim.centroid.x();
             for (int iy = iy_min; iy <= iy_max; ++iy) {
-                double y = config_.origin_y + iy * config_.resolution;
+                double y = config_.origin_y + (iy + 0.5) * config_.resolution;
                 double dy = y - prim.centroid.y();
                 for (int iz = iz_min; iz <= iz_max; ++iz) {
-                    double z = config_.origin_z + iz * config_.resolution;
+                    double z = config_.origin_z + (iz + 0.5) * config_.resolution;
                     double dz = z - prim.centroid.z();
 
                     // Inline Mahalanobis distance (uses precomputed cov_inv)
@@ -142,10 +151,17 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
                     // Compact support: skip cells outside length scale
                     if (d_M >= length_scale) continue;
 
-                    // Inline Wendland C2 sparse kernel
+                    // Inline sparse kernel — Wendland quintic (paper) or the
+                    // legacy Gan trigonometric form, matching AdaptiveKernel.
                     double d_norm = d_M / length_scale;
-                    double k_geo = ((2.0 + std::cos(two_pi * d_norm)) * (1.0 - d_norm) / 3.0
-                                   + std::sin(two_pi * d_norm) * inv_two_pi);
+                    double k_geo;
+                    if (use_quintic) {
+                        double omr = 1.0 - d_norm;
+                        k_geo = omr * omr * omr * omr * (4.0 * d_norm + 1.0);
+                    } else {
+                        k_geo = ((2.0 + std::cos(two_pi * d_norm)) * (1.0 - d_norm) / 3.0
+                                 + std::sin(two_pi * d_norm) * inv_two_pi);
+                    }
                     if (k_geo < EPSILON) continue;
 
                     // Reachability kernel
@@ -174,7 +190,20 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
                     cell.state.last_update_time = prim.timestamp;
                     cell.state.reachability = std::max(cell.state.reachability, prim.reachability);
 
-                    modified_hashes.insert(hash);
+                    // Kernel-weighted accumulation of the fused vacuity u_j and
+                    // conflict δ_j carried by this primitive (Sec. III-F). On
+                    // the cell's first touch this update, the previous frames'
+                    // evidence is exponentially aged so the reported u(x)/δ(x)
+                    // form an EMA across update() calls rather than a lifetime
+                    // mean; weight_acc stays bounded by the geometric series.
+                    if (modified_hashes.insert(hash).second) {
+                        cell.vacuity_acc  *= config_.evidential_ema_decay;
+                        cell.conflict_acc *= config_.evidential_ema_decay;
+                        cell.weight_acc   *= config_.evidential_ema_decay;
+                    }
+                    cell.vacuity_acc  += scale * prim.uncertainty;
+                    cell.conflict_acc += scale * prim.conflict;
+                    cell.weight_acc   += scale;
                 }
             }
         }
@@ -192,14 +221,37 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
         cell.state.is_dynamic = cell.dynamic_status.is_dynamic;
         cell.affordances.fromSemanticClass(pred_class);
 
-        if (cell.affordances.has(AffordanceType::TRAVERSABLE)) {
-            cell.nav_cost = 0;
-        } else if (cell.affordances.has(AffordanceType::AVOIDABLE)) {
-            cell.nav_cost = 100;
-        } else if (traversable_classes_.count(pred_class) > 0) {
-            cell.nav_cost = 0;
-        } else if (cell.state.getConfidence() > 0.5) {
-            cell.nav_cost = 100;
+        // Normalise the kernel-weighted fused vacuity u(x) and conflict δ(x).
+        if (cell.weight_acc > EPSILON) {
+            cell.vacuity  = std::clamp(cell.vacuity_acc / cell.weight_acc, 0.0, 1.0);
+            cell.conflict = std::clamp(cell.conflict_acc / cell.weight_acc, 0.0, 1.0);
+        }
+
+        if (functional_cfg_.enable) {
+            // Evidential functional layer + costmap (Eq. traversability,
+            // obstacle_risk, support_surface, costmap) — derives the cost
+            // directly from (p, u, δ) rather than a hand-coded class table.
+            VectorXd probs = cell.state.getProbabilities();
+            std::vector<double> p(probs.data(), probs.data() + probs.size());
+            // Surface normal is unavailable at the cell level (support surface
+            // is informational only and does not enter the costmap); pass a
+            // permissive n_z so f_supp reflects the semantic prior.
+            cell.functional = functional_layer_.compute(p, cell.vacuity,
+                                                         cell.conflict, /*n_z=*/1.0);
+            double cost = functional_layer_.evidentialCost(
+                cell.functional, cell.vacuity, cell.conflict, /*door_closed=*/false);
+            cell.nav_cost = functional_layer_.costToOccupancy(cost);
+        } else {
+            // Legacy discrete class→cost fallback.
+            if (cell.affordances.has(AffordanceType::TRAVERSABLE)) {
+                cell.nav_cost = 0;
+            } else if (cell.affordances.has(AffordanceType::AVOIDABLE)) {
+                cell.nav_cost = 100;
+            } else if (traversable_classes_.count(pred_class) > 0) {
+                cell.nav_cost = 0;
+            } else if (cell.state.getConfidence() > 0.5) {
+                cell.nav_cost = 100;
+            }
         }
     }
 
@@ -276,6 +328,13 @@ void SemanticMap::applyTemporalDecay(double decay_rate, double current_time, dou
 
             // Also decay dynamic status transitions
             cell.dynamic_status.decayTransitions(current_time);
+
+            // Age the evidential accumulators of stale cells so their
+            // reported vacuity/conflict relax instead of staying frozen at
+            // the values of the last observation epoch.
+            cell.vacuity_acc  *= (1.0 - decay_rate);
+            cell.conflict_acc *= (1.0 - decay_rate);
+            cell.weight_acc   *= (1.0 - decay_rate);
         }
     }
 }
@@ -332,7 +391,15 @@ bool SemanticMap::isTraversable(const Vector3d& position) const {
 bool SemanticMap::isObstacle(const Vector3d& position) const {
     auto cell = getCell(position);
     if (!cell) return false;
-    return cell->nav_cost == 100;
+    if (!cell->state.isObserved()) return false;
+    // Representation-independent occupancy test: a confidently classified
+    // non-traversable cell blocks visibility/proximity regardless of whether
+    // nav_cost holds the legacy binary {0,100} or the continuous evidential
+    // cost (which is normalised and rarely reaches exactly 100). This matches
+    // the legacy condition under which nav_cost was set to 100.
+    int pred_class = cell->state.getPredictedClass();
+    return cell->state.getConfidence() > 0.5 &&
+           traversable_classes_.count(pred_class) == 0;
 }
 
 std::optional<MapCell> SemanticMap::getCell(const Vector3d& position) const {
@@ -377,6 +444,9 @@ std::vector<SemanticMap::CellView> SemanticMap::getCellViews() const {
         v.z = static_cast<float>(cell.position.z());
         v.pred_class = static_cast<int8_t>(cell.state.getPredictedClass());
         v.confidence  = static_cast<float>(cell.state.getConfidence());
+        v.vacuity   = static_cast<float>(cell.vacuity);
+        v.conflict  = static_cast<float>(cell.conflict);
+        v.nav_cost  = cell.nav_cost;
         result.push_back(v);
     }
 
@@ -399,6 +469,9 @@ std::vector<SemanticMap::CellView> SemanticMap::popDirtyViews() {
         v.z = static_cast<float>(cell.position.z());
         v.pred_class = static_cast<int8_t>(cell.state.getPredictedClass());
         v.confidence  = static_cast<float>(cell.state.getConfidence());
+        v.vacuity   = static_cast<float>(cell.vacuity);
+        v.conflict  = static_cast<float>(cell.conflict);
+        v.nav_cost  = cell.nav_cost;
         result.push_back(v);
     }
 
@@ -472,11 +545,21 @@ std::vector<int8_t> SemanticMap::generateCostmap(
         if (gx < 0 || gx >= width || gy < 0 || gy >= height) continue;
         
         int idx = gy * width + gx;
-        
-        // Assign cost based on semantics
+
+        if (functional_cfg_.enable) {
+            // Evidential costmap (Eq. costmap): project the per-cell continuous
+            // cost set during update(), taking the most conservative (highest)
+            // cost over the height column.
+            int8_t c = cell.nav_cost;
+            if (c < 0) continue;  // not yet costed → leave unknown
+            if (costmap[idx] == -1 || c > costmap[idx]) costmap[idx] = c;
+            continue;
+        }
+
+        // Legacy binary class-based cost.
         int pred_class = cell.state.getPredictedClass();
         double confidence = cell.state.getConfidence();
-        
+
         if (confidence < 0.3) {
             // Low confidence - keep as unknown unless already set
             if (costmap[idx] == -1) {

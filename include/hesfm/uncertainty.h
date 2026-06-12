@@ -150,10 +150,10 @@ public:
     // =========================================================================
     
     /**
-     * @brief Compute total uncertainty as weighted sum
-     * 
+     * @brief Compute total uncertainty as weighted sum (AVERAGING ablation)
+     *
      * U_total = w_sem*U_sem + w_spa*U_spa + w_obs*U_obs + w_temp*U_temp
-     * 
+     *
      * @param u_sem Semantic uncertainty
      * @param u_spa Spatial uncertainty
      * @param u_obs Observation uncertainty
@@ -162,6 +162,40 @@ public:
      */
     double computeTotalUncertainty(double u_sem, double u_spa,
                                     double u_obs, double u_temp) const;
+
+    /**
+     * @brief Dempster–Shafer fusion of the four source vacuities (Eq. fused_vacuity).
+     *
+     * Each source s places a simple support function on the binary frame
+     * {ĉ, Θ}: mass (1−u^s) on the predicted class and u^s on ignorance Θ.
+     * Because all four support the same class, Dempster's rule produces no
+     * conflict and the combined ignorance mass — the fused vacuity — is simply
+     * the product of the per-source ignorance masses:
+     *   u = u^evi · u^coh · u^geo · u^tem.
+     *
+     * @return Fused vacuity in [0, 1].
+     */
+    double computeFusedVacuityDST(double u_evi, double u_coh,
+                                  double u_geo, double u_tem) const;
+
+    /**
+     * @brief Fuse the four sources according to config_.fusion_mode.
+     *        DST → computeFusedVacuityDST; AVERAGING → computeTotalUncertainty.
+     */
+    double fuseSources(double u_evi, double u_coh,
+                       double u_geo, double u_tem) const;
+
+    /**
+     * @brief Geometric (observation) uncertainty in the paper's multiplicative
+     *        reliability form (Eq. u_geo):
+     *        u^geo = 1 − exp(−r²/2σ_r²) · (ρ/ρ_max) · |cosθ|.
+     *
+     * @param range          Range r from sensor to point (meters).
+     * @param density_ratio  ρ/ρ_max ∈ [0,1] (pass 1.0 if unknown).
+     * @param cos_incidence  |cosθ| ∈ [0,1] (pass 1.0 if normal unknown).
+     */
+    double computeGeometricUncertainty(double range, double density_ratio,
+                                       double cos_incidence) const;
     
     /**
      * @brief Full uncertainty decomposition for a single point

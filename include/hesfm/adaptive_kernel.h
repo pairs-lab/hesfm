@@ -119,7 +119,17 @@ public:
      * @return Kernel value in [0, 1]
      */
     double sparseKernel(double distance, double length_scale) const;
-    
+
+    /**
+     * @brief Wendland C2 quintic sparse kernel (Eq. geo_factor).
+     *
+     * κ_s(r) = (1 − r)₊⁴ (4r + 1), r = distance/length_scale, zero for r ≥ 1.
+     * This is the paper's geometric factor; selected when
+     * KernelConfig::use_paper_sparse_kernel is true (the default of
+     * sparseKernel() dispatches here).
+     */
+    double sparseKernelQuintic(double distance, double length_scale) const;
+
     /**
      * @brief RBF (Gaussian) kernel
      * 
@@ -221,6 +231,28 @@ public:
     std::vector<double> computeAllLengthScales(
         const std::vector<GaussianPrimitive>& primitives,
         double max_trace) const;
+
+    /**
+     * @brief Effective length scale used by the geometric factor.
+     *
+     * When FA gating is enabled (paper mode), this is the extent-adaptive
+     * trace-based length scale ℓ_j (Eq. adaptive_length); reliability is then
+     * handled separately by κ_unc, avoiding double-counting. When FA gating is
+     * disabled, falls back to the legacy uncertainty-expanded length scale.
+     */
+    double effectiveLengthScale(const Matrix3d& covariance,
+                                double max_trace,
+                                double uncertainty) const;
+
+    /**
+     * @brief Covariance used by the kernel's geometric factor.
+     *
+     * Returns the fractional-anisotropy-gated covariance Σ̃ (Eq. fa_gate) when
+     * KernelConfig::use_fa_gating is true, otherwise the raw covariance. This
+     * is the single source of truth shared by AdaptiveKernel and the inlined
+     * map update so both evaluate the same kernel.
+     */
+    Matrix3d kernelCovariance(const GaussianPrimitive& primitive) const;
     
     // =========================================================================
     // Confidence Weighting

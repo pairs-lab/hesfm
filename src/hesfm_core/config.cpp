@@ -48,6 +48,9 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  sigma_range: " << uncertainty.sigma_range << "\n";
     file << "  sigma_density: " << uncertainty.sigma_density << "\n";
     file << "  sigma_angle: " << uncertainty.sigma_angle << "\n";
+    file << "  fusion_mode: " << (uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging") << "\n";
+    file << "  use_paper_geometric: " << (uncertainty.use_paper_geometric ? "true" : "false") << "\n";
+    file << "  geo_range_sigma: " << uncertainty.geo_range_sigma << "\n";
     file << "\n";
     
     // Primitive configuration
@@ -69,8 +72,11 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  length_scale_max: " << kernel.length_scale_max << "\n";
     file << "  uncertainty_threshold: " << kernel.uncertainty_threshold << "\n";
     file << "  uncertainty_low: " << kernel.uncertainty_low << "\n";
+    file << "  uncertainty_onset: " << kernel.uncertainty_onset << "\n";
     file << "  gamma: " << kernel.gamma << "\n";
     file << "  reachability_lambda: " << kernel.reachability_lambda << "\n";
+    file << "  use_fa_gating: " << (kernel.use_fa_gating ? "true" : "false") << "\n";
+    file << "  use_paper_sparse_kernel: " << (kernel.use_paper_sparse_kernel ? "true" : "false") << "\n";
     file << "  traversable_classes: [";
     bool first = true;
     for (int cls : kernel.traversable_classes) {
@@ -94,6 +100,7 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  num_classes: " << map.num_classes << "\n";
     file << "  log_odds_min: " << map.log_odds_min << "\n";
     file << "  log_odds_max: " << map.log_odds_max << "\n";
+    file << "  evidential_ema_decay: " << map.evidential_ema_decay << "\n";
     file << "\n";
     
     // Navigation configuration
@@ -103,7 +110,55 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  inflation_radius: " << navigation.inflation_radius << "\n";
     file << "  min_confidence: " << navigation.min_confidence << "\n";
     file << "\n";
-    
+
+    // Functional layer + evidential costmap configuration
+    auto writeSet = [&file](const char* key, const std::set<int>& s) {
+        file << "  " << key << ": [";
+        bool f = true;
+        for (int c : s) { if (!f) file << ", "; file << c; f = false; }
+        file << "]\n";
+    };
+    file << "functional:\n";
+    file << "  enable: " << (functional.enable ? "true" : "false") << "\n";
+    writeSet("traversable_classes", functional.traversable_classes);
+    writeSet("obstacle_classes",    functional.obstacle_classes);
+    writeSet("support_classes",     functional.support_classes);
+    writeSet("door_classes",        functional.door_classes);
+    file << "  lambda_u: " << functional.lambda_u << "\n";
+    file << "  lambda_delta: " << functional.lambda_delta << "\n";
+    file << "  normal_z_threshold: " << functional.normal_z_threshold << "\n";
+    file << "  w_trav: " << functional.w_trav << "\n";
+    file << "  w_obs: "  << functional.w_obs  << "\n";
+    file << "  w_unc: "  << functional.w_unc  << "\n";
+    file << "  w_conf: " << functional.w_conf << "\n";
+    file << "  w_door: " << functional.w_door << "\n";
+    file << "  w_door_sem: "  << functional.w_door_sem  << "\n";
+    file << "  w_door_trav: " << functional.w_door_trav << "\n";
+    file << "  w_door_geo: "  << functional.w_door_geo  << "\n";
+    file << "  door_theta_thresh: "   << functional.door_theta_thresh   << "\n";
+    file << "  door_dist_thresh: "    << functional.door_dist_thresh    << "\n";
+    file << "  door_vacuity_thresh: " << functional.door_vacuity_thresh << "\n";
+    file << "  door_proximity: "      << functional.door_proximity      << "\n";
+    file << "  door_width_min: "  << functional.door_width_min  << "\n";
+    file << "  door_width_max: "  << functional.door_width_max  << "\n";
+    file << "  door_height_min: " << functional.door_height_min << "\n";
+    file << "  door_height_max: " << functional.door_height_max << "\n";
+    file << "\n";
+
+    // Affordance corridor configuration
+    file << "corridor:\n";
+    file << "  enable: " << (corridor.enable ? "true" : "false") << "\n";
+    file << "  step: " << corridor.step << "\n";
+    file << "  max_steps: " << corridor.max_steps << "\n";
+    file << "  search_radius: " << corridor.search_radius << "\n";
+    file << "  fa_min: " << corridor.fa_min << "\n";
+    file << "  conflict_max: " << corridor.conflict_max << "\n";
+    file << "  f_trav_min: " << corridor.f_trav_min << "\n";
+    file << "  angle_max: " << corridor.angle_max << "\n";
+    file << "  half_width_scale: " << corridor.half_width_scale << "\n";
+    file << "  half_width_max: " << corridor.half_width_max << "\n";
+    file << "\n";
+
     // Exploration configuration
     file << "exploration:\n";
     file << "  max_distance: " << exploration.max_distance << "\n";
@@ -166,6 +221,14 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         uncertainty.sigma_range    = getD(u, "sigma_range",    uncertainty.sigma_range);
         uncertainty.sigma_density  = getD(u, "sigma_density",  uncertainty.sigma_density);
         uncertainty.sigma_angle    = getD(u, "sigma_angle",    uncertainty.sigma_angle);
+        uncertainty.use_paper_geometric = getB(u, "use_paper_geometric", uncertainty.use_paper_geometric);
+        uncertainty.geo_range_sigma     = getD(u, "geo_range_sigma", uncertainty.geo_range_sigma);
+        // Source-fusion rule: "dst" (default) or "averaging" (ablation).
+        std::string fm = getS(u, "fusion_mode",
+                              uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging");
+        uncertainty.fusion_mode =
+            (fm == "averaging" || fm == "avg" || fm == "linear" || fm == "sum")
+                ? FusionMode::AVERAGING : FusionMode::DST;
         uncertainty.normalizeWeights();
     }
 
@@ -188,8 +251,11 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         kernel.length_scale_max      = getD(k, "length_scale_max",      kernel.length_scale_max);
         kernel.uncertainty_threshold = getD(k, "uncertainty_threshold",  kernel.uncertainty_threshold);
         kernel.uncertainty_low       = getD(k, "uncertainty_low",        kernel.uncertainty_low);
+        kernel.uncertainty_onset     = getD(k, "uncertainty_onset",      kernel.uncertainty_onset);
         kernel.gamma                 = getD(k, "gamma",                  kernel.gamma);
         kernel.reachability_lambda   = getD(k, "reachability_lambda",    kernel.reachability_lambda);
+        kernel.use_fa_gating          = getB(k, "use_fa_gating",          kernel.use_fa_gating);
+        kernel.use_paper_sparse_kernel = getB(k, "use_paper_sparse_kernel", kernel.use_paper_sparse_kernel);
         if (k["traversable_classes"]) {
             kernel.traversable_classes.clear();
             for (const auto& cls : k["traversable_classes"]) {
@@ -210,6 +276,7 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         map.num_classes   = getI(m, "num_classes",  map.num_classes);
         map.log_odds_min  = getD(m, "log_odds_min", map.log_odds_min);
         map.log_odds_max  = getD(m, "log_odds_max", map.log_odds_max);
+        map.evidential_ema_decay = getD(m, "evidential_ema_decay", map.evidential_ema_decay);
     }
 
     if (auto n = root["navigation"]) {
@@ -217,6 +284,56 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         navigation.costmap_height_max = getD(n, "costmap_height_max", navigation.costmap_height_max);
         navigation.inflation_radius   = getD(n, "inflation_radius",   navigation.inflation_radius);
         navigation.min_confidence     = getD(n, "min_confidence",      navigation.min_confidence);
+    }
+
+    // Helper: read a YAML sequence of ints into a std::set<int>.
+    auto getSet = [](const YAML::Node& n, const std::string& k, std::set<int> def) {
+        if (n[k]) {
+            std::set<int> s;
+            for (const auto& v : n[k]) s.insert(v.as<int>());
+            return s;
+        }
+        return def;
+    };
+
+    if (auto f = root["functional"]) {
+        functional.enable               = getB(f, "enable",               functional.enable);
+        functional.traversable_classes  = getSet(f, "traversable_classes", functional.traversable_classes);
+        functional.obstacle_classes     = getSet(f, "obstacle_classes",    functional.obstacle_classes);
+        functional.support_classes      = getSet(f, "support_classes",     functional.support_classes);
+        functional.door_classes         = getSet(f, "door_classes",        functional.door_classes);
+        functional.lambda_u             = getD(f, "lambda_u",              functional.lambda_u);
+        functional.lambda_delta         = getD(f, "lambda_delta",          functional.lambda_delta);
+        functional.normal_z_threshold   = getD(f, "normal_z_threshold",    functional.normal_z_threshold);
+        functional.w_trav               = getD(f, "w_trav",                functional.w_trav);
+        functional.w_obs                = getD(f, "w_obs",                 functional.w_obs);
+        functional.w_unc                = getD(f, "w_unc",                 functional.w_unc);
+        functional.w_conf               = getD(f, "w_conf",                functional.w_conf);
+        functional.w_door               = getD(f, "w_door",                functional.w_door);
+        functional.w_door_sem           = getD(f, "w_door_sem",            functional.w_door_sem);
+        functional.w_door_trav          = getD(f, "w_door_trav",           functional.w_door_trav);
+        functional.w_door_geo           = getD(f, "w_door_geo",            functional.w_door_geo);
+        functional.door_theta_thresh    = getD(f, "door_theta_thresh",     functional.door_theta_thresh);
+        functional.door_dist_thresh     = getD(f, "door_dist_thresh",      functional.door_dist_thresh);
+        functional.door_vacuity_thresh  = getD(f, "door_vacuity_thresh",   functional.door_vacuity_thresh);
+        functional.door_proximity       = getD(f, "door_proximity",        functional.door_proximity);
+        functional.door_width_min       = getD(f, "door_width_min",        functional.door_width_min);
+        functional.door_width_max       = getD(f, "door_width_max",        functional.door_width_max);
+        functional.door_height_min      = getD(f, "door_height_min",       functional.door_height_min);
+        functional.door_height_max      = getD(f, "door_height_max",       functional.door_height_max);
+    }
+
+    if (auto cr = root["corridor"]) {
+        corridor.enable          = getB(cr, "enable",          corridor.enable);
+        corridor.step            = getD(cr, "step",            corridor.step);
+        corridor.max_steps       = getI(cr, "max_steps",       corridor.max_steps);
+        corridor.search_radius   = getD(cr, "search_radius",   corridor.search_radius);
+        corridor.fa_min          = getD(cr, "fa_min",          corridor.fa_min);
+        corridor.conflict_max    = getD(cr, "conflict_max",    corridor.conflict_max);
+        corridor.f_trav_min      = getD(cr, "f_trav_min",      corridor.f_trav_min);
+        corridor.angle_max       = getD(cr, "angle_max",       corridor.angle_max);
+        corridor.half_width_scale = getD(cr, "half_width_scale", corridor.half_width_scale);
+        corridor.half_width_max   = getD(cr, "half_width_max",   corridor.half_width_max);
     }
 
     if (auto e = root["exploration"]) {

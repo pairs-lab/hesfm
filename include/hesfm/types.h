@@ -21,6 +21,8 @@
 #include <string>
 #include <set>
 #include <cmath>
+#include <algorithm>
+#include <limits>
 
 namespace hesfm {
 
@@ -433,16 +435,108 @@ struct AffordanceBitset {
  * U_total = w_sem*U_sem + w_spa*U_spa + w_obs*U_obs + w_temp*U_temp
  */
 struct UncertaintyDecomposition {
-    double semantic = 0.0;      ///< Semantic uncertainty from EDL: U = K/S
-    double spatial = 0.0;       ///< Spatial consistency uncertainty
-    double observation = 0.0;   ///< Sensor model uncertainty
-    double temporal = 0.0;      ///< Temporal prediction consistency
-    double total = 0.0;         ///< Weighted combination
-    
+    double semantic = 0.0;      ///< Evidential vacuity u^evi from F-EDL: U = K/S
+    double spatial = 0.0;       ///< Coherence uncertainty u^coh (local consistency)
+    double observation = 0.0;   ///< Geometric uncertainty u^geo (sensor model)
+    double temporal = 0.0;      ///< Temporal uncertainty u^tem (cross-frame stability)
+    double total = 0.0;         ///< Fused vacuity used downstream (DST or averaging)
+
+    /// DST-fused vacuity (Eq. fused_vacuity). For four same-class simple
+    /// support functions, Dempster's rule reduces to the product of the
+    /// per-source ignorance masses: u = u^evi · u^coh · u^geo · u^tem.
+    double fused_vacuity = 1.0;
+
     UncertaintyDecomposition() = default;
-    
+
     UncertaintyDecomposition(double sem, double spa, double obs, double temp, double tot)
-        : semantic(sem), spatial(spa), observation(obs), temporal(temp), total(tot) {}
+        : semantic(sem), spatial(spa), observation(obs), temporal(temp), total(tot),
+          fused_vacuity(tot) {}
+};
+
+// =============================================================================
+// Functional Attributes (HESFM functional layer, Sec. III-F)
+// =============================================================================
+
+/**
+ * @brief Continuous functional attributes derived from the evidential state.
+ *
+ * Replaces the discrete class→affordance/cost tables of prior work. Each
+ * attribute lies in [0,1] and is read directly from (p, u, δ) plus geometry:
+ *  - traversable   : Eq. (traversability)  f_trav = Σ_{c∈Y_trav} p^c (1-u)(1-δ)
+ *  - obstacle risk : Eq. (obstacle_risk)   f_obs  = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ
+ *  - support       : Eq. (support_surface) f_supp = 1[n_z>τ_n] Σ_{c∈Y_supp} p^c (1-u)
+ *  - doorway       : Eq. (door_unified)    f_door = w_sem Σ p^c + w_trav f^trav + w_geo f^geo
+ */
+struct FunctionalAttributes {
+    double traversable = 0.0;   ///< f_trav  ∈ [0,1]
+    double obstacle    = 0.0;   ///< f_obs   ∈ [0,1]
+    double support     = 0.0;   ///< f_supp  ∈ [0,1]
+    double doorway     = 0.0;   ///< f_door  ∈ [0,1]
+    double confidence  = 0.0;   ///< c = 1 - u - δ ∈ [0,1]
+};
+
+// =============================================================================
+// Geometric Plane and Doorway State (Sec. III-F, doorway reasoning)
+// =============================================================================
+
+/**
+ * @brief Oriented plane π = (n, d) with implicit form nᵀx + d = 0.
+ */
+struct Plane {
+    Vector3d normal = Vector3d::UnitZ();  ///< Unit normal n
+    double d = 0.0;                       ///< Signed offset
+
+    /// Signed distance of a point to the plane (nᵀx + d).
+    double signedDistance(const Vector3d& x) const {
+        return normal.dot(x) + d;
+    }
+};
+
+/**
+ * @brief Estimated traversal state of a detected door instance (Eq. door_state).
+ */
+enum class DoorState : uint8_t {
+    OPEN    = 0,  ///< Significant angular/distance deviation from supporting wall
+    CLOSED  = 1,  ///< Approximately coplanar with the supporting wall
+    UNKNOWN = 2   ///< Vacuity too high to decide
+};
+
+inline const char* doorStateName(DoorState s) {
+    switch (s) {
+        case DoorState::OPEN:    return "open";
+        case DoorState::CLOSED:  return "closed";
+        default:                 return "unknown";
+    }
+}
+
+// =============================================================================
+// Affordance Corridor (tractography-style navigable structure, Sec. III-F)
+// =============================================================================
+
+/**
+ * @brief A navigable corridor traced along principal axes of traversable
+ *        primitives (Eq. dir_field, corridor_stop). The corridor is the tube
+ *        swept about the centerline, with per-segment half-width and confidence.
+ */
+struct Corridor {
+    /// Ordered centerline samples (world coordinates).
+    std::vector<Vector3d> centerline;
+    /// Half-width ω(s_k) = κ_ω √(λ̄₂) at each centerline sample (meters).
+    std::vector<double> half_width;
+    /// Confidence c(s_k) = 1 - u - δ at each centerline sample.
+    std::vector<double> confidence;
+
+    /// Number of samples on the centerline.
+    size_t size() const { return centerline.size(); }
+    /// Whether the corridor is long enough to be useful (>=2 samples).
+    bool isValid() const { return centerline.size() >= 2; }
+    /// Polyline arc length of the centerline (meters).
+    double length() const {
+        double L = 0.0;
+        for (size_t i = 1; i < centerline.size(); ++i)
+            L += (centerline[i] - centerline[i - 1]).norm();
+        return L;
+    }
 };
 
 // =============================================================================
@@ -556,12 +650,21 @@ struct GaussianPrimitive {
     /// Aggregated class probability distribution (DST fusion result)
     std::vector<double> class_probabilities;
     
-    /// Aggregated uncertainty
+    /// Aggregated uncertainty (primitive vacuity u_j)
     double uncertainty = 1.0;
-    
+
     /// DST conflict measure: K = Σ_{A∩B=∅} m1(A)*m2(B)
     double conflict = 0.0;
-    
+
+    /// Fractional anisotropy FA_j ∈ [0,1] of the covariance ellipsoid
+    /// (Eq. fa). FA→1 for needle/disk-like structure, FA→0 for a sphere.
+    /// Set at build time by GaussianPrimitiveBuilder::computePrimitive.
+    double fractional_anisotropy = 0.0;
+
+    /// Continuous functional attributes f_j (Sec. III-F). Populated by the
+    /// FunctionalLayer after the primitive's evidential state is known.
+    FunctionalAttributes functional;
+
     /// Number of points aggregated
     int point_count = 0;
     
@@ -642,7 +745,70 @@ struct GaussianPrimitive {
     double getVolume() const {
         return (4.0 / 3.0) * M_PI * std::sqrt(std::max(covariance.determinant(), EPSILON));
     }
-    
+
+    // -------------------------------------------------------------------------
+    // Diffusion-tensor analogues (Sec. III-E)
+    // -------------------------------------------------------------------------
+
+    /**
+     * @brief Fractional anisotropy of the covariance ellipsoid (Eq. fa).
+     *
+     * FA = sqrt(3/2) · ‖λ − λ̄·1‖₂ / ‖λ‖₂ ∈ [0,1], with λ the eigenvalues
+     * and λ̄ their mean. Measures how directional the primitive is:
+     * FA→1 for a needle/disk, FA→0 for an isotropic sphere.
+     */
+    double computeFractionalAnisotropy() const {
+        Vector3d lambda = getEigenvalues().cwiseMax(0.0);  // PSD: clamp tiny negatives
+        double norm = lambda.norm();
+        if (norm < EPSILON) return 0.0;
+        double mean = lambda.sum() / 3.0;
+        Vector3d dev = lambda - Vector3d::Constant(mean);
+        double fa = std::sqrt(1.5) * dev.norm() / norm;
+        return std::clamp(fa, 0.0, 1.0);
+    }
+
+    /**
+     * @brief Fractional-anisotropy-gated covariance Σ̃ (Eq. fa_gate).
+     *
+     * Pulls the eigenvalues toward their mean in proportion to (1−FA):
+     *   λ̃_d = FA·λ_d + (1−FA)·λ̄,   Σ̃ = V Λ̃ Vᵀ.
+     * A strongly structured primitive (FA→1) keeps its anisotropic shape; a
+     * weakly structured one (FA→0) collapses to an isotropic sphere of equal
+     * mean extent so evidence does not propagate along a spurious direction.
+     *
+     * @param fa Fractional anisotropy to gate with (use the cached field).
+     */
+    Matrix3d faGatedCovariance(double fa) const {
+        Eigen::SelfAdjointEigenSolver<Matrix3d> solver(covariance);
+        Vector3d lambda = solver.eigenvalues().cwiseMax(EPSILON);
+        double mean = lambda.sum() / 3.0;
+        Vector3d gated = fa * lambda + (1.0 - fa) * Vector3d::Constant(mean);
+        gated = gated.cwiseMax(EPSILON);  // strictly positive definite
+        const Matrix3d& V = solver.eigenvectors();
+        return V * gated.asDiagonal() * V.transpose();
+    }
+
+    /// Convenience overload using the cached fractional_anisotropy field.
+    Matrix3d faGatedCovariance() const { return faGatedCovariance(fractional_anisotropy); }
+
+    /**
+     * @brief Principal axis v_{j,1}: eigenvector of the largest eigenvalue.
+     *
+     * Used to seed/steer tractography-style affordance corridors (Eq. dir_field).
+     * SelfAdjointEigenSolver returns eigenvalues ascending, so the principal
+     * direction is the last eigenvector column.
+     */
+    Vector3d principalAxis() const {
+        Eigen::SelfAdjointEigenSolver<Matrix3d> solver(covariance);
+        return solver.eigenvectors().col(2).normalized();
+    }
+
+    /// Second eigenvalue λ₂ (lateral extent), used for corridor half-width.
+    double secondEigenvalue() const {
+        Vector3d lambda = getEigenvalues();
+        return std::max(lambda(1), 0.0);  // ascending order → middle value
+    }
+
     // -------------------------------------------------------------------------
     // Semantic Methods
     // -------------------------------------------------------------------------
@@ -808,6 +974,28 @@ struct MapCell {
     /// Navigation cost [-1=unknown, 0=free, 100=lethal]
     int8_t nav_cost = -1;
 
+    /// Fused vacuity u(x) accumulated from the primitives that touched this
+    /// cell (kernel-weighted, EMA across frames). 1.0 = fully uncertain.
+    double vacuity = 1.0;
+
+    /// Conflict mass δ(x) accumulated from the primitives (Eq. dst_conflict).
+    /// Rises at semantic boundaries.
+    double conflict = 0.0;
+
+    /// Continuous functional attributes f(x) (Sec. III-F), derived from the
+    /// evidential state (p, u, δ) by the FunctionalLayer during map update.
+    FunctionalAttributes functional;
+
+    /// Kernel-weighted EMA accumulators for the fused vacuity and conflict.
+    /// On a cell's first touch per SemanticMap::update() call, all three are
+    /// multiplied by MapConfig::evidential_ema_decay before the new frame's
+    /// contributions are added, so the reported vacuity = vacuity_acc/weight_acc
+    /// and conflict = conflict_acc/weight_acc track recent scene conditions
+    /// (weight_acc stays bounded by the geometric series).
+    double vacuity_acc = 0.0;
+    double conflict_acc = 0.0;
+    double weight_acc = 0.0;
+
     /// Extended functional attributes (HESFM innovation #4)
     DynamicObjectStatus dynamic_status;
     ReachabilityInfo reachability;
@@ -837,10 +1025,16 @@ struct MapCell {
 
     /**
      * @brief Check if cell is an obstacle
+     *
+     * Threshold-based on nav_cost so it works for both the legacy binary
+     * {0,100} costmap and the continuous evidential cost in [0,100], where
+     * exactly 100 is rarely produced.
      */
-    bool isObstacle(double confidence_threshold = 0.5) const {
+    bool isObstacle(double confidence_threshold = 0.5,
+                    int8_t cost_threshold = 50) const {
         if (!state.isObserved()) return false;
-        return state.getConfidence() >= confidence_threshold && nav_cost == 100;
+        return state.getConfidence() >= confidence_threshold &&
+               nav_cost >= cost_threshold;
     }
 
     /**

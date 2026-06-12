@@ -108,42 +108,54 @@ double UncertaintyDecomposer::computeSpatialUncertainty(
 // Observation Uncertainty
 // =============================================================================
 
+double UncertaintyDecomposer::computeGeometricUncertainty(
+    double range, double density_ratio, double cos_incidence) const {
+
+    // Eq. u_geo: u = 1 − exp(−r²/2σ_r²) · (ρ/ρ_max) · |cosθ|.
+    const double sigma_r = std::max(config_.geo_range_sigma, EPSILON);
+    double range_reliability = std::exp(-(range * range) / (2.0 * sigma_r * sigma_r));
+    density_ratio = std::clamp(density_ratio, 0.0, 1.0);
+    cos_incidence = std::clamp(cos_incidence, 0.0, 1.0);
+
+    double reliability = range_reliability * density_ratio * cos_incidence;
+    return std::clamp(1.0 - reliability, 0.0, 1.0);
+}
+
 double UncertaintyDecomposer::computeObservationUncertainty(
     const Vector3d& point,
     const Vector3d& sensor_origin,
     double local_density,
     const Vector3d& surface_normal) const {
-    
-    // Component 1: Range-based uncertainty
-    // Increases with distance from sensor
+
     double range = (point - sensor_origin).norm();
-    const double max_range = std::max(sensor_model_.max_range, EPSILON);
-    double u_range = config_.sigma_range * (range / max_range);
-    u_range = std::clamp(u_range, 0.0, 1.0);
-    
-    // Component 2: Density-based uncertainty
-    // Increases in sparse regions
-    double u_density = 0.0;
+
+    // Density ratio ρ/ρ_max (1.0 = no penalty when unknown).
+    double density_ratio = 1.0;
     if (local_density >= 0.0) {
-        double density_ratio = local_density / config_.max_density;
-        u_density = config_.sigma_density * (1.0 - std::min(density_ratio, 1.0));
+        density_ratio = std::min(local_density / std::max(config_.max_density, EPSILON), 1.0);
     }
-    
-    // Component 3: Incidence angle uncertainty
-    // Increases at grazing angles
-    double u_angle = 0.0;
+
+    // Incidence reliability |cosθ| (1.0 = no penalty when normal unknown).
+    double cos_incidence = 1.0;
     if (surface_normal.norm() > 0.1) {
         Vector3d view_dir = (sensor_origin - point).normalized();
-        Vector3d normal_normalized = surface_normal.normalized();
-        double cos_angle = std::abs(view_dir.dot(normal_normalized));
-        // Uncertainty increases as angle approaches 90 degrees (cos -> 0)
-        u_angle = config_.sigma_angle * (1.0 - cos_angle);
+        cos_incidence = std::abs(view_dir.dot(surface_normal.normalized()));
     }
-    
-    // Combine components
-    double uncertainty = u_range + u_density + u_angle;
-    
-    return std::clamp(uncertainty, 0.0, 1.0);
+
+    if (config_.use_paper_geometric) {
+        // Paper multiplicative reliability form (Eq. u_geo).
+        return computeGeometricUncertainty(range, density_ratio, cos_incidence);
+    }
+
+    // Legacy additive σ-weighted form.
+    const double max_range = std::max(sensor_model_.max_range, EPSILON);
+    double u_range = std::clamp(config_.sigma_range * (range / max_range), 0.0, 1.0);
+    double u_density = (local_density >= 0.0)
+        ? config_.sigma_density * (1.0 - density_ratio) : 0.0;
+    double u_angle = (surface_normal.norm() > 0.1)
+        ? config_.sigma_angle * (1.0 - cos_incidence) : 0.0;
+
+    return std::clamp(u_range + u_density + u_angle, 0.0, 1.0);
 }
 
 // =============================================================================
@@ -232,13 +244,32 @@ void UncertaintyDecomposer::evictStaleHistory() {
 
 double UncertaintyDecomposer::computeTotalUncertainty(
     double u_sem, double u_spa, double u_obs, double u_temp) const {
-    
+
     double total = config_.w_semantic * u_sem +
                    config_.w_spatial * u_spa +
                    config_.w_observation * u_obs +
                    config_.w_temporal * u_temp;
-    
+
     return std::clamp(total, 0.0, 1.0);
+}
+
+double UncertaintyDecomposer::computeFusedVacuityDST(
+    double u_evi, double u_coh, double u_geo, double u_tem) const {
+
+    // Four simple support functions over {ĉ, Θ}, all backing the same class.
+    // Dempster's rule yields no conflict and an ignorance mass equal to the
+    // product of the per-source ignorance masses (Eq. fused_vacuity).
+    double u = std::clamp(u_evi, 0.0, 1.0) * std::clamp(u_coh, 0.0, 1.0) *
+               std::clamp(u_geo, 0.0, 1.0) * std::clamp(u_tem, 0.0, 1.0);
+    return std::clamp(u, 0.0, 1.0);
+}
+
+double UncertaintyDecomposer::fuseSources(
+    double u_evi, double u_coh, double u_geo, double u_tem) const {
+    if (config_.fusion_mode == FusionMode::DST) {
+        return computeFusedVacuityDST(u_evi, u_coh, u_geo, u_tem);
+    }
+    return computeTotalUncertainty(u_evi, u_coh, u_geo, u_tem);
 }
 
 UncertaintyDecomposition UncertaintyDecomposer::decompose(
@@ -262,11 +293,13 @@ UncertaintyDecomposition UncertaintyDecomposer::decompose(
     result.spatial = computeSpatialUncertainty(point, neighbors);
     result.observation = computeObservationUncertainty(point.position, sensor_origin);
     result.temporal = computeTemporalUncertainty(point.position, point.semantic_class);
-    
-    // Weighted combination
-    result.total = computeTotalUncertainty(result.semantic, result.spatial,
-                                            result.observation, result.temporal);
-    
+
+    // Source fusion (Eq. fused_vacuity, default DST; AVERAGING is the ablation).
+    result.fused_vacuity = computeFusedVacuityDST(result.semantic, result.spatial,
+                                                  result.observation, result.temporal);
+    result.total = fuseSources(result.semantic, result.spatial,
+                               result.observation, result.temporal);
+
     return result;
 }
 
@@ -370,8 +403,8 @@ void UncertaintyDecomposer::processPointCloud(
     for (size_t i = 0; i < num_points; ++i) {
         double u_temp = computeTemporalUncertainty_nolock(points[i].position,
                                                            points[i].semantic_class);
-        double u_total = computeTotalUncertainty(partial[i].u_sem, partial[i].u_spa,
-                                                  partial[i].u_obs, u_temp);
+        double u_total = fuseSources(partial[i].u_sem, partial[i].u_spa,
+                                     partial[i].u_obs, u_temp);
 
         points[i].uncertainty_semantic    = partial[i].u_sem;
         points[i].uncertainty_spatial     = partial[i].u_spa;
@@ -447,8 +480,8 @@ void UncertaintyDecomposer::processPointCloudWithNeighbors(
     for (size_t i = 0; i < num_points; ++i) {
         double u_temp  = computeTemporalUncertainty_nolock(points[i].position,
                                                             points[i].semantic_class);
-        double u_total = computeTotalUncertainty(partial2[i].u_sem, partial2[i].u_spa,
-                                                  partial2[i].u_obs, u_temp);
+        double u_total = fuseSources(partial2[i].u_sem, partial2[i].u_spa,
+                                     partial2[i].u_obs, u_temp);
         points[i].uncertainty_semantic    = partial2[i].u_sem;
         points[i].uncertainty_spatial     = partial2[i].u_spa;
         points[i].uncertainty_observation = partial2[i].u_obs;

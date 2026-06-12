@@ -1,0 +1,113 @@
+<?xml version="1.0"?>
+<!--
+  helix.launch
+  Launch file for HESFM with the HELIX active semantic SLAM planner
+
+  Extends the base HESFM system with:
+  - The seven-term HELIX viewpoint utility planner (helix_planner_node)
+  - Evidential map publication forced on the mapper
+  - Optional goal relay republishing the top goal to move_base
+
+  Usage:
+    roslaunch hesfm helix.launch
+    roslaunch hesfm helix.launch use_goal_relay:=true
+
+  Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+  Date: 2026
+-->
+<launch>
+  <!-- ===================================================================== -->
+  <!-- Arguments -->
+  <!-- ===================================================================== -->
+
+  <!-- Base HESFM arguments -->
+  <arg name="camera_name" default="camera"/>
+  <arg name="map_frame" default="map"/>
+  <arg name="odom_frame" default="odom"/>
+  <arg name="base_frame" default="base_link"/>
+  <arg name="segmentation_backend" default="dformer"/>
+
+  <!-- Base HESFM feature toggles -->
+  <arg name="launch_camera" default="true"/>
+  <arg name="launch_segmentation" default="true"/>
+  <arg name="semantic_cloud" default="true"/>
+  <arg name="launch_mapper" default="true"/>
+  <arg name="launch_costmap" default="true"/>
+  <arg name="launch_visualization" default="true"/>
+
+  <!-- HELIX planner configuration -->
+  <arg name="helix_config" default="$(find hesfm)/config/helix_params.yaml"/>
+
+  <!-- Relay the top HELIX goal to move_base -->
+  <arg name="use_goal_relay" default="false"/>
+
+  <!-- Visualization -->
+  <arg name="rviz" default="false"/>
+
+  <!-- ===================================================================== -->
+  <!-- Base HESFM System -->
+  <!-- ===================================================================== -->
+
+  <include file="$(find hesfm)/launch/hesfm.launch">
+    <arg name="camera_name" value="$(arg camera_name)"/>
+    <arg name="map_frame" value="$(arg map_frame)"/>
+    <arg name="segmentation_backend" value="$(arg segmentation_backend)"/>
+    <arg name="launch_camera" value="$(arg launch_camera)"/>
+    <arg name="launch_segmentation" value="$(arg launch_segmentation)"/>
+    <arg name="semantic_cloud" value="$(arg semantic_cloud)"/>
+    <arg name="launch_mapper" value="$(arg launch_mapper)"/>
+    <arg name="launch_costmap" value="$(arg launch_costmap)"/>
+    <arg name="launch_visualization" value="$(arg launch_visualization)"/>
+    <arg name="rviz" value="false"/>  <!-- We'll launch our own RViz -->
+  </include>
+
+  <!-- The HELIX planner needs the evidential voxel summary: force the
+       mapper's private publish_evidential_map switch regardless of the
+       defaults inside hesfm.launch (same node name in node/nodelet mode). -->
+  <param name="hesfm_mapper_node/publish_evidential_map" value="true"/>
+
+  <!-- ===================================================================== -->
+  <!-- HELIX Planner Node -->
+  <!-- ===================================================================== -->
+
+  <node name="helix_planner_node" pkg="hesfm" type="helix_planner_node"
+        output="screen" respawn="false">
+    <!-- All HELIX private parameters -->
+    <rosparam file="$(arg helix_config)" command="load"/>
+
+    <!-- Frame IDs (override the yaml defaults) -->
+    <param name="map_frame" value="$(arg map_frame)"/>
+    <param name="robot_frame" value="$(arg base_frame)"/>
+
+    <!-- Evidential map from the HESFM mapper: hesfm_mapper_node advertises
+         "evidential_map" on its public handle, i.e. at the top level. -->
+    <remap from="evidential_map" to="/evidential_map"/>
+
+    <!-- robot_pose and object_landmarks intentionally stay top-level names -->
+  </node>
+
+  <!-- ===================================================================== -->
+  <!-- Goal Relay (optional) -->
+  <!-- ===================================================================== -->
+
+  <group if="$(arg use_goal_relay)">
+    <node name="helix_goal_relay" pkg="hesfm" type="exploration_goal_relay.py"
+          output="screen">
+      <remap from="exploration_goal" to="helix/top_goal"/>
+      <remap from="move_base_goal" to="/move_base_simple/goal"/>
+      <param name="goal_tolerance" value="0.5"/>
+      <param name="replan_interval" value="10.0"/>
+    </node>
+  </group>
+
+  <!-- ===================================================================== -->
+  <!-- RViz -->
+  <!-- ===================================================================== -->
+
+  <group if="$(arg rviz)">
+    <node name="rviz" pkg="rviz" type="rviz"
+          args="-d $(find hesfm)/rviz/hesfm_exploration.rviz"
+          output="screen"/>
+  </group>
+
+</launch>

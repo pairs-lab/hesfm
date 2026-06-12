@@ -22,22 +22,43 @@ namespace hesfm {
 /**
  * @brief Configuration for uncertainty decomposition
  */
+/**
+ * @brief How the four uncertainty sources are fused into a single vacuity.
+ *
+ * DST       : Dempster–Shafer combination of four simple support functions
+ *             over {ĉ, Θ} (Eq. fused_vacuity). All sources back the same
+ *             class, so combination has no conflict and reduces to the
+ *             product u = ∏_s u^s — the paper's default.
+ * AVERAGING : linear weighted sum Σ_s w_s u^s — the "→ averaging" ablation
+ *             (Table: uncertainty ablation).
+ */
+enum class FusionMode { DST, AVERAGING };
+
 struct UncertaintyConfig {
-    /// Uncertainty weights (should sum to 1.0)
-    double w_semantic = 0.4;      ///< Weight for semantic uncertainty
-    double w_spatial = 0.2;       ///< Weight for spatial uncertainty
-    double w_observation = 0.25;  ///< Weight for observation uncertainty
-    double w_temporal = 0.15;     ///< Weight for temporal uncertainty
-    
+    /// How to fuse the four sources (default: paper's DST combination).
+    FusionMode fusion_mode = FusionMode::DST;
+
+    /// Uncertainty weights — only used by the AVERAGING ablation (sum to 1.0)
+    double w_semantic = 0.4;      ///< Weight for evidential uncertainty u^evi
+    double w_spatial = 0.2;       ///< Weight for coherence uncertainty u^coh
+    double w_observation = 0.25;  ///< Weight for geometric uncertainty u^geo
+    double w_temporal = 0.15;     ///< Weight for temporal uncertainty u^tem
+
     /// Spatial uncertainty parameters
     double spatial_radius = 0.2;  ///< Neighborhood radius (meters)
     int min_neighbors = 3;        ///< Minimum neighbors for valid computation
-    
+
     /// Observation uncertainty coefficients
     double sigma_range = 0.5;
     double sigma_density = 0.3;
     double sigma_angle = 0.2;
     double max_density = 100.0;
+
+    /// Geometric uncertainty (Eq. u_geo). When true, use the multiplicative
+    /// reliability form u^geo = 1 − exp(−r²/2σ_r²)·(ρ/ρ_max)·|cosθ|; when
+    /// false, fall back to the additive σ-weighted sum.
+    bool use_paper_geometric = true;
+    double geo_range_sigma = 3.0;  ///< σ_r length scale (meters) in exp term
     
     /// Temporal tracking
     double temporal_resolution = 0.05;  ///< Spatial hash resolution
@@ -123,19 +144,34 @@ struct KernelConfig {
     /// Length scale bounds (meters)
     double length_scale_min = 0.1;
     double length_scale_max = 0.5;
-    
+
     /// Uncertainty gating parameters
-    double uncertainty_threshold = 0.7;  ///< Gate threshold (kernel=0 above this)
-    double uncertainty_low = 0.3;        ///< Low uncertainty reference
-    double gamma = 2.0;                  ///< Gating sharpness
-    
+    double uncertainty_threshold = 0.7;  ///< Hard cutoff u_max (kernel=0 above this)
+    double uncertainty_low = 0.3;        ///< Low uncertainty reference (legacy κ_unc)
+    double gamma = 2.0;                  ///< Gating sharpness γ
+
+    /// Soft onset τ_u of the paper κ_unc (Eq. unc_factor): the kernel is
+    /// unattenuated for u ≤ τ_u and decays as exp(−γ(u−τ_u)²) above it.
+    double uncertainty_onset = 0.3;
+
+    /// Fractional-anisotropy gating of the kernel shape (Sec. III-E, Eq.
+    /// fa_gate). When true, the geometric factor uses the FA-gated covariance
+    /// Σ̃ instead of the raw covariance, so evidence propagates along
+    /// well-defined structure and reverts to isotropic diffusion where weak.
+    bool use_fa_gating = true;
+
+    /// Sparse geometric kernel form. When true, use the paper's Wendland
+    /// quintic κ_s(r)=(1−r)₊⁴(4r+1) (Eq. geo_factor); when false, the legacy
+    /// Gan et al. trigonometric sparse kernel.
+    bool use_paper_sparse_kernel = true;
+
     /// Reachability kernel parameter
     double reachability_lambda = 1.0;
-    
+
     /// Confidence weighting parameters
     double confidence_weight_beta = 2.0;
     double entropy_weight_gamma = 1.0;
-    
+
     /// Traversable classes for reachability
     std::set<int> traversable_classes = DEFAULT_TRAVERSABLE_CLASSES;
 };
@@ -171,6 +207,11 @@ struct MapConfig {
     /// Log-odds bounds
     double log_odds_min = LOG_ODDS_MIN;
     double log_odds_max = LOG_ODDS_MAX;
+
+    /// EMA decay applied to each cell's vacuity/conflict accumulators on its
+    /// first touch per update() call, so the reported u(x)/δ(x) track recent
+    /// scene conditions instead of a lifetime cumulative mean. 1.0 = no decay.
+    double evidential_ema_decay = 0.9;
     
     /// Prior probability (uniform: 1/num_classes)
     double prior_prob = 1.0 / DEFAULT_NUM_CLASSES;
@@ -248,6 +289,88 @@ struct NavigationConfig {
 };
 
 // =============================================================================
+// Functional Layer Configuration (Sec. III-F)
+// =============================================================================
+
+/**
+ * @brief Configuration for the continuous functional layer and the evidential
+ *        costmap that replaces hand-coded class→cost tables.
+ *
+ * Class index sets follow SUN RGB-D 37-class ordering (see types.h).
+ */
+struct FunctionalConfig {
+    /// Master enable. When false, the map falls back to the discrete
+    /// affordance/class-cost logic (back-compatible behaviour).
+    bool enable = true;
+
+    /// Y_trav: classes a robot may drive over (Eq. traversability).
+    std::set<int> traversable_classes = {1, 19};        // floor, floor_mat
+    /// Y_obs: classes that elevate obstacle risk (Eq. obstacle_risk).
+    std::set<int> obstacle_classes    = {0, 30};        // wall, person
+    /// Y_supp: classes that can support placed objects (Eq. support_surface).
+    std::set<int> support_classes     = {6, 13, 11};    // table, desk, counter
+    /// C_door: door object classes (Eq. door_unified).
+    std::set<int> door_classes        = {7};            // door
+
+    /// Obstacle-risk weights (Eq. obstacle_risk).
+    double lambda_u     = 0.3;   ///< λ_u  on vacuity
+    double lambda_delta = 0.3;   ///< λ_δ  on conflict
+
+    /// Support-surface near-horizontal threshold τ_n on n_z (Eq. support_surface).
+    double normal_z_threshold = 0.9;
+
+    /// Evidential costmap weights (Eq. costmap).
+    double w_trav = 1.0;   ///< weight on (1 − f_trav)
+    double w_obs  = 1.0;   ///< weight on f_obs
+    double w_unc  = 0.5;   ///< weight on vacuity u
+    double w_conf = 0.5;   ///< weight on (1 − confidence)
+    double w_door = 1.0;   ///< weight on closed-door indicator
+
+    /// Unified doorway-score weights (Eq. door_unified, sum to 1).
+    double w_door_sem  = 0.4;   ///< w_sem on Σ p^c (door classes)
+    double w_door_trav = 0.3;   ///< w_trav on traversal evidence
+    double w_door_geo  = 0.3;   ///< w_geo on geometric opening
+
+    /// Doorway-state thresholds (Eq. door_state).
+    double door_theta_thresh = 0.0873;  ///< τ_θ coplanarity angle (≈5°, radians)
+    double door_dist_thresh  = 0.05;    ///< τ_d coplanarity distance (meters)
+    double door_vacuity_thresh = 0.7;   ///< U_door above which state is "unknown"
+    double door_proximity    = 0.5;     ///< τ_prox door↔crossing match (meters)
+
+    /// Geometric opening dimensions (Eq. geometric_door), meters.
+    double door_width_min  = 0.7;
+    double door_width_max  = 1.2;
+    double door_height_min = 1.8;
+    double door_height_max = 2.5;
+};
+
+// =============================================================================
+// Affordance Corridor Configuration (Sec. III-F, tractography)
+// =============================================================================
+
+/**
+ * @brief Configuration for tractography-style affordance corridor extraction
+ *        (Eq. dir_field, corridor_stop).
+ */
+struct CorridorConfig {
+    bool enable = true;
+
+    double step = 0.1;            ///< Integration step h (meters)
+    int max_steps = 200;          ///< Maximum streamline samples per corridor
+    double search_radius = 0.6;   ///< Radius for active-primitive neighborhood (m)
+
+    /// Stopping rules (Eq. corridor_stop).
+    double fa_min = 0.15;         ///< Stop where mean FA falls below this
+    double conflict_max = 0.6;    ///< Stop where conflict δ exceeds this (= δ_max)
+    double f_trav_min = 0.3;      ///< Stop where traversability falls below this
+    double angle_max = 0.785;     ///< Stop on turns sharper than this (≈45°, rad)
+
+    /// Half-width ω = κ_ω √(λ̄₂) of the swept tube (Eq. corridor half-width).
+    double half_width_scale = 1.5;  ///< κ_ω
+    double half_width_max = 1.5;    ///< clamp (meters)
+};
+
+// =============================================================================
 // Exploration Configuration
 // =============================================================================
 
@@ -319,6 +442,8 @@ struct HESFMConfig {
     KernelConfig kernel;
     MapConfig map;
     NavigationConfig navigation;
+    FunctionalConfig functional;
+    CorridorConfig corridor;
     ExplorationConfig exploration;
     ProcessingConfig processing;
     

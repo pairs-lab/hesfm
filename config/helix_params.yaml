@@ -1,0 +1,114 @@
+# =============================================================================
+# HELIX Planner Configuration
+# =============================================================================
+#
+# Loaded by `launch/helix.launch` into the *private* namespace of
+# `helix_planner_node`. All keys are flat so the node can read them with
+# `pnh.param("<name>", ...)`.
+#
+# The planner consumes the mapper's `evidential_map` PointCloud2 and ranks
+# candidate viewpoints with the seven-term HELIX utility:
+#
+#   U(v) = w_ig*IG + w_sn*SN + w_tr*TR + w_ur*UR - w_mc*MC - w_risk*Risk - w_3d*C3D
+#
+# Every term is normalized to [0,1] before weighting (see
+# include/hesfm/helix_utility.h).
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Utility weights (HelixWeights)
+# -----------------------------------------------------------------------------
+w_ig:   1.0     # information gain: visible epistemic (vacuity) mass
+w_sn:   0.5     # semantic novelty: unknown space + rare classes
+w_tr:   0.5     # task relevance of still-uncertain regions
+w_ur:   0.75    # expected reduction of global map vacuity
+w_mc:   0.5     # motion cost (distance + yaw + altitude), subtracted
+w_risk: 0.75    # collision risk (clearance + approach path), subtracted
+w_3d:   0.5     # evidential 3D costmap value at the viewpoint, subtracted
+
+# -----------------------------------------------------------------------------
+# Sensor model (HelixSensorModel, defaults: RealSense D455)
+# -----------------------------------------------------------------------------
+sensor_range: 4.5       # reliable depth range [m]
+sensor_fov_h: 1.518     # horizontal FOV [rad] (~87 deg)
+sensor_fov_v: 1.012     # vertical FOV [rad] (~58 deg)
+num_rays: 256           # Fibonacci-lattice rays inside the frustum
+
+# -----------------------------------------------------------------------------
+# Evidential parameters
+# -----------------------------------------------------------------------------
+obs_decay: 0.9          # evidential EMA decay gamma (MapConfig::evidential_ema_decay)
+vacuity_min: 0.05       # sensor vacuity floor kappa_min
+
+# -----------------------------------------------------------------------------
+# Motion cost
+# -----------------------------------------------------------------------------
+max_distance: 10.0          # distance normalization d_max [m]
+lambda_yaw: 0.2             # yaw-change weight inside MC
+lambda_alt: 0.3             # altitude-change weight inside MC
+max_altitude_change: 2.0    # altitude normalization h_max [m]
+
+# -----------------------------------------------------------------------------
+# Risk / 3D costmap
+# -----------------------------------------------------------------------------
+clearance_radius: 0.5   # neighbourhood ball for the Risk term [m]
+robot_radius: 0.3       # body ball for C3D averaging [m]
+unknown_risk: 0.5       # rho assigned to unobserved voxels
+lethal_cost: 90         # nav_cost >= this is lethal
+risk_gate: 0.85         # candidates with Risk above this are discarded
+
+# -----------------------------------------------------------------------------
+# Goal generation
+# -----------------------------------------------------------------------------
+planning_period: 2.0    # replanning period [s]
+max_goals: 10           # max goals published per planning cycle
+map_resolution: 0.05    # voxel size of the evidential map view [m]
+                        # (keep in sync with map/resolution in hesfm_params.yaml)
+
+# Loop-closure goals (ObjectLandmark covariance triggers)
+tau_lc: 0.25            # landmark pose-covariance trace threshold for LC goals
+lc_cooldown: 15.0       # min time between LC goals to the same landmark [s]
+lc_standoff: 1.2        # viewing distance from the LC landmark [m]
+
+# Object re-observation goals
+tau_obs: 0.15           # class-confidence threshold below which to re-observe
+reobs_standoff: 1.5     # viewing distance from the re-observed landmark [m]
+num_ring_viewpoints: 8  # candidate viewpoints on the ring around a landmark
+
+# Semantic-uncertainty (high vacuity) goals
+tau_vacuity: 0.25       # min voxel vacuity to seed an uncertainty cluster
+cluster_radius: 0.8     # high-vacuity cluster linking radius [m]
+min_cluster_size: 5     # min voxels per uncertainty cluster
+max_clusters: 15        # max uncertainty clusters considered per cycle
+
+# Frontier goals
+frontier_free_cost: 50          # nav_cost <= this counts as traversable for frontiers
+frontier_cluster_radius: 0.5    # frontier cell clustering radius [m]
+min_frontier_cluster: 5         # min cells per frontier cluster
+frontier_standoff_factor: 0.7   # goal standoff as a fraction of sensor_range
+
+# -----------------------------------------------------------------------------
+# Goal-type bonuses (added to terms.total to form the final score)
+# -----------------------------------------------------------------------------
+bonus_lc: 0.3           # LOOP_CLOSURE
+bonus_reobs: 0.2        # OBJECT_REOBSERVATION
+bonus_vacuity: 0.1      # SEMANTIC_UNCERTAINTY
+bonus_frontier: 0.0     # FRONTIER
+
+# -----------------------------------------------------------------------------
+# Task relevance phi_c in [0,1] (TR term)
+# -----------------------------------------------------------------------------
+# Indexed by the remapped 13-class space (see navigation/relevant_classes in
+# config/hesfm_params.yaml):
+#   wall=0, floor=1, cabinet=2, chair=3, table=4, door=5, window=6, desk=7,
+#   ceiling=8, tv=9, paper=10, person=11, other=12
+# Doors and floor matter most for navigation; walls/ceiling carry little task
+# value once detected.
+#                wall floor cab  chair table door  win  desk ceil tv   paper pers other
+task_relevance: [0.2, 0.7,  0.5, 0.5,  0.6,  0.8,  0.4, 0.6, 0.2, 0.5, 0.3,  0.6, 0.5]
+
+# -----------------------------------------------------------------------------
+# Frames
+# -----------------------------------------------------------------------------
+map_frame: "map"          # overridden by the map_frame launch arg
+robot_frame: "base_link"  # overridden by the base_frame launch arg

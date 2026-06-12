@@ -26,8 +26,6 @@
 #include <visualization_msgs/MarkerArray.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <std_msgs/ColorRGBA.h>
-#include <actionlib/client/simple_action_client.h>
-#include <move_base_msgs/MoveBaseAction.h>
 
 #include <tf2_ros/transform_listener.h>
 #include <tf2_ros/buffer.h>

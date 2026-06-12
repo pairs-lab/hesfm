@@ -1,0 +1,176 @@
+/**
+ * @file functional.cpp
+ * @brief Implementation of the functional layer and evidential costmap
+ * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @date 2026
+ */
+
+#include "hesfm/functional.h"
+#include <algorithm>
+#include <cmath>
+
+namespace hesfm {
+
+// =============================================================================
+// FunctionalLayer
+// =============================================================================
+
+FunctionalLayer::FunctionalLayer() : config_() {}
+
+FunctionalLayer::FunctionalLayer(const FunctionalConfig& config) : config_(config) {}
+
+double FunctionalLayer::sumProb(const std::vector<double>& p,
+                                const std::set<int>& classes) const {
+    double s = 0.0;
+    for (int c : classes) {
+        if (c >= 0 && c < static_cast<int>(p.size())) {
+            s += p[c];
+        }
+    }
+    return s;
+}
+
+double FunctionalLayer::confidence(double u, double delta) {
+    return std::clamp(1.0 - u - delta, 0.0, 1.0);
+}
+
+double FunctionalLayer::traversability(const std::vector<double>& p,
+                                       double u, double delta) const {
+    // Eq. traversability: f_trav = Σ_{c∈Y_trav} p^c · (1−u) · (1−δ).
+    double p_trav = sumProb(p, config_.traversable_classes);
+    double f = p_trav * (1.0 - std::clamp(u, 0.0, 1.0)) *
+                        (1.0 - std::clamp(delta, 0.0, 1.0));
+    return std::clamp(f, 0.0, 1.0);
+}
+
+double FunctionalLayer::obstacleRisk(const std::vector<double>& p,
+                                     double u, double delta) const {
+    // Eq. obstacle_risk: f_obs = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ.
+    double p_obs = sumProb(p, config_.obstacle_classes);
+    double f = p_obs + config_.lambda_u * std::clamp(u, 0.0, 1.0)
+                     + config_.lambda_delta * std::clamp(delta, 0.0, 1.0);
+    return std::clamp(f, 0.0, 1.0);
+}
+
+double FunctionalLayer::supportSurface(const std::vector<double>& p,
+                                       double u, double n_z) const {
+    // Eq. support_surface: f_supp = 1[n_z>τ_n] · Σ_{c∈Y_supp} p^c · (1−u).
+    if (n_z <= config_.normal_z_threshold) {
+        return 0.0;
+    }
+    double p_supp = sumProb(p, config_.support_classes);
+    double f = p_supp * (1.0 - std::clamp(u, 0.0, 1.0));
+    return std::clamp(f, 0.0, 1.0);
+}
+
+double FunctionalLayer::doorwaySemantic(const std::vector<double>& p) const {
+    return std::clamp(sumProb(p, config_.door_classes), 0.0, 1.0);
+}
+
+FunctionalAttributes FunctionalLayer::compute(const std::vector<double>& p,
+                                              double u, double delta,
+                                              double n_z, double door_score) const {
+    FunctionalAttributes f;
+    f.traversable = traversability(p, u, delta);
+    f.obstacle    = obstacleRisk(p, u, delta);
+    f.support     = supportSurface(p, u, n_z);
+    f.doorway     = (door_score > 0.0) ? std::clamp(door_score, 0.0, 1.0)
+                                       : doorwaySemantic(p);
+    f.confidence  = confidence(u, delta);
+    return f;
+}
+
+double FunctionalLayer::evidentialCost(const FunctionalAttributes& f,
+                                       double u, double delta,
+                                       bool door_closed) const {
+    // Eq. costmap:
+    //   C = w_trav(1−f_trav) + w_obs f_obs + w_unc u
+    //       + w_conf(1−c) + w_door 1[door=closed].
+    double cost =
+        config_.w_trav * (1.0 - f.traversable) +
+        config_.w_obs  * f.obstacle +
+        config_.w_unc  * std::clamp(u, 0.0, 1.0) +
+        config_.w_conf * (1.0 - f.confidence) +
+        config_.w_door * (door_closed ? 1.0 : 0.0);
+    return std::max(0.0, cost);
+}
+
+int8_t FunctionalLayer::costToOccupancy(double cost) const {
+    // Normalise by the always-active weights (w_trav, w_obs, w_unc, w_conf).
+    // The closed-door term is deliberately excluded from the denominator: it
+    // is an additive penalty that pushes the cost past the nominal maximum
+    // and saturates at lethal (100). Including it would cap door-free costs
+    // below 100 and compress the usable range.
+    double max_cost = config_.w_trav + config_.w_obs + config_.w_unc + config_.w_conf;
+    if (max_cost < EPSILON) return 0;
+    double norm = std::clamp(cost / max_cost, 0.0, 1.0);
+    return static_cast<int8_t>(std::lround(100.0 * norm));
+}
+
+// =============================================================================
+// DoorwayReasoner
+// =============================================================================
+
+DoorwayReasoner::DoorwayReasoner() : config_() {}
+
+DoorwayReasoner::DoorwayReasoner(const FunctionalConfig& config) : config_(config) {}
+
+DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Plane& wall,
+                                             double vacuity) const {
+    // Vacuity guard takes precedence (Eq. door_state, "unknown" branch).
+    if (vacuity > config_.door_vacuity_thresh) {
+        return DoorState::UNKNOWN;
+    }
+
+    Vector3d n_d = door.normal.normalized();
+    Vector3d n_w = wall.normal.normalized();
+    double dot = n_d.dot(n_w);
+
+    // Angular deviation θ_d = arccos(|n_d·n_w|) ∈ [0, π/2].
+    double theta_d = std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
+
+    // Offset difference with consistent normal orientation: (n,d) and (−n,−d)
+    // describe the same plane, so flip the door offset when normals oppose.
+    double d_d = (dot < 0.0) ? -door.d : door.d;
+    double dist_diff = std::abs(d_d - wall.d);
+
+    bool coplanar = (theta_d < config_.door_theta_thresh) &&
+                    (dist_diff < config_.door_dist_thresh);
+    return coplanar ? DoorState::CLOSED : DoorState::OPEN;
+}
+
+bool DoorwayReasoner::detectWallTraversal(const Plane& wall,
+                                          const Vector3d& c0, const Vector3d& c1,
+                                          Vector3d& crossing) const {
+    // Signed distances (Eq. signed_distance).
+    double s0 = wall.signedDistance(c0);
+    double s1 = wall.signedDistance(c1);
+
+    // Sign change ⇒ the trajectory crossed the wall plane.
+    if (s0 * s1 >= 0.0) {
+        return false;
+    }
+
+    // Linear interpolation of the crossing point (Eq. crossing_point).
+    double denom = std::abs(s0) + std::abs(s1);
+    double t = (denom > EPSILON) ? std::abs(s0) / denom : 0.5;
+    crossing = c0 + t * (c1 - c0);
+    return true;
+}
+
+bool DoorwayReasoner::validateGeometricOpening(double width, double height) const {
+    // Eq. geometric_door: retain only gaps with doorway-like dimensions.
+    return width  >= config_.door_width_min  && width  <= config_.door_width_max &&
+           height >= config_.door_height_min && height <= config_.door_height_max;
+}
+
+double DoorwayReasoner::unifiedDoorScore(double p_door, double traversal_score,
+                                         double geometric_score) const {
+    // Eq. door_unified: multi-cue fusion of semantic, traversal, geometric.
+    double f = config_.w_door_sem  * std::clamp(p_door, 0.0, 1.0) +
+               config_.w_door_trav * std::clamp(traversal_score, 0.0, 1.0) +
+               config_.w_door_geo  * std::clamp(geometric_score, 0.0, 1.0);
+    return std::clamp(f, 0.0, 1.0);
+}
+
+} // namespace hesfm

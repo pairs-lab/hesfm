@@ -42,6 +42,7 @@
 
 
 #include "hesfm/hesfm.h"
+#include "hesfm/ros_params.h"
 
 namespace {
 
@@ -425,6 +426,14 @@ private:
         pnh_.param("publish_primitives",        publish_primitives_,       false);
         pnh_.param("publish_uncertainty_map",   publish_uncertainty_map_,  false);
         pnh_.param("publish_uncertainty_cloud", publish_uncertainty_cloud_, false);
+        pnh_.param("publish_corridors",         publish_corridors_,        false);
+
+        // Evidential map for the HELIX planner (default on — opt-out via launch arg)
+        pnh_.param("publish_evidential_map",    publish_evidential_map_,   true);
+
+        // Evidential extensions: FA gating, source fusion, functional layer,
+        // affordance corridors (Sec. III) — shared loader, see ros_params.h.
+        hesfm::loadEvidentialParams(pnh_, config_);
     }
 
     void initializeHESFM() {
@@ -460,10 +469,18 @@ private:
         if (publish_uncertainty_cloud_)
             uncertainty_cloud_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("uncertainty_cloud", 1);
 
-        ROS_INFO("Publishers initialized (primitives=%s unc_map=%s unc_cloud=%s)",
+        if (publish_corridors_)
+            corridors_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("affordance_corridors", 1);
+
+        if (publish_evidential_map_)
+            evidential_map_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("evidential_map", 1);
+
+        ROS_INFO("Publishers initialized (primitives=%s unc_map=%s unc_cloud=%s corridors=%s evidential=%s)",
                  publish_primitives_ ? "on" : "off",
                  publish_uncertainty_map_ ? "on" : "off",
-                 publish_uncertainty_cloud_ ? "on" : "off");
+                 publish_uncertainty_cloud_ ? "on" : "off",
+                 publish_corridors_ ? "on" : "off",
+                 publish_evidential_map_ ? "on" : "off");
     }
     
     void setupServices() {
@@ -520,6 +537,10 @@ private:
         // (this runs uncertainty_decomposer_.processPointCloud() which fills all 4 components)
         int num_primitives = pipeline_->process(points, sensor_origin);
 
+        // Cache the latest sensor origin as the corridor seed (robot pose).
+        last_sensor_origin_ = sensor_origin;
+        has_sensor_origin_ = true;
+
         // Publish per-point uncertainty decomposition cloud
         if (publish_uncertainty_cloud_ && uncertainty_cloud_pub_.getNumSubscribers() > 0) {
             publishUncertaintyCloud(points, msg->header);
@@ -539,19 +560,23 @@ private:
     }
     
     void mapPublishCallback(const ros::TimerEvent&) {
-        // getCellViews() copies only (x,y,z,class,confidence) per cell — ~20 bytes
+        // getCellViews() copies only a lightweight view per cell — ~32 bytes
         // vs ~250 bytes for MapCell. Skipped entirely when no subscribers.
         const bool need_cells = map_pub_.getNumSubscribers() > 0
                              || (publish_uncertainty_map_
-                                 && uncertainty_map_pub_.getNumSubscribers() > 0);
+                                 && uncertainty_map_pub_.getNumSubscribers() > 0)
+                             || (publish_evidential_map_
+                                 && evidential_map_pub_.getNumSubscribers() > 0);
         std::vector<hesfm::SemanticMap::CellView> cells;
         if (need_cells) {
             cells = pipeline_->getMap().getCellViews();
         }
 
         publishSemanticMap(cells);
+        if (publish_evidential_map_)   publishEvidentialMap(cells);
         if (publish_primitives_)       publishPrimitives();
         if (publish_uncertainty_map_)  publishUncertaintyMap(cells);
+        if (publish_corridors_)        publishCorridors();
     }
     
     bool resetMapCallback(std_srvs::Empty::Request& req,
@@ -713,7 +738,70 @@ private:
         msg.row_step = msg.point_step * msg.width;
         map_pub_.publish(msg);
     }
-    
+
+    /**
+     * @brief Publish the evidential map consumed by the HELIX planner.
+     *
+     * Layout: x(f32) y(f32) z(f32) label(u32) confidence(f32) vacuity(f32)
+     * conflict(f32) nav_cost(f32) — 32 bytes/point. Points are the voxel
+     * centers of all observed cells (free + occupied); label 255 = unknown
+     * class, nav_cost -1.0 = unknown cost (otherwise 0..100).
+     */
+    void publishEvidentialMap(const std::vector<hesfm::SemanticMap::CellView>& cells) {
+        if (evidential_map_pub_.getNumSubscribers() == 0 || cells.empty()) return;
+
+        // Write directly into PointCloud2 — mirrors publishSemanticMap.
+        struct EvPoint {
+            float x, y, z;
+            uint32_t label;
+            float confidence, vacuity, conflict, nav_cost;
+        };
+        static_assert(sizeof(EvPoint) == 32, "");
+
+        sensor_msgs::PointCloud2 msg;
+        msg.header.stamp    = ros::Time::now();
+        msg.header.frame_id = map_frame_;
+        msg.height      = 1;
+        msg.is_bigendian = false;
+        msg.is_dense     = true;
+        msg.point_step   = sizeof(EvPoint);
+        msg.fields.resize(8);
+        {
+            auto mk = [](const char* n, uint32_t off, uint8_t dt) {
+                sensor_msgs::PointField f; f.name=n; f.offset=off; f.datatype=dt; f.count=1; return f;
+            };
+            msg.fields[0] = mk("x",           0, sensor_msgs::PointField::FLOAT32);
+            msg.fields[1] = mk("y",           4, sensor_msgs::PointField::FLOAT32);
+            msg.fields[2] = mk("z",           8, sensor_msgs::PointField::FLOAT32);
+            msg.fields[3] = mk("label",      12, sensor_msgs::PointField::UINT32);
+            msg.fields[4] = mk("confidence", 16, sensor_msgs::PointField::FLOAT32);
+            msg.fields[5] = mk("vacuity",    20, sensor_msgs::PointField::FLOAT32);
+            msg.fields[6] = mk("conflict",   24, sensor_msgs::PointField::FLOAT32);
+            msg.fields[7] = mk("nav_cost",   28, sensor_msgs::PointField::FLOAT32);
+        }
+
+        msg.data.resize(cells.size() * sizeof(EvPoint));
+        EvPoint* out = reinterpret_cast<EvPoint*>(msg.data.data());
+
+        for (size_t i = 0; i < cells.size(); ++i) {
+            const auto& cell = cells[i];
+            out[i].x          = cell.x;
+            out[i].y          = cell.y;
+            out[i].z          = cell.z;
+            out[i].label      = cell.pred_class < 0 ? 255u
+                                                    : static_cast<uint32_t>(cell.pred_class);
+            out[i].confidence = cell.confidence;
+            out[i].vacuity    = cell.vacuity;
+            out[i].conflict   = cell.conflict;
+            out[i].nav_cost   = cell.nav_cost < 0 ? -1.0f
+                                                  : static_cast<float>(cell.nav_cost);
+        }
+
+        msg.width    = static_cast<uint32_t>(cells.size());
+        msg.row_step = msg.point_step * msg.width;
+        evidential_map_pub_.publish(msg);
+    }
+
     void publishPrimitives() {
         if (primitives_pub_.getNumSubscribers() == 0) return;
         
@@ -766,7 +854,70 @@ private:
         
         primitives_pub_.publish(markers);
     }
-    
+
+    /**
+     * @brief Publish tractography-style affordance corridors (Sec. III-F).
+     *
+     * Corridors are traced from the latest sensor origin along the FA- and
+     * traversability-weighted principal axes of the current primitives
+     * (Eq. dir_field) and visualized as line strips: line width follows the
+     * mean corridor half-width, color encodes per-segment confidence
+     * (green = confident, red = uncertain).
+     */
+    void publishCorridors() {
+        if (corridors_pub_.getNumSubscribers() == 0 || !has_sensor_origin_) return;
+
+        auto corridors = pipeline_->extractCorridors(last_sensor_origin_);
+
+        visualization_msgs::MarkerArray markers;
+        visualization_msgs::Marker delete_marker;
+        delete_marker.action = visualization_msgs::Marker::DELETEALL;
+        markers.markers.push_back(delete_marker);
+
+        for (size_t i = 0; i < corridors.size(); ++i) {
+            const auto& c = corridors[i];
+            if (!c.isValid()) continue;
+
+            visualization_msgs::Marker line;
+            line.header.frame_id = map_frame_;
+            line.header.stamp = ros::Time::now();
+            line.ns = "affordance_corridors";
+            line.id = static_cast<int>(i);
+            line.type = visualization_msgs::Marker::LINE_STRIP;
+            line.action = visualization_msgs::Marker::ADD;
+            line.pose.orientation.w = 1.0;
+
+            // Line width = mean corridor diameter (clamped for visibility).
+            double mean_hw = 0.0;
+            for (double w : c.half_width) mean_hw += w;
+            mean_hw /= static_cast<double>(c.half_width.size());
+            line.scale.x = std::clamp(2.0 * mean_hw, 0.05, 1.0);
+
+            line.points.reserve(c.centerline.size());
+            line.colors.reserve(c.centerline.size());
+            for (size_t k = 0; k < c.centerline.size(); ++k) {
+                geometry_msgs::Point p;
+                p.x = c.centerline[k].x();
+                p.y = c.centerline[k].y();
+                p.z = c.centerline[k].z();
+                line.points.push_back(p);
+
+                std_msgs::ColorRGBA col;
+                float conf = static_cast<float>(c.confidence[k]);
+                col.r = 1.0f - conf;
+                col.g = conf;
+                col.b = 0.0f;
+                col.a = 0.9f;
+                line.colors.push_back(col);
+            }
+
+            line.lifetime = ros::Duration(2.0 / config_.processing.map_publish_rate);
+            markers.markers.push_back(line);
+        }
+
+        corridors_pub_.publish(markers);
+    }
+
     void publishUncertaintyMap(const std::vector<hesfm::SemanticMap::CellView>& cells) {
         if (uncertainty_map_pub_.getNumSubscribers() == 0 || cells.empty()) return;
 
@@ -899,6 +1050,8 @@ private:
     ros::Publisher primitives_pub_;
     ros::Publisher uncertainty_map_pub_;
     ros::Publisher uncertainty_cloud_pub_;
+    ros::Publisher corridors_pub_;
+    ros::Publisher evidential_map_pub_;
 
     // Subscribers
     ros::Subscriber cloud_sub_;
@@ -931,6 +1084,14 @@ private:
     bool publish_primitives_        = false;
     bool publish_uncertainty_map_   = false;
     bool publish_uncertainty_cloud_ = false;
+    bool publish_corridors_         = false;
+
+    // Evidential map output for the HELIX planner (opt-out, default on)
+    bool publish_evidential_map_    = true;
+
+    // Affordance-corridor seeding (latest sensor origin = robot pose)
+    hesfm::Vector3d last_sensor_origin_ = hesfm::Vector3d::Zero();
+    bool has_sensor_origin_ = false;
 
     // Statistics
     int total_frames_ = 0;

@@ -20,6 +20,7 @@
 #include "hesfm/types.h"
 #include "hesfm/config.h"
 #include "hesfm/adaptive_kernel.h"
+#include "hesfm/functional.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
@@ -167,13 +168,17 @@ public:
     std::vector<MapCell> getOccupiedCells() const;
 
     /**
-     * @brief Lightweight publish view: position + predicted class + confidence.
-     * ~20 bytes vs ~250 bytes for MapCell — used by the publish timer.
+     * @brief Lightweight publish view: position, predicted class, confidence
+     * plus the evidential summary (vacuity, conflict, nav_cost).
+     * ~32 bytes vs ~250 bytes for MapCell — used by the publish timer.
      */
     struct CellView {
         float x, y, z;
         int8_t  pred_class;
         float   confidence;
+        float  vacuity;    // DST vacuity kappa(x)
+        float  conflict;   // DST conflict delta(x)
+        int8_t nav_cost;   // -1 unknown, 0 free .. 100 lethal
     };
 
     /**
@@ -325,11 +330,36 @@ public:
      */
     void setTraversableClasses(const std::set<int>& classes) {
         traversable_classes_ = classes;
+        // Keep the functional layer's traversable set aligned with the map's,
+        // so f_trav uses the deployment's class indices even when the
+        // FunctionalConfig is otherwise left at defaults.
+        functional_cfg_.traversable_classes = classes;
+        functional_layer_.setConfig(functional_cfg_);
     }
+
+    /**
+     * @brief Configure the functional layer used to derive the per-cell
+     *        evidential cost (Sec. III-F). When functional.enable is false the
+     *        map falls back to the legacy discrete class→cost logic.
+     */
+    void setFunctionalConfig(const FunctionalConfig& config) {
+        functional_cfg_ = config;
+        functional_layer_.setConfig(config);
+    }
+
+    const FunctionalConfig& getFunctionalConfig() const { return functional_cfg_; }
+
+    /// Read access to the functional layer (e.g. to derive primitive-level
+    /// functional attributes with the same configuration the map uses).
+    const FunctionalLayer& getFunctionalLayer() const { return functional_layer_; }
 
 private:
     MapConfig config_;
     std::set<int> traversable_classes_;
+
+    /// Functional layer + its configuration (evidential costmap, Sec. III-F).
+    FunctionalConfig functional_cfg_;
+    FunctionalLayer functional_layer_;
     
     /// Cell storage: hash -> MapCell
     std::unordered_map<size_t, MapCell> cells_;

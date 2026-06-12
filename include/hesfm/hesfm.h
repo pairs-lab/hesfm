@@ -28,6 +28,10 @@
 // Map representation
 #include "hesfm/semantic_map.h"
 
+// Functional layer + affordance corridors (Sec. III-F)
+#include "hesfm/functional.h"
+#include "hesfm/corridor.h"
+
 // Exploration
 #include "hesfm/exploration.h"
 
@@ -64,8 +68,13 @@ public:
           primitive_builder_(config.primitive),
           kernel_(config.kernel),
           semantic_map_(config.map),
+          corridor_extractor_(config.corridor),
           exploration_planner_(config.exploration) {
         uncertainty_decomposer_.setSensorModel(config.processing.sensor_model);
+        // Plumb the functional-layer configuration (Sec. III-F) into the map.
+        // A later setTraversableClasses() call intentionally overrides only the
+        // traversable set, keeping it in sync with the deployment's class remap.
+        semantic_map_.setFunctionalConfig(config.functional);
     }
     
     /**
@@ -95,11 +104,32 @@ public:
                 config_.primitive.incremental_max_distance);
         }
 
+        // Step 2b: Derive primitive-level functional attributes (Sec. III-F)
+        // with the same configuration the map uses; f_trav steers the
+        // tractography-style corridor extraction (Eq. dir_field).
+        const FunctionalLayer& fl = semantic_map_.getFunctionalLayer();
+        for (auto& g : last_primitives_) {
+            g.functional = fl.compute(g.class_probabilities, g.uncertainty, g.conflict);
+        }
+
         // Step 3: Update map
         semantic_map_.update(last_primitives_, kernel_);
         ++processed_cloud_count_;
 
         return static_cast<int>(last_primitives_.size());
+    }
+
+    /**
+     * @brief Trace affordance corridors from a seed pose (Sec. III-F).
+     *
+     * Streamlines are integrated along the FA- and traversability-weighted
+     * principal axes of the latest primitives (Eq. dir_field) and stop per
+     * Eq. corridor_stop. With a zero heading, both local directions are traced.
+     */
+    std::vector<Corridor> extractCorridors(
+        const Vector3d& seed,
+        const Vector3d& heading = Vector3d::Zero()) const {
+        return corridor_extractor_.extract(last_primitives_, {seed}, {heading});
     }
 
     /**
@@ -157,6 +187,7 @@ public:
     GaussianPrimitiveBuilder& getPrimitiveBuilder() { return primitive_builder_; }
     AdaptiveKernel& getKernel() { return kernel_; }
     SemanticMap& getMap() { return semantic_map_; }
+    CorridorExtractor& getCorridorExtractor() { return corridor_extractor_; }
     ExplorationPlanner& getExplorationPlanner() { return exploration_planner_; }
     
     const HESFMConfig& getConfig() const { return config_; }
@@ -177,6 +208,7 @@ private:
     GaussianPrimitiveBuilder primitive_builder_;
     AdaptiveKernel kernel_;
     SemanticMap semantic_map_;
+    CorridorExtractor corridor_extractor_;
     ExplorationPlanner exploration_planner_;
     std::vector<GaussianPrimitive> last_primitives_;
     size_t processed_cloud_count_ = 0;

@@ -29,33 +29,32 @@ double AdaptiveKernel::compute(const Vector3d& query_point,
                                 const GaussianPrimitive& primitive,
                                 double max_trace) const {
 
-    // Binary filter: reject high uncertainty primitives
+    // Hard vacuity cutoff u_max: reject the most uncertain primitives entirely.
     if (filterFunction(primitive.uncertainty) < 0.5) {
         return 0.0;
     }
 
-    // Compute uncertainty-adaptive length scale (HESFM innovation #3)
-    // Adapts shape based on local geometry AND reliability
-    double length_scale = computeUncertaintyAdaptiveLengthScale(
+    // Extent-adaptive length scale ℓ_j (Eq. adaptive_length under FA gating).
+    double length_scale = effectiveLengthScale(
         primitive.covariance, max_trace, primitive.uncertainty);
 
-    // Geometric kernel (Wendland C2 with Mahalanobis distance)
+    // Geometric factor on the FA-gated Mahalanobis distance (Eq. geo_factor).
     double k_geo = geometricKernel(query_point, primitive, length_scale);
     if (k_geo < EPSILON) {
         return 0.0;
     }
 
-    // Uncertainty gating
+    // Uncertainty gating κ_unc (Eq. unc_factor).
     double k_unc = uncertaintyKernel(primitive.uncertainty);
 
-    // Reachability kernel
+    // Reachability factor κ_reach (Eq. reach_factor).
     double distance = (query_point - primitive.centroid).norm();
     double k_reach = reachabilityKernel(primitive.semantic_class, distance);
 
-    // Dynamic object attenuation: reduce influence for dynamic primitives
+    // Dynamic object attenuation (implementation extra, not in the paper kernel).
     double k_dyn = primitive.is_dynamic ? 0.5 : 1.0;
 
-    // Combined kernel: k̃ = k_geo · k_unc · k_reach · k_dyn
+    // Combined kernel: κ = κ_geo · κ_unc · κ_reach · k_dyn
     return k_geo * k_unc * k_reach * k_dyn;
 }
 
@@ -65,21 +64,21 @@ std::vector<double> AdaptiveKernel::computeBatch(
     double max_trace) const {
     
     std::vector<double> kernel_values(query_points.size());
-    
+
     // Pre-compute common values
-    double length_scale = computeUncertaintyAdaptiveLengthScale(
+    double length_scale = effectiveLengthScale(
         primitive.covariance, max_trace, primitive.uncertainty);
     double k_unc = uncertaintyKernel(primitive.uncertainty);
     double k_dyn = primitive.is_dynamic ? 0.5 : 1.0;
     double filter = filterFunction(primitive.uncertainty);
-    
+
     if (filter < 0.5) {
         std::fill(kernel_values.begin(), kernel_values.end(), 0.0);
         return kernel_values;
     }
-    
-    // Pre-compute inverse covariance
-    Matrix3d cov_inv = safeInverse(primitive.covariance);
+
+    // Pre-compute inverse of the (FA-gated) kernel covariance
+    Matrix3d cov_inv = safeInverse(kernelCovariance(primitive));
     
     #pragma omp parallel for
     for (size_t i = 0; i < query_points.size(); ++i) {
@@ -129,20 +128,36 @@ MatrixXd AdaptiveKernel::computeKernelMatrix(
 // =============================================================================
 
 double AdaptiveKernel::sparseKernel(double distance, double length_scale) const {
+    if (config_.use_paper_sparse_kernel) {
+        return sparseKernelQuintic(distance, length_scale);
+    }
+
     // Compact support: kernel is zero outside length scale
     if (distance >= length_scale) {
         return 0.0;
     }
-    
+
     double d_norm = distance / length_scale;
     double two_pi = 2.0 * M_PI;
-    
-    // Wendland's compactly supported kernel (C2 smooth)
+
+    // Gan et al. trigonometric sparse kernel (C2 smooth)
     // k'(d, l) = ((2 + cos(2πd/l))(1 - d/l))/3 + sin(2πd/l)/(2π)
     double term1 = (2.0 + std::cos(two_pi * d_norm)) * (1.0 - d_norm) / 3.0;
     double term2 = std::sin(two_pi * d_norm) / two_pi;
-    
+
     return std::max(0.0, term1 + term2);
+}
+
+double AdaptiveKernel::sparseKernelQuintic(double distance, double length_scale) const {
+    // Wendland C2 quintic with compact support (Eq. geo_factor):
+    //   κ_s(r) = (1 − r)₊⁴ (4r + 1),  r = distance/length_scale.
+    if (length_scale < EPSILON || distance >= length_scale) {
+        return 0.0;
+    }
+    double r = distance / length_scale;
+    double one_minus_r = 1.0 - r;
+    double one_minus_r4 = one_minus_r * one_minus_r * one_minus_r * one_minus_r;
+    return one_minus_r4 * (4.0 * r + 1.0);
 }
 
 double AdaptiveKernel::rbfKernel(double distance, double length_scale) const {
@@ -155,22 +170,23 @@ double AdaptiveKernel::rbfKernel(double distance, double length_scale) const {
 double AdaptiveKernel::geometricKernel(const Vector3d& query,
                                         const GaussianPrimitive& primitive,
                                         double length_scale) const {
-    // Mahalanobis distance using primitive covariance
-    double d_M = mahalanobisDistance(query, primitive.centroid, primitive.covariance);
-    
+    // Mahalanobis distance using the FA-gated kernel covariance (Eq. geo_factor)
+    double d_M = mahalanobisDistance(query, primitive.centroid, kernelCovariance(primitive));
+
     // Apply sparse kernel
     return sparseKernel(d_M, length_scale);
 }
 
 double AdaptiveKernel::uncertaintyKernel(double uncertainty) const {
-    // Binary threshold check
-    if (uncertainty >= config_.uncertainty_threshold) {
+    // Hard cutoff u_max: drop the most uncertain primitives (Eq. unc_factor).
+    if (uncertainty > config_.uncertainty_threshold) {
         return 0.0;
     }
-    
-    // Gaussian weighting centered at low uncertainty
-    double diff = uncertainty - config_.uncertainty_low;
-    return std::exp(-config_.gamma * diff * diff);
+
+    // Soft onset at τ_u: unattenuated below τ_u, Gaussian decay above it.
+    //   κ_unc(u) = exp(−γ (u − τ_u)₊²).
+    double excess = std::max(0.0, uncertainty - config_.uncertainty_onset);
+    return std::exp(-config_.gamma * excess * excess);
 }
 
 double AdaptiveKernel::reachabilityKernel(int semantic_class, double distance) const {
@@ -231,6 +247,31 @@ double AdaptiveKernel::computeUncertaintyAdaptiveLengthScale(
 
     double ls = base_ls * adaptive_factor;
     return std::clamp(ls, config_.length_scale_min, config_.length_scale_max * 2.0);
+}
+
+double AdaptiveKernel::effectiveLengthScale(
+    const Matrix3d& covariance,
+    double max_trace,
+    double uncertainty) const {
+
+    // Paper mode (FA gating on): extent-adaptive trace-based ℓ_j only; the
+    // uncertainty is handled by κ_unc, so it must not also inflate ℓ.
+    if (config_.use_fa_gating) {
+        return computeAdaptiveLengthScale(covariance, max_trace);
+    }
+    // Legacy mode: uncertainty-expanded length scale.
+    return computeUncertaintyAdaptiveLengthScale(covariance, max_trace, uncertainty);
+}
+
+Matrix3d AdaptiveKernel::kernelCovariance(const GaussianPrimitive& primitive) const {
+    if (config_.use_fa_gating) {
+        // Use the cached FA when available, else compute it on the fly.
+        double fa = (primitive.fractional_anisotropy > 0.0)
+                    ? primitive.fractional_anisotropy
+                    : primitive.computeFractionalAnisotropy();
+        return primitive.faGatedCovariance(fa);
+    }
+    return primitive.covariance;
 }
 
 std::vector<double> AdaptiveKernel::computeAllLengthScales(
@@ -300,22 +341,20 @@ void AdaptiveKernel::getInfluenceBounds(
     Vector3d& min_bound,
     Vector3d& max_bound) const {
     
-    // Get eigenvalues for scaling
-    Eigen::SelfAdjointEigenSolver<Matrix3d> solver(primitive.covariance);
-    Vector3d eigenvalues = solver.eigenvalues();
-    
-    // Maximum extent in each direction.
-    // Enforce minimum Euclidean influence = length_scale_min so that tight,
-    // homogeneous clusters (small covariance) still update at least a local
-    // neighbourhood of cells. Without this, extent = length_scale * sqrt(λ)
-    // falls below one cell width when λ < (resolution/length_scale_min)².
-    // Euclidean extent = length_scale * sqrt(eigenvalue).
-    // Clamp minimum to sqrt(regularization) * length_scale_min so that
-    // even heavily regularised (tight) clusters influence at least ~2 cells.
+    // Axis-aligned bounding box of the Mahalanobis support ellipsoid
+    //   { x : (x−μ)ᵀ Σ̃⁻¹ (x−μ) < ℓ² },
+    // whose exact half-width along world axis k is ℓ·√(Σ̃_kk). Using the
+    // (FA-gated) kernel covariance keeps the bound consistent with the kernel
+    // actually evaluated, and the diagonal form is exact for the rotated
+    // ellipsoid (not the heuristic per-eigenvalue assignment it replaces).
+    Matrix3d cov = kernelCovariance(primitive);
+
+    // Enforce a minimum Euclidean influence so that tight, homogeneous clusters
+    // (small covariance) still update at least a local neighbourhood of cells.
     const double min_eucl = std::sqrt(0.01) * config_.length_scale_min;  // ~0.15m
     Vector3d extent;
     for (int i = 0; i < 3; ++i) {
-        double mahal_extent = length_scale * std::sqrt(std::max(eigenvalues(i), EPSILON));
+        double mahal_extent = length_scale * std::sqrt(std::max(cov(i, i), EPSILON));
         extent(i) = std::max(mahal_extent, min_eucl);
     }
 

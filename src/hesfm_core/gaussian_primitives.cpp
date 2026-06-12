@@ -241,7 +241,10 @@ GaussianPrimitive GaussianPrimitiveBuilder::mergePrimitives(
     
     merged.covariance = w1 * (prim1.covariance + d1 * d1.transpose()) +
                         w2 * (prim2.covariance + d2 * d2.transpose());
-    
+
+    // Recompute fractional anisotropy for the merged ellipsoid (Eq. fa).
+    merged.fractional_anisotropy = merged.computeFractionalAnisotropy();
+
     // Merge semantics via DST
     double conflict;
     merged.class_probabilities = dstFusion(
@@ -667,9 +670,18 @@ GaussianPrimitive GaussianPrimitiveBuilder::computePrimitive(
     // Weighted covariance
     prim.covariance = computeWeightedCovariance(points, indices, weights, prim.centroid);
     
+    // Fractional anisotropy is a STRUCTURAL descriptor (Eq. fa) and must be
+    // computed from the raw scatter, BEFORE numerical regularization: adding
+    // εI inflates all eigenvalues toward equality (ε can exceed the true
+    // extents, e.g. ε=0.05 m² vs centimetre-scale clusters), which would
+    // collapse FA to ~0 everywhere and disable FA gating and corridor
+    // steering. Regularization shifts eigenvalues but not eigenvectors, so
+    // the principal axes used downstream are unaffected.
+    prim.fractional_anisotropy = prim.computeFractionalAnisotropy();
+
     // Add regularization to prevent singularity
     prim.covariance += config_.regularization * Matrix3d::Identity();
-    
+
     // DST fusion for semantics
     std::vector<std::vector<double>> all_probs;
     std::vector<double> all_uncertainties;
