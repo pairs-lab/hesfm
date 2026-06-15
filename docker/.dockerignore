@@ -1,4 +1,0 @@
-# The hesfm image ships the ENVIRONMENT only — source is mounted at run time,
-# so the build context (docker/) should stay tiny. Nothing extra is copied in.
-**
-!Dockerfile

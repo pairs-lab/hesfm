@@ -23,3 +23,6 @@ paper/*.synctex.gz
 .vscode/
 *.swp
 .DS_Store
+
+# Docker (local only — not published to GitHub)
+docker/
