@@ -1,7 +1,7 @@
 /**
  * @file corridor.h
  * @brief Tractography-style affordance corridor extraction for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Implements Sec. III-F: mirroring diffusion tractography, navigable

@@ -1,7 +1,7 @@
 /**
  * @file visualization_node.cpp
  * @brief ROS node for visualizing HESFM semantic maps
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This node provides rich visualization of semantic maps including

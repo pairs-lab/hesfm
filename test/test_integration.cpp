@@ -3,7 +3,7 @@
  * @brief End-to-end smoke test: synthetic corridor scene through the full
  *        HESFM core — evidential uncertainty, FA-gated kernel update,
  *        functional layer + evidential costmap, and affordance corridors.
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * The primitive builder's K-means is randomized, so assertions are

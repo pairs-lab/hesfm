@@ -15,7 +15,7 @@ Publications:
     - visualization/uncertainty_heatmap (sensor_msgs/Image): Uncertainty heatmap
     - visualization/confidence_map (sensor_msgs/Image): Confidence visualization
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

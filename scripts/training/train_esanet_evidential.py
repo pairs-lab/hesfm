@@ -20,7 +20,7 @@ Example:
         --lambda-f 0.05 \
         --out ./checkpoints/esanet_r34_evidential.pth
 
-Author: HESFM @ JAIST
+Author: Anonymous Authors
 """
 
 from __future__ import annotations

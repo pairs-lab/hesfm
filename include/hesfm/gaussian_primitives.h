@@ -1,7 +1,7 @@
 /**
  * @file gaussian_primitives.h
  * @brief Hierarchical Gaussian primitive construction for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Implements the hierarchical aggregation of semantic points into

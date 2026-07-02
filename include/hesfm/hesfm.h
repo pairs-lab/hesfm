@@ -1,7 +1,7 @@
 /**
  * @file hesfm.h
  * @brief Main header file for HESFM (Hierarchical Evidential Semantic-Functional Mapping)
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * @mainpage HESFM: Hierarchical Evidential Semantic-Functional Mapping

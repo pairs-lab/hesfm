@@ -3,7 +3,7 @@
  * @brief Unit tests for the HELIX seven-term viewpoint utility: the sparse
  *        evidential map view (HelixMapView) and every utility term of
  *        HelixUtility, evaluated on synthetic walls and blocks.
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

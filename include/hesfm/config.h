@@ -1,7 +1,7 @@
 /**
  * @file config.h
  * @brief Configuration structures for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Contains all configuration structures for the HESFM framework components.

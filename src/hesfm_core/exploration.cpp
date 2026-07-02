@@ -1,7 +1,7 @@
 /**
  * @file exploration.cpp
  * @brief Implementation of EMI-based exploration
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

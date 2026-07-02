@@ -18,7 +18,7 @@
     roslaunch hesfm hesfm_evaluation.launch dataset:=nyuv2 data_path:=/path/to/data
     roslaunch hesfm hesfm_evaluation.launch rosbag:=/path/to/recording.bag
   
-  Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+  Author: Anonymous Authors
   Date: 2026
 -->
 <launch>

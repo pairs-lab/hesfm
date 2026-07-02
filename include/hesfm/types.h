@@ -1,7 +1,7 @@
 /**
  * @file types.h
  * @brief Core type definitions for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This file contains all fundamental data structures used throughout

@@ -15,18 +15,18 @@
     Designed for indoor robot navigation with Intel RealSense D455 RGB-D camera.
   </description>
 
-  <maintainer email="thanhnc@jaist.ac.jp">Thanh Nguyen Canh</maintainer>
+  <maintainer email="anonymous@example.com">Anonymous Authors</maintainer>
   
-  <author email="thanhnc@jaist.ac.jp">Thanh Nguyen Canh</author>
-  <author email="zhang.hl@jaist.ac.jp">Haolan Zhang</author>
-  <author email="xiemhoang@vnu.edu.vn">Xiem HoangVan</author>
-  <author email="chong@jaist.ac.jp">Nak Young Chong</author>
+  <author email="anonymous@example.com">Anonymous Authors</author>
+  <author email="anonymous@example.com">Anonymous Authors</author>
+  <author email="anonymous@example.com">Anonymous Authors</author>
+  <author email="anonymous@example.com">Anonymous Authors</author>
 
   <license>BSD-3-Clause</license>
 
-  <url type="website">https://github.com/thanhnguyencanh/hesfm</url>
-  <url type="repository">https://github.com/thanhnguyencanh/hesfm.git</url>
-  <url type="bugtracker">https://github.com/thanhnguyencanh/hesfm/issues</url>
+  <url type="website">https://github.com/pairs-lab/hesfm</url>
+  <url type="repository">https://github.com/pairs-lab/hesfm.git</url>
+  <url type="bugtracker">https://github.com/pairs-lab/hesfm/issues</url>
 
   <buildtool_depend>catkin</buildtool_depend>
 

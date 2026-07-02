@@ -5,7 +5,7 @@ Segmentation Visualizer Node
 Provides side-by-side visualization of RGB, depth, and semantic segmentation.
 Useful for debugging and demonstration purposes.
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

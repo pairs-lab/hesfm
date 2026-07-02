@@ -1,7 +1,7 @@
 /**
  * @file helix_planner_node.cpp
  * @brief ROS node implementing the HELIX four-priority active-SLAM goal pipeline.
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Generates candidate viewpoints in four priority tiers and scores every

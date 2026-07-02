@@ -1,7 +1,7 @@
 /**
  * @file semantic_map.cpp
  * @brief Implementation of semantic map with log-odds update
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

@@ -1,7 +1,7 @@
 /**
  * @file test_corridor.cpp
  * @brief Unit tests for tractography-style affordance corridor extraction.
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

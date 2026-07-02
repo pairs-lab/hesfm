@@ -15,7 +15,7 @@
     roslaunch hesfm hesfm.launch rviz:=true
     roslaunch hesfm hesfm.launch segmentation_backend:=esanet_trt
   
-  Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+  Author: Anonymous Authors
   Date: 2026
 -->
 <launch>

@@ -1,7 +1,7 @@
 /**
  * @file hesfm_mapper_nodelet.cpp
  * @brief HESFM Mapper Nodelet for zero-copy data transfer
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Synced with hesfm_mapper_node.cpp:

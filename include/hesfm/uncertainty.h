@@ -1,7 +1,7 @@
 /**
  * @file uncertainty.h
  * @brief Multi-source uncertainty decomposition for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Implements the uncertainty decomposition:

@@ -1,7 +1,7 @@
 /**
  * @file adaptive_kernel.cpp
  * @brief Implementation of adaptive anisotropic kernel
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

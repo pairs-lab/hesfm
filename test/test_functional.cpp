@@ -2,7 +2,7 @@
  * @file test_functional.cpp
  * @brief Unit tests for the HESFM functional layer, evidential costmap,
  *        doorway reasoning, and fractional-anisotropy gating.
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

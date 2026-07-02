@@ -1,7 +1,7 @@
 /**
  * @file semantic_map.h
  * @brief Semantic map with log-odds Bayesian update for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Implements the semantic map using log-odds representation:

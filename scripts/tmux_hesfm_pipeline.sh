@@ -3,7 +3,7 @@
 set -u
 
 SESSION_NAME="${SESSION_NAME:-hesfm}"
-WORKSPACE="${WORKSPACE:-/home/thanhnc19/sslam_ws}"
+WORKSPACE="${WORKSPACE:-$HOME/hesfm_ws}"
 PACKAGE_NAME="${PACKAGE_NAME:-hesfm}"
 CAMERA_NAME="${CAMERA_NAME:-camera}"
 SERIAL_NO="${SERIAL_NO:-}"

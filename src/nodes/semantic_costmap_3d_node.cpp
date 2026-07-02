@@ -1,7 +1,7 @@
 /**
  * @file semantic_costmap_3d_node.cpp
  * @brief 3D Semantic Costmap for HESFM, inspired by SLIDE SLAM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This node generates a 3D semantic costmap that combines:

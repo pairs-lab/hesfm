@@ -1,7 +1,7 @@
 /**
  * @file test_uncertainty.cpp
  * @brief Unit tests for HESFM uncertainty decomposition
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

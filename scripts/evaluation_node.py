@@ -8,7 +8,7 @@ Computes evaluation metrics for semantic mapping:
 - AUPRC (Area Under Precision-Recall Curve)
 - Timing statistics
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

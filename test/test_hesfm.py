@@ -4,7 +4,7 @@ HESFM Integration Tests
 
 Tests for ROS node integration and message flow.
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

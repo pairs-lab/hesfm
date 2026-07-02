@@ -11,7 +11,7 @@
 //    • Kernel length scale is modulated by the per-point uncertainty u_i.
 //    • Points with u_i above an adaptive threshold are skipped.
 //
-//  Author: HESFM @ JAIST
+//  Author: Anonymous Authors
 // =============================================================================
 #pragma once
 

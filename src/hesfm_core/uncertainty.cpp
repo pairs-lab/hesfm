@@ -1,7 +1,7 @@
 /**
  * @file uncertainty.cpp
  * @brief Implementation of multi-source uncertainty decomposition
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

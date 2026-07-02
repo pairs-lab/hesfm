@@ -1,7 +1,7 @@
 /**
  * @file gaussian_primitives.cpp
  * @brief Implementation of Gaussian primitive construction
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

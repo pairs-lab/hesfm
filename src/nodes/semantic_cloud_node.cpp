@@ -1,7 +1,7 @@
 /**
  * @file semantic_cloud_node.cpp
  * @brief ROS node to generate semantic point clouds from RGB-D and segmentation
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Subscriptions:

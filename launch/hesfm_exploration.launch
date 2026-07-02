@@ -12,7 +12,7 @@
     roslaunch hesfm hesfm_exploration.launch
     roslaunch hesfm hesfm_exploration.launch auto_navigate:=true
   
-  Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+  Author: Anonymous Authors
   Date: 2026
 -->
 <launch>

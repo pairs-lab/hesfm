@@ -1,7 +1,7 @@
 /**
  * @file corridor.cpp
  * @brief Implementation of tractography-style affordance corridor extraction
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

@@ -7,7 +7,7 @@ Unified semantic segmentation node supporting multiple backends:
 - ESANet-R34-NBt1D PyTorch (moderate GPU)
 - ESANet-R34-NBt1D TensorRT FP16 (Jetson Orin)
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

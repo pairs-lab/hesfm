@@ -19,7 +19,7 @@ Requirements:
     - torch (for PyTorch conversion)
     - onnx (for ONNX validation)
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

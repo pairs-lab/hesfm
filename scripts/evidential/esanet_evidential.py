@@ -16,7 +16,7 @@ Usage (training):
 
 Usage (inference inside a ROS node, see scripts/esanet_evidential_node.py).
 
-Author: HESFM @ JAIST
+Author: Anonymous Authors
 """
 
 from __future__ import annotations

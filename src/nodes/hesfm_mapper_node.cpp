@@ -1,7 +1,7 @@
 /**
  * @file hesfm_mapper_node.cpp
  * @brief Main ROS node for HESFM semantic mapping
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This node subscribes to semantic point clouds and maintains

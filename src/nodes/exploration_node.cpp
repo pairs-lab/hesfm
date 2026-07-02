@@ -1,7 +1,7 @@
 /**
  * @file exploration_node.cpp
  * @brief ROS node for EMI-based exploration goal generation
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This node generates exploration goals based on Extended Mutual Information

@@ -1,7 +1,7 @@
 /**
  * @file functional.cpp
  * @brief Implementation of the functional layer and evidential costmap
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

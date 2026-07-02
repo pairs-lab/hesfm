@@ -1,7 +1,7 @@
 /**
  * @file exploration.h
  * @brief Extended Mutual Information based exploration for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Implements EMI-guided exploration for uncertainty-aware autonomous navigation.

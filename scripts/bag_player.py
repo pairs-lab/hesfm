@@ -13,7 +13,7 @@ Usage:
         _remap_color:=/camera/color/image_raw \
         _remap_depth:=/camera/depth/image_rect_raw
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

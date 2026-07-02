@@ -14,7 +14,7 @@ Supported formats:
     - YAML: Metadata + binary data
     - NPZ: NumPy compressed archive
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

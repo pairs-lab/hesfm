@@ -4,7 +4,7 @@ Exploration Goal Relay for HESFM
 
 Relays exploration goals to move_base with goal management.
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

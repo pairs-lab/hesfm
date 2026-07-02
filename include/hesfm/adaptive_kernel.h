@@ -1,7 +1,7 @@
 /**
  * @file adaptive_kernel.h
  * @brief Adaptive anisotropic kernel for HESFM BKI
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * Implements the composite kernel function:

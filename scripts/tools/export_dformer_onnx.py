@@ -20,7 +20,7 @@ Requirements:
     - ONNX 1.14+
     - DFormer repository: https://github.com/VCIP-RGBD/DFormer
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

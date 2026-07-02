@@ -1,7 +1,7 @@
 /**
  * @file helix_utility.cpp
  * @brief Implementation of the HELIX seven-term viewpoint utility
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

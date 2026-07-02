@@ -1,7 +1,7 @@
 /**
  * @file test_primitives.cpp
  * @brief Unit tests for HESFM Gaussian primitives
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

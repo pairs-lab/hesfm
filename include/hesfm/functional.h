@@ -1,7 +1,7 @@
 /**
  * @file functional.h
  * @brief Continuous functional layer and evidential costmap for HESFM
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Implements Sec. III-F of the paper: the functional layer reads the

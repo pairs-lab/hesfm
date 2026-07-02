@@ -1,7 +1,7 @@
 /**
  * @file semantic_cloud_nodelet.cpp
  * @brief Semantic Point Cloud Generator Nodelet
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Generates semantic point clouds from depth + segmentation images

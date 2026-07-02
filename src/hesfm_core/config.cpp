@@ -1,7 +1,7 @@
 /**
  * @file config.cpp
  * @brief Implementation of configuration I/O
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  */
 

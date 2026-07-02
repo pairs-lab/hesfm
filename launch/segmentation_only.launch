@@ -13,7 +13,7 @@
     roslaunch hesfm segmentation_only.launch backend:=esanet_trt
     roslaunch hesfm segmentation_only.launch visualize:=true
   
-  Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+  Author: Anonymous Authors
   Date: 2026
 -->
 
@@ -73,7 +73,7 @@
   <node name="semantic_segmentation_node" pkg="hesfm" type="semantic_segmentation_node.py"
         output="screen" respawn="false">
     <!-- pip-installed packages must come first so newer numpy (matching pycuda) loads before system numpy -->
-    <env name="PYTHONPATH" value="/home/thanhnc19/.local/lib/python3.8/site-packages:/usr/lib/python3.8/dist-packages:$(env PYTHONPATH)"/>
+    <env name="PYTHONPATH" value="$(env HOME)/.local/lib/python3.8/site-packages:/usr/lib/python3.8/dist-packages:$(env PYTHONPATH)"/>
     <!-- Input topics -->
     <remap from="color/image_raw" to="$(arg camera_name)/color/image_raw"/>
     <remap from="depth/image_rect_raw" to="$(arg camera_name)/aligned_depth_to_color/image_raw"/>

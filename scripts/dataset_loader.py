@@ -4,7 +4,7 @@ Dataset Loader for HESFM Evaluation
 
 Loads NYUv2 and SUN RGB-D datasets and publishes as ROS messages.
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

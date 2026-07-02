@@ -1,7 +1,7 @@
 /**
  * @file costmap_node.cpp
  * @brief ROS node for generating semantic-aware navigation costmaps
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  * 
  * This node generates 2D occupancy grids from the 3D semantic map,

@@ -17,7 +17,7 @@ Compared to the original `semantic_cloud_node.py`, this version:
   3. Carries the per-pixel probability vector through to the cloud, enabling
      the Continuous Categorical BKI update (Eq. 14) downstream.
 
-Author: HESFM @ JAIST
+Author: Anonymous Authors
 """
 
 from __future__ import annotations

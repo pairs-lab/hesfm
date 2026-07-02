@@ -17,7 +17,7 @@ Usage:
   python3 evaluate_mapping.py --pred <path> --gt <path> [--config config.yaml]
   python3 evaluate_mapping.py --results_dir <dir>   # batch mode
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

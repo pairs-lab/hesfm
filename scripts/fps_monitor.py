@@ -4,7 +4,7 @@ FPS and Performance Monitor for HESFM
 
 Monitors message rates and system performance.
 
-Author: Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+Author: Anonymous Authors
 Date: 2026
 """
 

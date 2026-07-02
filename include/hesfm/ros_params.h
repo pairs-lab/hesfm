@@ -1,7 +1,7 @@
 /**
  * @file ros_params.h
  * @brief Shared ROS parameter loading for the HESFM evidential extensions
- * @author Thanh Nguyen Canh <thanhnc@jaist.ac.jp>
+ * @author Anonymous Authors
  * @date 2026
  *
  * Header-only helper used by both hesfm_mapper_node and HESFMMapperNodelet to

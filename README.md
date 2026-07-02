@@ -3,28 +3,32 @@
 [![ROS Version](https://img.shields.io/badge/ROS-Noetic-blue.svg)](http://wiki.ros.org/noetic)
 [![License](https://img.shields.io/badge/License-BSD--3--Clause-green.svg)](LICENSE)
 
-HESFM is a ROS Noetic package for uncertainty-aware semantic mapping from RGB-D input. It combines semantic segmentation, semantic point cloud generation, Gaussian primitive aggregation, and evidential map updates into a navigation-oriented pipeline for indoor robots.
+HESFM is a ROS Noetic package for uncertainty-aware semantic mapping from RGB-D input. It threads a single evidential signal from pixel to plan: a Flexible-EDL segmentation head, multi-source Dempster–Shafer uncertainty fusion, fractional-anisotropy-gated Bayesian Kernel Inference over Gaussian primitives, and a functional layer that derives traversability/obstacle/support/doorway attributes and tractography-style affordance corridors directly from the evidential map state.
 
 <p align="center">
-  <img src="docs/images/hesfm_overview.png" alt="HESFM Overview" width="800"/>
+  <img src="docs/images/hesfm_overview.png" alt="HESFM Overview" width="850"/>
 </p>
 
 ## Highlights
 
-- Real-time semantic mapping pipeline for Intel RealSense RGB-D cameras
-- Uncertainty-aware map updates with semantic, spatial, observation, and temporal terms
-- Gaussian primitive abstraction for denser but more stable map updates
-- Zero-copy semantic cloud to mapper path via ROS nodelets
-- YAML-backed runtime parameters for semantic cloud and mapper
-- Ready-to-run tmux launcher for split camera / segmentation / mapper / RViz workflows
+- Real-time evidential semantic mapping pipeline for Intel RealSense RGB-D cameras
+- **Flexible-EDL** perception head: per-pixel Dirichlet (probability + vacuity) in one forward pass
+- **Decomposed uncertainty**: evidential, coherence, geometric, and temporal sources fused by **Dempster–Shafer** combination into a vacuity and a conflict mass
+- **FA-gated anisotropic kernel**: each Gaussian-primitive kernel is gated by its fractional anisotropy, propagating evidence along well-defined structure (diffusion-tensor analogy)
+- **Functional layer**: continuous `f_trav` / `f_obs` / `f_supp` / `f_door` and an evidential 3D costmap derived from `(p, u, δ)` — no hand-coded class-to-cost tables
+- **Affordance corridors**: tractography-style streamlines traced along primitive principal axes
+- Zero-copy semantic-cloud → mapper path via ROS nodelets; YAML-backed runtime parameters
+- Ready-to-run **tmux** launchers and a **Docker** image (`anonymous/hesfm`) for reproducible deployment
 
 ## Repository Scope
 
-This repository contains the `hesfm` ROS package plus several sibling research codebases kept for reference. The package you build and run here is:
+This repository contains the `hesfm` ROS package plus several sibling research codebases kept for reference. The packages you build and run here are:
 
-- `hesfm/`
+- `hesfm/` — this package
+- `BKISemanticMapping/` (`semantic_bki`) — BKI baseline, built alongside
+- `helix/` — HELIX active-SLAM planner (currently `CATKIN_IGNORE`d; enable to build)
 
-The other top-level directories such as `DFormer/`, `ESANet/`, `SLIDE_SLAM/`, `EvSemMap/`, and similar folders are not launched by default from the HESFM package.
+The other top-level directories (`SLIDE_SLAM/`, `EvSemMap/`, `F-EDL/`, `slim-vdb/`) are reference implementations and are not launched by the HESFM package.
 
 ## Requirements
 
@@ -51,8 +55,8 @@ The other top-level directories such as `DFormer/`, `ESANet/`, `SLIDE_SLAM/`, `E
 ### 1. Create a catkin workspace
 
 ```bash
-mkdir -p ~/sslam_ws/src
-cd ~/sslam_ws/src
+mkdir -p ~/hesfm_ws/src
+cd ~/hesfm_ws/src
 git clone <your-hesfm-repository-url> hesfm
 cd ..
 ```
@@ -87,14 +91,14 @@ sudo apt install \
 ### 4. Resolve package dependencies
 
 ```bash
-cd ~/sslam_ws
+cd ~/hesfm_ws
 rosdep install --from-paths src --ignore-src -r -y
 ```
 
 ### 5. Build the workspace
 
 ```bash
-cd ~/sslam_ws
+cd ~/hesfm_ws
 catkin build hesfm
 source devel/setup.bash
 ```
@@ -102,8 +106,29 @@ source devel/setup.bash
 To auto-source on new terminals:
 
 ```bash
-echo "source ~/sslam_ws/devel/setup.bash" >> ~/.bashrc
+echo "source ~/hesfm_ws/devel/setup.bash" >> ~/.bashrc
 ```
+
+## Docker
+
+A ready-to-run environment image is published at
+[`anonymous/hesfm`](https://hub.docker.com/r/anonymous/hesfm) (ROS Noetic +
+PyTorch CUDA + CTU-MRS stack + all HESFM dependencies). As with
+`xurobotics/slide-slam`, the image ships only the environment — you mount your
+catkin workspace and build inside it.
+
+```bash
+# pull and run (edit paths or pass them as env vars)
+docker pull anonymous/hesfm:latest
+HesfmWs=~/hesfm_ws BagsDir=~/hesfm_dataset ./docker/run_hesfm_docker.sh
+
+# first time, inside the container:
+cd /opt/hesfm_ws && catkin build && source devel/setup.bash
+```
+
+Build and publish the image yourself with `docker/build_docker.sh` and
+`docker/push_docker.sh`. See [`docker/README.md`](docker/README.md) for the full
+workflow (including retagging an existing local image).
 
 ## Models
 
@@ -167,30 +192,32 @@ roslaunch hesfm hesfm_exploration.launch
 
 ## tmux Workflow
 
-To run HESFM in separate panes like the SLIDE_SLAM workflow, use:
+Two SLIDE_SLAM-style launchers run the pipeline with one node per pane, plus a
+`roscore` window and a `Kill` window:
+
+| Script | Pipeline |
+|---|---|
+| [`scripts/tmux_hesfm_pipeline.sh`](scripts/tmux_hesfm_pipeline.sh) | baseline HESFM: camera · segmentation · semantic cloud + mapper · RViz |
+| [`scripts/tmux_helix_pipeline.sh`](scripts/tmux_helix_pipeline.sh) | HESFM **+ HELIX** active-SLAM planner, with live-camera or rosbag mode |
 
 ```bash
+# baseline mapping
 bash "$(rospack find hesfm)/scripts/tmux_hesfm_pipeline.sh"
+
+# HESFM + HELIX active SLAM (live D455)
+bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
+
+# HESFM + HELIX from a rosbag
+MODE=bag BAG_DIR=~/bags BAG_PATTERN='office_*.bag' \
+  bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
 ```
 
-The script creates:
-
-- `Core` window: `roscore`
-- `Main` window:
-  - camera
-  - segmentation
-  - semantic cloud + mapper
-  - RViz
-- `Kill` window: session shutdown helper
-
-Example overrides:
+Both scripts are fully env-overridable (`WORKSPACE`, `SEGMENTATION_BACKEND`,
+`LAUNCH_RVIZ`, `USE_NODELETS`, `BAG_PLAY_RATE`, …). Examples:
 
 ```bash
 LAUNCH_OV_MSCKF=false LAUNCH_RVIZ=false bash "$(rospack find hesfm)/scripts/tmux_hesfm_pipeline.sh"
-```
-
-```bash
-USE_NODELETS=false SEGMENTATION_BACKEND=dformer bash "$(rospack find hesfm)/scripts/tmux_hesfm_pipeline.sh"
+USE_GOAL_RELAY=true SEGMENTATION_BACKEND=dformer bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
 ```
 
 ## Configuration
@@ -262,8 +289,10 @@ primitives:
 
 ### Application launch files
 
+- [`launch/helix.launch`](launch/helix.launch): HESFM + the HELIX seven-term active-SLAM viewpoint planner
 - [`launch/hesfm_navigation.launch`](launch/hesfm_navigation.launch): navigation-oriented stack
 - [`launch/hesfm_exploration.launch`](launch/hesfm_exploration.launch): exploration setup
+- [`launch/hesfm_evidential.launch`](launch/hesfm_evidential.launch): evidential perception + mapping
 - [`launch/hesfm_evaluation.launch`](launch/hesfm_evaluation.launch): evaluation utilities
 
 ## Runtime Notes for Jetson Xavier AGX
@@ -288,18 +317,23 @@ The main package directories are:
 
 ```text
 hesfm/
-|-- include/hesfm/        C++ public headers
-|-- src/hesfm_core/       Core mapping library
-|-- src/nodes/            Standalone ROS nodes
+|-- include/hesfm/        C++ public headers (kernel, functional, corridor, ...)
+|-- src/hesfm_core/       Core library: uncertainty, gaussian_primitives,
+|                         adaptive_kernel, functional, corridor, semantic_map
+|-- src/nodes/            Standalone ROS nodes (mapper, costmap, exploration, helix)
 |-- src/nodelets/         Zero-copy nodelet implementations
-|-- scripts/              Python nodes and utilities
+|-- scripts/              Python ROS nodes + tmux launchers
+|   |-- evidential/       F-EDL head, ESANet/DFormer wrappers, losses
+|   |-- training/         Evidential fine-tuning scripts
+|   `-- tools/            Offline utilities (TensorRT/ONNX export, eval, math checks)
 |-- launch/               Launch files
 |-- config/               YAML runtime configuration
+|-- docker/               Dockerfile + build/push/run scripts (anonymous/hesfm)
 |-- rviz/                 RViz configurations
-|-- msg/                  Custom ROS messages
-|-- srv/                  Custom ROS services
-|-- docs/                 Images and documentation assets
-`-- test/                 Tests
+|-- msg/ srv/             Custom ROS messages and services
+|-- paper/                Manuscript sources (LaTeX + TikZ figures)
+|-- docs/                 Documentation assets (INTEGRATION.md, images)
+`-- test/                 C++ and Python tests
 ```
 
 ## Main Components
@@ -314,7 +348,19 @@ hesfm/
 
 ### Mapper
 
-[`src/nodes/hesfm_mapper_node.cpp`](src/nodes/hesfm_mapper_node.cpp) and [`src/nodelets/hesfm_mapper_nodelet.cpp`](src/nodelets/hesfm_mapper_nodelet.cpp) update the HESFM map from incoming semantic clouds.
+[`src/nodes/hesfm_mapper_node.cpp`](src/nodes/hesfm_mapper_node.cpp) and [`src/nodelets/hesfm_mapper_nodelet.cpp`](src/nodelets/hesfm_mapper_nodelet.cpp) update the HESFM map from incoming semantic clouds, running the FA-gated evidential BKI update and the functional layer.
+
+### Core mapping library
+
+[`src/hesfm_core/`](src/hesfm_core) implements the methodology: `uncertainty` (four-source decomposition + Dempster–Shafer fusion), `gaussian_primitives` (uncertainty-weighted clustering, DST conflict, splitting), `adaptive_kernel` (FA gating, Wendland kernel), `functional` (the `f_*` attributes, evidential costmap, doorway reasoning), and `corridor` (tractography-style streamlines).
+
+### Functional layer and affordance corridors
+
+The functional attributes and the evidential 3D costmap are derived per cell during the map update; affordance corridors are traced on demand via the pipeline's `extractCorridors(...)` and visualized through the mapper's `publish_corridors:=true` option.
+
+### HELIX active-SLAM planner
+
+[`src/nodes/helix_planner_node.cpp`](src/nodes/helix_planner_node.cpp) consumes the evidential map summary and selects viewpoints with a seven-term utility; launch it with [`launch/helix.launch`](launch/helix.launch).
 
 ## Troubleshooting
 
@@ -340,12 +386,12 @@ Use [`scripts/tmux_hesfm_pipeline.sh`](scripts/tmux_hesfm_pipeline.sh) or launch
 If you use HESFM in research, please cite:
 
 ```bibtex
-@article{nguyen2026hesfm,
+@article{anonymous2026hesfm,
   title={HESFM: Hierarchical Evidential Semantic-Functional Mapping for Uncertainty-Aware Robot Navigation},
-  author={Nguyen Canh, Thanh and Zhang, Haolan and HoangVan, Xiem and Chong, Nak Young},
-  journal={IEEE Robotics and Automation Letters},
+  author={Anonymous Authors},
+  journal={},
   year={2026},
-  pages={1-8}
+  pages={}
 }
 ```
 
@@ -353,7 +399,3 @@ If you use HESFM in research, please cite:
 
 This project is licensed under the BSD 3-Clause License. See [LICENSE](LICENSE).
 
-## Contact
-
-- Thanh Nguyen Canh: thanhnc@jaist.ac.jp
-- Prof. Nak Young Chong: chong@jaist.ac.jp
