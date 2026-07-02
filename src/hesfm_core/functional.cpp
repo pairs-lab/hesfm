@@ -73,9 +73,16 @@ FunctionalAttributes FunctionalLayer::compute(const std::vector<double>& p,
     FunctionalAttributes f;
     f.traversable = traversability(p, u, delta);
     f.obstacle    = obstacleRisk(p, u, delta);
-    f.support     = supportSurface(p, u, n_z);
-    f.doorway     = (door_score > 0.0) ? std::clamp(door_score, 0.0, 1.0)
+    // Sec. III-B: f_supp / f_door are instantiated only where such structures
+    // exist — structured indoor scenes. Outdoors they stay 0.
+    if (config_.environment == Environment::INDOOR) {
+        f.support = supportSurface(p, u, n_z);
+        f.doorway = (door_score > 0.0) ? std::clamp(door_score, 0.0, 1.0)
                                        : doorwaySemantic(p);
+    } else {
+        f.support = 0.0;
+        f.doorway = 0.0;
+    }
     f.confidence  = confidence(u, delta);
     return f;
 }
@@ -86,12 +93,14 @@ double FunctionalLayer::evidentialCost(const FunctionalAttributes& f,
     // Eq. costmap:
     //   C = w_trav(1−f_trav) + w_obs f_obs + w_unc u
     //       + w_conf(1−c) + w_door 1[door=closed].
+    // The closed-door term is an indoor affordance (Sec. III-B).
+    bool door_term = door_closed && config_.environment == Environment::INDOOR;
     double cost =
         config_.w_trav * (1.0 - f.traversable) +
         config_.w_obs  * f.obstacle +
         config_.w_unc  * std::clamp(u, 0.0, 1.0) +
         config_.w_conf * (1.0 - f.confidence) +
-        config_.w_door * (door_closed ? 1.0 : 0.0);
+        config_.w_door * (door_term ? 1.0 : 0.0);
     return std::max(0.0, cost);
 }
 

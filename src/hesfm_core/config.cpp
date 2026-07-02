@@ -45,6 +45,7 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  w_temporal: " << uncertainty.w_temporal << "\n";
     file << "  spatial_radius: " << uncertainty.spatial_radius << "\n";
     file << "  min_neighbors: " << uncertainty.min_neighbors << "\n";
+    file << "  coherence_sigma: " << uncertainty.coherence_sigma << "\n";
     file << "  sigma_range: " << uncertainty.sigma_range << "\n";
     file << "  sigma_density: " << uncertainty.sigma_density << "\n";
     file << "  sigma_angle: " << uncertainty.sigma_angle << "\n";
@@ -120,6 +121,8 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     };
     file << "functional:\n";
     file << "  enable: " << (functional.enable ? "true" : "false") << "\n";
+    file << "  environment: "
+         << (functional.environment == Environment::OUTDOOR ? "outdoor" : "indoor") << "\n";
     writeSet("traversable_classes", functional.traversable_classes);
     writeSet("obstacle_classes",    functional.obstacle_classes);
     writeSet("support_classes",     functional.support_classes);
@@ -218,6 +221,7 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         uncertainty.w_temporal    = getD(u, "w_temporal",    uncertainty.w_temporal);
         uncertainty.spatial_radius = getD(u, "spatial_radius", uncertainty.spatial_radius);
         uncertainty.min_neighbors  = getI(u, "min_neighbors",  uncertainty.min_neighbors);
+        uncertainty.coherence_sigma = getD(u, "coherence_sigma", uncertainty.coherence_sigma);
         uncertainty.sigma_range    = getD(u, "sigma_range",    uncertainty.sigma_range);
         uncertainty.sigma_density  = getD(u, "sigma_density",  uncertainty.sigma_density);
         uncertainty.sigma_angle    = getD(u, "sigma_angle",    uncertainty.sigma_angle);
@@ -298,6 +302,12 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
 
     if (auto f = root["functional"]) {
         functional.enable               = getB(f, "enable",               functional.enable);
+        // Deployment environment (Sec. III-B): "indoor" (default) | "outdoor".
+        std::string env = getS(f, "environment",
+            functional.environment == Environment::OUTDOOR ? "outdoor" : "indoor");
+        functional.environment =
+            (env == "outdoor" || env == "offroad" || env == "off-road")
+                ? Environment::OUTDOOR : Environment::INDOOR;
         functional.traversable_classes  = getSet(f, "traversable_classes", functional.traversable_classes);
         functional.obstacle_classes     = getSet(f, "obstacle_classes",    functional.obstacle_classes);
         functional.support_classes      = getSet(f, "support_classes",     functional.support_classes);

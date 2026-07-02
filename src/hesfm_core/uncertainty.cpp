@@ -87,21 +87,23 @@ double UncertaintyDecomposer::computeSpatialUncertainty(
         // Not enough neighbors - high uncertainty
         return 1.0;
     }
-    
-    // Count neighbors with same class prediction
-    int same_class_count = 0;
+
+    // Eq. u_spatial: Gaussian-weighted same-class vote,
+    //   u_coh = 1 − Σ_j 1[ĉ_j=ĉ_i] w_j / Σ_j w_j,  w_j = exp(−‖x_j−x_i‖²/2σ_s²)
+    const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
+    const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+    double w_sum = 0.0, w_same = 0.0;
     for (const auto& neighbor : neighbors) {
+        double d2 = (neighbor.position - point.position).squaredNorm();
+        double w = std::exp(-d2 * inv_2s2);
+        w_sum += w;
         if (neighbor.semantic_class == point.semantic_class) {
-            same_class_count++;
+            w_same += w;
         }
     }
-    
-    // Consistency ratio
-    double consistency = static_cast<double>(same_class_count) / 
-                         static_cast<double>(neighbors.size());
-    
-    // Uncertainty is inverse of consistency
-    return std::clamp(1.0 - consistency, 0.0, 1.0);
+    if (w_sum < EPSILON) return 1.0;
+
+    return std::clamp(1.0 - w_same / w_sum, 0.0, 1.0);
 }
 
 // =============================================================================
@@ -359,9 +361,10 @@ void UncertaintyDecomposer::processPointCloud(
         int iy = static_cast<int>(std::floor(pt.position.y() * inv_radius));
         int iz = static_cast<int>(std::floor(pt.position.z() * inv_radius));
 
-        // Collect neighbor indices — avoid copying full SemanticPoint objects.
-        // computeSpatialUncertainty only reads semantic_class, so an index is enough.
+        // Collect neighbor indices + squared distances (needed for the
+        // Gaussian coherence weighting) — avoid copying full SemanticPoints.
         int neighbor_indices[128];
+        double neighbor_d2[128];
         int nb_count = 0;
         for (int dx = -1; dx <= 1; ++dx) {
             for (int dy = -1; dy <= 1; ++dy) {
@@ -370,25 +373,36 @@ void UncertaintyDecomposer::processPointCloud(
                     if (it == voxel_grid.end()) continue;
                     for (int j : it->second) {
                         if (j == static_cast<int>(i)) continue;
-                        if ((pt.position - points[j].position).squaredNorm()
-                                < config_.spatial_radius * config_.spatial_radius) {
-                            if (nb_count < 128) neighbor_indices[nb_count++] = j;
+                        double d2 = (pt.position - points[j].position).squaredNorm();
+                        if (d2 < config_.spatial_radius * config_.spatial_radius) {
+                            if (nb_count < 128) {
+                                neighbor_indices[nb_count] = j;
+                                neighbor_d2[nb_count] = d2;
+                                ++nb_count;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Compute spatial uncertainty inline (only needs semantic_class + count)
+        // Coherence inline (Eq. u_spatial): Gaussian-weighted same-class vote.
         double u_spa;
         if (nb_count < config_.min_neighbors) {
             u_spa = 1.0;
         } else {
-            int same = 0;
+            const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
+            const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+            double w_sum = 0.0, w_same = 0.0;
             for (int k = 0; k < nb_count; ++k) {
-                if (points[neighbor_indices[k]].semantic_class == pt.semantic_class) ++same;
+                double w = std::exp(-neighbor_d2[k] * inv_2s2);
+                w_sum += w;
+                if (points[neighbor_indices[k]].semantic_class == pt.semantic_class) {
+                    w_same += w;
+                }
             }
-            u_spa = std::clamp(1.0 - static_cast<double>(same) / nb_count, 0.0, 1.0);
+            u_spa = (w_sum < EPSILON)
+                ? 1.0 : std::clamp(1.0 - w_same / w_sum, 0.0, 1.0);
         }
         double u_obs = computeObservationUncertainty(pt.position, sensor_origin);
 
@@ -460,16 +474,22 @@ void UncertaintyDecomposer::processPointCloudWithNeighbors(
             u_sem = 1.0;
         }
 
-        // Spatial uncertainty — index-only, no copies
-        int nb_count = 0, same = 0;
+        // Coherence (Eq. u_spatial): Gaussian-weighted same-class vote.
+        const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
+        const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+        int nb_count = 0;
+        double w_sum = 0.0, w_same = 0.0;
         for (int idx : nb) {
             if (idx < 0 || idx >= n_valid || idx == static_cast<int>(i)) continue;
             ++nb_count;
-            if (points[idx].semantic_class == pt.semantic_class) ++same;
+            double d2 = (pt.position - points[idx].position).squaredNorm();
+            double w = std::exp(-d2 * inv_2s2);
+            w_sum += w;
+            if (points[idx].semantic_class == pt.semantic_class) w_same += w;
         }
-        double u_spa = (nb_count < config_.min_neighbors)
+        double u_spa = (nb_count < config_.min_neighbors || w_sum < EPSILON)
             ? 1.0
-            : std::clamp(1.0 - static_cast<double>(same) / nb_count, 0.0, 1.0);
+            : std::clamp(1.0 - w_same / w_sum, 0.0, 1.0);
 
         double u_obs = computeObservationUncertainty(pt.position, sensor_origin);
         partial2[i] = {u_sem, u_spa, u_obs};

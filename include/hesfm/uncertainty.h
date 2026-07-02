@@ -97,14 +97,17 @@ public:
     double computeSemanticUncertaintyFromProbs(const std::vector<double>& probabilities) const;
     
     /**
-     * @brief Compute spatial uncertainty from local consistency
-     * 
-     * U_spa = 1 - (same_class_neighbors / total_neighbors)
-     * High uncertainty when neighbors disagree on class
-     * 
+     * @brief Coherence uncertainty from local consistency (Eq. u_spatial).
+     *
+     * Gaussian-weighted same-class vote:
+     *   u_coh = 1 − Σ_j 1[ĉ_j=ĉ_i]·w_j / Σ_j w_j,
+     *   w_j   = exp(−‖x_j−x_i‖² / 2σ_s²),  σ_s = config.coherence_sigma.
+     * High where the predicted label disagrees with nearby neighbours
+     * (class boundaries, speckle noise); nearby neighbours dominate the vote.
+     *
      * @param point Query point
      * @param neighbors Neighboring points
-     * @return Spatial uncertainty in [0, 1]
+     * @return Coherence uncertainty in [0, 1]
      */
     double computeSpatialUncertainty(const SemanticPoint& point,
                                       const std::vector<SemanticPoint>& neighbors) const;

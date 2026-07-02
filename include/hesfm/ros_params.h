@@ -59,6 +59,8 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
               config.uncertainty.use_paper_geometric);
     pnh.param("uncertainty/geo_range_sigma", config.uncertainty.geo_range_sigma,
               config.uncertainty.geo_range_sigma);
+    pnh.param("uncertainty/coherence_sigma", config.uncertainty.coherence_sigma,
+              config.uncertainty.coherence_sigma);
 
     // --- Map: evidential accumulator aging ---------------------------------
     pnh.param("map/evidential_ema_decay", config.map.evidential_ema_decay,
@@ -66,6 +68,13 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
 
     // --- Functional layer + evidential costmap (Sec. III-F) ----------------
     pnh.param("functional/enable", config.functional.enable, config.functional.enable);
+    // Deployment environment (Sec. III-B): f_supp/f_door indoors only.
+    std::string environment =
+        (config.functional.environment == Environment::OUTDOOR) ? "outdoor" : "indoor";
+    pnh.param<std::string>("functional/environment", environment, environment);
+    config.functional.environment =
+        (environment == "outdoor" || environment == "offroad" || environment == "off-road")
+            ? Environment::OUTDOOR : Environment::INDOOR;
     loadClassSetParam(pnh, "functional/traversable_classes",
                       config.functional.traversable_classes);
     loadClassSetParam(pnh, "functional/obstacle_classes",

@@ -34,6 +34,16 @@ namespace hesfm {
  */
 enum class FusionMode { DST, AVERAGING };
 
+/**
+ * @brief Deployment environment (Sec. III-B).
+ *
+ * Traversability and obstacle risk are defined in every environment; the
+ * support-surface and doorway affordances are instantiated only where such
+ * structures exist, i.e. in structured indoor scenes. OUTDOOR disables the
+ * f_supp / f_door computation and the closed-door costmap term.
+ */
+enum class Environment { INDOOR, OUTDOOR };
+
 struct UncertaintyConfig {
     /// How to fuse the four sources (default: paper's DST combination).
     FusionMode fusion_mode = FusionMode::DST;
@@ -47,6 +57,10 @@ struct UncertaintyConfig {
     /// Spatial uncertainty parameters
     double spatial_radius = 0.2;  ///< Neighborhood radius (meters)
     int min_neighbors = 3;        ///< Minimum neighbors for valid computation
+    /// σ_s of the Gaussian distance weighting in the coherence vote
+    /// (Eq. u_spatial): w_j = exp(−‖x_j−x_i‖²/2σ_s²). Nearby neighbours
+    /// dominate the same-class vote; defaults to spatial_radius/2.
+    double coherence_sigma = 0.1;
 
     /// Observation uncertainty coefficients
     double sigma_range = 0.5;
@@ -302,6 +316,10 @@ struct FunctionalConfig {
     /// Master enable. When false, the map falls back to the discrete
     /// affordance/class-cost logic (back-compatible behaviour).
     bool enable = true;
+
+    /// Deployment environment (Sec. III-B): f_trav/f_obs everywhere;
+    /// f_supp/f_door instantiated indoors only.
+    Environment environment = Environment::INDOOR;
 
     /// Y_trav: classes a robot may drive over (Eq. traversability).
     std::set<int> traversable_classes = {1, 19};        // floor, floor_mat

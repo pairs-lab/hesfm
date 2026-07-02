@@ -43,6 +43,7 @@ uncertainty:
 
   spatial_radius: 0.2
   min_neighbors: 3
+  coherence_sigma: 0.1     # σ_s Gaussian weight in the coherence vote (Eq. u_spatial)
 
   sigma_range: 0.5
   sigma_density: 0.3
@@ -98,6 +99,7 @@ kernel:
 # -----------------------------------------------------------------------------
 functional:
   enable: true
+  environment: indoor             # indoor | outdoor — f_supp/f_door instantiated indoors only (Sec. III-B)
   traversable_classes: [1]        # floor (kept in sync with navigation/traversable_classes)
   obstacle_classes: [0, 11]       # wall, person
   support_classes: [4, 7]         # table, desk

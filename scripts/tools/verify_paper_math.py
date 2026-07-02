@@ -246,6 +246,57 @@ check("non-traversable primitive ignored in direction field", np.allclose(d0, d1
 
 
 # ---------------------------------------------------------------------------
+# (h) Coherence uncertainty (Eq. u_spatial): Gaussian-weighted same-class vote
+# ---------------------------------------------------------------------------
+def u_coh(query_pos, query_cls, neighbors, sigma_s=0.1, min_neighbors=3):
+    """neighbors: list of (pos, cls). Mirrors UncertaintyDecomposer::computeSpatialUncertainty."""
+    if len(neighbors) < min_neighbors:
+        return 1.0
+    w_sum = w_same = 0.0
+    for pos, cls in neighbors:
+        d2 = float(np.sum((np.asarray(pos, float) - np.asarray(query_pos, float)) ** 2))
+        w = math.exp(-d2 / (2.0 * sigma_s * sigma_s))
+        w_sum += w
+        if cls == query_cls:
+            w_same += w
+    if w_sum < 1e-12:
+        return 1.0
+    return min(max(1.0 - w_same / w_sum, 0.0), 1.0)
+
+
+# All neighbours agree -> u_coh = 0 regardless of distances
+nb_same = [((0.05 * i, 0, 0), 3) for i in range(1, 6)]
+check("u_coh: unanimous neighbourhood -> 0",
+      abs(u_coh((0, 0, 0), 3, nb_same) - 0.0) < 1e-9)
+
+# All disagree -> u_coh = 1
+nb_diff = [((0.05 * i, 0, 0), 9) for i in range(1, 6)]
+check("u_coh: fully disagreeing neighbourhood -> 1",
+      abs(u_coh((0, 0, 0), 3, nb_diff) - 1.0) < 1e-9)
+
+# Distance weighting: a NEAR disagreeing neighbour must outweigh FAR agreeing
+# ones (the unweighted vote would say the opposite).
+nb_mixed = [((0.02, 0, 0), 9),           # near, disagrees (w ~ 0.98)
+            ((0.18, 0, 0), 3),           # far, agrees     (w ~ 0.20)
+            ((0.00, 0.18, 0), 3),        # far, agrees
+            ((0.00, -0.18, 0), 3)]       # far, agrees
+u_w = u_coh((0, 0, 0), 3, nb_mixed)
+unweighted = 1.0 - 3.0 / 4.0
+check("u_coh: near disagreement dominates far agreement",
+      u_w > 0.5 > unweighted, f"weighted={u_w:.3f} vs unweighted={unweighted:.3f}")
+
+# Closed-form spot check against the exact expression
+w_near = math.exp(-(0.02 ** 2) / (2 * 0.1 ** 2))
+w_far = math.exp(-(0.18 ** 2) / (2 * 0.1 ** 2))
+expected = 1.0 - (3 * w_far) / (w_near + 3 * w_far)
+check("u_coh: matches closed form", abs(u_w - expected) < 1e-12, f"{u_w:.6f}")
+
+# min_neighbors guard
+check("u_coh: too few neighbours -> 1",
+      abs(u_coh((0, 0, 0), 3, nb_same[:2]) - 1.0) < 1e-9)
+
+
+# ---------------------------------------------------------------------------
 print("\n" + "=" * 60)
 n_pass = sum(1 for _, ok, _ in results if ok)
 print(f"{n_pass}/{len(results)} checks passed")
