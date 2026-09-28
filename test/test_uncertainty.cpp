@@ -239,6 +239,146 @@ TEST_F(UncertaintyTest, Fusion_DSTDiffersFromAveraging) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-source ablation switches (tab:ablation)
+//
+// These pin two things the ablation's validity rests on: that turning every
+// source ON reproduces the shipped arithmetic exactly, and that turning one OFF
+// removes exactly that source and nothing else.
+// ---------------------------------------------------------------------------
+
+TEST_F(UncertaintyTest, Ablation_AllSourcesEnabledByDefault) {
+    const UncertaintyConfig fresh;
+    EXPECT_TRUE(fresh.use_evidential);
+    EXPECT_TRUE(fresh.use_coherence);
+    EXPECT_TRUE(fresh.use_geometric);
+    EXPECT_TRUE(fresh.use_temporal);
+    EXPECT_EQ(fresh.numEnabledSources(), 4);
+}
+
+TEST_F(UncertaintyTest, Ablation_DefaultDSTIsBitIdenticalToThePlainProduct) {
+    // The shipped path must not move by even one bit when the flags are added.
+    const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
+    EXPECT_EQ(decomposer_->computeFusedVacuityDST(a, b, c, d), a * b * c * d);
+}
+
+TEST_F(UncertaintyTest, Ablation_DefaultAveragingIsBitIdenticalToTheWeightedSum) {
+    // computeTotalUncertainty now divides by the sum of the enabled weights.
+    // With the shipped 0.4/0.2/0.25/0.15 that sum is exactly 1.0 in IEEE-754 and
+    // division by exactly 1.0 is exact, so the default result is unchanged.
+    ASSERT_EQ(config_.w_semantic + config_.w_spatial +
+              config_.w_observation + config_.w_temporal, 1.0)
+        << "the bit-identity argument depends on the weights summing to exactly 1";
+    const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
+    const double plain = config_.w_semantic * a + config_.w_spatial * b +
+                         config_.w_observation * c + config_.w_temporal * d;
+    EXPECT_EQ(decomposer_->computeTotalUncertainty(a, b, c, d), plain);
+}
+
+TEST_F(UncertaintyTest, Ablation_DisablingOneSourceInDSTDropsExactlyThatFactor) {
+    const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
+
+    struct Case { const char* name; bool* flag; double expected; };
+    UncertaintyConfig cfg = config_;
+    const Case cases[] = {
+        {"evidential", &cfg.use_evidential,     b * c * d},
+        {"coherence",  &cfg.use_coherence,  a *     c * d},
+        {"geometric",  &cfg.use_geometric,  a * b *     d},
+        {"temporal",   &cfg.use_temporal,   a * b * c    },
+    };
+
+    for (const auto& k : cases) {
+        SCOPED_TRACE(k.name);
+        cfg = config_;                 // reset every flag to true
+        *k.flag = false;               // (pointer stays valid: same object)
+        UncertaintyDecomposer d_off(cfg);
+        EXPECT_EQ(d_off.computeFusedVacuityDST(a, b, c, d), k.expected);
+    }
+}
+
+TEST_F(UncertaintyTest, Ablation_DisablingOneSourceInAveragingRenormalises) {
+    // The point of renormalising: dropping a source must not simply make the
+    // total smaller, or the ablation would confound "this source carried
+    // information" with "there is less uncertainty now". With coherence off, the
+    // result must be the weighted MEAN of the other three.
+    const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
+    UncertaintyConfig cfg = config_;
+    cfg.use_coherence = false;
+    UncertaintyDecomposer d_off(cfg);
+
+    const double w_sum = cfg.w_semantic + cfg.w_observation + cfg.w_temporal;
+    const double expected = (cfg.w_semantic * a + cfg.w_observation * c +
+                             cfg.w_temporal * d) / w_sum;
+    EXPECT_NEAR(d_off.computeTotalUncertainty(a, b, c, d), expected, 1e-12);
+
+    // And it is NOT the un-renormalised sum, which is the bug this guards.
+    const double unnormalised = cfg.w_semantic * a + cfg.w_observation * c +
+                                cfg.w_temporal * d;
+    EXPECT_GT(std::fabs(d_off.computeTotalUncertainty(a, b, c, d) - unnormalised), 1e-6);
+}
+
+TEST_F(UncertaintyTest, Ablation_DisabledSourceValueCannotLeakThrough) {
+    // A disabled source must be ignored whatever it reports. Sweeping its value
+    // across the whole range must not move the fused result at all.
+    UncertaintyConfig cfg = config_;
+    cfg.use_temporal = false;
+    UncertaintyDecomposer d_off(cfg);
+
+    const double ref = d_off.computeFusedVacuityDST(0.5, 0.5, 0.5, 0.0);
+    for (double u_tem : {0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0}) {
+        EXPECT_EQ(d_off.computeFusedVacuityDST(0.5, 0.5, 0.5, u_tem), ref)
+            << "temporal is disabled but u_tem=" << u_tem << " changed the result";
+    }
+}
+
+TEST_F(UncertaintyTest, Ablation_EverySourceDisabledIsFullIgnorance) {
+    // No source says anything, so the honest answer is total vacuity -- in both
+    // fusion modes. For DST this falls out of the empty product being 1.
+    UncertaintyConfig cfg = config_;
+    cfg.use_evidential = cfg.use_coherence = cfg.use_geometric = cfg.use_temporal = false;
+    EXPECT_EQ(cfg.numEnabledSources(), 0);
+
+    UncertaintyDecomposer d_none(cfg);
+    EXPECT_DOUBLE_EQ(d_none.computeFusedVacuityDST(0.1, 0.2, 0.3, 0.4), 1.0);
+    EXPECT_DOUBLE_EQ(d_none.computeTotalUncertainty(0.1, 0.2, 0.3, 0.4), 1.0);
+}
+
+TEST_F(UncertaintyTest, Ablation_SingleSourceInDSTIsThatSourceExactly) {
+    // The "one source only" rows of tab:ablation: the fused vacuity must equal
+    // that source's own value, so the row really measures one source.
+    const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
+    UncertaintyConfig cfg = config_;
+    cfg.use_coherence = cfg.use_geometric = cfg.use_temporal = false;
+    ASSERT_EQ(cfg.numEnabledSources(), 1);
+    UncertaintyDecomposer only_evi(cfg);
+    EXPECT_EQ(only_evi.computeFusedVacuityDST(a, b, c, d), a);
+}
+
+TEST_F(UncertaintyTest, Ablation_ProcessPointCloudHonoursTheFlags) {
+    // End to end through the entry point the benchmark actually calls: the
+    // per-source fields are still filled, but the fused total ignores the
+    // disabled source.
+    UncertaintyConfig cfg = config_;
+    cfg.use_temporal = false;
+    UncertaintyDecomposer d_off(cfg);
+
+    std::vector<SemanticPoint> pts;
+    for (int i = 0; i < 12; ++i) {
+        pts.push_back(makePoint(Vector3d(0.01 * i, 0.0, 0.0), 1));
+    }
+    d_off.processPointCloud(pts, Vector3d(0.0, 0.0, 2.0));
+
+    for (const auto& p : pts) {
+        // The source is still computed and reported ...
+        EXPECT_GE(p.uncertainty_temporal, 0.0);
+        EXPECT_LE(p.uncertainty_temporal, 1.0);
+        // ... but the fused value is the product of the other three only.
+        const double expected = p.uncertainty_semantic * p.uncertainty_spatial *
+                                p.uncertainty_observation;
+        EXPECT_NEAR(p.uncertainty_total, expected, 1e-12);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Temporal term and the whole-cloud entry point
 // ---------------------------------------------------------------------------
 

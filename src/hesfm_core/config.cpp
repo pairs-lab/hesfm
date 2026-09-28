@@ -53,6 +53,12 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  fusion_mode: " << (uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging") << "\n";
     file << "  use_paper_geometric: " << (uncertainty.use_paper_geometric ? "true" : "false") << "\n";
     file << "  geo_range_sigma: " << uncertainty.geo_range_sigma << "\n";
+    // Per-source ablation switches (tab:ablation). Round-tripped so a saved
+    // config reproduces an ablation run, not just the shipped configuration.
+    file << "  use_evidential: " << (uncertainty.use_evidential ? "true" : "false") << "\n";
+    file << "  use_coherence: "  << (uncertainty.use_coherence  ? "true" : "false") << "\n";
+    file << "  use_geometric: "  << (uncertainty.use_geometric  ? "true" : "false") << "\n";
+    file << "  use_temporal: "   << (uncertainty.use_temporal   ? "true" : "false") << "\n";
     file << "\n";
     
     // Primitive configuration
@@ -249,6 +255,10 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         uncertainty.sigma_angle    = getD(u, "sigma_angle",    uncertainty.sigma_angle);
         uncertainty.use_paper_geometric = getB(u, "use_paper_geometric", uncertainty.use_paper_geometric);
         uncertainty.geo_range_sigma     = getD(u, "geo_range_sigma", uncertainty.geo_range_sigma);
+        uncertainty.use_evidential = getB(u, "use_evidential", uncertainty.use_evidential);
+        uncertainty.use_coherence  = getB(u, "use_coherence",  uncertainty.use_coherence);
+        uncertainty.use_geometric  = getB(u, "use_geometric",  uncertainty.use_geometric);
+        uncertainty.use_temporal   = getB(u, "use_temporal",   uncertainty.use_temporal);
         // Source-fusion rule: "dst" (default) or "averaging" (ablation).
         std::string fm = getS(u, "fusion_mode",
                               uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging");

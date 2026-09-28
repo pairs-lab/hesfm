@@ -513,7 +513,8 @@ void printUsage() {
         "  --help\n"
         "Overridable keys: uncertainty.{fusion_mode,w_semantic,w_spatial,w_observation,\n"
         "  w_temporal,spatial_radius,min_neighbors,coherence_sigma,geo_range_sigma,\n"
-        "  use_paper_geometric,temporal_resolution,max_density}, primitives.{target_primitives,\n"
+        "  use_paper_geometric,temporal_resolution,max_density,\n"
+        "  use_evidential,use_coherence,use_geometric,use_temporal}, primitives.{target_primitives,\n"
         "  min_points_per_primitive,conflict_threshold,split_on_conflict,class_partitioned,\n"
         "  budget_voxel,max_extent,\n"
         "  max_split_depth,random_seed,regularization,kmeans_max_iter,\n"
@@ -634,6 +635,10 @@ bool applyOverride(hesfm::HESFMConfig& cfg, const std::string& key,
         if (k == "coherence_sigma") return D(u.coherence_sigma);
         if (k == "geo_range_sigma") return D(u.geo_range_sigma);
         if (k == "use_paper_geometric") return B(u.use_paper_geometric);
+        if (k == "use_evidential") return B(u.use_evidential);
+        if (k == "use_coherence")  return B(u.use_coherence);
+        if (k == "use_geometric")  return B(u.use_geometric);
+        if (k == "use_temporal")   return B(u.use_temporal);
         if (k == "temporal_resolution") return D(u.temporal_resolution);
         if (k == "temporal_window") return I(u.temporal_window);
         if (k == "sigma_range") return D(u.sigma_range);

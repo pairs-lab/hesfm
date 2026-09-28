@@ -54,6 +54,34 @@ struct UncertaintyConfig {
     double w_observation = 0.25;  ///< Weight for geometric uncertainty u^geo
     double w_temporal = 0.15;     ///< Weight for temporal uncertainty u^tem
 
+    /// @name Per-source ablation switches (Sec. IV, tab:ablation)
+    ///
+    /// All default true, so the shipped configuration fuses all four sources and
+    /// every published number reproduces bit-identically. Disabling a source
+    /// removes only its CONTRIBUTION TO THE FUSION; the source is still computed,
+    /// because computeTemporalUncertainty mutates the temporal history and
+    /// skipping it would change the remaining sources' values on later points and
+    /// confound the ablation.
+    ///
+    /// The neutral element differs by fusion mode. In DST the fused vacuity is
+    /// the product u^evi·u^coh·u^geo·u^tem, so a disabled source contributes 1.0.
+    /// In AVERAGING the fused vacuity is a weighted mean, so a disabled source's
+    /// weight is set to zero and the REMAINING WEIGHTS ARE RENORMALISED to sum to
+    /// one — otherwise removing a source would also shrink the total, confounding
+    /// "this source carried information" with "there is less uncertainty now".
+    /// @{
+    bool use_evidential = true;   ///< u^evi, the network's Dirichlet vacuity
+    bool use_coherence  = true;   ///< u^coh, the neighbourhood same-class vote
+    bool use_geometric  = true;   ///< u^geo, range / density / incidence
+    bool use_temporal   = true;   ///< u^tem, label instability over revisits
+    /// @}
+
+    /// Number of sources currently enabled (0-4).
+    int numEnabledSources() const {
+        return (use_evidential ? 1 : 0) + (use_coherence ? 1 : 0) +
+               (use_geometric ? 1 : 0) + (use_temporal ? 1 : 0);
+    }
+
     /// Spatial uncertainty parameters
     double spatial_radius = 0.2;  ///< Neighborhood radius (meters)
     int min_neighbors = 3;        ///< Minimum neighbors for valid computation

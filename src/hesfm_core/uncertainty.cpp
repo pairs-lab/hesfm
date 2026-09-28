@@ -247,10 +247,29 @@ void UncertaintyDecomposer::evictStaleHistory() {
 double UncertaintyDecomposer::computeTotalUncertainty(
     double u_sem, double u_spa, double u_obs, double u_temp) const {
 
-    double total = config_.w_semantic * u_sem +
-                   config_.w_spatial * u_spa +
-                   config_.w_observation * u_obs +
-                   config_.w_temporal * u_temp;
+    // Weighted mean over the ENABLED sources. With all four enabled and the
+    // shipped weights 0.4 + 0.2 + 0.25 + 0.15, w_sum is exactly 1.0 in IEEE-754
+    // and division by exactly 1.0 is exact, so the default path is bit-identical
+    // to the plain weighted sum this replaced (pinned by
+    // Fusion_AveragingDefaultIsBitIdenticalToWeightedSum).
+    //
+    // One deliberate behaviour change for non-default weights: weights that do
+    // NOT sum to one are now normalised, where before they silently scaled the
+    // result. validateWeights() already treated that as an error state.
+    const double w_sem  = config_.use_evidential ? config_.w_semantic    : 0.0;
+    const double w_spa  = config_.use_coherence  ? config_.w_spatial     : 0.0;
+    const double w_obs  = config_.use_geometric  ? config_.w_observation : 0.0;
+    const double w_temp = config_.use_temporal   ? config_.w_temporal    : 0.0;
+
+    const double w_sum = w_sem + w_spa + w_obs + w_temp;
+    if (w_sum < EPSILON) {
+        // Every source disabled, or every enabled source carries zero weight:
+        // no evidence about vacuity at all, so report full ignorance.
+        return 1.0;
+    }
+
+    const double total = (w_sem * u_sem + w_spa * u_spa +
+                          w_obs * u_obs + w_temp * u_temp) / w_sum;
 
     return std::clamp(total, 0.0, 1.0);
 }
@@ -261,9 +280,16 @@ double UncertaintyDecomposer::computeFusedVacuityDST(
     // Four simple support functions over {ĉ, Θ}, all backing the same class.
     // Dempster's rule yields no conflict and an ignorance mass equal to the
     // product of the per-source ignorance masses (Eq. fused_vacuity).
-    double u = std::clamp(u_evi, 0.0, 1.0) * std::clamp(u_coh, 0.0, 1.0) *
-               std::clamp(u_geo, 0.0, 1.0) * std::clamp(u_tem, 0.0, 1.0);
-    return std::clamp(u, 0.0, 1.0);
+    //
+    // A disabled source contributes the multiplicative identity 1.0, which is
+    // exactly the vacuous belief function: all mass on Θ, no information. So
+    // ablating a source here is not a hack, it is the source saying nothing.
+    const double m_evi = config_.use_evidential ? std::clamp(u_evi, 0.0, 1.0) : 1.0;
+    const double m_coh = config_.use_coherence  ? std::clamp(u_coh, 0.0, 1.0) : 1.0;
+    const double m_geo = config_.use_geometric  ? std::clamp(u_geo, 0.0, 1.0) : 1.0;
+    const double m_tem = config_.use_temporal   ? std::clamp(u_tem, 0.0, 1.0) : 1.0;
+
+    return std::clamp(m_evi * m_coh * m_geo * m_tem, 0.0, 1.0);
 }
 
 double UncertaintyDecomposer::fuseSources(
