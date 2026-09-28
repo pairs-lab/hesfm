@@ -455,6 +455,7 @@ struct Options {
     std::string frames_dir;
     std::string config_path;
     std::string out_path;
+    std::string dump_sources;   // --dump-sources: per-source uncertainty histogram
     std::string dump_dir;
     std::string print_frame;        // debug: dump one .hbf and exit
     int bin_size = -1;              // -1: YAML benchmark.bin_frames, else 30
@@ -508,6 +509,8 @@ void printUsage() {
         "  --margin M                map-bounds margin around the bounding box, metres (default 2.0)\n"
         "  --set section.key=value   config override applied after loadFromYAML (repeatable)\n"
         "  --dump-map <dir>          write cell CSVs (x,y,z,label,conf,vacuity,conflict)\n"
+        "  --dump-sources <file>     write the four per-source uncertainty distributions as JSON\n"
+        "                            (measures the DST product collapse from the mapper's own values)\n"
         "  --print-frame <file.hbf>  debug: print the header, per-point sample and checksums of one frame, then exit\n"
         "  --quiet                   only print the summary table\n"
         "  --help\n"
@@ -540,6 +543,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
         if (a == "--frames") { if (!(v = need(i, "--frames"))) return false; o.frames_dir = v; }
         else if (a == "--config") { if (!(v = need(i, "--config"))) return false; o.config_path = v; }
         else if (a == "--out") { if (!(v = need(i, "--out"))) return false; o.out_path = v; }
+        else if (a == "--dump-sources") { if (!(v = need(i, "--dump-sources"))) return false; o.dump_sources = v; }
         else if (a == "--bin-size") { if (!(v = need(i, "--bin-size"))) return false; o.bin_size = std::atoi(v); }
         else if (a == "--reset-per-bin") { o.reset_per_bin = 1; }
         else if (a == "--accumulate") { o.reset_per_bin = 0; }
@@ -1122,6 +1126,73 @@ struct ProcessState {
 /// most uncertain primitives of THIS frame can be removed before the map
 /// update (E2-BKI's dynamic percentile gate); dropping a primitive is
 /// equivalent to kappa_unc = 0 for it.
+// ---------------------------------------------------------------------------
+// Per-source uncertainty histogram (--dump-sources)
+//
+// The four sources' distributions were previously only ever replicated in Python
+// from the C++ formulas. This accumulates them from the values the mapper itself
+// used, so a claim like "the fused vacuity is exactly zero for 73 % of points" is
+// the binary's own measurement.
+// ---------------------------------------------------------------------------
+struct SourceHist {
+    static constexpr int NB = 20;                 // 0.05-wide bins over [0,1]
+    std::array<long long, NB> evi{}, coh{}, geo{}, tem{}, fused{};
+    long long n = 0;
+    // Exact-value counters: the collapse is about exact 0 and exact 1, which a
+    // histogram bin would hide by lumping 0 together with 0.049.
+    long long evi0 = 0, coh0 = 0, geo0 = 0, tem0 = 0, fused0 = 0;
+    long long evi1 = 0, coh1 = 0, geo1 = 0, tem1 = 0, fused1 = 0;
+    long long tem_half = 0;                       // the first-observation constant
+    double sum_fused_correct = 0.0, sum_fused_wrong = 0.0;
+
+    static int bin(double v) {
+        int b = static_cast<int>(v * NB);
+        return b < 0 ? 0 : (b >= NB ? NB - 1 : b);
+    }
+    void add(const hesfm::SemanticPoint& p) {
+        ++n;
+        const double e = p.uncertainty_semantic, c = p.uncertainty_spatial,
+                     g = p.uncertainty_observation, m = p.uncertainty_temporal,
+                     f = p.uncertainty_total;
+        ++evi[bin(e)]; ++coh[bin(c)]; ++geo[bin(g)]; ++tem[bin(m)]; ++fused[bin(f)];
+        if (e == 0.0) ++evi0;   if (e == 1.0) ++evi1;
+        if (c == 0.0) ++coh0;   if (c == 1.0) ++coh1;
+        if (g == 0.0) ++geo0;   if (g == 1.0) ++geo1;
+        if (m == 0.0) ++tem0;   if (m == 1.0) ++tem1;
+        if (m == 0.5) ++tem_half;
+        if (f == 0.0) ++fused0; if (f == 1.0) ++fused1;
+    }
+    void write(const std::string& path) const {
+        std::ofstream f(path);
+        if (!f) { std::cerr << "--dump-sources: cannot write " << path << "\n"; return; }
+        auto pct = [&](long long c) { return n ? 100.0 * static_cast<double>(c) / static_cast<double>(n) : 0.0; };
+        f << "{\n  \"n_points\": " << n << ",\n";
+        f << "  \"exactly_zero_pct\": {"
+          << "\"evi\": " << pct(evi0) << ", \"coh\": " << pct(coh0)
+          << ", \"geo\": " << pct(geo0) << ", \"tem\": " << pct(tem0)
+          << ", \"fused\": " << pct(fused0) << "},\n";
+        f << "  \"exactly_one_pct\": {"
+          << "\"evi\": " << pct(evi1) << ", \"coh\": " << pct(coh1)
+          << ", \"geo\": " << pct(geo1) << ", \"tem\": " << pct(tem1)
+          << ", \"fused\": " << pct(fused1) << "},\n";
+        f << "  \"tem_exactly_half_pct\": " << pct(tem_half) << ",\n";
+        auto arr = [&](const char* name, const std::array<long long, NB>& h, bool last) {
+            f << "  \"" << name << "\": [";
+            for (int i = 0; i < NB; ++i) { if (i) f << ", "; f << h[i]; }
+            f << "]" << (last ? "\n" : ",\n");
+        };
+        f << "  \"bin_width\": " << (1.0 / NB) << ",\n";
+        arr("hist_evi", evi, false); arr("hist_coh", coh, false);
+        arr("hist_geo", geo, false); arr("hist_tem", tem, false);
+        arr("hist_fused", fused, true);
+        f << "}\n";
+        std::cerr << "source histogram -> " << path << "  (n=" << n
+                  << ", fused exactly 0: " << pct(fused0) << "%)\n";
+    }
+};
+static SourceHist g_source_hist;
+static bool g_dump_sources = false;
+
 int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoint>& pts,
                  const hesfm::Vector3d& origin, double drop_top_pct, bool class_partitioned,
                  ProcessState& st) {
@@ -1129,6 +1200,8 @@ int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoin
         return pipeline.process(pts, origin);
     }
     pipeline.getUncertaintyDecomposer().processPointCloud(pts, origin);
+
+    if (g_dump_sources) for (const auto& p : pts) g_source_hist.add(p);
 
     const auto& pc = pipeline.getConfig().primitive;
     if (class_partitioned) {
@@ -1625,6 +1698,18 @@ int main(int argc, char** argv) {
     if (opt.input_stride > 0) input_stride = opt.input_stride;
     if (opt.input_offset >= 0) input_offset = opt.input_offset;
     if (opt.drop_top_pct >= 0.0) drop_top_pct = opt.drop_top_pct;
+
+    // --dump-sources needs the per-point fields, which only the non-fast path in
+    // processFrame fills. Rather than silently writing an empty histogram, force
+    // that path by giving the gate a value that keeps every primitive.
+    if (!opt.dump_sources.empty()) {
+        g_dump_sources = true;
+        if (drop_top_pct <= 0.0) {
+            drop_top_pct = 1e-9;
+            std::cerr << "--dump-sources: forcing the decompose path "
+                         "(drop_top_uncertain_pct was 0; set to 1e-9, which drops nothing)\n";
+        }
+    }
     if (opt.query_voxel >= 0.0) query_voxel = opt.query_voxel;
     if (opt.query_consistent >= 0) query_consistent = opt.query_consistent == 1;
     if (opt.class_partitioned >= 0) class_partitioned = opt.class_partitioned == 1;
@@ -2073,5 +2158,7 @@ int main(int argc, char** argv) {
     if (!out) { std::cerr << "cannot write " << opt.out_path << "\n"; return 1; }
     out << j.str();
     if (!opt.quiet) std::printf("results -> %s\n", opt.out_path.c_str());
+
+    if (!opt.dump_sources.empty()) g_source_hist.write(opt.dump_sources);
     return 0;
 }
