@@ -326,9 +326,25 @@ TEST(MapIO, EveryFieldRoundTrips) {
         expectCellEqual(cell, it->second, where.str());
     }
 
-    // Map-level aggregates follow from the cells, so they must agree exactly.
-    EXPECT_EQ(dst.getMeanConfidence(), src.getMeanConfidence());
-    EXPECT_EQ(dst.getMeanUncertainty(), src.getMeanUncertainty());
+    // Map-level aggregates follow from the cells, but not bit-for-bit: they are
+    // sums over `cells_`, an unordered_map, so the addition order depends on the
+    // bucket layout, which differs between a map built by insertion and the same
+    // map rebuilt by load(). Floating-point addition is not associative, so the
+    // last bits differ even when every cell is bit-identical (checked above).
+    // Integer aggregates are order-independent and must match exactly.
+    // Tolerance from the reordering bound for a naive sum of n non-negative
+    // terms, |delta| <= (n-1) * eps * sum|x_i|, i.e. (n-1) * eps relative on the
+    // mean. A real serialisation defect is orders of magnitude larger: writing
+    // the six significant digits this suite was written to catch would move the
+    // mean by ~1e-6, which this bound rejects.
+    const double n = static_cast<double>(src.getNumCells());
+    const double reorder_tol =
+        (n - 1.0) * std::numeric_limits<double>::epsilon() * src.getMeanConfidence();
+    EXPECT_NEAR(dst.getMeanConfidence(), src.getMeanConfidence(), reorder_tol)
+        << std::setprecision(17) << "cells " << n << ", gap "
+        << std::abs(dst.getMeanConfidence() - src.getMeanConfidence())
+        << ", bound " << reorder_tol;
+    EXPECT_NEAR(dst.getMeanUncertainty(), src.getMeanUncertainty(), reorder_tol);
     EXPECT_EQ(dst.getClassDistribution(), src.getClassDistribution());
 }
 

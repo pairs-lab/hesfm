@@ -102,42 +102,66 @@ catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm -DCMAKE_BUILD_TYPE=Release -j$(npr
 source devel/setup.bash
 ```
 
-5. Run the tests. All eight suites should pass (102 tests).
+5. Run the tests. All nine suites should pass, 112 tests.
 
 ```bash
-catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm test_core test_primitives test_functional \
-            test_corridor test_helix_utility test_integration test_uncertainty test_uabki
-for t in test_core test_primitives test_functional test_corridor \
-         test_helix_utility test_integration test_uncertainty test_uabki; do
-  ./devel/lib/hesfm/$t
-done
+SUITES="test_core test_primitives test_functional test_corridor test_helix_utility \
+        test_integration test_uncertainty test_uabki test_map_io"
+catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm $SUITES
+for t in $SUITES; do ./devel/lib/hesfm/$t || echo "FAILED: $t"; done
 ```
 
 ## Run
 
-### Live camera
+Two launch files, and the difference matters.
+
+| Launch file | Starts a camera | Segmentation | Use it for |
+|---|---|---|---|
+| `hesfm.launch` | yes, a RealSense D455 (`launch_camera:=false` to skip) | `segmentation_backend`, default `esanet_trt` | the full indoor stack: camera, mapper, costmap, RViz |
+| `hesfm_evidential.launch` | **no** | `model:=esanet\|dformerv2\|segformer` | evidential perception + mapper on topics that already exist |
+
+### Full indoor stack, live camera
+
+```bash
+roslaunch hesfm hesfm.launch
+```
+
+### Evidential pipeline, outdoor SegFormer
+
+`hesfm_evidential.launch` starts no camera: it subscribes to `rgb_topic`, `depth_topic` and
+`info_topic`, so a camera, a bag or a LiDAR-projected depth source must already be publishing.
+`model:=segformer` switches the whole pipeline to the outdoor configuration — 7 classes at 0.2 m
+over a ±320 m box, via `config/benchmark_rellis.yaml`.
 
 ```bash
 roslaunch hesfm hesfm_evidential.launch model:=segformer \
     segformer_checkpoint:=$(rospack find hesfm)/checkpoints/segformer_b2_rellis7/last.pth
+rosbag play --clock your_sequence.bag
 ```
+
+The SegFormer node consumes RGB only, but the cloud builder still needs registered depth on
+`depth_topic` plus `camera_info` to lift pixels to 3-D. For RELLIS-3D there is no such depth image;
+evaluate offline instead, where the Dirichlet is sampled at projected LiDAR points — see
+[Benchmark](#benchmark).
 
 Published topics:
 
-| Topic | Type | Contents |
-|---|---|---|
-| `/hesfm/semantic_image` | `sensor_msgs/Image` (mono8) | argmax label |
-| `/hesfm/semantic_probs` | `sensor_msgs/Image` (32FC*C*) | Dirichlet mean `μ = α/S` |
-| `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` (32FC1) | vacuity `u = C/S` |
-| `semantic_map` | `sensor_msgs/PointCloud2` | labelled map cloud |
-| `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict, nav cost |
-| `affordance_corridors` | `visualization_msgs/MarkerArray` | tractography-style corridors |
+| Topic | Type | Contents | On by default |
+|---|---|---|---|
+| `/hesfm/semantic_image` | `sensor_msgs/Image` (mono8) | argmax label | yes |
+| `/hesfm/semantic_probs` | `sensor_msgs/Image` (32FC*C*) | Dirichlet mean `μ = α/S` | yes |
+| `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` (32FC1) | vacuity `u = C/S` | yes |
+| `semantic_map` | `sensor_msgs/PointCloud2` | labelled map cloud | yes |
+| `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict, nav cost | yes |
+| `affordance_corridors` | `visualization_msgs/MarkerArray` | tractography-style corridors | no |
+| `primitives` | `visualization_msgs/MarkerArray` | anisotropic Gaussian ellipsoids | no |
+| `uncertainty_map`, `uncertainty_cloud` | `sensor_msgs/PointCloud2` | per-cell vacuity | no |
 
-### From a rosbag
+The last four serialise the whole map every cycle, so they are off by default. They are arguments of
+`hesfm.launch`, not of `hesfm_evidential.launch`:
 
 ```bash
-roslaunch hesfm hesfm_evidential.launch model:=segformer launch_camera:=false
-rosbag play --clock your_sequence.bag
+roslaunch hesfm hesfm.launch publish_corridors:=true publish_primitives:=true
 ```
 
 ### tmux launcher
@@ -249,7 +273,7 @@ scripts/benchmark/    RELLIS loaders, projection, frame format, pooling, diagnos
 scripts/evidential/   EDL heads, losses, checkpoint I/O, shared inference
 scripts/training/     trainers
 config/ launch/ rviz/ runtime configuration
-test/                 eight gtest suites, 102 tests
+test/                 nine gtest suites, 112 tests
 ```
 
 ## Troubleshooting
