@@ -207,8 +207,19 @@
   <!-- ===================================================================== -->
   
   <group if="$(arg launch_costmap)">
+    <!-- costmap_node needs the mapper's evidential cloud, which carries
+         label/confidence/vacuity/conflict/nav_cost. Force the mapper's own
+         switch on here so the costmap is not silently starved when the loaded
+         config turns it off. -->
+    <param name="hesfm_mapper_node/publish_evidential_map" value="true"/>
+
     <node name="costmap_node" pkg="hesfm" type="costmap_node"
           output="screen" respawn="false">
+      <!-- The mapper advertises evidential_map on its public handle, i.e. at
+           the top level. NOT semantic_map: that cloud is x,y,z,rgb only, so
+           the label and confidence this node reads were never in it. -->
+      <remap from="evidential_map" to="/evidential_map"/>
+
       <param name="map_frame" value="$(arg map_frame)"/>
       <param name="resolution" value="$(arg resolution)"/>
       <param name="size_x" value="$(arg map_size_x)"/>
@@ -217,8 +228,11 @@
       <param name="height_max" value="0.5"/>
       <param name="inflation_radius" value="0.3"/>
       <param name="publish_rate" value="5.0"/>
-      
-      <!-- Traversable classes: floor (1), floor_mat (19) -->
+
+      <!-- Traversable / obstacle classes are the LEGACY fallback only: with an
+           evidential cloud the node uses nav_cost, which the functional layer
+           already derived from class, vacuity and conflict.
+           Traversable classes: floor (1), floor_mat (19) -->
       <rosparam param="traversable_classes">[1, 19]</rosparam>
     </node>
   </group>

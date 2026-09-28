@@ -58,6 +58,27 @@ _DEPTH_MEAN = np.array([0.48, 0.48, 0.48],  dtype=np.float32)
 _DEPTH_STD  = np.array([0.28, 0.28, 0.28],  dtype=np.float32)
 
 
+def _imgmsg(arr, encoding, header):
+    """sensor_msgs/Image from an HxW or HxWxC array, for ANY channel count.
+
+    cv_bridge's cv2_to_imgmsg cannot encode 32FC<n> on Noetic: its encoding table
+    stops at four channels and it raises KeyError -- verified for n = 7, 37 and
+    40, i.e. every class count this package ships. The per-class probability and
+    alpha images have one channel per class, so they must be packed by hand. The
+    layout is the one cv_bridge would produce: row-major, channel-interleaved,
+    little endian, step = bytes per row. cv_bridge can still *decode* it.
+    """
+    arr = np.ascontiguousarray(arr)
+    msg = Image()
+    msg.header = header
+    msg.height, msg.width = int(arr.shape[0]), int(arr.shape[1])
+    msg.encoding = encoding
+    msg.is_bigendian = 0
+    msg.step = int(arr.strides[0])
+    msg.data = arr.tobytes()
+    return msg
+
+
 def _depth_to_3ch_float(depth_m: np.ndarray, depth_norm_max_m: float) -> np.ndarray:
     """Map metric depth to 3-channel float, matching DFormer's preprocessing."""
     d = np.clip(depth_m / max(depth_norm_max_m, 1e-6), 0.0, 1.0)
@@ -328,15 +349,12 @@ class DFormerv2EvidentialNode:
 
         if self.pub_probs is not None:
             prob = np.transpose(out["prob"], (1, 2, 0)).astype(np.float32)
-            msg_p = self.bridge.cv2_to_imgmsg(prob, encoding=f"32FC{prob.shape[2]}")
-            msg_p.header = h
+            msg_p = _imgmsg(prob, f"32FC{prob.shape[2]}", h)
             self.pub_probs.publish(msg_p)
 
         if self.pub_alpha is not None and out["alpha"] is not None:
             alpha = np.transpose(out["alpha"], (1, 2, 0)).astype(np.float32)
-            msg_a = self.bridge.cv2_to_imgmsg(alpha,
-                                              encoding=f"32FC{alpha.shape[2]}")
-            msg_a.header = h
+            msg_a = _imgmsg(alpha, f"32FC{alpha.shape[2]}", h)
             self.pub_alpha.publish(msg_a)
 
         self._frames += 1

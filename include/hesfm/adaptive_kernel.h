@@ -194,28 +194,59 @@ public:
     // =========================================================================
     
     /**
-     * @brief Compute adaptive length scale for a primitive
-     * 
+     * @brief Compute the paper's extent-adaptive length scale (Eq. adaptive_length)
+     *
      * l = l_min + (l_max - l_min) * (trace(Σ) / max_trace)^(1/3)
-     * 
-     * Larger primitives (higher trace) get larger length scales
-     * for smoother influence regions.
-     * 
+     *
+     * Larger primitives (higher trace) get larger length scales for smoother
+     * influence regions. This is a *Mahalanobis* multiplier, so the metric
+     * reach it implies, ℓ_j·σ_{j,i}, grows with the primitive on both factors
+     * (≈ size^{4/3}). effectiveLengthScale() therefore bounds the result in
+     * metres with KernelConfig::max_support_radius; this raw form is exposed
+     * for tests and for the fixed/adaptive ablation.
+     *
      * @param covariance Covariance matrix
      * @param max_trace Maximum trace for normalization
-     * @return Adaptive length scale
+     * @return Adaptive length scale (uncapped)
      */
     double computeAdaptiveLengthScale(const Matrix3d& covariance, double max_trace) const;
 
     /**
+     * @brief Largest axis-aligned half-width the support reaches per unit ℓ.
+     *
+     * The support ellipsoid { x : (x−μ)ᵀ Σ̃⁻¹ (x−μ) < ℓ² } has exact half-width
+     * ℓ·√(Σ̃_ii) along world axis i, so its Euclidean reach is
+     * ℓ · max_i √(Σ̃_ii). This returns that max_i √(Σ̃_ii) factor, in metres
+     * per unit ℓ, using the same FA-gated, regularised covariance the kernel
+     * evaluates.
+     */
+    double supportReachPerUnitLengthScale(const Matrix3d& covariance) const;
+
+    /**
+     * @brief Clamp a length scale so the support stays inside the metric bounds.
+     *
+     * Shrinks ℓ until the support reaches at most
+     * KernelConfig::max_support_radius metres, then grows it until it reaches
+     * at least KernelConfig::min_support_radius. The ellipsoid keeps its shape
+     * (a single scalar scales it), so the kernel and getInfluenceBounds stay
+     * in exact agreement.
+     */
+    double clampLengthScaleToSupportRadius(double length_scale,
+                                           const Matrix3d& covariance) const;
+
+    /**
      * @brief Compute uncertainty-adaptive length scale (EvSemMap-inspired)
      *
-     * Extends base geometric length scale with uncertainty-driven expansion:
-     * l_adaptive = l_base * exp(1 + b * uncertainty)
+     * Extends the base geometric length scale with a vacuity-driven factor,
+     * following E²-BKI Eq. 8 (support radius ℓ·β·e^{1−u_j}, i.e. 0.408 m at
+     * u=0 shrinking to 0.15 m at u=1):
      *
-     * High-uncertainty regions get larger kernels so nearby certain
-     * observations can propagate further, while low-uncertainty regions
-     * keep tight, precise kernels.
+     *   l_adaptive = l_base * exp(-1 + b * (1 - uncertainty))
+     *
+     * A confident primitive propagates further; an uncertain one stays local
+     * instead of smearing its doubt over its neighbours. Used only when FA
+     * gating is off (the paper's ℓ_j has no vacuity term — that lives in
+     * κ_unc — so the FA-gated path uses computeAdaptiveLengthScale()).
      *
      * @param covariance Covariance matrix
      * @param max_trace Maximum trace for normalization
@@ -236,9 +267,15 @@ public:
      * @brief Effective length scale used by the geometric factor.
      *
      * When FA gating is enabled (paper mode), this is the extent-adaptive
-     * trace-based length scale ℓ_j (Eq. adaptive_length); reliability is then
-     * handled separately by κ_unc, avoiding double-counting. When FA gating is
-     * disabled, falls back to the legacy uncertainty-expanded length scale.
+     * trace-based length scale ℓ_j (Eq. adaptive_length) — or a constant
+     * ℓ_max under LengthScaleMode::FIXED; reliability is then handled
+     * separately by κ_unc, avoiding double-counting. When FA gating is
+     * disabled, falls back to the legacy uncertainty-scaled length scale.
+     *
+     * The result is then clamped by clampLengthScaleToSupportRadius() so the
+     * support never exceeds max_support_radius metres. This is the single
+     * value both the kernel and getInfluenceBounds() must be given, which is
+     * what keeps the evaluated kernel and its bounding box consistent.
      */
     double effectiveLengthScale(const Matrix3d& covariance,
                                 double max_trace,
@@ -297,6 +334,11 @@ public:
     
     /**
      * @brief Get bounding box of kernel influence
+     *
+     * @param length_scale MUST be the value effectiveLengthScale() returned
+     *        for this primitive; the box is the exact AABB of the support
+     *        ellipsoid that ℓ defines, so passing anything else makes the box
+     *        and the evaluated kernel disagree.
      */
     void getInfluenceBounds(const GaussianPrimitive& primitive,
                             double length_scale,
@@ -314,6 +356,12 @@ public:
         config_.length_scale_min = l_min;
         config_.length_scale_max = l_max;
     }
+
+    /// Hard cap, in metres, on the Euclidean half-width of a primitive's
+    /// influence (0 disables it). See KernelConfig::max_support_radius.
+    void setMaxSupportRadius(double radius) {
+        config_.max_support_radius = radius;
+    }
     
     void setUncertaintyThreshold(double threshold) {
         config_.uncertainty_threshold = threshold;
@@ -325,11 +373,30 @@ public:
 
 private:
     KernelConfig config_;
-    
+
+    /// Isotropic regulariser (m²) added to the kernel covariance before it is
+    /// inverted. Must match the one SemanticMap::update() uses, or the support
+    /// the map evaluates and the box getInfluenceBounds() returns differ.
+    static constexpr double kCovRegularization = 1e-3;
+
     /**
      * @brief Safely invert covariance matrix with regularization
      */
     Matrix3d safeInverse(const Matrix3d& covariance) const;
+
+    /**
+     * @brief FA-gated covariance Σ̃ of a bare covariance matrix (Eq. fa_gate).
+     *
+     * Same quantity kernelCovariance() returns for a primitive, but computed
+     * from Σ alone. Uses the closed form Σ̃ = FA·Σ + (1−FA)·(tr Σ/3)·I, which
+     * is identical to V Λ̃ Vᵀ because the isotropic part is basis-free, and
+     * the invariant form of FA (Eq. fa), so no eigendecomposition is needed.
+     */
+    Matrix3d gatedCovariance(const Matrix3d& covariance) const;
+
+    /// Fractional anisotropy (Eq. fa) from matrix invariants:
+    /// FA² = (3/2)·(tr(Σ²) − (tr Σ)²/3) / tr(Σ²).
+    static double fractionalAnisotropy(const Matrix3d& covariance);
 };
 
 } // namespace hesfm

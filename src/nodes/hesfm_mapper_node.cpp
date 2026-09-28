@@ -43,6 +43,7 @@
 
 #include "hesfm/hesfm.h"
 #include "hesfm/ros_params.h"
+#include "hesfm/ros_corridor_markers.h"
 
 namespace {
 
@@ -470,7 +471,8 @@ private:
             uncertainty_cloud_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("uncertainty_cloud", 1);
 
         if (publish_corridors_)
-            corridors_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("affordance_corridors", 1);
+            corridors_pub_ = nh_.advertise<visualization_msgs::MarkerArray>(
+                hesfm::kCorridorTopic, 1);
 
         if (publish_evidential_map_)
             evidential_map_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("evidential_map", 1);
@@ -869,53 +871,11 @@ private:
 
         auto corridors = pipeline_->extractCorridors(last_sensor_origin_);
 
-        visualization_msgs::MarkerArray markers;
-        visualization_msgs::Marker delete_marker;
-        delete_marker.action = visualization_msgs::Marker::DELETEALL;
-        markers.markers.push_back(delete_marker);
-
-        for (size_t i = 0; i < corridors.size(); ++i) {
-            const auto& c = corridors[i];
-            if (!c.isValid()) continue;
-
-            visualization_msgs::Marker line;
-            line.header.frame_id = map_frame_;
-            line.header.stamp = ros::Time::now();
-            line.ns = "affordance_corridors";
-            line.id = static_cast<int>(i);
-            line.type = visualization_msgs::Marker::LINE_STRIP;
-            line.action = visualization_msgs::Marker::ADD;
-            line.pose.orientation.w = 1.0;
-
-            // Line width = mean corridor diameter (clamped for visibility).
-            double mean_hw = 0.0;
-            for (double w : c.half_width) mean_hw += w;
-            mean_hw /= static_cast<double>(c.half_width.size());
-            line.scale.x = std::clamp(2.0 * mean_hw, 0.05, 1.0);
-
-            line.points.reserve(c.centerline.size());
-            line.colors.reserve(c.centerline.size());
-            for (size_t k = 0; k < c.centerline.size(); ++k) {
-                geometry_msgs::Point p;
-                p.x = c.centerline[k].x();
-                p.y = c.centerline[k].y();
-                p.z = c.centerline[k].z();
-                line.points.push_back(p);
-
-                std_msgs::ColorRGBA col;
-                float conf = static_cast<float>(c.confidence[k]);
-                col.r = 1.0f - conf;
-                col.g = conf;
-                col.b = 0.0f;
-                col.a = 0.9f;
-                line.colors.push_back(col);
-            }
-
-            line.lifetime = ros::Duration(2.0 / config_.processing.map_publish_rate);
-            markers.markers.push_back(line);
-        }
-
-        corridors_pub_.publish(markers);
+        // Marker construction lives in hesfm/ros_corridor_markers.h so the node
+        // and the nodelet publish an identical format.
+        corridors_pub_.publish(hesfm::buildCorridorMarkers(
+            corridors, map_frame_, ros::Time::now(),
+            ros::Duration(2.0 / config_.processing.map_publish_rate)));
     }
 
     void publishUncertaintyMap(const std::vector<hesfm::SemanticMap::CellView>& cells) {

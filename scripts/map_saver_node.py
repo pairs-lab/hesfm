@@ -14,6 +14,13 @@ Supported formats:
     - YAML: Metadata + binary data
     - NPZ: NumPy compressed archive
 
+Input layouts (both accepted, fields detected per message):
+    - evidential_map: x,y,z,label,confidence,vacuity,conflict,nav_cost
+    - semantic_map:   x,y,z,rgb
+Whichever evidential fields are present are carried through to the NPZ and PCD
+outputs; absent ones are simply omitted rather than saved as fabricated
+defaults, so a reader can tell "not measured" from "measured as zero".
+
 Author: Anonymous Authors
 Date: 2026
 """
@@ -21,6 +28,7 @@ Date: 2026
 import rospy
 import numpy as np
 import struct
+import math
 import os
 import yaml
 from typing import Optional, List, Tuple, Dict
@@ -34,9 +42,23 @@ from geometry_msgs.msg import Pose
 import sensor_msgs.point_cloud2 as pc2
 
 
+# Optional per-point evidential channels, in output order. Each entry is
+# (attribute name, PCD field name, PCD type letter, numpy dtype).
+EVIDENTIAL_CHANNELS = (
+    ('vacuity',  'vacuity',  'F', np.float32),
+    ('conflict', 'conflict', 'F', np.float32),
+    ('nav_cost', 'nav_cost', 'F', np.float32),
+)
+
+
 @dataclass
 class MapPoint:
-    """Single map point with semantic information"""
+    """Single map point with semantic information.
+
+    ``label``/``confidence`` fall back to defaults when the cloud does not
+    carry them; the evidential channels stay ``None`` so the writers can tell
+    "field absent" from "field present and zero".
+    """
     x: float
     y: float
     z: float
@@ -45,6 +67,9 @@ class MapPoint:
     r: int = 128
     g: int = 128
     b: int = 128
+    vacuity: Optional[float] = None
+    conflict: Optional[float] = None
+    nav_cost: Optional[float] = None
 
 
 class MapSaverNode:
@@ -76,9 +101,16 @@ class MapSaverNode:
         rospy.loginfo(f"  Output dir: {self.output_dir}")
     
     def _setup_subscribers(self):
-        """Setup subscribers"""
+        """Setup subscribers.
+
+        Defaults to the mapper's ``evidential_map`` so vacuity/conflict/nav_cost
+        are saved; remap to ``semantic_map`` for the x,y,z,rgb cloud, which the
+        parser also handles.
+        """
+        self.input_topic = rospy.get_param('~input_topic', 'evidential_map')
         self.map_sub = rospy.Subscriber(
-            'semantic_map', PointCloud2, self._map_callback, queue_size=1)
+            self.input_topic, PointCloud2, self._map_callback, queue_size=1)
+        rospy.loginfo("Subscribed to: %s", self.map_sub.resolved_name)
     
     def _setup_services(self):
         """Setup services"""
@@ -105,34 +137,90 @@ class MapSaverNode:
             self.map_header = msg.header
     
     def _parse_pointcloud(self, msg: PointCloud2) -> List[MapPoint]:
-        """Parse PointCloud2 to list of MapPoints"""
+        """Parse a PointCloud2 into MapPoints, for either mapper layout.
+
+        Reads only the fields the message actually declares, so the
+        ``evidential_map`` cloud (x,y,z,label,confidence,vacuity,conflict,
+        nav_cost) and the ``semantic_map`` cloud (x,y,z,rgb) both work. NaNs are
+        filtered on x/y/z only: a NaN in an optional channel must not throw away
+        otherwise good geometry.
+        """
+        available = {f.name for f in msg.fields}
+        wanted = ['x', 'y', 'z']
+        for name in ('rgb', 'label', 'confidence',
+                     'vacuity', 'conflict', 'nav_cost'):
+            if name in available:
+                wanted.append(name)
+
+        if not {'x', 'y', 'z'}.issubset(available):
+            rospy.logwarn_throttle(
+                5.0, "Cloud has no x/y/z fields (%s) — nothing to save",
+                sorted(available))
+            return []
+
+        col = {name: i for i, name in enumerate(wanted)}
+        has = lambda name: name in col  # noqa: E731
+
         points = []
-        
-        # Get field indices
-        field_names = [f.name for f in msg.fields]
-        
-        for point in pc2.read_points(msg, skip_nans=True):
+        for row in pc2.read_points(msg, field_names=wanted, skip_nans=False):
+            x, y, z = row[col['x']], row[col['y']], row[col['z']]
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                continue
+
             mp = MapPoint(
-                x=point[field_names.index('x')] if 'x' in field_names else 0,
-                y=point[field_names.index('y')] if 'y' in field_names else 0,
-                z=point[field_names.index('z')] if 'z' in field_names else 0,
-                label=int(point[field_names.index('label')]) if 'label' in field_names else 0,
-                confidence=float(point[field_names.index('confidence')]) if 'confidence' in field_names else 0.8,
+                x=float(x), y=float(y), z=float(z),
+                label=int(row[col['label']]) if has('label') else 0,
+                confidence=self._finite(row[col['confidence']], 0.8)
+                if has('confidence') else 0.8,
             )
-            
-            if 'rgb' in field_names:
-                rgb = point[field_names.index('rgb')]
-                if isinstance(rgb, float):
-                    # Packed RGB
-                    rgb_int = struct.unpack('I', struct.pack('f', rgb))[0]
-                    mp.r = (rgb_int >> 16) & 0xFF
-                    mp.g = (rgb_int >> 8) & 0xFF
-                    mp.b = rgb_int & 0xFF
-            
+
+            if has('rgb'):
+                mp.r, mp.g, mp.b = self._unpack_rgb(row[col['rgb']])
+
+            # Evidential channels: kept as None when the cloud lacks them.
+            if has('vacuity'):
+                mp.vacuity = self._finite(row[col['vacuity']], 0.0)
+            if has('conflict'):
+                mp.conflict = self._finite(row[col['conflict']], 0.0)
+            if has('nav_cost'):
+                mp.nav_cost = self._finite(row[col['nav_cost']], -1.0)
+
             points.append(mp)
-        
+
         return points
-    
+
+    @staticmethod
+    def _finite(value, default: float) -> float:
+        """float(value), or @p default when it is NaN/inf."""
+        v = float(value)
+        return v if math.isfinite(v) else float(default)
+
+    @staticmethod
+    def _unpack_rgb(rgb) -> Tuple[int, int, int]:
+        """Unpack a packed RGB field, float-bit-packed (PCL) or plain uint32.
+
+        The mapper writes rgb as UINT32, so read_points hands back an int; PCL
+        tools write the same bits as FLOAT32. Both land here.
+        """
+        if isinstance(rgb, float):
+            rgb_int = struct.unpack('I', struct.pack('f', rgb))[0]
+        else:
+            rgb_int = int(rgb) & 0xFFFFFFFF
+        return ((rgb_int >> 16) & 0xFF, (rgb_int >> 8) & 0xFF, rgb_int & 0xFF)
+
+    @staticmethod
+    def _present_channels(points: List[MapPoint]) -> Tuple:
+        """The EVIDENTIAL_CHANNELS entries this batch actually carries.
+
+        Every point comes from one message, so presence is uniform across the
+        batch and the first point decides.
+        """
+        if not points:
+            return ()
+        head = points[0]
+        return tuple(ch for ch in EVIDENTIAL_CHANNELS
+                     if getattr(head, ch[0]) is not None)
+
     def _get_timestamp_filename(self, extension: str) -> str:
         """Generate filename with timestamp"""
         import datetime
@@ -160,25 +248,38 @@ class MapSaverNode:
             return TriggerResponse(success=False, message=str(e))
     
     def _write_pcd(self, filepath: str, points: List[MapPoint]):
-        """Write points to PCD file"""
+        """Write points to PCD file, appending whichever evidential channels
+        the source cloud carried (vacuity, conflict, nav_cost)."""
+        channels = self._present_channels(points)
+
+        names = ['x', 'y', 'z', 'rgb', 'label', 'confidence']
+        types = ['F', 'F', 'F', 'U', 'U', 'F']
+        for _attr, field_name, type_letter, _dtype in channels:
+            names.append(field_name)
+            types.append(type_letter)
+
         with open(filepath, 'w') as f:
             # Header
             f.write("# .PCD v0.7 - HESFM Semantic Map\n")
             f.write("VERSION 0.7\n")
-            f.write("FIELDS x y z rgb label confidence\n")
-            f.write("SIZE 4 4 4 4 4 4\n")
-            f.write("TYPE F F F U U F\n")
-            f.write("COUNT 1 1 1 1 1 1\n")
+            f.write("FIELDS " + " ".join(names) + "\n")
+            f.write("SIZE " + " ".join(["4"] * len(names)) + "\n")
+            f.write("TYPE " + " ".join(types) + "\n")
+            f.write("COUNT " + " ".join(["1"] * len(names)) + "\n")
             f.write(f"WIDTH {len(points)}\n")
             f.write("HEIGHT 1\n")
             f.write("VIEWPOINT 0 0 0 1 0 0 0\n")
             f.write(f"POINTS {len(points)}\n")
             f.write("DATA ascii\n")
-            
+
             # Data
             for p in points:
                 rgb_packed = (p.r << 16) | (p.g << 8) | p.b
-                f.write(f"{p.x:.6f} {p.y:.6f} {p.z:.6f} {rgb_packed} {p.label} {p.confidence:.4f}\n")
+                row = [f"{p.x:.6f}", f"{p.y:.6f}", f"{p.z:.6f}",
+                       str(rgb_packed), str(p.label), f"{p.confidence:.4f}"]
+                for attr, _field_name, _type_letter, _dtype in channels:
+                    row.append(f"{getattr(p, attr):.4f}")
+                f.write(" ".join(row) + "\n")
     
     def _save_ply_callback(self, req) -> TriggerResponse:
         """Save map as PLY file"""
@@ -201,7 +302,8 @@ class MapSaverNode:
             return TriggerResponse(success=False, message=str(e))
     
     def _write_ply(self, filepath: str, points: List[MapPoint]):
-        """Write points to PLY file"""
+        """Write points to PLY file, with the evidential channels present."""
+        channels = self._present_channels(points)
         with open(filepath, 'w') as f:
             # Header
             f.write("ply\n")
@@ -215,11 +317,18 @@ class MapSaverNode:
             f.write("property uchar blue\n")
             f.write("property int label\n")
             f.write("property float confidence\n")
+            for _attr, field_name, _type_letter, _dtype in channels:
+                f.write(f"property float {field_name}\n")
             f.write("end_header\n")
-            
+
             # Data
             for p in points:
-                f.write(f"{p.x:.6f} {p.y:.6f} {p.z:.6f} {p.r} {p.g} {p.b} {p.label} {p.confidence:.4f}\n")
+                row = [f"{p.x:.6f}", f"{p.y:.6f}", f"{p.z:.6f}",
+                       str(p.r), str(p.g), str(p.b),
+                       str(p.label), f"{p.confidence:.4f}"]
+                for attr, _field_name, _type_letter, _dtype in channels:
+                    row.append(f"{getattr(p, attr):.4f}")
+                f.write(" ".join(row) + "\n")
     
     def _save_npz_callback(self, req) -> TriggerResponse:
         """Save map as NPZ file"""
@@ -240,15 +349,25 @@ class MapSaverNode:
             labels = np.array([p.label for p in points], dtype=np.int32)
             confidences = np.array([p.confidence for p in points], dtype=np.float32)
             colors = np.array([[p.r, p.g, p.b] for p in points], dtype=np.uint8)
-            
-            np.savez_compressed(
-                filepath,
+
+            arrays = dict(
                 positions=positions,
                 labels=labels,
                 confidences=confidences,
                 colors=colors,
-                frame_id=self.map_header.frame_id if self.map_header else "map"
+                frame_id=self.map_header.frame_id if self.map_header else "map",
             )
+
+            # Evidential channels, only when the source cloud carried them.
+            channels = self._present_channels(points)
+            for attr, field_name, _type_letter, dtype in channels:
+                arrays[field_name] = np.array(
+                    [getattr(p, attr) for p in points], dtype=dtype)
+            # Plain unicode array, so np.load works without allow_pickle.
+            arrays['evidential_channels'] = np.array(
+                [ch[1] for ch in channels], dtype='U16')
+
+            np.savez_compressed(filepath, **arrays)
             
             rospy.loginfo(f"Saved NPZ map to {filepath}")
             return TriggerResponse(success=True, message=f"Saved to {filepath}")
@@ -284,6 +403,19 @@ class MapSaverNode:
             unique_labels, counts = np.unique(labels, return_counts=True)
             metadata['class_distribution'] = {int(l): int(c) for l, c in zip(unique_labels, counts)}
             metadata['mean_confidence'] = float(np.mean([p.confidence for p in points]))
+
+            # Describe the .bin layout so it is actually decodable, and record
+            # which evidential channels made it in.
+            channels = self._present_channels(points)
+            metadata['binary_struct'] = self._binary_format(channels)
+            metadata['binary_fields'] = (
+                ['x', 'y', 'z', 'label', 'confidence', 'r', 'g', 'b']
+                + [ch[1] for ch in channels])
+            metadata['evidential_channels'] = [ch[1] for ch in channels]
+            for attr, field_name, _type_letter, _dtype in channels:
+                values = np.array([getattr(p, attr) for p in points],
+                                  dtype=np.float64)
+                metadata[f'mean_{field_name}'] = float(np.mean(values))
             
             # Save YAML
             with open(filepath, 'w') as f:
@@ -298,15 +430,30 @@ class MapSaverNode:
         except Exception as e:
             return TriggerResponse(success=False, message=str(e))
     
+    @staticmethod
+    def _binary_format(channels: Tuple) -> str:
+        """struct format for _write_binary, given the present channels.
+
+        Base record: x, y, z (float32), label (int32), confidence (float32),
+        r, g, b (uint8); then one float32 per evidential channel. '=' keeps it
+        packed with no padding, so the record size is predictable.
+        """
+        return '=fffifBBB' + 'f' * len(channels)
+
     def _write_binary(self, filepath: str, points: List[MapPoint]):
-        """Write points to binary file"""
+        """Write points to binary file.
+
+        The layout is recorded in the companion YAML as ``binary_struct`` /
+        ``binary_fields``; it grows by one float32 per evidential channel the
+        source cloud carried.
+        """
+        channels = self._present_channels(points)
+        fmt = self._binary_format(channels)
         with open(filepath, 'wb') as f:
             for p in points:
-                # Pack: x, y, z (float32), label (int32), confidence (float32), r, g, b (uint8)
-                data = struct.pack('fffifBBB', 
-                                   p.x, p.y, p.z, p.label, p.confidence,
-                                   p.r, p.g, p.b)
-                f.write(data)
+                values = [p.x, p.y, p.z, p.label, p.confidence, p.r, p.g, p.b]
+                values.extend(float(getattr(p, ch[0])) for ch in channels)
+                f.write(struct.pack(fmt, *values))
     
     def _auto_save_callback(self, event):
         """Auto-save callback"""

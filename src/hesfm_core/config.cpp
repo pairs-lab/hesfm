@@ -6,6 +6,7 @@
  */
 
 #include "hesfm/config.h"
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -64,6 +65,12 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  use_incremental_updates: " << (primitive.use_incremental_updates ? "true" : "false") << "\n";
     file << "  incremental_max_distance: " << primitive.incremental_max_distance << "\n";
     file << "  full_rebuild_interval: " << primitive.full_rebuild_interval << "\n";
+    file << "  class_partitioned: " << (primitive.class_partitioned ? "true" : "false") << "\n";
+    file << "  split_on_conflict: " << (primitive.split_on_conflict ? "true" : "false") << "\n";
+    file << "  max_split_depth: " << primitive.max_split_depth << "\n";
+    file << "  max_extent: " << primitive.max_extent << "\n";
+    file << "  budget_voxel: " << primitive.budget_voxel << "\n";
+    file << "  random_seed: " << primitive.random_seed << "\n";
     file << "  num_classes: " << primitive.num_classes << "\n";
     file << "\n";
     
@@ -71,6 +78,13 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "kernel:\n";
     file << "  length_scale_min: " << kernel.length_scale_min << "\n";
     file << "  length_scale_max: " << kernel.length_scale_max << "\n";
+    file << "  length_scale_mode: "
+         << (kernel.length_scale_mode == LengthScaleMode::FIXED ? "fixed"
+             : kernel.length_scale_mode == LengthScaleMode::METRIC ? "metric"
+             : "adaptive") << "\n";
+    file << "  max_support_radius: " << kernel.max_support_radius << "\n";
+    file << "  min_support_radius: " << kernel.min_support_radius << "\n";
+    file << "  support_core_sigma: " << kernel.support_core_sigma << "\n";
     file << "  uncertainty_threshold: " << kernel.uncertainty_threshold << "\n";
     file << "  uncertainty_low: " << kernel.uncertainty_low << "\n";
     file << "  uncertainty_onset: " << kernel.uncertainty_onset << "\n";
@@ -99,6 +113,10 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  size_y: " << map.size_y << "\n";
     file << "  size_z: " << map.size_z << "\n";
     file << "  num_classes: " << map.num_classes << "\n";
+    // Written so save->load round-trips, but note that loadFromYAML derives this
+    // from num_classes unless it is present, so a hand-edited file normally
+    // should NOT set it. Only a deliberately non-uniform prior needs it.
+    file << "  prior_prob: " << map.prior_prob << "\n";
     file << "  log_odds_min: " << map.log_odds_min << "\n";
     file << "  log_odds_max: " << map.log_odds_max << "\n";
     file << "  evidential_ema_decay: " << map.evidential_ema_decay << "\n";
@@ -146,6 +164,10 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  door_width_max: "  << functional.door_width_max  << "\n";
     file << "  door_height_min: " << functional.door_height_min << "\n";
     file << "  door_height_max: " << functional.door_height_max << "\n";
+    file << "  enable_doorway_reasoning: "
+         << (functional.enable_doorway_reasoning ? "true" : "false") << "\n";
+    file << "  plane_fit_radius: "    << functional.plane_fit_radius    << "\n";
+    file << "  plane_fit_min_cells: " << functional.plane_fit_min_cells << "\n";
     file << "\n";
 
     // Affordance corridor configuration
@@ -247,12 +269,30 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         primitive.use_incremental_updates   = getB(p, "use_incremental_updates", primitive.use_incremental_updates);
         primitive.incremental_max_distance  = getD(p, "incremental_max_distance", primitive.incremental_max_distance);
         primitive.full_rebuild_interval     = getI(p, "full_rebuild_interval", primitive.full_rebuild_interval);
+        primitive.class_partitioned         = getB(p, "class_partitioned",      primitive.class_partitioned);
+        primitive.split_on_conflict         = getB(p, "split_on_conflict",      primitive.split_on_conflict);
+        primitive.max_split_depth           = getI(p, "max_split_depth",        primitive.max_split_depth);
+        primitive.max_extent                = getD(p, "max_extent",             primitive.max_extent);
+        primitive.budget_voxel              = getD(p, "budget_voxel",           primitive.budget_voxel);
+        primitive.random_seed               = p["random_seed"]
+                                              ? p["random_seed"].as<long long>(primitive.random_seed)
+                                              : primitive.random_seed;
         primitive.num_classes               = getI(p, "num_classes",             primitive.num_classes);
     }
 
     if (auto k = root["kernel"]) {
         kernel.length_scale_min      = getD(k, "length_scale_min",      kernel.length_scale_min);
         kernel.length_scale_max      = getD(k, "length_scale_max",      kernel.length_scale_max);
+        kernel.max_support_radius    = getD(k, "max_support_radius",    kernel.max_support_radius);
+        kernel.min_support_radius    = getD(k, "min_support_radius",    kernel.min_support_radius);
+        kernel.support_core_sigma    = getD(k, "support_core_sigma",    kernel.support_core_sigma);
+        if (k["length_scale_mode"]) {
+            std::string mode = k["length_scale_mode"].as<std::string>("adaptive");
+            std::transform(mode.begin(), mode.end(), mode.begin(), ::tolower);
+            kernel.length_scale_mode = (mode == "fixed")  ? LengthScaleMode::FIXED
+                                     : (mode == "metric") ? LengthScaleMode::METRIC
+                                                          : LengthScaleMode::ADAPTIVE;
+        }
         kernel.uncertainty_threshold = getD(k, "uncertainty_threshold",  kernel.uncertainty_threshold);
         kernel.uncertainty_low       = getD(k, "uncertainty_low",        kernel.uncertainty_low);
         kernel.uncertainty_onset     = getD(k, "uncertainty_onset",      kernel.uncertainty_onset);
@@ -281,6 +321,22 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         map.log_odds_min  = getD(m, "log_odds_min", map.log_odds_min);
         map.log_odds_max  = getD(m, "log_odds_max", map.log_odds_max);
         map.evidential_ema_decay = getD(m, "evidential_ema_decay", map.evidential_ema_decay);
+
+        // prior_prob is the UNIFORM Dirichlet prior 1/K and must follow
+        // num_classes. Its struct default is 1/DEFAULT_NUM_CLASSES (1/37), so
+        // before this derivation a 7-class outdoor preset silently kept 1/37 and
+        // every log-odds increment log(p / prior) was inflated by log(37/7) =
+        // 1.66. The ROS nodes and the offline benchmark each patched this up
+        // themselves; any other caller of loadFromYAML did not. An explicit
+        // map.prior_prob in the YAML still wins, for a deliberately non-uniform
+        // prior.
+        map.prior_prob = 1.0 / static_cast<double>(std::max(map.num_classes, 1));
+        map.prior_prob = getD(m, "prior_prob", map.prior_prob);
+        if (!(map.prior_prob > 0.0) || map.prior_prob > 1.0) {
+            std::cerr << "[hesfm config] map.prior_prob = " << map.prior_prob
+                      << " is outside (0, 1]; falling back to 1/num_classes\n";
+            map.prior_prob = 1.0 / static_cast<double>(std::max(map.num_classes, 1));
+        }
     }
 
     if (auto n = root["navigation"]) {
@@ -331,6 +387,10 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         functional.door_width_max       = getD(f, "door_width_max",        functional.door_width_max);
         functional.door_height_min      = getD(f, "door_height_min",       functional.door_height_min);
         functional.door_height_max      = getD(f, "door_height_max",       functional.door_height_max);
+        functional.enable_doorway_reasoning =
+            getB(f, "enable_doorway_reasoning", functional.enable_doorway_reasoning);
+        functional.plane_fit_radius     = getD(f, "plane_fit_radius",      functional.plane_fit_radius);
+        functional.plane_fit_min_cells  = getI(f, "plane_fit_min_cells",   functional.plane_fit_min_cells);
     }
 
     if (auto cr = root["corridor"]) {
@@ -366,6 +426,17 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
     if (auto s = root["sensor"]) {
         processing.sensor_model.min_range = getD(s, "min_range", processing.sensor_model.min_range);
         processing.sensor_model.max_range = getD(s, "max_range", processing.sensor_model.max_range);
+    }
+
+    // num_classes appears in two sections and they must agree: the primitive
+    // builder's belief vectors are indexed by the same class ids the map stores.
+    if (root["map"] && !(root["primitives"] && root["primitives"]["num_classes"])) {
+        primitive.num_classes = map.num_classes;          // absent -> follow the map
+    } else if (primitive.num_classes != map.num_classes) {
+        std::cerr << "[hesfm config] primitives.num_classes ("
+                  << primitive.num_classes << ") != map.num_classes ("
+                  << map.num_classes << "); using map.num_classes for both\n";
+        primitive.num_classes = map.num_classes;
     }
 
     return true;

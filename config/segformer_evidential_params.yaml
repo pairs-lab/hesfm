@@ -1,0 +1,22 @@
+# =============================================================================
+# HESFM — SegFormer (MiT) + EDL evidential perception parameters (RGB-only)
+# Loaded by scripts/segformer_evidential_node.py (flat keys = ~private params).
+# The checkpoint, device and rgb_topic come from launch args
+# (launch/hesfm_evidential.launch, model:=segformer).
+# =============================================================================
+
+# Network input = frame x inference_scale; outputs are bilinearly upsampled to
+# the frame size. Training used ds_factor 2 on 1920x1200 (=> 0.5).
+inference_scale: 0.5
+interp: area                   # area | linear | pil (pil = exact training resize)
+fp16: true                     # torch.autocast float16 forward (CUDA only; identical metrics to fp32, faster)
+
+publish_probs: true            # /hesfm/semantic_probs        32FC<C> mu = alpha/S
+publish_uncertainty: true      # /hesfm/semantic_uncertainty  32FC1   u = C/S
+publish_color: true            # /hesfm/semantic_color        bgr8
+publish_alpha: false           # /hesfm/semantic_alpha        32FC<C> (large)
+
+queue_size: 2
+process_every_n: 1             # keep one frame in n
+warmup: true
+hf_offline: false              # true => never touch the HuggingFace hub

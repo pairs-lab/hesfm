@@ -66,10 +66,14 @@ public:
      * @brief Build Gaussian primitives from semantic points
      * 
      * Pipeline:
-     * 1. Uncertainty-weighted K-means++ clustering
+     * 1. Uncertainty-weighted K-means++ clustering - class-partitioned when
+     *    PrimitiveConfig::class_partitioned is set (the default), otherwise a
+     *    single spatial K-Means over the whole cloud
      * 2. Compute centroid and covariance for each cluster
      * 3. DST fusion for semantic aggregation
-     * 4. Conflict checking and filtering
+     * 4. Conflict-driven splitting: a cluster whose conflict reaches
+     *    conflict_threshold is split per class rather than dropped
+     *    (PrimitiveConfig::split_on_conflict)
      * 
      * @param points Input semantic points with uncertainties
      * @return Vector of Gaussian primitives
@@ -201,6 +205,33 @@ public:
         const std::vector<SemanticPoint>& points,
         int k,
         std::vector<Vector3d>& centroids);
+
+    /**
+     * @brief K-means++ initialization restricted to an index subset
+     *
+     * @param points  Full point set
+     * @param indices Subset to cluster
+     * @param k       Number of clusters
+     * @return Initial centroid positions
+     */
+    std::vector<Vector3d> kmeansppInit(const std::vector<SemanticPoint>& points,
+                                       const std::vector<int>& indices,
+                                       int k);
+
+    /**
+     * @brief Uncertainty-weighted K-means restricted to an index subset
+     *
+     * @param points  Full point set
+     * @param indices Subset to cluster
+     * @param k       Number of clusters
+     * @param[out] centroids Final centroid positions
+     * @return Cluster assignment per entry of @p indices (parallel to it)
+     */
+    std::vector<int> uncertaintyWeightedKMeans(
+        const std::vector<SemanticPoint>& points,
+        const std::vector<int>& indices,
+        int k,
+        std::vector<Vector3d>& centroids);
     
     // =========================================================================
     // Adaptive Merge/Split
@@ -249,12 +280,113 @@ public:
     // =========================================================================
     
     const PrimitiveConfig& getConfig() const { return config_; }
-    void setConfig(const PrimitiveConfig& config) { config_ = config; }
+
+    /**
+     * @brief Replace the configuration.
+     *
+     * Re-seeds the K-Means++ RNG only when PrimitiveConfig::random_seed
+     * actually changes, so repeatedly re-configuring the builder (e.g. to
+     * retarget the cluster budget) does not restart the random stream.
+     */
+    void setConfig(const PrimitiveConfig& config) {
+        const long long previous = config_.random_seed;
+        config_ = config;
+        if (config_.random_seed != previous) applySeedFromConfig();
+    }
+
+    /**
+     * @brief Seed the K-Means++ RNG.
+     *
+     * Two builders with the same seed, the same configuration and the same
+     * input produce byte-identical primitives, and a whole benchmark run
+     * reproduces metric for metric. Without it the initial centroids come
+     * from std::random_device: two RELLIS-3D seq 00004 runs that differ only
+     * in the seed measured mIoU 0.270 vs 0.262 (water IoU 0.297 vs 0.249).
+     */
+    void setSeed(uint64_t seed) {
+        rng_.seed(static_cast<std::mt19937::result_type>(seed));
+        config_.random_seed = static_cast<long long>(seed);
+    }
 
 private:
     PrimitiveConfig config_;
     std::mt19937 rng_;
     uint32_t next_primitive_id_ = 0;
+
+    /// Apply config_.random_seed: >= 0 seeds deterministically, < 0 draws a
+    /// fresh nondeterministic seed from std::random_device.
+    void applySeedFromConfig();
+
+    /**
+     * @brief Spatial K-Means++ over an index subset of @p points.
+     *
+     * @param indices Subset of point indices to cluster (may be all of them)
+     * @param k       Requested cluster count
+     * @return One bucket of point indices per non-empty cluster
+     */
+    std::vector<std::vector<int>> clusterSubset(
+        const std::vector<SemanticPoint>& points,
+        const std::vector<int>& indices,
+        int k);
+
+    /**
+     * @brief Turn one cluster into primitives, splitting on conflict.
+     *
+     * Appends to @p out either the cluster's primitive (conflict below
+     * PrimitiveConfig::conflict_threshold), or - when
+     * PrimitiveConfig::split_on_conflict is set - one primitive per member
+     * class, falling back to a 2-means split along the principal axis when a
+     * single class is responsible for the conflict. With split_on_conflict
+     * false the conflicted cluster is dropped, which is the legacy behaviour.
+     */
+    void emitCluster(const std::vector<SemanticPoint>& points,
+                     const std::vector<int>& indices,
+                     int depth,
+                     std::vector<GaussianPrimitive>& out);
+
+    /**
+     * @brief Partition cluster indices by SemanticPoint::semantic_class.
+     * @return One bucket per class present, ordered by class id
+     */
+    std::vector<std::vector<int>> partitionByClass(
+        const std::vector<SemanticPoint>& points,
+        const std::vector<int>& indices) const;
+
+    /**
+     * @brief 2-means along the cluster's principal axis (deterministic).
+     *
+     * Used when a high-conflict cluster carries a single predicted class, so
+     * a class partition would not separate anything.
+     */
+    std::vector<std::vector<int>> splitAlongPrincipalAxis(
+        const std::vector<SemanticPoint>& points,
+        const std::vector<int>& indices) const;
+
+    /**
+     * @brief Subdivide a cluster until no part exceeds PrimitiveConfig::max_extent.
+     *
+     * Repeated principal-axis halving. Returns @p indices unchanged when the
+     * cap is disabled (max_extent <= 0) or already satisfied.
+     */
+    std::vector<std::vector<int>> enforceExtent(
+        const std::vector<SemanticPoint>& points,
+        const std::vector<int>& indices) const;
+
+    /**
+     * @brief Cluster budget for one class.
+     *
+     * @param n_class    points of this class
+     * @param n_total    points in the frame
+     * @param vol_class  occupied voxels of this class (0 when unused)
+     * @param vol_total  occupied voxels over all classes (0 when unused)
+     * @return Number of K-Means clusters to give the class, at least 1
+     */
+    int classBudget(size_t n_class, size_t n_total,
+                    size_t vol_class, size_t vol_total) const;
+
+    /// Largest principal standard deviation of a cluster, in metres.
+    double clusterExtent(const std::vector<SemanticPoint>& points,
+                         const std::vector<int>& indices) const;
     
     /**
      * @brief Compute primitive from cluster of points

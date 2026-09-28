@@ -1,401 +1,293 @@
 # HESFM: Hierarchical Evidential Semantic-Functional Mapping
 
-[![ROS Version](https://img.shields.io/badge/ROS-Noetic-blue.svg)](http://wiki.ros.org/noetic)
-[![License](https://img.shields.io/badge/License-BSD--3--Clause-green.svg)](LICENSE)
+**Anonymous Authors**
 
-HESFM is a ROS Noetic package for uncertainty-aware semantic mapping from RGB-D input. It threads a single evidential signal from pixel to plan: a Flexible-EDL segmentation head, multi-source Dempster–Shafer uncertainty fusion, fractional-anisotropy-gated Bayesian Kernel Inference over Gaussian primitives, and a functional layer that derives traversability/obstacle/support/doorway attributes and tractography-style affordance corridors directly from the evidential map state.
+Under review, 2026
+
+[Paper](#citation) | [Protocol](#benchmark) | [Report an issue](https://github.com/pairs-lab/hesfm/issues)
 
 <p align="center">
-  <img src="docs/images/hesfm_overview.png" alt="HESFM Overview" width="850"/>
+  <img src="docs/images/hesfm_overview.png" alt="HESFM pipeline overview" width="900"/>
 </p>
 
-## Highlights
+HESFM is a ROS Noetic package for uncertainty-aware semantic mapping. One evidential signal is
+carried from pixel to plan: an evidential deep-learning head emits a per-pixel Dirichlet, four
+uncertainty sources are fused by Dempster–Shafer combination, anisotropic Gaussian primitives are
+integrated by Bayesian Kernel Inference with a fractional-anisotropy-gated, metric-bounded kernel,
+and a functional layer reads traversability, obstacle risk and affordance corridors directly from
+the map state instead of a hand-written class-to-cost table.
 
-- Real-time evidential semantic mapping pipeline for Intel RealSense RGB-D cameras
-- **Flexible-EDL** perception head: per-pixel Dirichlet (probability + vacuity) in one forward pass
-- **Decomposed uncertainty**: evidential, coherence, geometric, and temporal sources fused by **Dempster–Shafer** combination into a vacuity and a conflict mass
-- **FA-gated anisotropic kernel**: each Gaussian-primitive kernel is gated by its fractional anisotropy, propagating evidence along well-defined structure (diffusion-tensor analogy)
-- **Functional layer**: continuous `f_trav` / `f_obs` / `f_supp` / `f_door` and an evidential 3D costmap derived from `(p, u, δ)` — no hand-coded class-to-cost tables
-- **Affordance corridors**: tractography-style streamlines traced along primitive principal axes
-- Zero-copy semantic-cloud → mapper path via ROS nodelets; YAML-backed runtime parameters
-- Ready-to-run **tmux** launchers and a **Docker** image (`anonymous/hesfm`) for reproducible deployment
+## Table of Contents
 
-## Repository Scope
+1. [Results](#results)
+2. [Installation](#installation)
+3. [Run](#run)
+4. [Benchmark](#benchmark)
+5. [Training](#training)
+6. [Configuration](#configuration)
+7. [Repository layout](#repository-layout)
+8. [Troubleshooting](#troubleshooting)
+9. [Acknowledgement](#acknowledgement)
+10. [Citation](#citation)
+11. [License](#license)
 
-This repository contains the `hesfm` ROS package plus several sibling research codebases kept for reference. The packages you build and run here are:
+## Results
 
-- `hesfm/` — this package
-- `BKISemanticMapping/` (`semantic_bki`) — BKI baseline, built alongside
-- `helix/` — HELIX active-SLAM planner (currently `CATKIN_IGNORE`d; enable to build)
+RELLIS-3D, five-fold hold-one-sequence-out, Ouster scans, confusion matrices pooled across folds
+before computing IoU. Baseline rows are reproduced from the published tables of the respective
+papers under their original protocol.
 
-The other top-level directories (`SLIDE_SLAM/`, `EvSemMap/`, `F-EDL/`, `slim-vdb/`) are reference implementations and are not launched by the HESFM package.
+| Method | mIoU ↑ | Acc ↑ | BS ↓ |
+|---|---|---|---|
+| S-BKI | 43.8 | 78.9 | 16.3 |
+| SEE-CSOM | 44.6 | 80.0 | 14.1 |
+| EBS | 45.1 | 80.9 | 13.2 |
+| E²-BKI | **47.3** | **83.5** | **13.0** |
+| No-kernel control (ours) | 40.1 | 74.8 | – |
+| **HESFM (ours)** | 41.7 | 81.7 | 16.7 |
 
-## Requirements
+Read these honestly. The comparison is **system-to-system, not mapper-to-mapper**: our perception
+front-end differs from the baselines', and its own per-point score (45.8 mIoU) already sits below
+E²-BKI's map, so the absolute gap is not evidence about the mapping layer. The controlled comparison
+is the *no-kernel control*, which consumes identical input and accumulates it by voxel-majority vote:
+against it HESFM gains **+1.6 mIoU and +6.9 Acc**, winning on five of six classes. HESFM is also the
+best entry in the table on the rarest class, `object` (11.9).
 
-### Software
+Ablation, same protocol, each row removing one component:
 
-- Ubuntu 20.04
-- ROS Noetic
-- C++17 toolchain
-- Python 3.8+
-- OpenCV
-- PCL
-- Eigen
-- `nodelet`, `cv_bridge`, `image_transport`, `tf2_ros`, `dynamic_reconfigure`
+| Configuration | mIoU ↑ | Δ |
+|---|---|---|
+| Full | **41.7** | — |
+| w/o metric support bound | 37.7 | −4.0 |
+| w/o class-partitioned clustering | 41.2 | −0.5 |
+| w/o conflict-driven splitting | 41.7 | ±0.0 |
 
-### Hardware
-
-- RGB-D camera: Intel RealSense D455 recommended
-- GPU for segmentation:
-  - Desktop: NVIDIA RTX-class GPU for PyTorch or TensorRT workflows
-  - Jetson: Xavier AGX / Orin AGX with TensorRT-backed ESANet recommended
+Conflict-driven splitting changes nothing on any fold. We report that rather than omit the row.
 
 ## Installation
 
-### 1. Create a catkin workspace
+Tested on Ubuntu 20.04 with ROS Noetic, an RTX 4070 Ti and CUDA 12.
+
+1. Create a catkin workspace and clone the package.
 
 ```bash
-mkdir -p ~/hesfm_ws/src
-cd ~/hesfm_ws/src
-git clone <your-hesfm-repository-url> hesfm
-cd ..
+mkdir -p ~/hesfm_ws/src && cd ~/hesfm_ws/src
+git clone https://github.com/pairs-lab/hesfm.git
 ```
 
-### 2. Install ROS dependencies
+2. Install ROS and system dependencies.
 
 ```bash
-sudo apt update
-sudo apt install \
-  ros-noetic-desktop-full \
-  ros-noetic-realsense2-camera \
-  ros-noetic-realsense2-description \
-  ros-noetic-pcl-ros \
-  ros-noetic-cv-bridge \
-  ros-noetic-tf2-ros \
-  ros-noetic-tf2-sensor-msgs \
-  ros-noetic-image-transport \
-  ros-noetic-dynamic-reconfigure \
-  ros-noetic-nodelet
+sudo apt install ros-noetic-desktop-full ros-noetic-pcl-ros ros-noetic-cv-bridge \
+                 ros-noetic-nodelet ros-noetic-tf2-eigen ros-noetic-realsense2-camera
+sudo apt install libeigen3-dev libyaml-cpp-dev libgtest-dev python3-scipy python3-sklearn
 ```
 
-### 3. Install system libraries
+3. Create the Python environment. The ROS nodes and the trainer share one interpreter, so it is
+built on the system Python with `--system-site-packages`. NumPy must stay below 2 for `cv_bridge`.
 
 ```bash
-sudo apt install \
-  libeigen3-dev \
-  libpcl-dev \
-  libopencv-dev \
-  libboost-all-dev
+uv venv --python /usr/bin/python3.8 --system-site-packages ~/.venvs/edl-train
+uv pip install --python ~/.venvs/edl-train/bin/python torch torchvision \
+    --index-url https://download.pytorch.org/whl/cu124
+uv pip install --python ~/.venvs/edl-train/bin/python "numpy<2" transformers pillow \
+    scipy matplotlib pyyaml scikit-learn safetensors tqdm gdown
 ```
 
-### 4. Resolve package dependencies
+4. Build.
 
 ```bash
-cd ~/hesfm_ws
-rosdep install --from-paths src --ignore-src -r -y
-```
-
-### 5. Build the workspace
-
-```bash
-cd ~/hesfm_ws
-catkin build hesfm
+cd ~/hesfm_ws && source /opt/ros/noetic/setup.bash
+catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm -DCMAKE_BUILD_TYPE=Release -j$(nproc)
 source devel/setup.bash
 ```
 
-To auto-source on new terminals:
+5. Run the tests. All eight suites should pass (102 tests).
 
 ```bash
-echo "source ~/hesfm_ws/devel/setup.bash" >> ~/.bashrc
+catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm test_core test_primitives test_functional \
+            test_corridor test_helix_utility test_integration test_uncertainty test_uabki
+for t in test_core test_primitives test_functional test_corridor \
+         test_helix_utility test_integration test_uncertainty test_uabki; do
+  ./devel/lib/hesfm/$t
+done
 ```
 
-## Docker
+## Run
 
-A ready-to-run environment image is published at
-[`anonymous/hesfm`](https://hub.docker.com/r/anonymous/hesfm) (ROS Noetic +
-PyTorch CUDA + CTU-MRS stack + all HESFM dependencies). As with
-`xurobotics/slide-slam`, the image ships only the environment — you mount your
-catkin workspace and build inside it.
+### Live camera
 
 ```bash
-# pull and run (edit paths or pass them as env vars)
-docker pull anonymous/hesfm:latest
-HesfmWs=~/hesfm_ws BagsDir=~/hesfm_dataset ./docker/run_hesfm_docker.sh
-
-# first time, inside the container:
-cd /opt/hesfm_ws && catkin build && source devel/setup.bash
+roslaunch hesfm hesfm_evidential.launch model:=segformer \
+    segformer_checkpoint:=$(rospack find hesfm)/checkpoints/segformer_b2_rellis7/last.pth
 ```
 
-Build and publish the image yourself with `docker/build_docker.sh` and
-`docker/push_docker.sh`. See [`docker/README.md`](docker/README.md) for the full
-workflow (including retagging an existing local image).
+Published topics:
 
-## Models
+| Topic | Type | Contents |
+|---|---|---|
+| `/hesfm/semantic_image` | `sensor_msgs/Image` (mono8) | argmax label |
+| `/hesfm/semantic_probs` | `sensor_msgs/Image` (32FC*C*) | Dirichlet mean `μ = α/S` |
+| `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` (32FC1) | vacuity `u = C/S` |
+| `semantic_map` | `sensor_msgs/PointCloud2` | labelled map cloud |
+| `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict, nav cost |
+| `affordance_corridors` | `visualization_msgs/MarkerArray` | tractography-style corridors |
 
-The segmentation node supports multiple backends, but the current launch files are centered on:
-
-- `esanet_trt` for Jetson / TensorRT deployment
-- `esanet_pytorch` for desktop development
-- `dformer` for higher-accuracy experiments
-
-Place the model files under [`models/`](models) and update launch arguments if you use custom paths. The default launch configuration expects files such as:
-
-- `models/esanet_r34_sunrgbd_fp16.engine`
-- `models/esanet_r34_sunrgbd.pth`
-- `models/dformer_large_sunrgbd.pth`
-
-## Quick Start
-
-### Full pipeline
-
-This launches camera, segmentation, semantic cloud, mapper, optional OpenVINS, and RViz from one launch file:
+### From a rosbag
 
 ```bash
-roslaunch hesfm hesfm.launch
+roslaunch hesfm hesfm_evidential.launch model:=segformer launch_camera:=false
+rosbag play --clock your_sequence.bag
 ```
 
-Useful overrides:
+### tmux launcher
 
 ```bash
-roslaunch hesfm hesfm.launch rviz:=false
-roslaunch hesfm hesfm.launch segmentation_backend:=dformer
-roslaunch hesfm hesfm.launch launch_ov_msckf:=false
-roslaunch hesfm hesfm.launch use_nodelets:=true
+./scripts/tmux_hesfm_pipeline.sh
 ```
 
-### Segmentation only
+Configurable through `SESSION_NAME`, `WORKSPACE`, `SEGMENTATION_BACKEND`, `CONFIG_FILE`,
+`USE_NODELETS` and `CAMERA_NAME`; defaults are documented in the script header.
+
+## Benchmark
+
+Reproduces the outdoor protocol used for the table above. The protocol itself, with page-level
+citations to the reference paper, is documented separately; the short version is one map per
+sequence, every fifth annotated frame inserted, queries taken at the 0.05 m label-consistent voxels
+of the whole sequence, an unobserved query counted as a miss, and the five folds pooled.
+
+1. Precompute evidential frames by projecting the network's Dirichlet onto the LiDAR returns.
 
 ```bash
-roslaunch hesfm segmentation_only.launch
+cd $(rospack find hesfm)/scripts
+~/.venvs/edl-train/bin/python benchmark/rellis_precompute.py \
+    --data-root ~/hesfm_dataset/Rellis-3D --seq 00004 --lidar os1 \
+    --checkpoint ../checkpoints/segformer_b2_rellis7/last.pth \
+    --out ~/hesfm_benchmark/frames_00004_os1 --frames annotated --scale 0.5 --fp16
 ```
 
-Run against an already-running camera:
+2. Build the map and score it.
 
 ```bash
-roslaunch hesfm segmentation_only.launch launch_camera:=false
+~/hesfm_ws/devel/lib/hesfm/hesfm_benchmark \
+    --frames ~/hesfm_benchmark/frames_00004_os1 \
+    --config config/benchmark_rellis.yaml --accumulate --input-stride 5 \
+    --out ~/hesfm_benchmark/results/fold4.json
 ```
 
-### Mapper only
-
-This starts semantic cloud plus mapper without starting camera or segmentation. It is intended for split workflows where those are launched separately.
+3. Pool the folds. Averaging per-fold mIoU understates the result, because a class can be absent
+from an individual sequence; pooling the confusion matrices first is what the baselines report.
 
 ```bash
-roslaunch hesfm mapper_only.launch
+~/.venvs/edl-train/bin/python benchmark/pool_folds.py \
+    fold0=.../fold0.json ... fold4=.../fold4.json
 ```
 
-### Navigation and exploration
+Two reference points are available for sanity-checking a run:
 
 ```bash
-roslaunch hesfm hesfm_navigation.launch
-roslaunch hesfm hesfm_exploration.launch
+# per-point front-end score, and the no-kernel voxel-majority control
+~/.venvs/edl-train/bin/python benchmark/frontend_ceiling.py <frames_dir> --mode all
+# where each class is lost between the frames and the map
+~/.venvs/edl-train/bin/python benchmark/class_flow.py <frames_dir> 5
 ```
 
-## tmux Workflow
+## Training
 
-Two SLIDE_SLAM-style launchers run the pipeline with one node per pane, plus a
-`roscore` window and a `Kill` window:
-
-| Script | Pipeline |
-|---|---|
-| [`scripts/tmux_hesfm_pipeline.sh`](scripts/tmux_hesfm_pipeline.sh) | baseline HESFM: camera · segmentation · semantic cloud + mapper · RViz |
-| [`scripts/tmux_helix_pipeline.sh`](scripts/tmux_helix_pipeline.sh) | HESFM **+ HELIX** active-SLAM planner, with live-camera or rosbag mode |
+One trainer covers both domains. Checkpoints are self-describing and are loaded through
+`scripts/evidential/ckpt_io.py`, which also absorbs NumPy and `transformers` version drift.
 
 ```bash
-# baseline mapping
-bash "$(rospack find hesfm)/scripts/tmux_hesfm_pipeline.sh"
-
-# HESFM + HELIX active SLAM (live D455)
-bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
-
-# HESFM + HELIX from a rosbag
-MODE=bag BAG_DIR=~/bags BAG_PATTERN='office_*.bag' \
-  bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
+~/.venvs/edl-train/bin/python scripts/training/train_segformer_evidential.py \
+    --data-root ~/hesfm_dataset/Rellis-3D/Rellis-3D --dataset rellis \
+    --backbone nvidia/mit-b2 --split-train -4 --split-val 4 \
+    --epochs 15 --batch-size 4 --grad-accum 4 --lr 6e-5 --crop-size 512 512 \
+    --edl-mode vanilla --evidence softplus --edl-form log --amp \
+    --out-dir checkpoints/segformer_b2_rellis7
 ```
 
-Both scripts are fully env-overridable (`WORKSPACE`, `SEGMENTATION_BACKEND`,
-`LAUNCH_RVIZ`, `USE_NODELETS`, `BAG_PLAY_RATE`, …). Examples:
+Use `last.pth`, not `best.pth`: the validation split is the held-out sequence, so selecting on it is
+selection on the test set.
 
-```bash
-LAUNCH_OV_MSCKF=false LAUNCH_RVIZ=false bash "$(rospack find hesfm)/scripts/tmux_hesfm_pipeline.sh"
-USE_GOAL_RELAY=true SEGMENTATION_BACKEND=dformer bash "$(rospack find hesfm)/scripts/tmux_helix_pipeline.sh"
-```
+Datasets are fetched and laid out by `scripts/datasets/download_datasets.sh`.
 
 ## Configuration
 
-### YAML vs launch arguments
+Runtime parameters live in YAML; launch arguments control topology only.
 
-Runtime mapping parameters are loaded from [`config/hesfm_params.yaml`](config/hesfm_params.yaml).
+| File | Use |
+|---|---|
+| `config/hesfm_params.yaml` | indoor deployment defaults |
+| `config/benchmark_rellis.yaml` | outdoor benchmark preset |
+| `config/segformer_evidential_params.yaml` | RGB-only inference node |
 
-This YAML is used by:
+Parameters worth knowing before changing anything:
 
-- `semantic_cloud_node` / `SemanticCloudNodelet`
-- `hesfm_mapper_node` / `HESFMMapperNodelet`
+| Parameter | Meaning |
+|---|---|
+| `kernel.length_scale_mode` | `metric` (default), `adaptive` or `fixed` |
+| `kernel.max_support_radius` | metric cap on a primitive's influence halo, in **metres** |
+| `kernel.length_scale_min/max` | a **Mahalanobis multiplier**, not a distance |
+| `primitives.class_partitioned` | K-means within each predicted class |
+| `primitives.random_seed` | `-1` for nondeterministic |
+| `functional.environment` | `indoor` or `outdoor`; scopes support-surface and doorway terms |
+| `map.num_classes` | the Dirichlet prior is derived from this |
 
-Launch files still control topology and feature switches such as:
+`kernel.length_scale` being a Mahalanobis multiplier rather than a distance is the single most
+misleading field in the package. Transcribing a reference paper's 0.2 m into it yields 1.8 % map
+coverage.
 
-- `launch_camera`
-- `launch_segmentation`
-- `semantic_cloud`
-- `launch_mapper`
-- `use_nodelets`
-- `launch_ov_msckf`
-- `rviz`
+## Repository layout
 
-That means:
-
-- Use the YAML file for mapper / cloud runtime behavior
-- Use launch arguments for what processes start and how the system is composed
-
-### Important YAML sections
-
-[`config/hesfm_params.yaml`](config/hesfm_params.yaml) is organized into:
-
-- `map`: voxel resolution and map bounds
-- `uncertainty`: uncertainty weights and neighborhood settings
-- `primitives`: primitive target count and incremental-update options
-- `kernel`: adaptive kernel behavior
-- `navigation`: relevant and traversable semantic classes
-- `processing`: queue sizes and publish rates
-- `sensor`: `min_range` and `max_range`
-- `semantic_cloud`: output frame and uncertainty defaults
-
-Example:
-
-```yaml
-sensor:
-  min_range: 0.1
-  max_range: 6.0
-
-primitives:
-  use_incremental_updates: true
-  incremental_max_distance: 0.5
-  full_rebuild_interval: 0
 ```
-
-### Current parameter behavior
-
-- `sensor.max_range` is the active runtime range limit for semantic cloud filtering and mapper uncertainty handling
-- The old `max_depth` naming is no longer the intended config path
-- If the same setting exists in both YAML and a launch file, the explicit launch value wins
-
-## Launch Files
-
-### Core launch files
-
-- [`launch/hesfm.launch`](launch/hesfm.launch): full pipeline
-- [`launch/segmentation_only.launch`](launch/segmentation_only.launch): segmentation-only workflow
-- [`launch/mapper_only.launch`](launch/mapper_only.launch): semantic cloud + mapper only
-- [`launch/d455_camera.launch`](launch/d455_camera.launch): RealSense D455 setup
-
-### Application launch files
-
-- [`launch/helix.launch`](launch/helix.launch): HESFM + the HELIX seven-term active-SLAM viewpoint planner
-- [`launch/hesfm_navigation.launch`](launch/hesfm_navigation.launch): navigation-oriented stack
-- [`launch/hesfm_exploration.launch`](launch/hesfm_exploration.launch): exploration setup
-- [`launch/hesfm_evidential.launch`](launch/hesfm_evidential.launch): evidential perception + mapping
-- [`launch/hesfm_evaluation.launch`](launch/hesfm_evaluation.launch): evaluation utilities
-
-## Runtime Notes for Jetson Xavier AGX
-
-For better real-time performance on Xavier AGX:
-
-- Use `segmentation_backend:=esanet_trt`
-- Keep `use_nodelets:=true` so semantic cloud and mapper share `PointCloud2` zero-copy
-- Disable RViz during deployment with `rviz:=false`
-- Leave debug publishers off unless you are actively inspecting them:
-  - `publish_primitives:=false`
-  - `publish_uncertainty_map:=false`
-  - `publish_uncertainty_cloud:=false`
-- Keep incremental primitive updates enabled in YAML:
-  - `primitives.use_incremental_updates: true`
-- Tune `sensor.max_range` conservatively for indoor scenes to reduce per-frame load
-- Lower `processing.downsample_factor` only if you truly need denser clouds
-
-## Package Layout
-
-The main package directories are:
-
-```text
-hesfm/
-|-- include/hesfm/        C++ public headers (kernel, functional, corridor, ...)
-|-- src/hesfm_core/       Core library: uncertainty, gaussian_primitives,
-|                         adaptive_kernel, functional, corridor, semantic_map
-|-- src/nodes/            Standalone ROS nodes (mapper, costmap, exploration, helix)
-|-- src/nodelets/         Zero-copy nodelet implementations
-|-- scripts/              Python ROS nodes + tmux launchers
-|   |-- evidential/       F-EDL head, ESANet/DFormer wrappers, losses
-|   |-- training/         Evidential fine-tuning scripts
-|   `-- tools/            Offline utilities (TensorRT/ONNX export, eval, math checks)
-|-- launch/               Launch files
-|-- config/               YAML runtime configuration
-|-- docker/               Dockerfile + build/push/run scripts (anonymous/hesfm)
-|-- rviz/                 RViz configurations
-|-- msg/ srv/             Custom ROS messages and services
-|-- paper/                Manuscript sources (LaTeX + TikZ figures)
-|-- docs/                 Documentation assets (INTEGRATION.md, images)
-`-- test/                 C++ and Python tests
+include/hesfm/        core library headers (uncertainty, primitives, kernel, map, functional)
+src/hesfm_core/       core implementation, no ROS dependency in the math
+src/nodes/            mapper, semantic cloud, costmap, visualisation, HELIX planner
+src/nodelets/         zero-copy nodelet variants
+src/tools/            hesfm_benchmark, the offline evaluation runner
+scripts/benchmark/    RELLIS loaders, projection, frame format, pooling, diagnostics
+scripts/evidential/   EDL heads, losses, checkpoint I/O, shared inference
+scripts/training/     trainers
+config/ launch/ rviz/ runtime configuration
+test/                 eight gtest suites, 102 tests
 ```
-
-## Main Components
-
-### Semantic segmentation
-
-[`scripts/semantic_segmentation_node.py`](scripts/semantic_segmentation_node.py) consumes RGB-D input and publishes semantic outputs for the rest of the pipeline.
-
-### Semantic cloud
-
-[`src/nodes/semantic_cloud_node.cpp`](src/nodes/semantic_cloud_node.cpp) and [`src/nodelets/semantic_cloud_nodelet.cpp`](src/nodelets/semantic_cloud_nodelet.cpp) convert depth plus semantic predictions into a semantic point cloud.
-
-### Mapper
-
-[`src/nodes/hesfm_mapper_node.cpp`](src/nodes/hesfm_mapper_node.cpp) and [`src/nodelets/hesfm_mapper_nodelet.cpp`](src/nodelets/hesfm_mapper_nodelet.cpp) update the HESFM map from incoming semantic clouds, running the FA-gated evidential BKI update and the functional layer.
-
-### Core mapping library
-
-[`src/hesfm_core/`](src/hesfm_core) implements the methodology: `uncertainty` (four-source decomposition + Dempster–Shafer fusion), `gaussian_primitives` (uncertainty-weighted clustering, DST conflict, splitting), `adaptive_kernel` (FA gating, Wendland kernel), `functional` (the `f_*` attributes, evidential costmap, doorway reasoning), and `corridor` (tractography-style streamlines).
-
-### Functional layer and affordance corridors
-
-The functional attributes and the evidential 3D costmap are derived per cell during the map update; affordance corridors are traced on demand via the pipeline's `extractCorridors(...)` and visualized through the mapper's `publish_corridors:=true` option.
-
-### HELIX active-SLAM planner
-
-[`src/nodes/helix_planner_node.cpp`](src/nodes/helix_planner_node.cpp) consumes the evidential map summary and selects viewpoints with a seven-term utility; launch it with [`launch/helix.launch`](launch/helix.launch).
 
 ## Troubleshooting
 
-### YAML changes do not seem to apply
+**A YAML change has no effect.** A launch-file `<param>` overrides a YAML value of the same final
+name. Check the launch file first.
 
-Check whether the same parameter is also set directly in a launch file. A launch `<param ...>` entry overrides a YAML-loaded value with the same final parameter name.
+**`cv_bridge` raises `KeyError` on a probability image.** Its encoding table stops at four channels.
+Per-class images must be packed by hand; see `_imgmsg` in `scripts/segformer_evidential_node.py`.
 
-### Mapper should use YAML only
+**A checkpoint will not load.** Load it through `scripts/evidential/ckpt_io.py`, which handles
+checkpoints pickled under NumPy 2 and the `transformers` module renaming.
 
-The mapper and semantic cloud already load [`config/hesfm_params.yaml`](config/hesfm_params.yaml). If you want a parameter to be YAML-driven, remove or avoid duplicate launch-time overrides for that same parameter.
+**Map coverage is very low.** `kernel.length_scale_*` is a Mahalanobis multiplier. See
+[Configuration](#configuration).
 
-### Split pipeline across terminals
+**A benchmark run prints `*** NOT COMPARABLE`.** A class present in the dataset had no ground truth
+in the evaluated window, so the mIoU is not comparable to a full-sequence number. Run a full
+sequence.
 
-Use [`scripts/tmux_hesfm_pipeline.sh`](scripts/tmux_hesfm_pipeline.sh) or launch:
+## Acknowledgement
 
-1. `d455_camera.launch`
-2. `segmentation_only.launch launch_camera:=false`
-3. `mapper_only.launch`
-4. RViz separately if needed
+This work builds on the Bayesian Kernel Inference mapping line, in particular S-BKI and its
+evidential successors, whose published protocols and baseline numbers we reproduce for comparison.
+The segmentation backbone is SegFormer. The off-road evaluation uses RELLIS-3D and RUGD.
 
 ## Citation
 
-If you use HESFM in research, please cite:
-
 ```bibtex
 @article{anonymous2026hesfm,
-  title={HESFM: Hierarchical Evidential Semantic-Functional Mapping for Uncertainty-Aware Robot Navigation},
-  author={Anonymous Authors},
-  journal={},
-  year={2026},
-  pages={}
+  title   = {HESFM: Hierarchical Evidential Semantic-Functional Mapping
+             for Uncertainty-Aware Robot Navigation},
+  author  = {Anonymous Authors},
+  year    = {2026},
+  note    = {Under review}
 }
 ```
 
 ## License
 
-This project is licensed under the BSD 3-Clause License. See [LICENSE](LICENSE).
-
+BSD 3-Clause. See [LICENSE](LICENSE).

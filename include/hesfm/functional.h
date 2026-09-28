@@ -139,6 +139,24 @@ public:
     ~DoorwayReasoner() = default;
 
     /**
+     * @brief Least-squares plane through a point set (PCA).
+     *
+     * The normal is the eigenvector of the scatter matrix with the smallest
+     * eigenvalue and the plane passes through the centroid, so the returned
+     * (n, d) satisfies nᵀx + d = 0 there. An eigenvector's sign is arbitrary,
+     * so n is oriented deterministically into the +z hemisphere (ties broken
+     * towards +x then +y): n_z is then directly the horizontality measure of
+     * Eq. support_surface, and estimateDoorState() already handles two planes
+     * whose normals point in opposite directions.
+     *
+     * @return false — leaving @p plane untouched — for fewer than three points
+     *         or for a degenerate set (coincident or collinear to numerical
+     *         precision), where no plane is determined. Callers must fall back
+     *         rather than trust an arbitrary normal.
+     */
+    static bool fitPlane(const std::vector<Vector3d>& points, Plane& plane);
+
+    /**
      * @brief Estimate the traversal state of a detected door (Eq. door_state).
      *
      * A closed door is approximately coplanar with its supporting wall (small

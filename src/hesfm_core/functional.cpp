@@ -124,6 +124,63 @@ DoorwayReasoner::DoorwayReasoner() : config_() {}
 
 DoorwayReasoner::DoorwayReasoner(const FunctionalConfig& config) : config_(config) {}
 
+bool DoorwayReasoner::fitPlane(const std::vector<Vector3d>& points, Plane& plane) {
+    const size_t n = points.size();
+    if (n < 3) {
+        return false;  // fewer than three points determine no plane
+    }
+
+    Vector3d centroid = Vector3d::Zero();
+    for (const auto& p : points) centroid += p;
+    centroid /= static_cast<double>(n);
+
+    // Scatter matrix S = Σ (p − c)(p − c)ᵀ. Its eigenvector for the smallest
+    // eigenvalue minimises Σ (nᵀ(p − c))², i.e. the total squared distance to
+    // the plane — the least-squares plane normal.
+    Matrix3d scatter = Matrix3d::Zero();
+    for (const auto& p : points) {
+        const Vector3d d = p - centroid;
+        scatter.noalias() += d * d.transpose();
+    }
+
+    Eigen::SelfAdjointEigenSolver<Matrix3d> es(scatter);
+    if (es.info() != Eigen::Success) {
+        return false;
+    }
+    const Vector3d& lambda = es.eigenvalues();  // ascending
+
+    // Degeneracy guard. A coincident or collinear set has TWO vanishing
+    // eigenvalues, so the smallest eigenvector — and with it the normal — is
+    // arbitrary; a plane fitted to a line of voxels would point anywhere.
+    // Scale-free test on the middle eigenvalue against the largest.
+    if (lambda(2) <= 0.0 || lambda(1) <= 1e-9 * lambda(2)) {
+        return false;
+    }
+
+    Vector3d normal = es.eigenvectors().col(0);
+    const double norm = normal.norm();
+    if (norm < EPSILON) {
+        return false;
+    }
+    normal /= norm;
+
+    // Orient into the +z hemisphere (see the header): the eigenvector's sign is
+    // arbitrary, and n_z must be the horizontality measure, not ±it. A vertical
+    // plane has n_z = 0, so the tie is broken towards +x and then +y to keep
+    // the normal of a wall stable from one fit to the next.
+    constexpr double kOrientTol = 1e-12;
+    const bool flip =
+        (normal.z() < -kOrientTol) ||
+        (std::abs(normal.z()) <= kOrientTol &&
+         (normal.x() < -kOrientTol ||
+          (std::abs(normal.x()) <= kOrientTol && normal.y() < -kOrientTol)));
+    if (flip) normal = -normal;
+
+    plane.normal = normal;
+    plane.d = -normal.dot(centroid);
+    return true;
+}
+
 DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Plane& wall,
                                              double vacuity) const {
     // Vacuity guard takes precedence (Eq. door_state, "unknown" branch).

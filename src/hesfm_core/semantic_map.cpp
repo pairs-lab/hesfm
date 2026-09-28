@@ -10,8 +10,15 @@
 #include <numeric>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <set>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace hesfm {
 
@@ -54,14 +61,9 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
     // Track modified cells for deferred extended-attribute update
     std::unordered_set<size_t> modified_hashes;
 
-    // Direct hash from grid indices (avoids position→index→hash round-trip)
-    auto hashFromIndex = [](int ix, int iy, int iz) -> size_t {
-        size_t h = 0;
-        h ^= std::hash<int>()(ix) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<int>()(iy) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<int>()(iz) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        return h;
-    };
+    // Direct hash from grid indices (avoids position→index→hash round-trip);
+    // SemanticMap::hashFromIndex is the same key, shared with the neighbour
+    // lookups of gatherPlaneNeighbours().
 
     const double two_pi = 2.0 * M_PI;
     const double inv_two_pi = 1.0 / two_pi;
@@ -210,49 +212,14 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
     }
 
     // ==== DEFERRED: extended attributes (single pass, once per cell) ====
+    // Evaluated once, not per cell: outdoors, or with the doorway flag off,
+    // this is false and the loop below does exactly what it did before the
+    // geometry was wired in.
+    const bool doorway_active = doorwayReasoningActive();
     for (size_t hash : modified_hashes) {
         auto it = cells_.find(hash);
         if (it == cells_.end()) continue;
-        MapCell& cell = it->second;
-
-        int pred_class = cell.state.getPredictedClass();
-
-        cell.dynamic_status.update(pred_class, cell.state.last_update_time);
-        cell.state.is_dynamic = cell.dynamic_status.is_dynamic;
-        cell.affordances.fromSemanticClass(pred_class);
-
-        // Normalise the kernel-weighted fused vacuity u(x) and conflict δ(x).
-        if (cell.weight_acc > EPSILON) {
-            cell.vacuity  = std::clamp(cell.vacuity_acc / cell.weight_acc, 0.0, 1.0);
-            cell.conflict = std::clamp(cell.conflict_acc / cell.weight_acc, 0.0, 1.0);
-        }
-
-        if (functional_cfg_.enable) {
-            // Evidential functional layer + costmap (Eq. traversability,
-            // obstacle_risk, support_surface, costmap) — derives the cost
-            // directly from (p, u, δ) rather than a hand-coded class table.
-            VectorXd probs = cell.state.getProbabilities();
-            std::vector<double> p(probs.data(), probs.data() + probs.size());
-            // Surface normal is unavailable at the cell level (support surface
-            // is informational only and does not enter the costmap); pass a
-            // permissive n_z so f_supp reflects the semantic prior.
-            cell.functional = functional_layer_.compute(p, cell.vacuity,
-                                                         cell.conflict, /*n_z=*/1.0);
-            double cost = functional_layer_.evidentialCost(
-                cell.functional, cell.vacuity, cell.conflict, /*door_closed=*/false);
-            cell.nav_cost = functional_layer_.costToOccupancy(cost);
-        } else {
-            // Legacy discrete class→cost fallback.
-            if (cell.affordances.has(AffordanceType::TRAVERSABLE)) {
-                cell.nav_cost = 0;
-            } else if (cell.affordances.has(AffordanceType::AVOIDABLE)) {
-                cell.nav_cost = 100;
-            } else if (traversable_classes_.count(pred_class) > 0) {
-                cell.nav_cost = 0;
-            } else if (cell.state.getConfidence() > 0.5) {
-                cell.nav_cost = 100;
-            }
-        }
+        finalizeCell(it->second, doorway_active, /*update_dynamic=*/true);
     }
 
     // Accumulate dirty hashes for incremental publish
@@ -285,6 +252,184 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
             }
         }
     }
+}
+
+// =============================================================================
+// Functional / doorway derivation (Sec. III-F)
+// =============================================================================
+
+size_t SemanticMap::hashFromIndex(int ix, int iy, int iz) {
+    // Must stay byte-identical to positionToHash() and MapCell::getHash().
+    size_t h = 0;
+    h ^= std::hash<int>()(ix) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>()(iy) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>()(iz) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+}
+
+bool SemanticMap::doorwayReasoningActive() const {
+    // Sec. III-B: f_supp / f_door and the closed-door cost term are indoor
+    // affordances. Outdoors (and with the flag off) nothing below runs, so the
+    // outdoor path is exactly what it was before this was wired in.
+    if (!functional_cfg_.enable) return false;
+    if (!functional_cfg_.enable_doorway_reasoning) return false;
+    if (functional_cfg_.environment != Environment::INDOOR) return false;
+    // Nothing to fit a plane for if no cell can ever be a candidate.
+    if (functional_cfg_.support_classes.empty() &&
+        functional_cfg_.door_classes.empty()) return false;
+    return functional_cfg_.plane_fit_radius > 0.0 && config_.resolution > 0.0;
+}
+
+void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
+                                        std::vector<Vector3d>& patch,
+                                        std::vector<Vector3d>& wall) {
+    patch.clear();
+    wall.clear();
+
+    const double res = config_.resolution;
+    const double radius = functional_cfg_.plane_fit_radius;
+    if (res <= 0.0 || radius <= 0.0) return;
+
+    // Rebuild the offset sphere only when its shape changed.
+    if (plane_offsets_.empty() || plane_offsets_res_ != res ||
+        plane_offsets_radius_ != radius) {
+        plane_offsets_.clear();
+        plane_offsets_res_ = res;
+        plane_offsets_radius_ = radius;
+        const int R = static_cast<int>(std::floor(radius / res));
+        const double r2 = radius * radius;
+        plane_offsets_.reserve(static_cast<size_t>((2 * R + 1) * (2 * R + 1)));
+        for (int dx = -R; dx <= R; ++dx) {
+            for (int dy = -R; dy <= R; ++dy) {
+                for (int dz = -R; dz <= R; ++dz) {
+                    const double ex = dx * res, ey = dy * res, ez = dz * res;
+                    if (ex * ex + ey * ey + ez * ez > r2) continue;
+                    plane_offsets_.push_back({dx, dy, dz});
+                }
+            }
+        }
+    }
+    if (plane_offsets_.empty()) return;
+
+    patch.reserve(plane_offsets_.size());
+    if (need_wall) wall.reserve(plane_offsets_.size());
+
+    for (const auto& off : plane_offsets_) {
+        const int nx = cell.ix + off[0];
+        const int ny = cell.iy + off[1];
+        const int nz = cell.iz + off[2];
+        auto it = cells_.find(hashFromIndex(nx, ny, nz));
+        if (it == cells_.end()) continue;
+        const MapCell& nb = it->second;
+        // cells_ is keyed by a hash of the index triple with no collision
+        // resolution, so confirm the cell really is the neighbour asked for.
+        // A collided cell lies somewhere else entirely and would corrupt the fit.
+        if (nb.ix != nx || nb.iy != ny || nb.iz != nz) continue;
+        if (!nb.state.isObserved()) continue;
+        if (need_wall &&
+            functional_cfg_.obstacle_classes.count(nb.state.getPredictedClass()) > 0) {
+            wall.push_back(nb.position);
+        } else {
+            patch.push_back(nb.position);
+        }
+    }
+}
+
+void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
+                               bool update_dynamic) {
+    const int pred_class = cell.state.getPredictedClass();
+
+    if (update_dynamic) {
+        cell.dynamic_status.update(pred_class, cell.state.last_update_time);
+        cell.state.is_dynamic = cell.dynamic_status.is_dynamic;
+    }
+    cell.affordances.fromSemanticClass(pred_class);
+
+    // Normalise the kernel-weighted fused vacuity u(x) and conflict δ(x).
+    if (cell.weight_acc > EPSILON) {
+        cell.vacuity  = std::clamp(cell.vacuity_acc / cell.weight_acc, 0.0, 1.0);
+        cell.conflict = std::clamp(cell.conflict_acc / cell.weight_acc, 0.0, 1.0);
+    }
+
+    if (functional_cfg_.enable) {
+        // Evidential functional layer + costmap (Eq. traversability,
+        // obstacle_risk, support_surface, costmap) — derives the cost
+        // directly from (p, u, δ) rather than a hand-coded class table.
+        VectorXd probs = cell.state.getProbabilities();
+        std::vector<double> p(probs.data(), probs.data() + probs.size());
+
+        // Local geometry for Eq. support_surface and Eq. door_state. Without it
+        // (outdoors, flag off, or no plane fit possible) n_z stays at the
+        // permissive 1.0 and the door state stays unknown — the behaviour this
+        // map had before the reasoner was wired in.
+        double n_z = 1.0;
+        bool door_closed = false;
+
+        if (doorway_active) {
+            const bool is_door =
+                functional_cfg_.door_classes.count(pred_class) > 0;
+            const bool is_support =
+                functional_cfg_.support_classes.count(pred_class) > 0;
+
+            if (is_door || is_support) {
+                // A plane needs three points however low the config goes.
+                const int min_cells =
+                    std::max(3, functional_cfg_.plane_fit_min_cells);
+                std::vector<Vector3d> patch, wall_pts;
+                gatherPlaneNeighbours(cell, /*need_wall=*/is_door, patch, wall_pts);
+
+                Plane local;
+                if (static_cast<int>(patch.size()) >= min_cells &&
+                    DoorwayReasoner::fitPlane(patch, local)) {
+                    cell.surface_normal = local.normal;
+                    cell.surface_normal_valid = true;
+                    // Oriented into +z by fitPlane, so this is the |n_z| the
+                    // horizontality test 1[n_z > τ_n] expects.
+                    n_z = local.normal.z();
+
+                    if (is_door && static_cast<int>(wall_pts.size()) >= min_cells) {
+                        Plane wall_plane;
+                        if (DoorwayReasoner::fitPlane(wall_pts, wall_plane)) {
+                            // Eq. door_state. Above U_door this returns UNKNOWN,
+                            // which is NOT closed and adds no cost.
+                            cell.door_state = doorway_reasoner_.estimateDoorState(
+                                local, wall_plane, cell.vacuity);
+                            door_closed = (cell.door_state == DoorState::CLOSED);
+                        }
+                    }
+                }
+            }
+        }
+
+        cell.functional = functional_layer_.compute(p, cell.vacuity,
+                                                    cell.conflict, n_z);
+        double cost = functional_layer_.evidentialCost(
+            cell.functional, cell.vacuity, cell.conflict, door_closed);
+        cell.nav_cost = functional_layer_.costToOccupancy(cost);
+    } else {
+        // Legacy discrete class→cost fallback.
+        if (cell.affordances.has(AffordanceType::TRAVERSABLE)) {
+            cell.nav_cost = 0;
+        } else if (cell.affordances.has(AffordanceType::AVOIDABLE)) {
+            cell.nav_cost = 100;
+        } else if (traversable_classes_.count(pred_class) > 0) {
+            cell.nav_cost = 0;
+        } else if (cell.state.getConfidence() > 0.5) {
+            cell.nav_cost = 100;
+        }
+    }
+}
+
+size_t SemanticMap::refreshFunctionalState() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const bool doorway_active = doorwayReasoningActive();
+    size_t n = 0;
+    for (auto& entry : cells_) {
+        if (!entry.second.state.isObserved()) continue;
+        finalizeCell(entry.second, doorway_active, /*update_dynamic=*/false);
+        ++n;
+    }
+    return n;
 }
 
 void SemanticMap::updateCell(const Vector3d& position,
@@ -678,118 +823,542 @@ size_t SemanticMap::pruneByObservationCount(int min_observations) {
 // =============================================================================
 // Map I/O
 // =============================================================================
+//
+// On-disk format (YAML-compatible, parsed by hand so the core keeps no
+// yaml-cpp dependency on this path).
+//
+//   version 1  (a file with no `version:` key — everything written before
+//              2026-09) stored only pos/class/confidence/observations, so a
+//              reload rebuilt the argmax with a +5.0 log-odds bump and lost the
+//              log-odds vector, the evidential state (vacuity, conflict, the
+//              EMA accumulators), the functional attributes, nav_cost, the
+//              surface normal, the door state, last_update_time, reachability
+//              and the dynamic-object bookkeeping. load() still reads such a
+//              file, defaults those fields exactly as it used to, and warns
+//              naming every field it could not restore.
+//
+//   version 2  round-trips every field of MapCell and SemanticState. Doubles
+//              are written with max_digits10 (17) significant digits, which is
+//              exact for IEEE-754 binary64, and ±inf / nan are written in
+//              YAML's canonical .inf / -.inf / .nan spelling. `class:` and
+//              `confidence:` are still emitted, marked derived, so the file
+//              stays readable and an older binary degrades to the version-1
+//              reading of a version-2 file instead of failing.
+//
+// Only the yaml format is implemented. SaveMap.srv also advertises
+// pcd/ply/bt/ot/msgpack; save() rejects those with an explicit message rather
+// than returning false after writing nothing.
+
+namespace {
+
+/// Canonical text for a double that survives a round-trip through parseMapDouble.
+std::string fmtMapDouble(double v) {
+    if (std::isnan(v)) return ".nan";
+    if (std::isinf(v)) return v > 0.0 ? ".inf" : "-.inf";
+    std::ostringstream os;
+    os << std::setprecision(std::numeric_limits<double>::max_digits10) << v;
+    return os.str();
+}
+
+std::string trimMapToken(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+/// Inverse of fmtMapDouble. Throws std::invalid_argument on garbage, which
+/// load() catches and reports.
+double parseMapDouble(const std::string& token) {
+    const std::string s = trimMapToken(token);
+    if (s == ".inf" || s == "+.inf" || s == ".Inf" || s == ".INF" ||
+        s == "inf" || s == "+inf" || s == "Infinity")
+        return std::numeric_limits<double>::infinity();
+    if (s == "-.inf" || s == "-.Inf" || s == "-.INF" || s == "-inf" || s == "-Infinity")
+        return -std::numeric_limits<double>::infinity();
+    if (s == ".nan" || s == ".NaN" || s == ".NAN" || s == "nan")
+        return std::numeric_limits<double>::quiet_NaN();
+    return std::stod(s);
+}
+
+/// Text after the first ':' of "key: value".
+std::string mapValueOf(const std::string& line) {
+    size_t colon = line.find(':');
+    if (colon == std::string::npos) return std::string();
+    return trimMapToken(line.substr(colon + 1));
+}
+
+/// Comma-separated tokens of a flow sequence "[a, b, c]" anywhere in the line.
+std::vector<std::string> parseMapList(const std::string& line) {
+    std::vector<std::string> out;
+    size_t open = line.find('[');
+    size_t close = line.rfind(']');
+    if (open == std::string::npos || close == std::string::npos || close < open) return out;
+    const std::string body = line.substr(open + 1, close - open - 1);
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        size_t comma = body.find(',', pos);
+        std::string tok = trimMapToken(body.substr(pos, comma == std::string::npos
+                                                      ? std::string::npos : comma - pos));
+        if (!tok.empty()) out.push_back(tok);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+/// Keys that exist only in version 2, in the order they are written. Used to
+/// tell the user which fields a legacy file could not supply.
+const char* const kV2CellKeys[] = {
+    "log_odds", "last_update", "is_dynamic", "reachability", "aff_values",
+    "vacuity", "conflict", "ema", "nav_cost", "fa", "normal", "normal_valid",
+    "door_state", "dyn", "reach", "aff_bits"
+};
+
+}  // namespace
 
 bool SemanticMap::save(const std::string& filepath, const std::string& format) const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    
-    if (format == "yaml") {
-        std::ofstream file(filepath);
-        if (!file.is_open()) return false;
-        
-        file << "# HESFM Semantic Map\n";
-        file << "resolution: " << config_.resolution << "\n";
-        file << "origin: [" << config_.origin_x << ", " 
-             << config_.origin_y << ", " << config_.origin_z << "]\n";
-        file << "num_classes: " << config_.num_classes << "\n";
-        file << "num_cells: " << cells_.size() << "\n";
-        file << "cells:\n";
-        
-        for (const auto& [hash, cell] : cells_) {
-            file << "  - pos: [" << cell.position.x() << ", " 
-                 << cell.position.y() << ", " << cell.position.z() << "]\n";
-            file << "    class: " << cell.state.getPredictedClass() << "\n";
-            file << "    confidence: " << cell.state.getConfidence() << "\n";
-            file << "    observations: " << cell.state.observation_count << "\n";
-        }
-        
-        file.close();
-        return true;
+    if (format != "yaml") {
+        static const std::set<std::string> advertised =
+            {"pcd", "ply", "bt", "ot", "msgpack"};
+        std::cerr << "[hesfm map] save(): format '" << format << "' is "
+                  << (advertised.count(format)
+                          ? "advertised by SaveMap.srv but NOT implemented"
+                          : "not a recognised map format")
+                  << ". The only implemented format is 'yaml'. Nothing was written to '"
+                  << filepath << "'." << std::endl;
+        return false;
     }
-    
-    return false;
+
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+
+    std::ofstream file(filepath);
+    if (!file.is_open()) {
+        std::cerr << "[hesfm map] save(): cannot open '" << filepath
+                  << "' for writing." << std::endl;
+        return false;
+    }
+
+    file << "# HESFM Semantic Map\n";
+    file << "# Full-state format. Doubles carry "
+         << std::numeric_limits<double>::max_digits10
+         << " significant digits (exact for binary64);\n";
+    file << "# .inf / -.inf / .nan are YAML's canonical non-finite spellings.\n";
+    file << "# Per-cell field order:\n";
+    file << "#   log_odds     h_c for every class, full precision\n";
+    file << "#   last_update  SemanticState::last_update_time\n";
+    file << "#   ema          [vacuity_acc, conflict_acc, weight_acc]\n";
+    file << "#   fa           FunctionalAttributes [traversable, obstacle, support, doorway, confidence]\n";
+    file << "#   normal       fitted surface normal; normal_valid gates it\n";
+    file << "#   door_state   0=open 1=closed 2=unknown (DoorState)\n";
+    file << "#   dyn          DynamicObjectStatus [is_dynamic, transition_count, previous_class,\n";
+    file << "#                last_transition_time, occupancy_confidence, observation_frames, occupied_frames]\n";
+    file << "#   reach        ReachabilityInfo [is_reachable, probability, distance,\n";
+    file << "#                last_evaluated, reachable_count, evaluation_count]\n";
+    file << "#   class / confidence are DERIVED from log_odds and are read back only\n";
+    file << "#   from a version-1 file.\n";
+    file << "version: " << kMapFormatVersion << "\n";
+    file << "resolution: " << fmtMapDouble(config_.resolution) << "\n";
+    file << "origin: [" << fmtMapDouble(config_.origin_x) << ", "
+         << fmtMapDouble(config_.origin_y) << ", "
+         << fmtMapDouble(config_.origin_z) << "]\n";
+    file << "size: [" << fmtMapDouble(config_.size_x) << ", "
+         << fmtMapDouble(config_.size_y) << ", "
+         << fmtMapDouble(config_.size_z) << "]\n";
+    file << "num_classes: " << config_.num_classes << "\n";
+    file << "log_odds_bounds: [" << fmtMapDouble(config_.log_odds_min) << ", "
+         << fmtMapDouble(config_.log_odds_max) << "]\n";
+    file << "prior_prob: " << fmtMapDouble(config_.prior_prob) << "\n";
+    file << "evidential_ema_decay: " << fmtMapDouble(config_.evidential_ema_decay) << "\n";
+    file << "total_observations: " << total_observations_ << "\n";
+    file << "map_last_update_time: " << fmtMapDouble(last_update_time_) << "\n";
+    file << "num_cells: " << cells_.size() << "\n";
+    file << "cells:\n";
+
+    for (const auto& [hash, cell] : cells_) {
+        (void)hash;
+        const SemanticState& st = cell.state;
+
+        file << "  - pos: [" << fmtMapDouble(cell.position.x()) << ", "
+             << fmtMapDouble(cell.position.y()) << ", "
+             << fmtMapDouble(cell.position.z()) << "]\n";
+        // Derived, for readability and for version-1 readers.
+        file << "    class: " << st.getPredictedClass() << "\n";
+        file << "    confidence: " << fmtMapDouble(st.getConfidence()) << "\n";
+        file << "    observations: " << st.observation_count << "\n";
+
+        file << "    log_odds: [";
+        for (int i = 0; i < st.log_odds.size(); ++i) {
+            if (i) file << ", ";
+            file << fmtMapDouble(st.log_odds(i));
+        }
+        file << "]\n";
+        file << "    last_update: " << fmtMapDouble(st.last_update_time) << "\n";
+        file << "    is_dynamic: " << (st.is_dynamic ? 1 : 0) << "\n";
+        file << "    reachability: " << fmtMapDouble(st.reachability) << "\n";
+        if (!st.affordances.empty()) {
+            file << "    aff_values: [";
+            for (size_t i = 0; i < st.affordances.size(); ++i) {
+                if (i) file << ", ";
+                file << fmtMapDouble(st.affordances[i]);
+            }
+            file << "]\n";
+        }
+
+        file << "    vacuity: " << fmtMapDouble(cell.vacuity) << "\n";
+        file << "    conflict: " << fmtMapDouble(cell.conflict) << "\n";
+        file << "    ema: [" << fmtMapDouble(cell.vacuity_acc) << ", "
+             << fmtMapDouble(cell.conflict_acc) << ", "
+             << fmtMapDouble(cell.weight_acc) << "]\n";
+        file << "    nav_cost: " << static_cast<int>(cell.nav_cost) << "\n";
+        file << "    fa: [" << fmtMapDouble(cell.functional.traversable) << ", "
+             << fmtMapDouble(cell.functional.obstacle) << ", "
+             << fmtMapDouble(cell.functional.support) << ", "
+             << fmtMapDouble(cell.functional.doorway) << ", "
+             << fmtMapDouble(cell.functional.confidence) << "]\n";
+        file << "    normal: [" << fmtMapDouble(cell.surface_normal.x()) << ", "
+             << fmtMapDouble(cell.surface_normal.y()) << ", "
+             << fmtMapDouble(cell.surface_normal.z()) << "]\n";
+        file << "    normal_valid: " << (cell.surface_normal_valid ? 1 : 0) << "\n";
+        file << "    door_state: " << static_cast<int>(cell.door_state) << "\n";
+        file << "    dyn: [" << (cell.dynamic_status.is_dynamic ? 1 : 0) << ", "
+             << cell.dynamic_status.transition_count << ", "
+             << cell.dynamic_status.previous_class << ", "
+             << fmtMapDouble(cell.dynamic_status.last_transition_time) << ", "
+             << fmtMapDouble(cell.dynamic_status.occupancy_confidence) << ", "
+             << cell.dynamic_status.observation_frames << ", "
+             << cell.dynamic_status.occupied_frames << "]\n";
+        file << "    reach: [" << (cell.reachability.is_reachable ? 1 : 0) << ", "
+             << fmtMapDouble(cell.reachability.probability) << ", "
+             << fmtMapDouble(cell.reachability.distance) << ", "
+             << fmtMapDouble(cell.reachability.last_evaluated) << ", "
+             << cell.reachability.reachable_count << ", "
+             << cell.reachability.evaluation_count << "]\n";
+        file << "    aff_bits: " << static_cast<unsigned>(cell.affordances.bits) << "\n";
+    }
+
+    file.close();
+    if (!file) {
+        std::cerr << "[hesfm map] save(): write to '" << filepath
+                  << "' failed after " << cells_.size() << " cells." << std::endl;
+        return false;
+    }
+    return true;
 }
 
 bool SemanticMap::load(const std::string& filepath) {
     std::ifstream file(filepath);
-    if (!file.is_open()) return false;
+    if (!file.is_open()) {
+        std::cerr << "[hesfm map] load(): cannot open '" << filepath << "'."
+                  << std::endl;
+        return false;
+    }
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
+
+    // Nothing below this point mutates the map until the file parses far
+    // enough to know its version and geometry, but the cells themselves are
+    // replaced in place — same contract as before.
     cells_.clear();
+    dirty_hashes_.clear();
     total_observations_ = 0;
+    loaded_format_version_ = 0;
+
+    int version = 1;                  // no `version:` key == the legacy format
+    bool in_cells = false;
+    size_t skipped_out_of_bounds = 0;
+    std::set<std::string> unknown_keys;
+    std::set<std::string> seen_cell_keys;
+    bool have_total_observations = false;
+    size_t declared_total_observations = 0;
+
+    // Scratch cell, flushed when the next "- pos:" or EOF arrives.
+    bool have_cell = false;
+    MapCell pending(config_.num_classes);
+    int pending_class = 0;            // version-1 only
+
+    auto commit = [&]() {
+        if (!have_cell) return;
+        int ix = 0, iy = 0, iz = 0;
+        if (!positionToIndex(pending.position, ix, iy, iz)) {
+            // Before the format was versioned this fell through
+            // getOrCreateCell(), which ignores the bounds check and stored the
+            // cell at uninitialised indices. Skipping and counting is the
+            // honest behaviour.
+            ++skipped_out_of_bounds;
+            return;
+        }
+        const size_t hash = positionToHash(pending.position);
+
+        if (version < kMapFormatVersion) {
+            // Legacy reconstruction, exactly what load() did before the format
+            // was versioned: bump the stored argmax by +5.0 on top of whatever
+            // the cell already holds, copy the observation count, re-derive the
+            // extended attributes, and leave every other field at its default.
+            auto [it, inserted] = cells_.try_emplace(hash, config_.num_classes);
+            MapCell& cell = it->second;
+            if (inserted) {
+                cell.ix = ix;
+                cell.iy = iy;
+                cell.iz = iz;
+                cell.position = indexToPosition(ix, iy, iz);
+            }
+            if (pending_class >= 0 && pending_class < config_.num_classes) {
+                cell.state.log_odds(pending_class) =
+                    clampLogOdds(cell.state.log_odds(pending_class) + 5.0);
+            }
+            cell.state.observation_count = pending.state.observation_count;
+            cell.updateFunctionalAttributes(0.0);
+            return;
+        }
+
+        pending.ix = ix;
+        pending.iy = iy;
+        pending.iz = iz;
+        pending.position = indexToPosition(ix, iy, iz);
+        cells_.insert_or_assign(hash, pending);
+    };
+
+    auto resetPending = [&]() {
+        pending = MapCell(config_.num_classes);
+        pending_class = 0;
+        have_cell = false;
+    };
 
     std::string line;
-    bool in_cells = false;
-    Vector3d pos = Vector3d::Zero();
-    int cls = 0;
-    double conf = 0.0;
-    int obs = 0;
-    bool have_pos = false;
+    size_t line_no = 0;
+    try {
+        while (std::getline(file, line)) {
+            ++line_no;
+            size_t start = line.find_first_not_of(" \t");
+            if (start == std::string::npos) continue;
+            line = line.substr(start);
+            if (line[0] == '#') continue;
 
-    while (std::getline(file, line)) {
-        // Trim leading whitespace
-        size_t start = line.find_first_not_of(" \t");
-        if (start == std::string::npos) continue;
-        line = line.substr(start);
-
-        if (line[0] == '#') continue;
-
-        // Header fields
-        if (!in_cells) {
-            if (line.rfind("resolution:", 0) == 0)
-                config_.resolution = std::stod(line.substr(12));
-            else if (line.rfind("num_classes:", 0) == 0)
-                config_.num_classes = std::stoi(line.substr(13));
-            else if (line.rfind("cells:", 0) == 0)
-                in_cells = true;
-            continue;
-        }
-
-        // Inside cells section
-        if (line.rfind("- pos: [", 0) == 0) {
-            // Flush previous cell if we have one
-            if (have_pos) {
-                MapCell& cell = getOrCreateCell(pos);
-                // Set predicted class via log-odds bump
-                if (cls >= 0 && cls < config_.num_classes) {
-                    cell.state.log_odds(cls) += 5.0;  // Strong prior
-                    cell.state.log_odds(cls) = clampLogOdds(cell.state.log_odds(cls));
+            if (!in_cells) {
+                if (line.rfind("cells:", 0) == 0) {
+                    in_cells = true;
+                } else if (line.rfind("version:", 0) == 0) {
+                    version = std::stoi(mapValueOf(line));
+                    if (version > kMapFormatVersion) {
+                        std::cerr << "[hesfm map] load(): '" << filepath
+                                  << "' declares format version " << version
+                                  << " but this build writes version "
+                                  << kMapFormatVersion
+                                  << "; unknown per-cell fields will be skipped."
+                                  << std::endl;
+                    }
+                } else if (line.rfind("resolution:", 0) == 0) {
+                    config_.resolution = parseMapDouble(mapValueOf(line));
+                } else if (line.rfind("num_classes:", 0) == 0) {
+                    config_.num_classes = std::stoi(mapValueOf(line));
+                    pending = MapCell(config_.num_classes);
+                } else if (line.rfind("origin:", 0) == 0) {
+                    auto v = parseMapList(line);
+                    if (v.size() == 3) {
+                        config_.origin_x = parseMapDouble(v[0]);
+                        config_.origin_y = parseMapDouble(v[1]);
+                        config_.origin_z = parseMapDouble(v[2]);
+                    }
+                } else if (line.rfind("size:", 0) == 0) {
+                    auto v = parseMapList(line);
+                    if (v.size() == 3) {
+                        config_.size_x = parseMapDouble(v[0]);
+                        config_.size_y = parseMapDouble(v[1]);
+                        config_.size_z = parseMapDouble(v[2]);
+                    }
+                } else if (line.rfind("log_odds_bounds:", 0) == 0) {
+                    auto v = parseMapList(line);
+                    if (v.size() == 2) {
+                        config_.log_odds_min = parseMapDouble(v[0]);
+                        config_.log_odds_max = parseMapDouble(v[1]);
+                    }
+                } else if (line.rfind("prior_prob:", 0) == 0) {
+                    config_.prior_prob = parseMapDouble(mapValueOf(line));
+                } else if (line.rfind("evidential_ema_decay:", 0) == 0) {
+                    config_.evidential_ema_decay = parseMapDouble(mapValueOf(line));
+                } else if (line.rfind("total_observations:", 0) == 0) {
+                    declared_total_observations =
+                        static_cast<size_t>(std::stoull(mapValueOf(line)));
+                    have_total_observations = true;
+                } else if (line.rfind("map_last_update_time:", 0) == 0) {
+                    last_update_time_ = parseMapDouble(mapValueOf(line));
                 }
-                cell.state.observation_count = obs;
-                cell.updateFunctionalAttributes(0.0);
+                continue;
             }
-            // Parse "- pos: [x, y, z]"
-            size_t bracket = line.find('[');
-            size_t end_bracket = line.find(']');
-            if (bracket != std::string::npos && end_bracket != std::string::npos) {
-                std::string coords = line.substr(bracket + 1, end_bracket - bracket - 1);
-                std::istringstream ss(coords);
-                char comma;
-                ss >> pos.x() >> comma >> pos.y() >> comma >> pos.z();
-                have_pos = true;
+
+            if (line.rfind("- pos:", 0) == 0) {
+                commit();
+                resetPending();
+                auto v = parseMapList(line);
+                if (v.size() == 3) {
+                    pending.position = Vector3d(parseMapDouble(v[0]),
+                                                parseMapDouble(v[1]),
+                                                parseMapDouble(v[2]));
+                    have_cell = true;
+                }
+                continue;
             }
-        } else if (line.rfind("class:", 0) == 0) {
-            cls = std::stoi(line.substr(7));
-        } else if (line.rfind("confidence:", 0) == 0) {
-            conf = std::stod(line.substr(12));
-            (void)conf;  // confidence is derived from log-odds
-        } else if (line.rfind("observations:", 0) == 0) {
-            obs = std::stoi(line.substr(14));
+            if (!have_cell) continue;
+
+            if (line.rfind("class:", 0) == 0) {
+                pending_class = std::stoi(mapValueOf(line));   // derived in v2
+            } else if (line.rfind("confidence:", 0) == 0) {
+                // Derived from log_odds; never read back.
+            } else if (line.rfind("observations:", 0) == 0) {
+                pending.state.observation_count = std::stoi(mapValueOf(line));
+            } else if (line.rfind("log_odds:", 0) == 0) {
+                seen_cell_keys.insert("log_odds");
+                auto v = parseMapList(line);
+                if (static_cast<int>(v.size()) == pending.state.log_odds.size()) {
+                    for (size_t i = 0; i < v.size(); ++i)
+                        pending.state.log_odds(static_cast<int>(i)) = parseMapDouble(v[i]);
+                } else {
+                    std::cerr << "[hesfm map] load(): line " << line_no << " of '"
+                              << filepath << "' has " << v.size()
+                              << " log-odds entries but the map has "
+                              << pending.state.log_odds.size()
+                              << " classes; cell left at the prior." << std::endl;
+                }
+            } else if (line.rfind("last_update:", 0) == 0) {
+                seen_cell_keys.insert("last_update");
+                pending.state.last_update_time = parseMapDouble(mapValueOf(line));
+            } else if (line.rfind("is_dynamic:", 0) == 0) {
+                seen_cell_keys.insert("is_dynamic");
+                pending.state.is_dynamic = (std::stoi(mapValueOf(line)) != 0);
+            } else if (line.rfind("reachability:", 0) == 0) {
+                seen_cell_keys.insert("reachability");
+                pending.state.reachability = parseMapDouble(mapValueOf(line));
+            } else if (line.rfind("aff_values:", 0) == 0) {
+                seen_cell_keys.insert("aff_values");
+                auto v = parseMapList(line);
+                pending.state.affordances.clear();
+                pending.state.affordances.reserve(v.size());
+                for (const auto& t : v) pending.state.affordances.push_back(parseMapDouble(t));
+            } else if (line.rfind("vacuity:", 0) == 0) {
+                seen_cell_keys.insert("vacuity");
+                pending.vacuity = parseMapDouble(mapValueOf(line));
+            } else if (line.rfind("conflict:", 0) == 0) {
+                seen_cell_keys.insert("conflict");
+                pending.conflict = parseMapDouble(mapValueOf(line));
+            } else if (line.rfind("ema:", 0) == 0) {
+                seen_cell_keys.insert("ema");
+                auto v = parseMapList(line);
+                if (v.size() == 3) {
+                    pending.vacuity_acc  = parseMapDouble(v[0]);
+                    pending.conflict_acc = parseMapDouble(v[1]);
+                    pending.weight_acc   = parseMapDouble(v[2]);
+                }
+            } else if (line.rfind("nav_cost:", 0) == 0) {
+                seen_cell_keys.insert("nav_cost");
+                pending.nav_cost = static_cast<int8_t>(std::stoi(mapValueOf(line)));
+            } else if (line.rfind("fa:", 0) == 0) {
+                seen_cell_keys.insert("fa");
+                auto v = parseMapList(line);
+                if (v.size() == 5) {
+                    pending.functional.traversable = parseMapDouble(v[0]);
+                    pending.functional.obstacle    = parseMapDouble(v[1]);
+                    pending.functional.support     = parseMapDouble(v[2]);
+                    pending.functional.doorway     = parseMapDouble(v[3]);
+                    pending.functional.confidence  = parseMapDouble(v[4]);
+                }
+            } else if (line.rfind("normal:", 0) == 0) {
+                seen_cell_keys.insert("normal");
+                auto v = parseMapList(line);
+                if (v.size() == 3)
+                    pending.surface_normal = Vector3d(parseMapDouble(v[0]),
+                                                      parseMapDouble(v[1]),
+                                                      parseMapDouble(v[2]));
+            } else if (line.rfind("normal_valid:", 0) == 0) {
+                seen_cell_keys.insert("normal_valid");
+                pending.surface_normal_valid = (std::stoi(mapValueOf(line)) != 0);
+            } else if (line.rfind("door_state:", 0) == 0) {
+                seen_cell_keys.insert("door_state");
+                int ds = std::stoi(mapValueOf(line));
+                if (ds >= 0 && ds <= static_cast<int>(DoorState::UNKNOWN))
+                    pending.door_state = static_cast<DoorState>(ds);
+            } else if (line.rfind("dyn:", 0) == 0) {
+                seen_cell_keys.insert("dyn");
+                auto v = parseMapList(line);
+                if (v.size() == 7) {
+                    pending.dynamic_status.is_dynamic = (std::stoi(v[0]) != 0);
+                    pending.dynamic_status.transition_count = std::stoi(v[1]);
+                    pending.dynamic_status.previous_class = std::stoi(v[2]);
+                    pending.dynamic_status.last_transition_time = parseMapDouble(v[3]);
+                    pending.dynamic_status.occupancy_confidence = parseMapDouble(v[4]);
+                    pending.dynamic_status.observation_frames = std::stoi(v[5]);
+                    pending.dynamic_status.occupied_frames = std::stoi(v[6]);
+                }
+            } else if (line.rfind("reach:", 0) == 0) {
+                seen_cell_keys.insert("reach");
+                auto v = parseMapList(line);
+                if (v.size() == 6) {
+                    pending.reachability.is_reachable = (std::stoi(v[0]) != 0);
+                    pending.reachability.probability = parseMapDouble(v[1]);
+                    pending.reachability.distance = parseMapDouble(v[2]);
+                    pending.reachability.last_evaluated = parseMapDouble(v[3]);
+                    pending.reachability.reachable_count = std::stoi(v[4]);
+                    pending.reachability.evaluation_count = std::stoi(v[5]);
+                }
+            } else if (line.rfind("aff_bits:", 0) == 0) {
+                seen_cell_keys.insert("aff_bits");
+                pending.affordances.bits =
+                    static_cast<uint16_t>(std::stoul(mapValueOf(line)));
+            } else {
+                size_t colon = line.find(':');
+                if (colon != std::string::npos)
+                    unknown_keys.insert(line.substr(0, colon));
+            }
         }
+        commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[hesfm map] load(): parse error at line " << line_no
+                  << " of '" << filepath << "': " << e.what()
+                  << ". Map left with the " << cells_.size()
+                  << " cells read so far." << std::endl;
+        loaded_format_version_ = version;
+        total_observations_ = cells_.size();
+        return false;
     }
 
-    // Flush last cell
-    if (have_pos) {
-        MapCell& cell = getOrCreateCell(pos);
-        if (cls >= 0 && cls < config_.num_classes) {
-            cell.state.log_odds(cls) += 5.0;
-            cell.state.log_odds(cls) = clampLogOdds(cell.state.log_odds(cls));
+    loaded_format_version_ = version;
+    total_observations_ = have_total_observations ? declared_total_observations
+                                                  : cells_.size();
+
+    if (version < kMapFormatVersion) {
+        std::ostringstream absent;
+        bool first = true;
+        for (const char* key : kV2CellKeys) {
+            if (seen_cell_keys.count(key)) continue;
+            if (!first) absent << ", ";
+            absent << key;
+            first = false;
         }
-        cell.state.observation_count = obs;
-        cell.updateFunctionalAttributes(0.0);
+        std::cerr << "[hesfm map] load(): '" << filepath
+                  << "' is format version " << version << " (this build writes "
+                  << kMapFormatVersion << "). Absent per-cell fields, left at "
+                     "their defaults: " << absent.str()
+                  << ". The predicted class was rebuilt from a +5.0 log-odds bump, "
+                     "so the evidential state of the saved map is NOT reproduced."
+                  << std::endl;
+    }
+    if (skipped_out_of_bounds > 0) {
+        std::cerr << "[hesfm map] load(): skipped " << skipped_out_of_bounds
+                  << " cell(s) of '" << filepath
+                  << "' that fall outside the map bounds." << std::endl;
+    }
+    if (!unknown_keys.empty()) {
+        std::ostringstream keys;
+        bool first = true;
+        for (const auto& k : unknown_keys) {
+            if (!first) keys << ", ";
+            keys << k;
+            first = false;
+        }
+        std::cerr << "[hesfm map] load(): ignored unrecognised per-cell key(s) in '"
+                  << filepath << "': " << keys.str() << "." << std::endl;
     }
 
-    total_observations_ = cells_.size();
-    file.close();
     return true;
 }
 

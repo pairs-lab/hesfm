@@ -82,7 +82,10 @@ public:
      * 
      * Full pipeline:
      * 1. Uncertainty decomposition
-     * 2. Gaussian primitive construction
+     * 2. Gaussian primitive construction - class-partitioned K-Means++ with
+     *    conflict-driven splitting (PrimitiveConfig::class_partitioned,
+     *    ::split_on_conflict); both happen inside buildPrimitives() /
+     *    updatePrimitives(), which is where cluster membership is still known
      * 3. Map update via BKI
      * 
      * @param points Semantic points from segmentation
@@ -95,6 +98,9 @@ public:
 
         // Step 2: Build or incrementally update primitives for this frame.
         // We keep the output frame-local so map integration stays additive.
+        // Conflict-driven splitting (paper Sec. III-D, delta_max) is applied
+        // by the builder itself: a cluster that straddles a class boundary
+        // becomes one primitive per class instead of being discarded.
         if (shouldRebuildPrimitives()) {
             last_primitives_ = primitive_builder_.buildPrimitives(points);
         } else {

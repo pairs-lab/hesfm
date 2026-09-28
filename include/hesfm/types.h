@@ -986,6 +986,22 @@ struct MapCell {
     /// evidential state (p, u, δ) by the FunctionalLayer during map update.
     FunctionalAttributes functional;
 
+    /// Local surface normal, fitted by PCA over this cell's occupied
+    /// neighbourhood during the map update (Sec. III-F). Oriented into the +z
+    /// hemisphere, so n_z = surface_normal.z() ∈ [0,1] is exactly the
+    /// horizontality measure 1[n_z > τ_n] of Eq. support_surface. Meaningful
+    /// only when surface_normal_valid; otherwise the map falls back to the
+    /// permissive n_z = 1 and this stays at its default.
+    Vector3d surface_normal = Vector3d::UnitZ();
+    bool surface_normal_valid = false;
+
+    /// Door traversal state (Eq. door_state), cached so publishers can expose
+    /// it without refitting planes. Stays UNKNOWN unless the cell's predicted
+    /// class is a door class, plane fits succeeded for both the door patch and
+    /// its supporting wall, and the local vacuity is at or below U_door — an
+    /// UNKNOWN door is NOT a closed one and adds no cost.
+    DoorState door_state = DoorState::UNKNOWN;
+
     /// Kernel-weighted EMA accumulators for the fused vacuity and conflict.
     /// On a cell's first touch per SemanticMap::update() call, all three are
     /// multiplied by MapConfig::evidential_ema_decay before the new frame's

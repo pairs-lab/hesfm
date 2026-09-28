@@ -143,6 +143,59 @@ struct PrimitiveConfig {
     /// Set to 0 to keep using the incremental path indefinitely.
     int full_rebuild_interval = 0;
     
+    /// Cluster inside each predicted class instead of running one spatial
+    /// K-Means over the whole cloud (E2-BKI Sec. IV-B: "class-partitioned"
+    /// K-Means++). A single spatial K-Means lets a large ground cluster
+    /// absorb the minority classes beside it, so their primitives never form.
+    /// The per-class budget is target_primitives shared in proportion to each
+    /// class's point count, with at least one cluster per class that has
+    /// enough points. false = legacy spatial-only clustering (ablation).
+    bool class_partitioned = true;
+
+    /// Conflict-driven split (paper Sec. III-D, delta_max): a cluster whose
+    /// DST conflict reaches conflict_threshold straddles a class boundary and
+    /// is SPLIT into one primitive per member class (2-means along the
+    /// principal axis when a single class is responsible) instead of being
+    /// dropped. false reproduces the legacy drop filter, i.e. the paper's
+    /// "w/o conflict-driven split" ablation row.
+    bool split_on_conflict = true;
+
+    /// How many times a conflicted cluster may be split again before its
+    /// children are accepted as they are. Bounds the recursion; 0 disables
+    /// re-splitting of the children.
+    int max_split_depth = 2;
+
+    /// Voxel size, in METRES, used to share the frame's cluster budget between
+    /// classes by the SPACE each class occupies rather than by how many returns
+    /// it produced. LiDAR density falls off with range, so a point-count share
+    /// gives a sparse, spread-out class too few clusters; each of them then
+    /// spans metres, and because the kernel's support half-width is
+    /// l_j * sigma_i that one primitive smears its class across the map -
+    /// which is why class-partitioned clustering on its own trades minority
+    /// classes for the dominant ones instead of gaining outright.
+    /// Measured on RELLIS-3D seq 00004 (Ouster, last.pth, 256 clusters),
+    /// class-partitioned + conflict split:
+    ///   point-count share   mIoU 0.266  Acc 0.647  0.83 M cells  343 ms/frame
+    ///   volume share 0.2 m  mIoU 0.320  Acc 0.749  0.54 M cells  165 ms/frame
+    /// every per-class IoU improves. 0 restores the point-count share.
+    double budget_voxel = 0.2;
+
+    /// Upper bound, in METRES, on a primitive's largest principal standard
+    /// deviation. A cluster above it is halved along its principal axis until
+    /// every part fits (or would fall below min_points_per_primitive). The
+    /// kernel's support half-width is l_j * sigma_i with l_j itself growing
+    /// with the cluster's trace, so an unbounded sigma makes a large cluster's
+    /// influence grow superlinearly with its size and overwrite the small
+    /// clusters beside it. 0 disables the cap (the historical behaviour).
+    double max_extent = 0.0;
+
+    /// Seed for the K-Means++ RNG. -1 keeps the legacy behaviour of seeding
+    /// from std::random_device, which makes a run irreproducible (two
+    /// RELLIS-3D seq 00004 runs differing only in the seed measured mIoU
+    /// 0.270 vs 0.262); any value >= 0 is used verbatim and makes the whole
+    /// benchmark run reproduce metric for metric.
+    long long random_seed = -1;
+
     /// Number of semantic classes
     int num_classes = DEFAULT_NUM_CLASSES;
 };
@@ -152,12 +205,80 @@ struct PrimitiveConfig {
 // =============================================================================
 
 /**
+ * @brief Length-scale policy for the geometric factor's ℓ_j.
+ *
+ * METRIC   : the support is stated in METRES —
+ *            reach = support_core_sigma·σ_max + max_support_radius — and ℓ_j
+ *            is whatever Mahalanobis multiplier realises it. This is the
+ *            default because it is what measures best on RELLIS-3D (see
+ *            max_support_radius), and it is the only mode whose support is
+ *            calibrated to the primitive's own size AND bounded in metres,
+ *            like E²-BKI's ellipsoid support (Eq. 8).
+ * ADAPTIVE : the paper's extent-adaptive length scale (Eq. adaptive_length),
+ *            ℓ_j = ℓ_min + (ℓ_max−ℓ_min)·(tr Σ_j / max_k tr Σ_k)^{1/3},
+ *            still bounded by max_support_radius. Both factors of the metric
+ *            reach ℓ_j·σ_i grow with the primitive here, so the cap is the
+ *            binding constraint for anything but the smallest clusters.
+ * FIXED    : ℓ_j ≡ length_scale_max for every primitive — the ablation that
+ *            removes the extent dependence.
+ */
+enum class LengthScaleMode { ADAPTIVE, FIXED, METRIC };
+
+/**
  * @brief Configuration for adaptive anisotropic kernel
  */
 struct KernelConfig {
-    /// Length scale bounds (meters)
+    /// Length scale bounds. NOTE: ℓ is a *Mahalanobis* multiplier (standard
+    /// deviations of the FA-gated primitive covariance), not a distance in
+    /// metres; max_support_radius below is what bounds the support in metres.
     double length_scale_min = 0.1;
     double length_scale_max = 0.5;
+
+    /// Which ℓ_j the geometric factor uses (only when use_fa_gating is true;
+    /// with FA gating off the legacy uncertainty-scaled ℓ is used instead).
+    /// Measured on RELLIS-3D seq 00004 (Ouster, last.pth frames, whole
+    /// sequence, all-queries): METRIC 0.333 mIoU / 0.782 Acc, ADAPTIVE with
+    /// the same 0.5 m cap 0.285 / 0.680, ADAPTIVE uncapped 0.266 / 0.649.
+    LengthScaleMode length_scale_mode = LengthScaleMode::METRIC;
+
+    /// Hard cap on the Euclidean half-width of a primitive's influence, in
+    /// metres, measured BEYOND the core support_core_sigma·σ (see below).
+    /// E²-BKI's ellipsoid support is metric (ℓ·β·e^{1−u} ∈ [0.15, 0.408] m,
+    /// Eq. 8), whereas HESFM's length scale is a Mahalanobis multiplier, so
+    /// ℓ_j·σ_{j,i} grows with the primitive on both factors: a large cluster
+    /// gets a bigger σ and, by Eq. adaptive_length, a bigger ℓ, and its reach
+    /// grows roughly as size^{4/3} — a 2 m grass cluster reaches 8 m under
+    /// ℓ∈[1,4] and overwrites the dirt patch beside it. This cap shrinks ℓ_j
+    /// until max_i ℓ_j·√(Σ̃_j,ii) ≤ support_core_sigma·σ_max + max_support_radius,
+    /// so the support keeps its shape and still covers the points the
+    /// primitive was built from, but its halo is bounded in metres.
+    /// 0 (or negative) disables the cap.
+    ///
+    /// Swept on RELLIS-3D seq 00004 at support_core_sigma = 1 (all-queries
+    /// mIoU / Acc / map coverage): 0.2 → 0.311 / 0.708 / 90 %,
+    /// 0.4 → 0.325 / 0.767, 0.5 → 0.333 / 0.782 / 98.5 %,
+    /// 0.6 → 0.328 / 0.785, 1.0 → 0.322 / 0.793 / 99.8 %. The optimum is a
+    /// plateau; 0.5 m (2.5 voxels at the 0.2 m benchmark resolution) is the
+    /// mIoU peak and costs the least time.
+    double max_support_radius = 0.5;
+
+    /// Mahalanobis radius, in standard deviations of Σ̃, that the support
+    /// always keeps whatever the metric cap says. Without it the cap shrinks a
+    /// large cluster to a ball around its centroid and the map stops covering
+    /// the cluster's own points (measured: map coverage 98.6 % → 85.4 % at a
+    /// 0.5 m absolute cap). 0 makes max_support_radius an absolute cap on the
+    /// whole support, i.e. a uniform metric support for every primitive.
+    /// Swept at max_support_radius = 0.5 m: 0 → 0.318 mIoU, 0.5 → 0.328,
+    /// 1.0 → 0.333, 1.5 → 0.325, 2.0 → 0.327, 3.0 → 0.319.
+    double support_core_sigma = 1.0;
+
+    /// Metric floor on the Euclidean half-width, in metres: ℓ_j is grown until
+    /// the support reaches at least this far along its major axis, so a tight
+    /// cluster — which Eq. adaptive_length gives the *smallest* multiplier to —
+    /// still updates a local neighbourhood instead of falling between voxel
+    /// centres. Applied after the cap; keep ≤ max_support_radius.
+    /// 0 disables it (the AABB-only min_eucl floor still applies).
+    double min_support_radius = 0.0;
 
     /// Uncertainty gating parameters
     double uncertainty_threshold = 0.7;  ///< Hard cutoff u_max (kernel=0 above this)
@@ -360,6 +481,22 @@ struct FunctionalConfig {
     double door_width_max  = 1.2;
     double door_height_min = 1.8;
     double door_height_max = 2.5;
+
+    /// Derive n_z (Eq. support_surface) and the door state (Eq. door_state)
+    /// from the live map's own geometry: SemanticMap::update() fits a local
+    /// plane by PCA over the occupied neighbours of every support-class or
+    /// door-class cell it touches. Only ever active when environment ==
+    /// INDOOR; with it false the map keeps the legacy behaviour (n_z = 1, door
+    /// state unknown), so the horizontality test and the closed-door cost term
+    /// never fire.
+    bool enable_doorway_reasoning = true;
+
+    /// Radius of that local plane fit, in meters.
+    double plane_fit_radius = 0.30;
+
+    /// Minimum number of occupied neighbour cells a plane fit needs. Below it
+    /// the fit is declined and the legacy fallback applies. Never below 3.
+    int plane_fit_min_cells = 6;
 };
 
 // =============================================================================

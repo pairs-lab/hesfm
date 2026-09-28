@@ -11,6 +11,9 @@
 #include <cmath>
 #include <limits>
 #include <unordered_map>
+#include <map>
+#include <set>
+#include <array>
 
 namespace hesfm {
 
@@ -19,10 +22,23 @@ namespace hesfm {
 // =============================================================================
 
 GaussianPrimitiveBuilder::GaussianPrimitiveBuilder()
-    : config_(), rng_(std::random_device{}()) {}
+    : config_(), rng_() {
+    applySeedFromConfig();
+}
 
 GaussianPrimitiveBuilder::GaussianPrimitiveBuilder(const PrimitiveConfig& config)
-    : config_(config), rng_(std::random_device{}()) {}
+    : config_(config), rng_() {
+    applySeedFromConfig();
+}
+
+void GaussianPrimitiveBuilder::applySeedFromConfig() {
+    if (config_.random_seed >= 0) {
+        rng_.seed(static_cast<std::mt19937::result_type>(
+            static_cast<uint64_t>(config_.random_seed)));
+    } else {
+        rng_.seed(std::random_device{}());
+    }
+}
 
 // =============================================================================
 // Main Building Interface
@@ -30,41 +46,335 @@ GaussianPrimitiveBuilder::GaussianPrimitiveBuilder(const PrimitiveConfig& config
 
 std::vector<GaussianPrimitive> GaussianPrimitiveBuilder::buildPrimitives(
     const std::vector<SemanticPoint>& points) {
-    
-    if (points.size() < static_cast<size_t>(config_.min_points_per_primitive)) {
+
+    const size_t min_pts = static_cast<size_t>(std::max(config_.min_points_per_primitive, 1));
+    if (points.size() < min_pts) {
         return {};
-    }
-    
-    // Determine number of clusters
-    int k = std::min(config_.target_primitives,
-                     static_cast<int>(points.size() / config_.min_points_per_primitive));
-    k = std::max(k, 1);
-    
-    // Uncertainty-weighted K-means clustering
-    std::vector<Vector3d> centroids;
-    std::vector<int> assignments = uncertaintyWeightedKMeans(points, k, centroids);
-    
-    // Single-pass bucket fill: O(N) instead of O(N*K) scan per cluster
-    std::vector<std::vector<int>> buckets(k);
-    for (int c = 0; c < k; ++c) buckets[c].reserve(points.size() / k + 16);
-    for (size_t i = 0; i < assignments.size(); ++i) {
-        buckets[assignments[i]].push_back(static_cast<int>(i));
     }
 
     std::vector<GaussianPrimitive> primitives;
-    primitives.reserve(k);
+    primitives.reserve(static_cast<size_t>(std::max(config_.target_primitives, 1)));
 
-    for (int c = 0; c < k; ++c) {
-        if (buckets[c].size() < static_cast<size_t>(config_.min_points_per_primitive)) {
-            continue;
+    if (!config_.class_partitioned) {
+        // ── Legacy: one spatial K-Means over the whole cloud ─────────────────
+        std::vector<int> all(points.size());
+        std::iota(all.begin(), all.end(), 0);
+
+        int k = std::min(config_.target_primitives,
+                         static_cast<int>(points.size() / min_pts));
+        k = std::max(k, 1);
+
+        for (const auto& bucket : clusterSubset(points, all, k)) {
+            if (bucket.size() < min_pts) continue;
+            for (const auto& part : enforceExtent(points, bucket)) {
+                if (part.size() < min_pts) continue;
+                emitCluster(points, part, 0, primitives);
+            }
         }
-        GaussianPrimitive prim = computePrimitive(points, buckets[c]);
-        if (prim.conflict < config_.conflict_threshold) {
-            primitives.push_back(prim);
+        return primitives;
+    }
+
+    // ── Class-partitioned K-Means++ (E2-BKI Sec. IV-B) ───────────────────────
+    // A single spatial K-Means lets a large ground cluster swallow the small
+    // minority-class regions next to it: those points end up as a handful of
+    // members inside a grass primitive, are out-voted by the DST fusion, and
+    // the class disappears from the map. Clustering inside each predicted
+    // class instead guarantees every class that is present in the frame gets
+    // primitives of its own. The frame budget target_primitives is shared in
+    // proportion to each class's point count, with at least one cluster for
+    // every class large enough to form a primitive.
+    std::vector<int> all(points.size());
+    std::iota(all.begin(), all.end(), 0);
+    const std::vector<std::vector<int>> by_class = partitionByClass(points, all);
+
+    // Optional volume share: how many budget_voxel-sized cells each class
+    // occupies. Equalises the SPATIAL size of the clusters across classes
+    // instead of their point counts.
+    std::vector<size_t> volume(by_class.size(), 0);
+    size_t volume_total = 0;
+    if (config_.budget_voxel > 0.0) {
+        const double inv = 1.0 / config_.budget_voxel;
+        std::set<std::array<int, 3>> cells;
+        for (size_t c = 0; c < by_class.size(); ++c) {
+            cells.clear();
+            for (int idx : by_class[c]) {
+                const Vector3d& q = points[idx].position;
+                cells.insert({static_cast<int>(std::floor(q.x() * inv)),
+                              static_cast<int>(std::floor(q.y() * inv)),
+                              static_cast<int>(std::floor(q.z() * inv))});
+            }
+            volume[c] = cells.size();
+            volume_total += cells.size();
         }
     }
-    
+
+    for (size_t c = 0; c < by_class.size(); ++c) {
+        const std::vector<int>& member = by_class[c];
+        if (member.size() < min_pts) continue;   // too few points to form one
+
+        const int k_c = classBudget(member.size(), points.size(),
+                                    volume[c], volume_total);
+
+        for (const auto& bucket : clusterSubset(points, member, k_c)) {
+            if (bucket.size() < min_pts) continue;
+            for (const auto& part : enforceExtent(points, bucket)) {
+                if (part.size() < min_pts) continue;
+                emitCluster(points, part, 0, primitives);
+            }
+        }
+    }
+
     return primitives;
+}
+
+int GaussianPrimitiveBuilder::classBudget(size_t n_class, size_t n_total,
+                                          size_t vol_class, size_t vol_total) const {
+    const size_t min_pts = static_cast<size_t>(std::max(config_.min_points_per_primitive, 1));
+
+    // Never more clusters than the class has points to fill them with.
+    const int k_cap = std::max(1, static_cast<int>(n_class / min_pts));
+
+    double share = 0.0;
+    if (config_.budget_voxel > 0.0 && vol_total > 0) {
+        share = static_cast<double>(vol_class) / static_cast<double>(vol_total);
+    } else if (n_total > 0) {
+        share = static_cast<double>(n_class) / static_cast<double>(n_total);
+    }
+
+    const int k_share = static_cast<int>(std::lround(config_.target_primitives * share));
+    return std::max(1, std::min(k_share, k_cap));
+}
+
+std::vector<std::vector<int>> GaussianPrimitiveBuilder::clusterSubset(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices,
+    int k) {
+
+    std::vector<std::vector<int>> buckets;
+    if (indices.empty()) return buckets;
+
+    k = std::max(1, std::min(k, static_cast<int>(indices.size())));
+    if (k == 1) {
+        buckets.push_back(indices);
+        return buckets;
+    }
+
+    std::vector<Vector3d> centroids;
+    std::vector<int> assignments = uncertaintyWeightedKMeans(points, indices, k, centroids);
+
+    // Single-pass bucket fill: O(N) instead of O(N*K) scan per cluster
+    buckets.assign(k, {});
+    for (int c = 0; c < k; ++c) buckets[c].reserve(indices.size() / k + 16);
+    for (size_t i = 0; i < assignments.size(); ++i) {
+        buckets[assignments[i]].push_back(indices[i]);
+    }
+
+    // NOTE: K-Means does not divide points evenly, so a few clusters come out
+    // below min_points_per_primitive and the caller skips them, which loses
+    // their points. Folding them into the nearest viable cluster instead was
+    // measured and is WORSE: those clusters are undersized precisely because
+    // they sit apart from everything, and absorbing them stretches the
+    // receiving primitive's covariance - and the kernel support is
+    // l_j * sigma_i, so the map smears. On RELLIS-3D seq 00004 the merge cost
+    // 6.8 mIoU and 11.0 Acc points and inflated the map from 0.49 M to 2.41 M
+    // cells. Recovering those points needs a bound on the support in metres
+    // (or primitives allowed below min_points_per_primitive), not a merge.
+    return buckets;
+}
+
+void GaussianPrimitiveBuilder::emitCluster(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices,
+    int depth,
+    std::vector<GaussianPrimitive>& out) {
+
+    const size_t min_pts = static_cast<size_t>(std::max(config_.min_points_per_primitive, 1));
+    if (indices.size() < min_pts) return;
+
+    GaussianPrimitive prim = computePrimitive(points, indices);
+
+    if (prim.conflict < config_.conflict_threshold) {
+        out.push_back(std::move(prim));
+        return;
+    }
+
+    // The cluster straddles a class boundary (delta_j > delta_max, paper
+    // Sec. III-D). The legacy behaviour was to DROP it, which is why boundary
+    // points - and therefore whole minority classes - never reached the map.
+    if (!config_.split_on_conflict) {
+        return;                                  // "w/o conflict-driven split"
+    }
+    if (depth >= std::max(config_.max_split_depth, 0)) {
+        // Recursion budget spent: keep the primitive rather than lose its
+        // points. It is still better evidence than nothing.
+        out.push_back(std::move(prim));
+        return;
+    }
+
+    std::vector<std::vector<int>> children = partitionByClass(points, indices);
+    if (children.size() < 2) {
+        // One class is responsible for the conflict (disagreeing confidences,
+        // not disagreeing labels), so a class partition separates nothing:
+        // fall back to a 2-means split along the principal axis.
+        children = splitAlongPrincipalAxis(points, indices);
+    }
+
+    const size_t before = out.size();
+    for (const auto& child : children) {
+        if (child.size() < min_pts) continue;    // drop only children too small
+        if (child.size() == indices.size()) {
+            // No progress (a single child holds everything) - accept as is.
+            out.push_back(std::move(prim));
+            return;
+        }
+        emitCluster(points, child, depth + 1, out);
+    }
+
+    if (out.size() == before) {
+        // Every child was below min_points_per_primitive. Dropping them all
+        // would throw away the whole cluster, which is the defect being
+        // fixed, so keep the parent primitive.
+        out.push_back(std::move(prim));
+    }
+}
+
+std::vector<std::vector<int>> GaussianPrimitiveBuilder::partitionByClass(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices) const {
+
+    // std::map keeps the buckets ordered by class id, so the output does not
+    // depend on hash iteration order (determinism).
+    std::map<int, std::vector<int>> by_class;
+    for (int idx : indices) {
+        by_class[points[idx].semantic_class].push_back(idx);
+    }
+
+    std::vector<std::vector<int>> buckets;
+    buckets.reserve(by_class.size());
+    for (auto& kv : by_class) buckets.push_back(std::move(kv.second));
+    return buckets;
+}
+
+std::vector<std::vector<int>> GaussianPrimitiveBuilder::splitAlongPrincipalAxis(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices) const {
+
+    std::vector<std::vector<int>> halves(2);
+    if (indices.size() < 2) {
+        halves[0] = indices;
+        return halves;
+    }
+
+    Vector3d mean = Vector3d::Zero();
+    for (int idx : indices) mean += points[idx].position;
+    mean /= static_cast<double>(indices.size());
+
+    Matrix3d scatter = Matrix3d::Zero();
+    for (int idx : indices) {
+        const Vector3d d = points[idx].position - mean;
+        scatter += d * d.transpose();
+    }
+    scatter /= static_cast<double>(indices.size());
+
+    Eigen::SelfAdjointEigenSolver<Matrix3d> solver(scatter);
+    // Eigen orders eigenvalues ascending; the last column is the principal axis.
+    const Vector3d axis = solver.eigenvectors().col(2);
+
+    std::vector<double> t(indices.size());
+    double t_min = std::numeric_limits<double>::max();
+    double t_max = -std::numeric_limits<double>::max();
+    for (size_t i = 0; i < indices.size(); ++i) {
+        t[i] = axis.dot(points[indices[i]].position - mean);
+        t_min = std::min(t_min, t[i]);
+        t_max = std::max(t_max, t[i]);
+    }
+
+    // Deterministic 1-D 2-means seeded at the two extremes of the axis.
+    double c0 = t_min, c1 = t_max;
+    for (int iter = 0; iter < 16; ++iter) {
+        double s0 = 0.0, s1 = 0.0;
+        int n0 = 0, n1 = 0;
+        for (double v : t) {
+            if (std::abs(v - c0) <= std::abs(v - c1)) { s0 += v; ++n0; }
+            else                                      { s1 += v; ++n1; }
+        }
+        const double new_c0 = n0 > 0 ? s0 / n0 : c0;
+        const double new_c1 = n1 > 0 ? s1 / n1 : c1;
+        const double shift = std::abs(new_c0 - c0) + std::abs(new_c1 - c1);
+        c0 = new_c0;
+        c1 = new_c1;
+        if (shift < 1e-9) break;
+    }
+
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (std::abs(t[i] - c0) <= std::abs(t[i] - c1)) halves[0].push_back(indices[i]);
+        else                                            halves[1].push_back(indices[i]);
+    }
+    return halves;
+}
+
+double GaussianPrimitiveBuilder::clusterExtent(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices) const {
+
+    if (indices.size() < 2) return 0.0;
+
+    Vector3d mean = Vector3d::Zero();
+    for (int idx : indices) mean += points[idx].position;
+    mean /= static_cast<double>(indices.size());
+
+    Matrix3d scatter = Matrix3d::Zero();
+    for (int idx : indices) {
+        const Vector3d d = points[idx].position - mean;
+        scatter += d * d.transpose();
+    }
+    scatter /= static_cast<double>(indices.size());
+
+    Eigen::SelfAdjointEigenSolver<Matrix3d> solver(scatter, Eigen::EigenvaluesOnly);
+    return std::sqrt(std::max(0.0, solver.eigenvalues()(2)));
+}
+
+std::vector<std::vector<int>> GaussianPrimitiveBuilder::enforceExtent(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices) const {
+
+    std::vector<std::vector<int>> accepted;
+    if (config_.max_extent <= 0.0 || indices.empty()) {
+        accepted.push_back(indices);
+        return accepted;
+    }
+
+    const size_t min_pts = static_cast<size_t>(std::max(config_.min_points_per_primitive, 1));
+
+    // Iterative halving. The queue can at most double in size per level and a
+    // cluster is only ever split while it still holds 2 * min_pts points, so
+    // the loop terminates; the iteration cap is a belt-and-braces guard.
+    std::vector<std::vector<int>> queue{indices};
+    const size_t max_iterations = 4 * (indices.size() / min_pts + 2);
+    size_t iterations = 0;
+
+    while (!queue.empty() && iterations++ < max_iterations) {
+        std::vector<int> current = std::move(queue.back());
+        queue.pop_back();
+
+        if (current.size() < 2 * min_pts ||
+            clusterExtent(points, current) <= config_.max_extent) {
+            accepted.push_back(std::move(current));
+            continue;
+        }
+
+        auto halves = splitAlongPrincipalAxis(points, current);
+        if (halves.size() != 2 || halves[0].size() < min_pts || halves[1].size() < min_pts) {
+            accepted.push_back(std::move(current));   // no useful split available
+            continue;
+        }
+        queue.push_back(std::move(halves[0]));
+        queue.push_back(std::move(halves[1]));
+    }
+
+    // Anything left when the guard fires is accepted as is - never dropped.
+    for (auto& leftover : queue) accepted.push_back(std::move(leftover));
+    return accepted;
 }
 
 std::vector<GaussianPrimitive> GaussianPrimitiveBuilder::buildPrimitivesAuto(
@@ -190,6 +500,9 @@ std::vector<GaussianPrimitive> GaussianPrimitiveBuilder::updatePrimitives(
     updated.reserve(primitives.size());
 
     // Recompute matched primitives from the current frame while preserving IDs.
+    // A bucket that now straddles a class boundary goes through the same
+    // conflict-driven split as buildPrimitives(); the first child inherits the
+    // previous primitive's identity.
     for (size_t j = 0; j < primitives.size(); ++j) {
         auto& bucket = assigned_indices[j];
         if (bucket.size() < static_cast<size_t>(config_.min_points_per_primitive)) {
@@ -197,11 +510,19 @@ std::vector<GaussianPrimitive> GaussianPrimitiveBuilder::updatePrimitives(
             continue;
         }
 
-        GaussianPrimitive updated_primitive = computePrimitive(new_points, bucket);
-        updated_primitive.id = primitives[j].id;
-        updated_primitive.is_dynamic = primitives[j].is_dynamic;
-        updated_primitive.reachability = primitives[j].reachability;
-        updated.push_back(std::move(updated_primitive));
+        const size_t before = updated.size();
+        emitCluster(new_points, bucket, 0, updated);
+        if (updated.size() == before) {
+            // Dropped (split_on_conflict off): the points stay available for
+            // re-clustering rather than vanishing from the frame.
+            unassigned_indices.insert(unassigned_indices.end(), bucket.begin(), bucket.end());
+            continue;
+        }
+        for (size_t c = before; c < updated.size(); ++c) {
+            updated[c].is_dynamic   = primitives[j].is_dynamic;
+            updated[c].reachability = primitives[j].reachability;
+        }
+        updated[before].id = primitives[j].id;
     }
 
     // Points that do not match an existing primitive still get clustered.
@@ -278,13 +599,18 @@ std::vector<GaussianPrimitive> GaussianPrimitiveBuilder::splitPrimitive(
         return {primitive};
     }
     
-    // Temporarily modify config
-    int original_target = config_.target_primitives;
+    // Temporarily modify config. The contract of this call is "give me
+    // num_splits sub-primitives", so the spatial path is forced: the
+    // class-partitioned path would return one primitive per class instead.
+    const int original_target = config_.target_primitives;
+    const bool original_partitioned = config_.class_partitioned;
     config_.target_primitives = num_splits;
-    
+    config_.class_partitioned = false;
+
     auto split_primitives = buildPrimitives(points);
-    
+
     config_.target_primitives = original_target;
+    config_.class_partitioned = original_partitioned;
     
     if (split_primitives.empty()) {
         return {primitive};
@@ -412,39 +738,53 @@ std::vector<double> GaussianPrimitiveBuilder::dstFusionMultiple(
 std::vector<Vector3d> GaussianPrimitiveBuilder::kmeansppInit(
     const std::vector<SemanticPoint>& points,
     int k) {
-    
+
+    std::vector<int> all(points.size());
+    std::iota(all.begin(), all.end(), 0);
+    return kmeansppInit(points, all, k);
+}
+
+std::vector<Vector3d> GaussianPrimitiveBuilder::kmeansppInit(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices,
+    int k) {
+
     std::vector<Vector3d> centroids;
+    if (indices.empty() || k <= 0) return centroids;
     centroids.reserve(k);
-    
+
+    const size_t n = indices.size();
+
     // Compute weights (inverse uncertainty)
-    std::vector<double> weights(points.size());
-    for (size_t i = 0; i < points.size(); ++i) {
-        weights[i] = 1.0 / (points[i].uncertainty_total + 0.1);
+    std::vector<double> weights(n);
+    for (size_t i = 0; i < n; ++i) {
+        weights[i] = 1.0 / (points[indices[i]].uncertainty_total + 0.1);
     }
-    
+
     // First centroid: weighted random selection
     std::discrete_distribution<size_t> init_dist(weights.begin(), weights.end());
-    centroids.push_back(points[init_dist(rng_)].position);
-    
+    centroids.push_back(points[indices[init_dist(rng_)]].position);
+
     // Remaining centroids: K-means++ selection
     for (int c = 1; c < k; ++c) {
-        std::vector<double> min_dists(points.size());
-        
-        for (size_t i = 0; i < points.size(); ++i) {
+        std::vector<double> min_dists(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            const SemanticPoint& pt = points[indices[i]];
             double min_d = std::numeric_limits<double>::max();
             for (const auto& centroid : centroids) {
-                double d = (points[i].position - centroid).squaredNorm();
+                double d = (pt.position - centroid).squaredNorm();
                 // Weight by uncertainty
-                d *= (1.0 + config_.uncertainty_weight_lambda * points[i].uncertainty_total);
+                d *= (1.0 + config_.uncertainty_weight_lambda * pt.uncertainty_total);
                 min_d = std::min(min_d, d);
             }
             min_dists[i] = min_d;
         }
-        
+
         std::discrete_distribution<size_t> dist(min_dists.begin(), min_dists.end());
-        centroids.push_back(points[dist(rng_)].position);
+        centroids.push_back(points[indices[dist(rng_)]].position);
     }
-    
+
     return centroids;
 }
 
@@ -452,40 +792,57 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
     const std::vector<SemanticPoint>& points,
     int k,
     std::vector<Vector3d>& centroids) {
-    
+
+    std::vector<int> all(points.size());
+    std::iota(all.begin(), all.end(), 0);
+    return uncertaintyWeightedKMeans(points, all, k, centroids);
+}
+
+std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
+    const std::vector<SemanticPoint>& points,
+    const std::vector<int>& indices,
+    int k,
+    std::vector<Vector3d>& centroids) {
+
+    const int n = static_cast<int>(indices.size());
+    std::vector<int> assignments(indices.size(), 0);
+    if (n == 0 || k <= 0) { centroids.clear(); return assignments; }
+
     // Initialize centroids with K-means++
-    centroids = kmeansppInit(points, k);
-    
-    std::vector<int> assignments(points.size(), 0);
-    
+    centroids = kmeansppInit(points, indices, k);
+    k = static_cast<int>(centroids.size());
+    if (k == 0) return assignments;
+
     // Iterative refinement
     for (int iter = 0; iter < config_.kmeans_max_iter; ++iter) {
         // Assignment step — parallelized, read-only on centroids
         #pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < points.size(); ++i) {
+        for (int i = 0; i < n; ++i) {
+            const SemanticPoint& pt = points[indices[i]];
             const double w = 1.0 + config_.uncertainty_weight_lambda
-                             * points[i].uncertainty_total;
+                             * pt.uncertainty_total;
             double min_d = std::numeric_limits<double>::max();
             int best_c = 0;
             for (int c = 0; c < k; ++c) {
-                double d = (points[i].position - centroids[c]).squaredNorm() * w;
+                double d = (pt.position - centroids[c]).squaredNorm() * w;
                 if (d < min_d) { min_d = d; best_c = c; }
             }
             assignments[i] = best_c;
         }
-        
+
         // Update step (weighted centroids)
         std::vector<Vector3d> new_centroids(k, Vector3d::Zero());
         std::vector<double> total_weights(k, 0.0);
-        
-        for (size_t i = 0; i < points.size(); ++i) {
+
+        for (int i = 0; i < n; ++i) {
+            const SemanticPoint& pt = points[indices[i]];
             int c = assignments[i];
-            double w = 1.0 / (points[i].uncertainty_total + 0.1);
-            
-            new_centroids[c] += w * points[i].position;
+            double w = 1.0 / (pt.uncertainty_total + 0.1);
+
+            new_centroids[c] += w * pt.position;
             total_weights[c] += w;
         }
-        
+
         double max_shift = 0.0;
         for (int c = 0; c < k; ++c) {
             if (total_weights[c] > EPSILON) {
@@ -497,12 +854,13 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
                 // Empty cluster: re-seed from the point furthest from its
                 // assigned centroid (highest quantization error).
                 double best_d = 0.0;
-                size_t best_i = 0;
-                for (size_t i = 0; i < points.size(); ++i) {
-                    double d = (points[i].position - centroids[assignments[i]]).squaredNorm();
+                int best_i = 0;
+                for (int i = 0; i < n; ++i) {
+                    double d = (points[indices[i]].position
+                                - centroids[assignments[i]]).squaredNorm();
                     if (d > best_d) { best_d = d; best_i = i; }
                 }
-                centroids[c] = points[best_i].position;
+                centroids[c] = points[indices[best_i]].position;
                 max_shift = std::numeric_limits<double>::max(); // force re-assign
             }
         }
@@ -512,7 +870,7 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
             break;
         }
     }
-    
+
     return assignments;
 }
 

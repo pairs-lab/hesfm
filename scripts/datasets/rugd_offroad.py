@@ -13,6 +13,11 @@ Expected layout (as extracted from the official zips):
     <root>/RUGD_annotations/RUGD_annotation-colormap.txt
 
 Splits follow the GANav convention (scene-disjoint); override via `scenes=`.
+
+⚠ **Protocol note.** E2-BKI trains on RELLIS-3D only. Any run that mixes RUGD
+into a RELLIS fold's training set is a protocol deviation and must be reported
+as a separate, clearly-labelled row — never folded into the five-fold protocol
+number. The trainer's `--aux-dataset rugd` is off by default for that reason.
 """
 
 from __future__ import annotations
@@ -32,6 +37,13 @@ from .rellis_offroad import (
     OFFROAD7_IGNORE_INDEX,
     OFFROAD7_NAMES,
     OFFROAD7_PALETTE,
+    centre_crop_pair,
+    packed_rgb_lut,
+    pack_rgb,
+    photometric_jitter,
+    random_crop_pair,
+    resize_pair,
+    sample_scale,
 )
 
 # RUGD class id (0..24, per RUGD_annotation-colormap.txt order) -> off-road 7
@@ -78,6 +90,10 @@ RUGD_SPLITS: Dict[str, Sequence[str]] = {
 _IMAGENET_MEAN = [0.485, 0.456, 0.406]
 _IMAGENET_STD = [0.229, 0.224, 0.225]
 
+_IMG_SUBDIR = "RUGD_frames-with-annotations"
+_LBL_SUBDIR = "RUGD_annotations"
+_CMAP_NAME = "RUGD_annotation-colormap.txt"
+
 
 def _load_colormap(path: str) -> Tuple[np.ndarray, np.ndarray]:
     """Parse RUGD_annotation-colormap.txt -> (colors[N,3] uint8, target[N])."""
@@ -94,6 +110,50 @@ def _load_colormap(path: str) -> Tuple[np.ndarray, np.ndarray]:
     return np.asarray(colors, dtype=np.uint8), np.asarray(targets, dtype=np.int16)
 
 
+def rugd_colormap_path(root: str) -> str:
+    """Path to RUGD's colormap table under ``root`` (raises if missing)."""
+    p = os.path.join(os.path.expanduser(root), _LBL_SUBDIR, _CMAP_NAME)
+    if not os.path.isfile(p):
+        raise FileNotFoundError(
+            f"Missing {p}. Extract RUGD_annotations.zip under {root}.")
+    return p
+
+
+def rugd_label_paths(root: str, scene: str) -> List[str]:
+    """Sorted label PNGs of one RUGD scene that have a matching RGB frame."""
+    root = os.path.expanduser(root)
+    lbl_dir = os.path.join(root, _LBL_SUBDIR, scene)
+    img_dir = os.path.join(root, _IMG_SUBDIR, scene)
+    if not (os.path.isdir(lbl_dir) and os.path.isdir(img_dir)):
+        raise FileNotFoundError(f"Missing scene {scene} under {root}")
+    return [os.path.join(lbl_dir, f) for f in sorted(os.listdir(lbl_dir))
+            if f.endswith(".png") and os.path.exists(os.path.join(img_dir, f))]
+
+
+# Packed-RGB LUTs keyed by colormap file, so forked workers and the class-stats
+# pool each build the 16 MiB table at most once.
+_PACKED_LUTS: Dict[str, np.ndarray] = {}
+
+
+def _packed_lut_for(key: str) -> np.ndarray:
+    """LUT for a cache key. A plain colormap path is built on demand; composite
+    keys (``<path>|drop=...``) are pre-seeded by ``RugdOffroad.__init__``."""
+    lut = _PACKED_LUTS.get(key)
+    if lut is None:
+        if "|drop=" in key:
+            raise KeyError(f"no pre-built LUT for {key!r}")
+        colors, targets = _load_colormap(key)
+        lut = packed_rgb_lut(colors, targets)
+        _PACKED_LUTS[key] = lut
+    return lut
+
+
+def label_from_color_png(png_path: str, cmap_path: str) -> np.ndarray:
+    """Read a RUGD colour-annotation PNG straight to a uint8 off-road-7 label."""
+    ann = np.array(Image.open(png_path).convert("RGB"))
+    return _packed_lut_for(cmap_path)[pack_rgb(ann)]
+
+
 class RugdOffroad(data.Dataset):
     """RUGD RGB -> 7-class off-road labels (concat-compatible with RellisOffroad)."""
 
@@ -101,6 +161,7 @@ class RugdOffroad(data.Dataset):
     ignore_index = OFFROAD7_IGNORE_INDEX
     class_names = OFFROAD7_NAMES
     palette = OFFROAD7_PALETTE
+    native_size = (688, 550)          # every RUGD frame, (W, H)
 
     def __init__(
         self,
@@ -112,37 +173,53 @@ class RugdOffroad(data.Dataset):
         partial: Optional[int] = None,
         shuffle: bool = True,
         jitter: float = 0.3,
+        scale_min: float = 1.0,
+        scale_max: float = 1.0,
+        drop_classes: Sequence[str] = (),
     ) -> None:
+        if not (0.0 < scale_min <= scale_max):
+            raise ValueError(
+                f"need 0 < scale_min <= scale_max, got {scale_min}/{scale_max}")
         self.root = root
+        self.split = split
         self.is_train = is_train
         self.crop_size = crop_size
         self.jitter = jitter
-
-        img_root = os.path.join(root, "RUGD_frames-with-annotations")
-        lbl_root = os.path.join(root, "RUGD_annotations")
-        cmap_path = os.path.join(lbl_root, "RUGD_annotation-colormap.txt")
-        if not os.path.isfile(cmap_path):
-            raise FileNotFoundError(
-                f"Missing {cmap_path}. Extract RUGD_annotations.zip under {root}.")
-        self._colors, self._targets = _load_colormap(cmap_path)
+        self.scale_min = float(scale_min)
+        self.scale_max = float(scale_max)
+        self.cmap_path = rugd_colormap_path(root)
+        self._colors, self._targets = _load_colormap(self.cmap_path)
+        # `unpaved` has no RELLIS source, so teaching it from RUGD can only
+        # produce false positives under the RELLIS protocol -- allow dropping.
+        for c in drop_classes:
+            if c not in OFFROAD7_NAMES:
+                raise ValueError(
+                    f"drop_classes: unknown class {c!r}; "
+                    f"choose from {OFFROAD7_NAMES}")
+        self.drop_ids = tuple(sorted(
+            OFFROAD7_NAMES.index(c) for c in drop_classes))
+        self._lut_key = self.cmap_path + "|drop=" + ",".join(
+            str(i) for i in self.drop_ids)
+        if self.drop_ids:
+            tgt = self._targets.copy()
+            for cid in self.drop_ids:
+                tgt[tgt == cid] = OFFROAD7_IGNORE_INDEX
+            _PACKED_LUTS.setdefault(self._lut_key,
+                                    packed_rgb_lut(self._colors, tgt))
+        else:
+            self._lut_key = self.cmap_path
 
         use_scenes = list(scenes) if scenes is not None else list(RUGD_SPLITS[split])
         self.images: List[str] = []
         self.labels: List[str] = []
+        img_root = os.path.join(os.path.expanduser(root), _IMG_SUBDIR)
         for scene in use_scenes:
-            img_dir = os.path.join(img_root, scene)
-            lbl_dir = os.path.join(lbl_root, scene)
-            if not (os.path.isdir(img_dir) and os.path.isdir(lbl_dir)):
-                raise FileNotFoundError(f"Missing scene {scene} under {root}")
-            for f in sorted(os.listdir(lbl_dir)):
-                if not f.endswith(".png"):
-                    continue
-                img = os.path.join(img_dir, f)
-                if os.path.exists(img):
-                    self.images.append(img)
-                    self.labels.append(os.path.join(lbl_dir, f))
-            print(f"[RugdOffroad] scene {scene}: "
-                  f"{sum(1 for l in self.labels if f'/{scene}/' in l)} frames")
+            paths = rugd_label_paths(root, scene)
+            for lbl_path in paths:
+                self.labels.append(lbl_path)
+                self.images.append(os.path.join(
+                    img_root, scene, os.path.basename(lbl_path)))
+            print(f"[RugdOffroad] scene {scene}: {len(paths)} frames")
 
         assert self.images, f"no RUGD pairs found under {root} for split={split}"
         if shuffle:
@@ -151,57 +228,44 @@ class RugdOffroad(data.Dataset):
             self.images, self.labels = map(list, zip(*z))
         if partial is not None:
             self.images, self.labels = self.images[:partial], self.labels[:partial]
+        dropped = (" dropped=" + ",".join(OFFROAD7_NAMES[i] for i in self.drop_ids)
+                   if self.drop_ids else "")
         print(f"[RugdOffroad] split {split}: {len(self.images)} pairs "
-              f"({'train' if is_train else 'eval'})")
+              f"({'train' if is_train else 'eval'}), crop {crop_size}, "
+              f"scale jitter {self.scale_min:.2f}-{self.scale_max:.2f}{dropped}")
 
     def __len__(self) -> int:
         return len(self.images)
 
-    def _colormap_to_label(self, ann: np.ndarray) -> np.ndarray:
-        h, w = ann.shape[:2]
-        out = np.full((h, w), OFFROAD7_IGNORE_INDEX, dtype=np.int64)
-        for color, tgt in zip(self._colors, self._targets):
-            mask = np.all(ann == color, axis=-1)
-            if mask.any():
-                out[mask] = int(tgt)
-        return out
+    def effective_scale_range(self) -> Tuple[float, float]:
+        """RUGD frames are used at native resolution; only the jitter scales them."""
+        if not self.is_train:
+            return 1.0, 1.0
+        return self.scale_min, self.scale_max
 
-    def _augment(self, img: Image.Image, lbl: np.ndarray):
-        ch, cw = self.crop_size
-        w, h = img.size
+    def _colormap_to_label(self, ann: np.ndarray) -> np.ndarray:
+        """Kept for callers that already hold a decoded RGB annotation."""
+        return _packed_lut_for(self._lut_key)[pack_rgb(ann)].astype(np.int64)
+
+    def _augment(self, img, lbl: np.ndarray):
         if random.random() < 0.5:
             img = TF.hflip(img)
             lbl = lbl[:, ::-1].copy()
-        if h < ch or w < cw:
-            img = img.resize((max(w, cw), max(h, ch)))
-            lbl = np.array(Image.fromarray(lbl.astype(np.int32)).resize(
-                (max(w, cw), max(h, ch)), Image.NEAREST))
-            w, h = img.size
-        top = random.randint(0, h - ch)
-        left = random.randint(0, w - cw)
-        img = img.crop((left, top, left + cw, top + ch))
-        lbl = lbl[top:top + ch, left:left + cw]
-        if self.jitter > 0:
-            j = self.jitter
-            img = TF.adjust_brightness(img, 1 + random.uniform(-j, j))
-            img = TF.adjust_contrast(img, 1 + random.uniform(-j, j))
-            img = TF.adjust_saturation(img, 1 + random.uniform(-j, j))
+        img, lbl = random_crop_pair(img, lbl, self.crop_size, self.ignore_index)
+        img = photometric_jitter(img, self.jitter)
         return img, lbl
 
     def __getitem__(self, idx: int):
         img = Image.open(self.images[idx]).convert("RGB")
-        ann = np.array(Image.open(self.labels[idx]).convert("RGB"))
-        lbl = self._colormap_to_label(ann)
+        lbl = _packed_lut_for(self._lut_key)[pack_rgb(
+            np.array(Image.open(self.labels[idx]).convert("RGB")))]     # uint8
 
         if self.is_train:
+            img, lbl = resize_pair(img, lbl,
+                                   sample_scale(self.scale_min, self.scale_max))
             img, lbl = self._augment(img, lbl)
         else:
-            ch, cw = self.crop_size
-            w, h = img.size
-            if h >= ch and w >= cw:
-                top, left = (h - ch) // 2, (w - cw) // 2
-                img = img.crop((left, top, left + cw, top + ch))
-                lbl = lbl[top:top + ch, left:left + cw]
+            img, lbl = centre_crop_pair(img, lbl, self.crop_size, self.ignore_index)
 
         img_t = TF.normalize(TF.to_tensor(img), _IMAGENET_MEAN, _IMAGENET_STD)
         lbl_t = torch.from_numpy(np.ascontiguousarray(lbl)).long()

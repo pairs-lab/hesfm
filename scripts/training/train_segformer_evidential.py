@@ -18,13 +18,34 @@ Example (RELLIS-3D off-road, E2-BKI-style vanilla EDL, fold-4 holdout):
         --kl-max 0.5 --anneal-frac 0.5 --amp \
         --out-dir checkpoints/segformer_b2_offroad7
 
-Outputs a checkpoint dict {state_dict, num_classes, class_names, backbone, ...}
-re-keyable straight into the HESFM RGB inference node.
+Round-two recipe knobs (all default to round-one behaviour, so a command line
+that worked before behaves identically):
+
+    --scale-jitter-min/--scale-jitter-max   random resize before the crop
+    --class-weights {none,inv,inv_sqrt,effective} + --class-weight-beta/-cap
+    --focal-gamma                            focal down-weighting of easy pixels
+    --aux-dataset rugd --aux-weight W        PROTOCOL DEVIATION, see below
+    --max-train-steps / --partial-train      short timing probes
+
+⚠ **Protocol.** E2-BKI trains on RELLIS-3D only. `--aux-dataset rugd` (and
+`--dataset rellis_rugd`) mix another corpus into a RELLIS fold; the resulting
+checkpoint is stamped `protocol_deviation: True` and its numbers must be
+reported as a separate, labelled row, never inside the five-fold protocol mean.
+
+⚠ **Checkpoint selection.** `best.pth` is chosen on the held-out sequence, i.e.
+on test. Judge recipes by `last.pth`; if you quote `best.pth`, label it
+test-selected.
+
+Outputs a self-describing checkpoint dict (state_dict + every recipe argument)
+re-keyable straight into the HESFM RGB inference node via
+scripts/evidential/ckpt_io.py.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
+import json
 import os
 import sys
 import time
@@ -43,35 +64,60 @@ from evidential.fedl_loss import FEDLSegLoss  # noqa: E402
 from datasets.rellis_offroad import RellisOffroad  # noqa: E402
 from datasets.rugd_offroad import RugdOffroad  # noqa: E402
 from datasets.sunrgbd_indoor import SunRgbdIndoor  # noqa: E402
+from datasets import class_stats  # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+# Data
+# --------------------------------------------------------------------------- #
+def _rugd_root(args) -> str:
+    """Where RUGD lives: --aux-root, else a RUGD/ sibling of --data-root."""
+    if args.aux_root:
+        return os.path.expanduser(args.aux_root)
+    guess = os.path.join(os.path.dirname(os.path.normpath(
+        os.path.expanduser(args.data_root))), "RUGD")
+    if os.path.isdir(guess):
+        return guess
+    raise SystemExit(
+        f"--aux-dataset rugd needs RUGD; tried {guess}. Pass --aux-root.")
 
 
 def build_datasets(args, crop):
-    """Return (train_set, val_set, num_classes, class_names, ignore_index)."""
+    """Return (train_set, val_set, num_classes, class_names, ignore_index, parts).
+
+    ``parts`` lists the constituent training datasets in order, so the sampler
+    and the class-frequency count can see the composition.
+    """
+    jit = dict(scale_min=args.scale_jitter_min, scale_max=args.scale_jitter_max)
+    val_ds = (args.ds_factor if getattr(args, "val_ds_factor", None) in (None, 0)
+              else args.val_ds_factor)
     if args.dataset == "rellis":
         tr = RellisOffroad(args.data_root, args.split_train, is_train=True,
-                           crop_size=crop, ds_factor=args.ds_factor)
+                           crop_size=crop, ds_factor=args.ds_factor, **jit)
         va = RellisOffroad(args.data_root, args.split_val, is_train=False,
-                           crop_size=crop, ds_factor=args.ds_factor,
+                           crop_size=crop, ds_factor=val_ds,
                            partial=args.partial_val, shuffle=False)
         meta = RellisOffroad
     elif args.dataset == "rugd":
-        tr = RugdOffroad(args.data_root, "train", is_train=True, crop_size=crop)
+        tr = RugdOffroad(args.data_root, "train", is_train=True, crop_size=crop,
+                         **jit)
         va = RugdOffroad(args.data_root, "val", is_train=False, crop_size=crop,
                          partial=args.partial_val, shuffle=False)
         meta = RugdOffroad
     elif args.dataset == "rellis_rugd":
         # Concatenated 7-class off-road training; validate on the RELLIS fold.
         # Expects --data-root pointing to a dir with Rellis-3D/ and RUGD/.
-        tr = torch.utils.data.ConcatDataset([
+        # PROTOCOL DEVIATION (see the module docstring).
+        tr = [
             RellisOffroad(os.path.join(args.data_root, "Rellis-3D"),
                           args.split_train, is_train=True, crop_size=crop,
-                          ds_factor=args.ds_factor),
+                          ds_factor=args.ds_factor, **jit),
             RugdOffroad(os.path.join(args.data_root, "RUGD"), "train",
-                        is_train=True, crop_size=crop),
-        ])
+                        is_train=True, crop_size=crop, **jit),
+        ]
         va = RellisOffroad(os.path.join(args.data_root, "Rellis-3D"),
                            args.split_val, is_train=False, crop_size=crop,
-                           ds_factor=args.ds_factor,
+                           ds_factor=val_ds,
                            partial=args.partial_val, shuffle=False)
         meta = RellisOffroad
     elif args.dataset == "sunrgbd":
@@ -81,7 +127,167 @@ def build_datasets(args, crop):
         meta = SunRgbdIndoor
     else:
         raise ValueError(args.dataset)
-    return tr, va, meta.num_classes, meta.class_names, meta.ignore_index
+
+    parts = list(tr) if isinstance(tr, list) else [tr]
+
+    # --aux-dataset appends another corpus to whatever the primary set is.
+    if args.aux_dataset == "rugd":
+        if meta is not RellisOffroad and args.dataset != "rugd":
+            raise SystemExit("--aux-dataset rugd only makes sense for the "
+                             "7-class off-road datasets")
+        parts.append(RugdOffroad(
+            _rugd_root(args), "train", is_train=True, crop_size=crop,
+            drop_classes=("unpaved",) if args.aux_drop_unpaved else (), **jit))
+
+    if len(parts) == 1:
+        train_set = parts[0]
+    else:
+        train_set = torch.utils.data.ConcatDataset(parts)
+    return (train_set, va, meta.num_classes, meta.class_names,
+            meta.ignore_index, parts)
+
+
+def build_train_sampler(parts, aux_weight: float, generator=None):
+    """
+    Weighted sampler that makes the LAST dataset in ``parts`` ``aux_weight``x as
+    likely per frame as a primary frame. Returns None when no reweighting is
+    needed (then the loader shuffles uniformly, without replacement, as before).
+
+    Note: per-*frame* sampling is not per-*pixel* sampling. RUGD frames are
+    688x550 (0.38 MP) against RELLIS' 1920x1200 (2.30 MP), so at aux_weight 1.0
+    RUGD already supplies ~47 % of frames while holding only ~16 % of the
+    labelled pixels of a RELLIS fold.
+    """
+    if len(parts) < 2 or aux_weight == 1.0:
+        return None
+    from torch.utils.data import WeightedRandomSampler
+
+    weights = []
+    for i, p in enumerate(parts):
+        w = float(aux_weight) if i == len(parts) - 1 else 1.0
+        weights.extend([w] * len(p))
+    n = sum(len(p) for p in parts)
+    return WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double),
+                                 num_samples=n, replacement=True,
+                                 generator=generator)
+
+
+# --------------------------------------------------------------------------- #
+# Class frequencies -> loss weights
+# --------------------------------------------------------------------------- #
+def resolve_class_weights(args, n_classes, class_names):
+    """
+    Count the training split's class pixels (cached) and derive the weight
+    vector. Returns (weights ndarray or None, stats dict or None).
+    """
+    if args.class_weights == "none" and args.focal_gamma <= 0:
+        return None, None
+    if args.dataset == "sunrgbd":
+        if args.class_weights != "none":
+            raise SystemExit(
+                "--class-weights has no frequency counter for sunrgbd (37-class); "
+                "add one to datasets/class_stats.py first.")
+        return None, None
+
+    sw, force = args.stats_workers, args.force_class_stats
+    parts = []
+    if args.dataset == "rellis":
+        parts.append(class_stats.rellis_split_stats(
+            args.data_root, args.split_train, sw, force))
+    elif args.dataset == "rugd":
+        parts.append(class_stats.rugd_split_stats(args.data_root, "train", sw, force))
+    elif args.dataset == "rellis_rugd":
+        parts.append(class_stats.rellis_split_stats(
+            os.path.join(args.data_root, "Rellis-3D"), args.split_train, sw, force))
+        parts.append(class_stats.rugd_split_stats(
+            os.path.join(args.data_root, "RUGD"), "train", sw, force))
+    if args.aux_dataset == "rugd":
+        parts.append(class_stats.rugd_split_stats(_rugd_root(args), "train", sw, force))
+
+    stats = parts[0] if len(parts) == 1 else class_stats.combined_stats(parts)
+    weights = class_stats.class_weights_from_counts(
+        stats["counts"], args.class_weights,
+        args.class_weight_beta, args.class_weight_cap)
+    print(class_stats.format_stats_table(
+        stats, f"[class frequencies] {stats.get('source', '')}", weights))
+    for m in class_stats.check_weight_spread(
+            weights, args.class_weights, args.class_weight_beta):
+        print(f"  WARNING: {m}")
+    if weights is not None and len(weights) != n_classes:
+        raise SystemExit(f"weight vector has {len(weights)} entries, "
+                         f"model has {n_classes} classes")
+    return weights, stats
+
+
+def build_criterion(args, n_classes, ignore_index, flexible, class_weights,
+                    device, dry_run: bool = False):
+    """
+    Construct FEDLSegLoss, passing the frequency-aware arguments only if the
+    installed loss accepts them.
+
+    fedl_loss.py is owned by another agent this round. Rather than guess at its
+    new signature, inspect it: pass whichever of the accepted alias names it
+    exposes, and **fail loudly** if the user asked for weighting/focal terms
+    that this copy of the loss cannot honour -- silently dropping them would
+    write a checkpoint whose recorded recipe is a lie.
+    """
+    anneal_epochs = max(1, int(args.epochs * args.anneal_frac))
+    kwargs = dict(
+        num_classes=n_classes, flexible=flexible,
+        edl_form=args.edl_form, lambda_kl_max=args.kl_max,
+        anneal_epochs=anneal_epochs, ce_warmup_epochs=args.ce_warmup,
+        lambda_p=args.lambda_p, ignore_index=ignore_index,
+    )
+    accepted = set(inspect.signature(FEDLSegLoss.__init__).parameters)
+    wired, missing = [], []
+
+    def offer(aliases, value, requested, label):
+        for name in aliases:
+            if name in accepted:
+                kwargs[name] = value
+                wired.append(f"{name}={label}")
+                return
+        if requested:
+            missing.append(
+                f"{label} (tried {'/'.join(aliases)}; FEDLSegLoss accepts "
+                f"{sorted(accepted - {'self'})})")
+
+    if class_weights is not None:
+        w = torch.as_tensor(np.asarray(class_weights, dtype=np.float32),
+                            device=device)
+        offer(("class_weights", "class_weight", "weight"), w, True,
+              f"class_weights[{args.class_weights}]")
+        # datasets/class_stats.py is the single source of truth for the vector:
+        # it already normalised to mean 1 over the present classes and applied
+        # --class-weight-cap. The loss ships its own max/min-ratio cap (20) and a
+        # mean renormalisation, which would rewrite the vector -- e.g. `inv` on
+        # split -4 goes [0.97, 4.00, 0.43, 0, 0.55, 0.024, 0.025] ->
+        # [1.50, 1.50, 1.35, 0, 1.50, 0.075, 0.079], collapsing the ordering
+        # among the rare classes -- while the checkpoint recorded the vector we
+        # asked for. Switch the loss-side rewrite off where the loss exposes it;
+        # the *applied* vector is read back below and stored.
+        if "weight_cap" in accepted:
+            kwargs["weight_cap"] = None
+        if "weight_normalise" in accepted:
+            kwargs["weight_normalise"] = "none"
+    if args.focal_gamma > 0:
+        offer(("focal_gamma", "gamma"), float(args.focal_gamma), True,
+              f"focal_gamma={args.focal_gamma}")
+
+    if missing:
+        raise SystemExit(
+            "This copy of scripts/evidential/fedl_loss.py does not expose the "
+            "frequency-aware arguments this run asked for:\n  - "
+            + "\n  - ".join(missing)
+            + "\nExpected interface: FEDLSegLoss(..., class_weights: "
+              "Optional[Tensor[C]] = None, focal_gamma: float = 0.0). Either "
+              "wait for that change or drop --class-weights/--focal-gamma."
+    )
+    if dry_run:
+        return None
+    if wired:
+        print(f"[loss] frequency-aware terms wired: {', '.join(wired)}")
+    return FEDLSegLoss(**kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -107,6 +313,10 @@ class ConfusionMatrix:
         miou = np.nanmean(iou)
         acc = tp.sum() / max(m.sum(), 1e-9)
         return miou, acc, iou
+
+    def support(self):
+        """Ground-truth pixels per class in this evaluation (IoU denominators)."""
+        return self.mat.sum(1)
 
 
 class ECEMeter:
@@ -156,7 +366,15 @@ def evaluate(model, loader, device, num_classes, ignore):
         cm.update(pred, gt)
         ece.update(conf.cpu().numpy(), pred, gt)
     miou, acc, iou = cm.scores()
-    return miou, acc, iou, ece.ece()
+    support = cm.support()
+    # mIoU over the classes this split can actually score. A class with zero
+    # ground truth (RELLIS `unpaved` always; `paved` on sequence 00000) still
+    # lands in `miou` as a hard 0.0 as soon as the model emits one false
+    # positive, so the 7-class mean penalises recipes for classes it cannot
+    # measure. Report both; compare recipes on this one.
+    scored = support > 0
+    miou_sup = (float(np.nanmean(iou[scored])) if scored.any() else float("nan"))
+    return miou, acc, iou, ece.ece(), support, miou_sup
 
 
 # --------------------------------------------------------------------------- #
@@ -181,7 +399,58 @@ def main():
     ap.add_argument("--lr", type=float, default=6e-5)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--crop-size", type=int, nargs=2, default=[540, 960])
-    ap.add_argument("--ds-factor", type=float, default=2.0)
+    ap.add_argument("--ds-factor", type=float, default=2.0,
+                    help="pre-downscale of the native frame; fused with the "
+                         "scale jitter into ONE resampling step")
+    ap.add_argument("--val-ds-factor", type=float, default=None,
+                    help="pre-downscale used for the VALIDATION set only "
+                         "(default: same as --ds-factor). The eval path is a "
+                         "centre crop of the rescaled frame, so its query set "
+                         "changes with ds-factor; pin this to compare a "
+                         "higher-resolution training recipe against a "
+                         "ds-factor 2.0 baseline on the same pixels.")
+    # --- round-two augmentation ---
+    ap.add_argument("--scale-jitter-min", type=float, default=1.0,
+                    help="random-resize lower factor, applied BEFORE the crop "
+                         "(1.0 = off, i.e. round-one behaviour)")
+    ap.add_argument("--scale-jitter-max", type=float, default=1.0,
+                    help="random-resize upper factor (1.0 = off). The standard "
+                         "segmentation setting is 0.5-2.0.")
+    # --- round-two loss plumbing ---
+    ap.add_argument("--class-weights", default="none",
+                    choices=list(class_stats.CLASS_WEIGHT_MODES),
+                    help="frequency-aware weighting derived from the TRAINING "
+                         "split's measured pixel counts (cached JSON)")
+    ap.add_argument("--class-weight-beta", type=float, default=1.0 - 1e-8,
+                    help="effective-number beta. Pixel counts are 1e7-1e9, so "
+                         "any beta <= 0.999999 is a no-op; useful band is "
+                         "1-1e-7 .. 1-1e-10.")
+    ap.add_argument("--class-weight-cap", type=float, default=0.0,
+                    help="clip the largest class weight (0 = off). Weights are "
+                         "normalised to mean 1 over present classes, so at C=7 "
+                         "with one absent class nothing can exceed 6.")
+    ap.add_argument("--focal-gamma", type=float, default=0.0,
+                    help="focal exponent on the data term (0 = off)")
+    ap.add_argument("--stats-workers", type=int, default=12,
+                    help="processes used when a class-frequency cache is cold")
+    ap.add_argument("--force-class-stats", action="store_true",
+                    help="recount class frequencies, ignoring the JSON cache")
+    # --- round-two auxiliary corpus (PROTOCOL DEVIATION) ---
+    ap.add_argument("--aux-dataset", default="none", choices=["none", "rugd"],
+                    help="concatenate another corpus into the training set. "
+                         "PROTOCOL DEVIATION: E2-BKI trains on RELLIS only, so "
+                         "report such runs as a separate labelled row.")
+    ap.add_argument("--aux-root", default=None,
+                    help="root of the auxiliary corpus (default: a RUGD/ "
+                         "sibling of --data-root)")
+    ap.add_argument("--aux-weight", type=float, default=1.0,
+                    help="per-frame sampling weight of auxiliary frames "
+                         "relative to primary frames (1.0 = plain concat)")
+    ap.add_argument("--aux-drop-unpaved", action="store_true",
+                    help="map the auxiliary corpus' `unpaved` to ignore. RELLIS "
+                         "has zero unpaved pixels, so teaching the class only "
+                         "creates false positives under the RELLIS protocol.")
+    # --- misc ---
     ap.add_argument("--edl-mode", choices=["vanilla", "flexible"], default="vanilla")
     ap.add_argument("--evidence", choices=["softplus", "exp", "relu"], default="softplus")
     ap.add_argument("--edl-form", choices=["log", "digamma", "mse"], default="log")
@@ -194,6 +463,10 @@ def main():
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--val-every", type=int, default=1)
     ap.add_argument("--partial-val", type=int, default=None)
+    ap.add_argument("--partial-train", type=int, default=None,
+                    help="keep only the first N training pairs (probes only)")
+    ap.add_argument("--max-train-steps", type=int, default=None,
+                    help="stop each epoch after N batches (timing probes only)")
     ap.add_argument("--no-pretrained", action="store_true")
     ap.add_argument("--out-dir", default="checkpoints/segformer_evidential")
     ap.add_argument("--seed", type=int, default=0)
@@ -206,16 +479,65 @@ def main():
     crop = tuple(args.crop_size)
 
     # --- data ---
-    train_set, val_set, n_classes, class_names, ignore_index = \
+    train_set, val_set, n_classes, class_names, ignore_index, parts = \
         build_datasets(args, crop)
+    if args.partial_train is not None:
+        idx = list(range(min(args.partial_train, len(train_set))))
+        train_set = torch.utils.data.Subset(train_set, idx)
+        print(f"[probe] --partial-train {args.partial_train}: "
+              f"{len(train_set)} training pairs")
     if args.num_classes is None:
         args.num_classes = n_classes
     elif args.num_classes != n_classes:
         raise SystemExit(f"--num-classes {args.num_classes} != dataset's {n_classes}")
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
-                              num_workers=args.workers, pin_memory=True, drop_last=True)
+
+    gen = torch.Generator()
+    gen.manual_seed(args.seed)
+    sampler = (None if args.partial_train is not None
+               else build_train_sampler(parts, args.aux_weight, gen))
+    if sampler is not None:
+        print(f"[data] weighted sampler: auxiliary frames x{args.aux_weight} "
+              f"(with replacement, {len(train_set)} draws/epoch)")
+    train_loader = DataLoader(train_set, batch_size=args.batch_size,
+                              shuffle=(sampler is None), sampler=sampler,
+                              num_workers=args.workers, pin_memory=True,
+                              drop_last=True)
     val_loader = DataLoader(val_set, batch_size=max(1, args.batch_size // 2),
                             shuffle=False, num_workers=args.workers, pin_memory=True)
+
+    # Report the geometry that will actually be fed to the network.
+    for p in parts:
+        if hasattr(p, "effective_scale_range"):
+            lo, hi = p.effective_scale_range()
+            native = getattr(p, "native_size", None)
+            note = ""
+            if native:
+                note = (f" -> {int(native[0]*lo)}x{int(native[1]*lo)} .. "
+                        f"{int(native[0]*hi)}x{int(native[1]*hi)}")
+            print(f"[geom] {type(p).__name__}: one resample by {lo:.3f}-{hi:.3f}"
+                  f"{note}, then {crop[0]}x{crop[1]} crop "
+                  f"(short sides padded with ignore={ignore_index})")
+            if native and (int(native[0] * hi) < crop[1]
+                           or int(native[1] * hi) < crop[0]):
+                print("       WARNING: even the largest scale is smaller than "
+                      "the crop; every sample will be mostly ignore-padding.")
+
+    _vds = args.ds_factor if args.val_ds_factor in (None, 0) else args.val_ds_factor
+    if hasattr(val_set, "native_size"):
+        nw, nh = val_set.native_size
+        print(f"[geom] val: resample by {1.0/_vds:.3f} -> "
+              f"{int(nw/_vds)}x{int(nh/_vds)}, centre {crop[0]}x{crop[1]} crop "
+              f"= {100.0*crop[1]*_vds/nw:.0f}% of frame width x "
+              f"{100.0*crop[0]*_vds/nh:.0f}% of height")
+        if abs(_vds - args.ds_factor) > 1e-9:
+            print(f"       (val ds-factor {_vds} pinned, train ds-factor "
+                  f"{args.ds_factor}: val pixels match a ds-factor {_vds} run)")
+
+    # --- class frequencies -> weights ---
+    class_weights, freq_stats = resolve_class_weights(args, n_classes, class_names)
+    # Fail on an incompatible loss BEFORE paying for the backbone download.
+    build_criterion(args, n_classes, ignore_index, args.edl_mode == "flexible",
+                    class_weights, "cpu", dry_run=True)
 
     # --- model ---
     flexible = args.edl_mode == "flexible"
@@ -229,30 +551,50 @@ def main():
     fwd = (lambda *a, **k: model(*a, **k))
 
     # --- loss ---
-    anneal_epochs = max(1, int(args.epochs * args.anneal_frac))
-    criterion = FEDLSegLoss(
-        num_classes=args.num_classes, flexible=flexible,
-        edl_form=args.edl_form, lambda_kl_max=args.kl_max,
-        anneal_epochs=anneal_epochs, ce_warmup_epochs=args.ce_warmup,
-        lambda_p=args.lambda_p, ignore_index=ignore_index,
-    )
+    criterion = build_criterion(args, args.num_classes, ignore_index, flexible,
+                                class_weights, device)
+    # Record what the loss is *actually* using, not what we asked for.
+    _cw = getattr(criterion, "class_weights", None)
+    applied_class_weights = (None if _cw is None
+                             else [float(v) for v in _cw.detach().cpu().tolist()])
+    if applied_class_weights is not None:
+        print(f"[loss] applied class weights: "
+              f"{[round(v, 4) for v in applied_class_weights]}")
+        if class_weights is not None and not np.allclose(
+                np.asarray(applied_class_weights, dtype=np.float64),
+                np.asarray(class_weights, dtype=np.float64), atol=1e-6):
+            print("       WARNING: the loss rewrote the requested vector "
+                  f"{[round(float(v), 4) for v in class_weights]}")
 
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr,
                               weight_decay=args.weight_decay, betas=(0.9, 0.999))
     scaler = torch.cuda.amp.GradScaler(enabled=args.amp)
-    total_iters = args.epochs * len(train_loader)
+    steps_per_epoch = len(train_loader)
+    if args.max_train_steps is not None:
+        steps_per_epoch = min(steps_per_epoch, args.max_train_steps)
+    total_iters = args.epochs * steps_per_epoch
 
+    protocol_deviation = (args.aux_dataset != "none"
+                          or args.dataset == "rellis_rugd")
     print(f"== SegFormer+EDL | {args.dataset} | {args.backbone} | "
           f"classes={args.num_classes} | mode={args.edl_mode} "
           f"| device={device} | iters={total_iters} ==")
+    if protocol_deviation:
+        print("== PROTOCOL DEVIATION: training corpus is not RELLIS-only. "
+              "Report this run as a separate, labelled row. ==")
 
     best_miou, it = -1.0, 0
     accum = max(1, args.grad_accum)
+    epoch_seconds = []
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     for epoch in range(args.epochs):
         model.train()
-        t0, running = time.time(), 0.0
+        t0, running, nrun = time.time(), 0.0, 0
         optim.zero_grad(set_to_none=True)
         for batch_idx, (rgb, lbl) in enumerate(train_loader):
+            if args.max_train_steps is not None and batch_idx >= args.max_train_steps:
+                break
             rgb = rgb.to(device, non_blocking=True)
             lbl = lbl.to(device, non_blocking=True)
             # poly LR
@@ -270,39 +612,111 @@ def main():
                 optim.zero_grad(set_to_none=True)
 
             running += loss.item() * accum
+            nrun += 1
             it += 1
             if it % 50 == 0:
                 print(f"  e{epoch} it{it}/{total_iters} lr{lr:.2e} "
-                      f"loss {running / 50:.4f}")
-                running = 0.0
+                      f"loss {running / max(nrun, 1):.4f}")
+                running, nrun = 0.0, 0
 
         dt = time.time() - t0
-        print(f"[epoch {epoch}] done in {dt:.0f}s")
+        epoch_seconds.append(dt)
+        peak_alloc = peak_resv = 0
+        if device == "cuda":
+            peak_alloc = torch.cuda.max_memory_allocated()
+            peak_resv = torch.cuda.max_memory_reserved()
+        print(f"[epoch {epoch}] done in {dt:.0f}s "
+              f"({dt / max(1, steps_per_epoch) * 1000:.0f} ms/step over "
+              f"{steps_per_epoch} steps, batch {args.batch_size}) | "
+              f"peak VRAM alloc {peak_alloc / 2**20:.0f} MiB / "
+              f"reserved {peak_resv / 2**20:.0f} MiB")
 
         if (epoch + 1) % args.val_every == 0 or epoch == args.epochs - 1:
-            miou, acc, iou, ece = evaluate(
+            miou, acc, iou, ece, support, miou_sup = evaluate(
                 model, val_loader, device, args.num_classes, ignore_index)
-            per_cls = ", ".join(f"{n}:{v:.3f}" for n, v in
-                                zip(class_names, iou))
-            print(f"[eval e{epoch}] mIoU {miou:.4f} | Acc {acc:.4f} | "
-                  f"ECE {ece:.4f}\n            IoU[{per_cls}]")
+            per_cls = ", ".join(f"{n}:{v:.3f}" for n, v in zip(class_names, iou))
+            zero_sup = [n for n, s in zip(class_names, support) if s == 0]
+            print(f"[eval e{epoch}] mIoU {miou:.4f} | mIoU_scored {miou_sup:.4f} "
+                  f"({int((support > 0).sum())}/{args.num_classes} cls) | "
+                  f"Acc {acc:.4f} | ECE {ece:.4f}\n            IoU[{per_cls}]")
+            if zero_sup:
+                print(f"            NOTE: no ground-truth pixels for "
+                      f"{zero_sup} in this val split -- their IoU is 0 only if "
+                      f"the model emits false positives, and nan otherwise; "
+                      f"either way it measures nothing about those classes.")
             state = (model.module if hasattr(model, "module") else model).state_dict()
             ckpt = {
+                # --- existing contract, read by evidential/ckpt_io.py ---
                 "state_dict": state, "epoch": epoch,
                 "num_classes": args.num_classes,
                 "class_names": class_names,
                 "dataset": args.dataset,
                 "backbone": args.backbone, "edl_mode": args.edl_mode,
                 "evidence": args.evidence, "miou": miou, "ece": ece,
+                "miou_scored": miou_sup, "acc": acc,
+                "per_class_iou": [float(v) for v in iou],
                 "normalization": "imagenet_rgb",
+                # --- round two: make the checkpoint self-describing ---
+                "split_train": args.split_train, "split_val": args.split_val,
+                "crop_size": list(crop), "ds_factor": args.ds_factor,
+                "val_ds_factor": (args.ds_factor if args.val_ds_factor in (None, 0)
+                                  else args.val_ds_factor),
+                "scale_jitter": [args.scale_jitter_min, args.scale_jitter_max],
+                "class_weight_mode": args.class_weights,
+                "class_weight_beta": args.class_weight_beta,
+                "class_weight_cap": args.class_weight_cap,
+                "class_weights": applied_class_weights,
+                "class_weights_requested": (None if class_weights is None
+                                            else [float(v) for v in class_weights]),
+                "class_pixel_counts": (None if freq_stats is None
+                                       else list(freq_stats["counts"])),
+                "class_stats_source": (None if freq_stats is None
+                                       else freq_stats.get("source")),
+                "focal_gamma": args.focal_gamma,
+                "edl_form": args.edl_form, "kl_max": args.kl_max,
+                "anneal_frac": args.anneal_frac, "ce_warmup": args.ce_warmup,
+                "lambda_p": args.lambda_p,
+                "lr": args.lr, "weight_decay": args.weight_decay,
+                "batch_size": args.batch_size, "grad_accum": args.grad_accum,
+                "epochs": args.epochs, "seed": args.seed, "amp": bool(args.amp),
+                "pretrained": not args.no_pretrained,
+                "aux_dataset": args.aux_dataset, "aux_weight": args.aux_weight,
+                "aux_drop_unpaved": bool(args.aux_drop_unpaved),
+                "protocol_deviation": protocol_deviation,
+                "protocol_note": ("training corpus is not RELLIS-only; report "
+                                  "separately from the five-fold protocol mean"
+                                  if protocol_deviation else "RELLIS-only"),
+                "val_class_support": [int(s) for s in support],
+                "peak_vram_alloc_bytes": int(peak_alloc),
+                "peak_vram_reserved_bytes": int(peak_resv),
+                "sec_per_epoch": [float(s) for s in epoch_seconds],
+                "steps_per_epoch": int(steps_per_epoch),
+                "selection": ("last.pth = final epoch; best.pth is selected on "
+                              "the held-out sequence, i.e. on test"),
             }
             torch.save(ckpt, os.path.join(args.out_dir, "last.pth"))
             if miou > best_miou:
                 best_miou = miou
                 torch.save(ckpt, os.path.join(args.out_dir, "best.pth"))
-                print(f"            * new best mIoU {miou:.4f} -> best.pth")
+                print(f"            * new best mIoU {miou:.4f} -> best.pth "
+                      f"(test-selected)")
 
-    print(f"== done. best mIoU {best_miou:.4f} | ckpts in {args.out_dir} ==")
+    med = float(np.median(epoch_seconds)) if epoch_seconds else float("nan")
+    print(f"== done. best mIoU {best_miou:.4f} (test-selected) | "
+          f"median {med:.0f} s/epoch | ckpts in {args.out_dir} ==")
+    print("== judge recipes by last.pth, not best.pth ==")
+    summary = {
+        "argv": sys.argv[1:], "sec_per_epoch": epoch_seconds,
+        "median_sec_per_epoch": med, "steps_per_epoch": steps_per_epoch,
+        "peak_vram_alloc_MiB": (torch.cuda.max_memory_allocated() / 2**20
+                                if device == "cuda" else None),
+        "peak_vram_reserved_MiB": (torch.cuda.max_memory_reserved() / 2**20
+                                   if device == "cuda" else None),
+        "best_miou_test_selected": best_miou,
+        "protocol_deviation": protocol_deviation,
+    }
+    with open(os.path.join(args.out_dir, "run_summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=2)
 
 
 if __name__ == "__main__":

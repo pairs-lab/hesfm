@@ -11,6 +11,7 @@
  *   - getLastPrimitives() instead of recomputing
  *   - Proper class-color semantic map publishing
  *   - Uncertainty map + uncertainty cloud publishers
+ *   - Affordance corridors (shared markers, see hesfm/ros_corridor_markers.h)
  *   - Processing statistics
  *
  * Nodelet-specific:
@@ -45,6 +46,7 @@
 
 #include "hesfm/hesfm.h"
 #include "hesfm/ros_params.h"
+#include "hesfm/ros_corridor_markers.h"
 
 namespace {
 
@@ -453,6 +455,7 @@ private:
         pnh_.param("publish_primitives",        publish_primitives_,       false);
         pnh_.param("publish_uncertainty_map",   publish_uncertainty_map_,  false);
         pnh_.param("publish_uncertainty_cloud", publish_uncertainty_cloud_, false);
+        pnh_.param("publish_corridors",         publish_corridors_,        false);
 
         // Evidential map for the HELIX planner (default on — opt-out via launch arg)
         pnh_.param("publish_evidential_map",    publish_evidential_map_,   true);
@@ -492,13 +495,18 @@ private:
         if (publish_uncertainty_cloud_)
             uncertainty_cloud_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("uncertainty_cloud", 1);
 
+        if (publish_corridors_)
+            corridors_pub_ = nh_.advertise<visualization_msgs::MarkerArray>(
+                kCorridorTopic, 1);
+
         if (publish_evidential_map_)
             evidential_map_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("evidential_map", 1);
 
-        NODELET_INFO("Publishers initialized (primitives=%s unc_map=%s unc_cloud=%s evidential=%s)",
+        NODELET_INFO("Publishers initialized (primitives=%s unc_map=%s unc_cloud=%s corridors=%s evidential=%s)",
                      publish_primitives_ ? "on" : "off",
                      publish_uncertainty_map_ ? "on" : "off",
                      publish_uncertainty_cloud_ ? "on" : "off",
+                     publish_corridors_ ? "on" : "off",
                      publish_evidential_map_ ? "on" : "off");
     }
 
@@ -566,6 +574,11 @@ private:
             num_primitives = pipeline_->process(points, sensor_origin);
             if (publish_primitives_)
                 current_primitives_ = pipeline_->getLastPrimitives();
+            // Corridor seed (robot pose). Guarded by pipeline_mutex_ because
+            // publishCorridors() reads it together with the primitives that
+            // process() just replaced; the publish timer runs on another thread.
+            last_sensor_origin_ = sensor_origin;
+            has_sensor_origin_ = true;
         }
 
         // Publish per-point uncertainty decomposition cloud
@@ -623,6 +636,7 @@ private:
         if (publish_evidential_map_)  publishEvidentialMap(cells);
         if (publish_primitives_)      publishPrimitives();
         if (publish_uncertainty_map_) publishUncertaintyMap(cells);
+        if (publish_corridors_)       publishCorridors();
     }
 
     bool resetMapCallback(std_srvs::Empty::Request& req, std_srvs::Empty::Response& res) {
@@ -901,6 +915,33 @@ private:
         primitives_pub_.publish(markers);
     }
 
+    /**
+     * @brief Publish tractography-style affordance corridors (Sec. III-F).
+     *
+     * Same topic, marker format and parameters as hesfm_mapper_node; the marker
+     * construction is shared via hesfm/ros_corridor_markers.h.
+     *
+     * Threading: extractCorridors() reads the pipeline's last primitives, which
+     * processCloud() rewrites on the callback (or async) thread, so the trace
+     * runs under pipeline_mutex_. The seed is copied under the same lock so the
+     * pose and the primitives it is traced through come from one frame. Marker
+     * construction and publish() are deliberately outside the lock.
+     */
+    void publishCorridors() {
+        if (corridors_pub_.getNumSubscribers() == 0) return;
+
+        std::vector<Corridor> corridors;
+        {
+            boost::mutex::scoped_lock lock(pipeline_mutex_);
+            if (!has_sensor_origin_) return;
+            corridors = pipeline_->extractCorridors(last_sensor_origin_);
+        }
+
+        corridors_pub_.publish(buildCorridorMarkers(
+            corridors, map_frame_, ros::Time::now(),
+            ros::Duration(2.0 / config_.processing.map_publish_rate)));
+    }
+
     void publishUncertaintyMap(const std::vector<SemanticMap::CellView>& cells) {
         if (uncertainty_map_pub_.getNumSubscribers() == 0 || cells.empty()) return;
 
@@ -1030,6 +1071,7 @@ private:
     ros::Publisher primitives_pub_;
     ros::Publisher uncertainty_map_pub_;
     ros::Publisher uncertainty_cloud_pub_;
+    ros::Publisher corridors_pub_;
     ros::Publisher evidential_map_pub_;
 
     // Subscribers
@@ -1073,9 +1115,15 @@ private:
     bool publish_primitives_        = false;
     bool publish_uncertainty_map_   = false;
     bool publish_uncertainty_cloud_ = false;
+    bool publish_corridors_         = false;
 
     // Evidential map output for the HELIX planner (opt-out, default on)
     bool publish_evidential_map_    = true;
+
+    // Affordance-corridor seeding (latest sensor origin = robot pose).
+    // Both fields are written and read under pipeline_mutex_.
+    Vector3d last_sensor_origin_ = Vector3d::Zero();
+    bool has_sensor_origin_ = false;
 
     // Statistics
     int total_frames_ = 0;

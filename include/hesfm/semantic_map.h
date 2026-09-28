@@ -21,11 +21,13 @@
 #include "hesfm/config.h"
 #include "hesfm/adaptive_kernel.h"
 #include "hesfm/functional.h"
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <vector>
 
 namespace hesfm {
 
@@ -115,6 +117,23 @@ public:
      * @param max_age Maximum age before decay starts
      */
     void applyTemporalDecay(double decay_rate, double current_time, double max_age);
+
+    /**
+     * @brief Recompute the functional attributes, doorway state and navigation
+     *        cost of every observed cell from the current evidential state and
+     *        local geometry.
+     *
+     * update() already does this for the cells it touches; this is for the
+     * cases where nothing was inserted but the derivation changed — after
+     * setFunctionalConfig(), after load(), or before a publisher reads
+     * MapCell::door_state on a map it did not just update. Unlike update() it
+     * visits every cell, so it is O(cells) and not meant for the per-frame path.
+     * Dynamic-object bookkeeping is deliberately left alone: re-running it
+     * would invent class transitions that never happened.
+     *
+     * @return number of cells recomputed.
+     */
+    size_t refreshFunctionalState();
     
     // =========================================================================
     // Map Queries
@@ -270,15 +289,43 @@ public:
     // =========================================================================
     
     /**
+     * @brief Version of the on-disk map format that save() writes.
+     *
+     * Version 1 is an unversioned file (no `version:` key): it stored only
+     * position, argmax class, confidence and observation count, so a reload
+     * could not reproduce the log-odds vector, the evidential state, the
+     * functional attributes, the surface normal or the door state. Version 2
+     * round-trips every field of MapCell and SemanticState, with doubles at
+     * `max_digits10` significant digits. load() reads both.
+     */
+    static constexpr int kMapFormatVersion = 2;
+
+    /**
      * @brief Save map to file
+     *
+     * Only `format == "yaml"` is implemented. SaveMap.srv additionally
+     * advertises pcd/ply/bt/ot/msgpack; those are rejected with an explicit
+     * message on stderr and return false, rather than quietly writing nothing.
      */
     bool save(const std::string& filepath, const std::string& format = "yaml") const;
-    
+
     /**
      * @brief Load map from file
+     *
+     * Reads both format versions. A version-1 file still loads, with the fields
+     * it cannot supply left at their defaults and a warning on stderr naming
+     * every one of them. Returns false on a parse error, leaving the cells read
+     * so far in place.
      */
     bool load(const std::string& filepath);
-    
+
+    /**
+     * @brief Format version of the file most recently read by load().
+     * @return 1 for a legacy unversioned file, kMapFormatVersion for a current
+     *         one, 0 if no load has been attempted.
+     */
+    int getLoadedFormatVersion() const { return loaded_format_version_; }
+
     /**
      * @brief Export as point cloud
      */
@@ -335,6 +382,7 @@ public:
         // FunctionalConfig is otherwise left at defaults.
         functional_cfg_.traversable_classes = classes;
         functional_layer_.setConfig(functional_cfg_);
+        doorway_reasoner_.setConfig(functional_cfg_);
     }
 
     /**
@@ -345,6 +393,12 @@ public:
     void setFunctionalConfig(const FunctionalConfig& config) {
         functional_cfg_ = config;
         functional_layer_.setConfig(config);
+        doorway_reasoner_.setConfig(config);
+        // The neighbourhood cache is keyed on plane_fit_radius, which may have
+        // just changed.
+        plane_offsets_.clear();
+        plane_offsets_radius_ = -1.0;
+        plane_offsets_res_ = -1.0;
     }
 
     const FunctionalConfig& getFunctionalConfig() const { return functional_cfg_; }
@@ -360,6 +414,17 @@ private:
     /// Functional layer + its configuration (evidential costmap, Sec. III-F).
     FunctionalConfig functional_cfg_;
     FunctionalLayer functional_layer_;
+
+    /// Door-state estimator sharing that configuration (Eq. door_state).
+    DoorwayReasoner doorway_reasoner_;
+
+    /// (dx,dy,dz) index offsets of the plane-fit neighbourhood — the cells of
+    /// the sphere of radius functional.plane_fit_radius — rebuilt only when the
+    /// resolution or that radius changes, so the sphere is not re-derived for
+    /// every candidate cell. Guarded by the write lock, like the cells.
+    std::vector<std::array<int, 3>> plane_offsets_;
+    double plane_offsets_res_ = -1.0;
+    double plane_offsets_radius_ = -1.0;
     
     /// Cell storage: hash -> MapCell
     std::unordered_map<size_t, MapCell> cells_;
@@ -373,6 +438,9 @@ private:
     /// Statistics
     size_t total_observations_ = 0;
     double last_update_time_ = 0.0;
+
+    /// Format version of the file last passed to load() (0 = never loaded).
+    int loaded_format_version_ = 0;
     
     // =========================================================================
     // Internal Methods
@@ -382,6 +450,48 @@ private:
      * @brief Convert position to hash key
      */
     size_t positionToHash(const Vector3d& position) const;
+
+    /**
+     * @brief Hash of a grid index triple — the same key positionToHash() and
+     *        MapCell::getHash() produce, without the position round-trip.
+     */
+    static size_t hashFromIndex(int ix, int iy, int iz);
+
+    /**
+     * @brief True when the map derives n_z and the door state from its own
+     *        geometry: the functional layer and the doorway flag are both on,
+     *        the deployment is indoor (Sec. III-B), and at least one support or
+     *        door class is configured. Evaluated once per update().
+     */
+    bool doorwayReasoningActive() const;
+
+    /**
+     * @brief Collect the occupied hash-neighbours of @p cell inside
+     *        functional.plane_fit_radius, as world positions.
+     *
+     * Pure hash lookups over the neighbourhood sphere — never a scan over the
+     * cells. @p patch receives the cells the local plane is fitted to and
+     * @p wall, when @p need_wall, the obstacle-class cells that form the
+     * supporting wall; with need_wall the two sets are disjoint, so a wall
+     * beside an open door cannot drag the door's own normal towards it.
+     *
+     * Caller must hold the write lock: this refreshes plane_offsets_.
+     */
+    void gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
+                               std::vector<Vector3d>& patch,
+                               std::vector<Vector3d>& wall);
+
+    /**
+     * @brief Derive one cell's functional attributes, door state and navigation
+     *        cost from its evidential state (shared by update() and
+     *        refreshFunctionalState()).
+     *
+     * @param doorway_active     result of doorwayReasoningActive().
+     * @param update_dynamic     also advance the dynamic-object bookkeeping
+     *                           (true on a real observation only).
+     * Caller must hold the write lock.
+     */
+    void finalizeCell(MapCell& cell, bool doorway_active, bool update_dynamic);
     
     /**
      * @brief Convert position to grid indices

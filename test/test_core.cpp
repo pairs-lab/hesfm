@@ -191,7 +191,227 @@ TEST(AdaptiveKernel, UncertaintyAdaptiveLengthScale) {
 
     // Low uncertainty -> larger kernel (confident data propagates further)
     // High uncertainty -> smaller kernel (uncertain data stays local)
+    // This is the monotonicity of E²-BKI's support radius l·beta·e^(1-u)
+    // (Eq. 8): 0.408 m at u=0 shrinking to 0.15 m at u=1.
     EXPECT_GT(ls_low, ls_high);
+}
+
+// -----------------------------------------------------------------------------
+// Metric support bound (KernelConfig::max_support_radius)
+// -----------------------------------------------------------------------------
+
+namespace {
+
+/// Primitive with an isotropic covariance of standard deviation @p sigma.
+GaussianPrimitive makeIsotropicPrimitive(double sigma, double uncertainty = 0.1) {
+    GaussianPrimitive prim;
+    prim.centroid = Vector3d::Zero();
+    prim.covariance = Matrix3d::Identity() * (sigma * sigma);
+    prim.uncertainty = uncertainty;
+    prim.semantic_class = 1;
+    prim.fractional_anisotropy = prim.computeFractionalAnisotropy();
+    return prim;
+}
+
+/// Largest half-width of the influence AABB, in metres.
+double maxHalfWidth(const AdaptiveKernel& kernel,
+                    const GaussianPrimitive& prim,
+                    double max_trace) {
+    double ls = kernel.effectiveLengthScale(prim.covariance, max_trace, prim.uncertainty);
+    Vector3d lo, hi;
+    kernel.getInfluenceBounds(prim, ls, lo, hi);
+    return ((hi - lo) * 0.5).maxCoeff();
+}
+
+}  // namespace
+
+TEST(AdaptiveKernel, SupportReachGrowsWithPrimitiveSizeWithoutCap) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.max_support_radius = 0.0;  // cap disabled
+    cfg.support_core_sigma = 0.0;
+    AdaptiveKernel kernel(cfg);
+
+    GaussianPrimitive small = makeIsotropicPrimitive(0.1);
+    GaussianPrimitive large = makeIsotropicPrimitive(2.0);
+    double max_trace = large.covariance.trace();
+
+    // Both factors of l_j * sigma_i grow with the cluster, so the reach of an
+    // uncapped kernel explodes: a 2 m primitive reaches several metres.
+    EXPECT_GT(maxHalfWidth(kernel, large, max_trace), 4.0);
+    EXPECT_LT(maxHalfWidth(kernel, small, max_trace), 0.5);
+}
+
+TEST(AdaptiveKernel, MaxSupportRadiusBoundsInfluenceInMetres) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.max_support_radius = 0.5;
+    cfg.support_core_sigma = 0.0;  // absolute cap on the whole support
+    AdaptiveKernel kernel(cfg);
+
+    GaussianPrimitive large = makeIsotropicPrimitive(2.0);
+    double max_trace = large.covariance.trace();
+
+    // The cap is metric, so it holds whatever the primitive's extent is.
+    EXPECT_LE(maxHalfWidth(kernel, large, max_trace), cfg.max_support_radius + 1e-9);
+
+    GaussianPrimitive huge = makeIsotropicPrimitive(20.0);
+    EXPECT_LE(maxHalfWidth(kernel, huge, huge.covariance.trace()),
+              cfg.max_support_radius + 1e-9);
+}
+
+TEST(AdaptiveKernel, SupportCoreSigmaKeepsThePrimitivesOwnExtent) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.max_support_radius = 0.5;
+    cfg.support_core_sigma = 2.0;
+    AdaptiveKernel kernel(cfg);
+
+    const double sigma = 2.0;
+    GaussianPrimitive large = makeIsotropicPrimitive(sigma);
+    double h = maxHalfWidth(kernel, large, large.covariance.trace());
+
+    // Bounded in metres relative to the primitive's own size: the halo beyond
+    // 2 sigma is at most max_support_radius, instead of the l_max * sigma = 8 m
+    // an uncapped Mahalanobis length scale would reach.
+    EXPECT_LE(h, cfg.support_core_sigma * sigma + cfg.max_support_radius + 1e-3);
+    // ... and the cluster still covers the points it was built from.
+    EXPECT_GE(h, cfg.support_core_sigma * sigma - 1e-3);
+}
+
+TEST(AdaptiveKernel, MaxSupportRadiusLeavesSmallPrimitivesAlone) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.length_scale_mode = LengthScaleMode::ADAPTIVE;  // the cap is an upper bound here
+    AdaptiveKernel kernel(cfg);
+
+    GaussianPrimitive small = makeIsotropicPrimitive(0.05);
+    double max_trace = 12.0;  // some much larger primitive elsewhere in the frame
+
+    cfg.max_support_radius = 0.0;
+    kernel.setConfig(cfg);
+    double uncapped = maxHalfWidth(kernel, small, max_trace);
+
+    cfg.max_support_radius = 1.0;
+    kernel.setConfig(cfg);
+    double capped = maxHalfWidth(kernel, small, max_trace);
+
+    EXPECT_NEAR(uncapped, capped, 1e-12);
+    EXPECT_LT(capped, 1.0);
+}
+
+TEST(AdaptiveKernel, MinSupportRadiusFloorsTinyPrimitives) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.length_scale_mode = LengthScaleMode::ADAPTIVE;
+    cfg.support_core_sigma = 0.0;
+    cfg.max_support_radius = 0.5;
+    cfg.min_support_radius = 0.2;
+    AdaptiveKernel kernel(cfg);
+
+    GaussianPrimitive tiny = makeIsotropicPrimitive(0.01);
+    double h = maxHalfWidth(kernel, tiny, 12.0);
+    EXPECT_GE(h, cfg.min_support_radius - 1e-9);
+    EXPECT_LE(h, cfg.max_support_radius + 1e-9);
+}
+
+TEST(AdaptiveKernel, InfluenceBoundsEncloseTheEvaluatedKernel) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.max_support_radius = 0.5;
+    cfg.uncertainty_threshold = 0.9;
+    cfg.reachability_lambda = 0.0;  // isolate the geometric factor
+    AdaptiveKernel kernel(cfg);
+
+    // Anisotropic primitive: the AABB of a rotated ellipsoid is the case the
+    // per-eigenvalue heuristic used to get wrong.
+    GaussianPrimitive prim = makeIsotropicPrimitive(1.0);
+    Matrix3d cov;
+    cov <<  1.20, 0.60, 0.10,
+            0.60, 0.50, 0.05,
+            0.10, 0.05, 0.08;
+    prim.covariance = cov;
+    prim.fractional_anisotropy = prim.computeFractionalAnisotropy();
+
+    const double max_trace = cov.trace();
+    const double ls = kernel.effectiveLengthScale(cov, max_trace, prim.uncertainty);
+    Vector3d lo, hi;
+    kernel.getInfluenceBounds(prim, ls, lo, hi);
+
+    // Sample a cube that comfortably encloses the returned box, so a kernel
+    // value that escaped the bounds would be caught.
+    const int N = 24;
+    const Vector3d half = (hi - lo) * 0.5;
+    const double step = 1.4 * half.maxCoeff() / N;
+    int positive = 0, in_box = 0;
+    for (int ix = -N; ix <= N; ++ix) {
+        for (int iy = -N; iy <= N; ++iy) {
+            for (int iz = -N; iz <= N; ++iz) {
+                Vector3d q(ix * step, iy * step, iz * step);
+                bool boxed = (q.array() >= lo.array() - 1e-9).all() &&
+                             (q.array() <= hi.array() + 1e-9).all();
+                if (boxed) ++in_box;
+                double k = kernel.compute(q, prim, max_trace);
+                if (k <= 0.0) continue;
+                // Every point the kernel gives weight to must be in the box,
+                // or the map update would silently drop it.
+                EXPECT_TRUE(boxed) << "kernel " << k << " outside bounds at "
+                                   << q.transpose();
+                ++positive;
+            }
+        }
+    }
+    // ... and the box must not be mostly empty, or we only pay the cost.
+    // pi/6 = 0.52 is the ratio for an axis-aligned ellipsoid; a rotated one
+    // fills less of its tight AABB (0.34 for this covariance, and 45 % measured
+    // over a real RELLIS-3D sequence). Well under that means a mismatch.
+    EXPECT_GT(positive, 0);
+    EXPECT_GT(static_cast<double>(positive) / in_box, 0.25);
+}
+
+TEST(AdaptiveKernel, LengthScaleModeMetricStatesTheSupportInMetres) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.length_scale_mode = LengthScaleMode::METRIC;
+    cfg.support_core_sigma = 1.0;
+    cfg.max_support_radius = 0.5;
+    AdaptiveKernel kernel(cfg);
+
+    // Whatever the primitive's size, the reach is sigma + 0.5 m: calibrated to
+    // the primitive AND bounded in metres. Under Eq. adaptive_length the same
+    // two primitives would reach 0.1 m and 8 m.
+    for (double sigma : {0.05, 0.5, 2.0}) {
+        GaussianPrimitive prim = makeIsotropicPrimitive(sigma);
+        double h = maxHalfWidth(kernel, prim, 12.0);
+        EXPECT_NEAR(h, sigma + cfg.max_support_radius, 2e-2) << "sigma=" << sigma;
+    }
+}
+
+TEST(AdaptiveKernel, LengthScaleModeFixedDropsTheExtentTerm) {
+    KernelConfig cfg;
+    cfg.length_scale_min = 1.0;
+    cfg.length_scale_max = 4.0;
+    cfg.max_support_radius = 0.0;  // isolate the length-scale policy
+    cfg.support_core_sigma = 0.0;
+    cfg.length_scale_mode = LengthScaleMode::FIXED;
+    AdaptiveKernel kernel(cfg);
+
+    Matrix3d small = Matrix3d::Identity() * 0.01;
+    Matrix3d large = Matrix3d::Identity() * 4.0;
+    EXPECT_NEAR(kernel.effectiveLengthScale(small, 12.0, 0.1), cfg.length_scale_max, 1e-12);
+    EXPECT_NEAR(kernel.effectiveLengthScale(large, 12.0, 0.1), cfg.length_scale_max, 1e-12);
+
+    cfg.length_scale_mode = LengthScaleMode::ADAPTIVE;
+    kernel.setConfig(cfg);
+    EXPECT_LT(kernel.effectiveLengthScale(small, 12.0, 0.1),
+              kernel.effectiveLengthScale(large, 12.0, 0.1));
 }
 
 TEST(AdaptiveKernel, DynamicAttenuation) {

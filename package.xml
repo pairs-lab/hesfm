@@ -44,7 +44,6 @@
   <build_depend>image_transport</build_depend>
   <build_depend>tf2</build_depend>
   <build_depend>tf2_ros</build_depend>
-  <build_depend>tf2_sensor_msgs</build_depend>
   <build_depend>tf2_geometry_msgs</build_depend>
   <build_depend>pcl_ros</build_depend>
   <build_depend>tf2_eigen</build_depend>
@@ -67,7 +66,6 @@
   <exec_depend>image_transport</exec_depend>
   <exec_depend>tf2</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
-  <exec_depend>tf2_sensor_msgs</exec_depend>
   <exec_depend>tf2_geometry_msgs</exec_depend>
   <exec_depend>pcl_ros</exec_depend>
   <exec_depend>tf2_eigen</exec_depend>
@@ -96,11 +94,11 @@
   <build_depend>eigen</build_depend>
   <build_depend>libpcl-all-dev</build_depend>
   <build_depend>libopencv-dev</build_depend>
-  <build_depend>libyaml-cpp-dev</build_depend>
+  <build_depend>yaml-cpp</build_depend>
   <exec_depend>eigen</exec_depend>
   <exec_depend>libpcl-all-dev</exec_depend>
   <exec_depend>libopencv-dev</exec_depend>
-  <exec_depend>libyaml-cpp-dev</exec_depend>
+  <exec_depend>yaml-cpp</exec_depend>
 
   <!-- ==================== -->
   <!-- Documentation -->

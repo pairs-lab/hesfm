@@ -3,24 +3,56 @@
    HESFM — Evidential perception + uncertainty-aware mapping.
 
    Selectable segmentation model:
-     model:=esanet      (default) — ESANet  + F-EDL
-     model:=dformerv2              — DFormerv2 + F-EDL
+     model:=esanet      (default) — ESANet    + F-EDL   (RGB-D, indoor)
+     model:=dformerv2              — DFormerv2 + F-EDL   (RGB-D, indoor)
+     model:=segformer              — SegFormer + EDL     (RGB-only, outdoor;
+                                     trained checkpoints, 7 off-road classes)
 
    Pipeline wired up:
-      1. <model>_evidential_node              (RGB-D -> label, mu, vacuity)
+      1. <model>_evidential_node              (RGB[-D] -> label, mu, vacuity)
       2. uncertainty_aware_semantic_cloud_node (-> /hesfm/semantic_cloud)
       3. hesfm_mapper_node                    (BKI update with U-A kernel)
+
+   num_classes defaults to 7 for model:=segformer and 40 otherwise; the
+   segformer node exits if the value disagrees with its checkpoint.
+
+   model:=segformer is an OUTDOOR configuration end to end: the mapper then
+   loads config/benchmark_rellis.yaml on top of the indoor defaults, so the map
+   is 7-class at 0.2 m over a +-320 m box instead of 13-class at 0.05 m over
+   +-10 m (every return beyond 10 m used to fall outside MapConfig::isInBounds
+   and be dropped without a message), and the cloud builder lifts depth out to
+   depth_max_m instead of the indoor 6 m. Override with outdoor:=false /
+   map_config:=<file> / depth_max_m:=<m>.
+
+   Outdoor note (model:=segformer): the node consumes RGB only, but the cloud
+   builder (2) still needs a registered depth image on depth_topic plus
+   camera_info to lift pixels to 3-D. Pair the node with a depth source
+   (stereo / LiDAR projected into the camera) on those topics, or evaluate
+   offline with LiDAR projection (scripts/benchmark/, RELLIS-3D protocol)
+   where the per-pixel Dirichlet is sampled at projected scan points.
 -->
 <launch>
 
   <!-- ===================================================================== -->
   <!--                              Arguments                                -->
   <!-- ===================================================================== -->
-  <arg name="model"        default="esanet" doc="esanet | dformerv2"/>
-  <arg name="backend"      default="torch"  doc="torch | trt"/>
-  <arg name="num_classes"  default="40"/>
+  <arg name="model"        default="esanet" doc="esanet | dformerv2 | segformer"/>
+  <arg name="backend"      default="torch"  doc="torch | trt (esanet/dformerv2 only)"/>
+  <arg name="num_classes"  default="$(eval 7 if arg('model') == 'segformer' else 40)"
+       doc="must match the checkpoint: 7 off-road (segformer), 40 NYUv2 / 37 SUN RGB-D"/>
   <arg name="flexible"     default="true"/>
   <arg name="device"       default="cuda:0"/>
+
+  <!-- Outdoor scoping: mapper geometry, class count and depth range. -->
+  <arg name="outdoor"      default="$(eval arg('model') == 'segformer')"
+       doc="load the off-road map preset (0.2 m, 7 classes, +-320 m) into the mapper"/>
+  <arg name="map_config"   default="$(find hesfm)/config/benchmark_rellis.yaml"
+       doc="outdoor map/uncertainty/kernel/functional preset, loaded when outdoor:=true"/>
+  <arg name="map_num_classes" default="$(eval 7 if arg('model') == 'segformer' else 13)"
+       doc="classes the MAP holds; indoor = the 13 remapped SUN RGB-D classes of
+            hesfm_params.yaml (navigation/relevant_classes), outdoor = offroad7"/>
+  <arg name="depth_max_m"  default="$(eval 30.0 if arg('model') == 'segformer' else 6.0)"/>
+  <arg name="depth_min_m"  default="0.3"/>
 
   <!-- ESANet-specific -->
   <arg name="esanet_checkpoint"  default="$(find hesfm)/checkpoints/esanet_r34_evidential.pth"/>
@@ -33,6 +65,15 @@
   <arg name="dformer_checkpoint" default="$(find hesfm)/checkpoints/dformerv2_l_evidential.pth"/>
   <arg name="dformer_engine"     default="$(find hesfm)/checkpoints/dformerv2_l_evidential_fp16.engine"/>
   <arg name="dformer_path"       default=""/>
+
+  <!-- SegFormer-specific (RGB-only; checkpoints from train_segformer_evidential.py) -->
+  <arg name="segformer_checkpoint" default="$(find hesfm)/checkpoints/segformer_b2_offroad7_combined/best.pth"
+       doc="deploy: offroad7_combined (RELLIS+RUGD); rellis7 for like-for-like benchmarks"/>
+  <arg name="segformer_scale"      default="0.5"   doc="inference scale (training ds_factor 2)"/>
+  <arg name="segformer_fp16"       default="true"
+       doc="torch.autocast fp16 forward (measured identical mIoU/ECE to fp32 on RELLIS-3D, +36% fps)"/>
+  <arg name="segformer_every_n"    default="1"     doc="process one frame in n"/>
+  <arg name="hf_offline"           default="false" doc="forbid HuggingFace hub access"/>
 
   <arg name="rgb_topic"    default="/camera/color/image_raw"/>
   <arg name="depth_topic"  default="/camera/aligned_depth_to_color/image_raw"/>
@@ -82,12 +123,35 @@
   </group>
 
   <!-- ===================================================================== -->
+  <!-- 1c) SegFormer + EDL evidential segmentation (RGB-only, outdoor)        -->
+  <!-- ===================================================================== -->
+  <group if="$(eval arg('model') == 'segformer')">
+    <node pkg="hesfm" type="segformer_evidential_node.py"
+          name="segformer_evidential_node" output="screen" required="true">
+      <rosparam command="load"
+                file="$(find hesfm)/config/segformer_evidential_params.yaml"/>
+      <param name="checkpoint"       value="$(arg segformer_checkpoint)"/>
+      <param name="num_classes"      value="$(arg num_classes)"/>
+      <param name="device"           value="$(arg device)"/>
+      <param name="inference_scale"  value="$(arg segformer_scale)"/>
+      <param name="fp16"             value="$(arg segformer_fp16)"/>
+      <param name="process_every_n"  value="$(arg segformer_every_n)"/>
+      <param name="hf_offline"       value="$(arg hf_offline)"/>
+      <param name="rgb_topic"        value="$(arg rgb_topic)"/>
+    </node>
+  </group>
+
+  <!-- ===================================================================== -->
   <!-- 2) Uncertainty-aware semantic point-cloud builder                      -->
+  <!--    Needs depth_topic + camera_info for every model (see header note   -->
+  <!--    for the RGB-only segformer case).                                  -->
   <!-- ===================================================================== -->
   <node pkg="hesfm" type="uncertainty_aware_semantic_cloud_node.py"
         name="uncertainty_aware_semantic_cloud_node" output="screen">
     <rosparam command="load" file="$(find hesfm)/config/uncertainty_aware_bki.yaml"/>
     <param name="num_classes"        value="$(arg num_classes)"/>
+    <param name="depth_min_m"        value="$(arg depth_min_m)"/>
+    <param name="depth_max_m"        value="$(arg depth_max_m)"/>
     <param name="depth_topic"        value="$(arg depth_topic)"/>
     <param name="camera_info_topic"  value="$(arg info_topic)"/>
   </node>
@@ -99,6 +163,14 @@
         output="screen">
     <rosparam command="load" file="$(find hesfm)/config/uncertainty_aware_bki.yaml"/>
     <rosparam command="load" file="$(find hesfm)/config/hesfm_params.yaml"/>
+    <!-- Outdoor: the off-road preset overrides the indoor map geometry, class
+         count, kernel and functional scoping loaded above. Its `benchmark:`
+         block is inert here (the node never reads it). -->
+    <rosparam command="load" file="$(arg map_config)" if="$(arg outdoor)"/>
+    <!-- Single source for the class count the mapper allocates and the prior
+         1/K it starts from; the node reads map/num_classes (nested) or the flat
+         legacy name, never the segmentation node's `num_classes`. -->
+    <param name="map/num_classes" value="$(arg map_num_classes)"/>
   </node>
 
   <!-- ===================================================================== -->

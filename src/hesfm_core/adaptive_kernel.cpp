@@ -8,6 +8,8 @@
 #include "hesfm/adaptive_kernel.h"
 #include <cmath>
 #include <algorithm>
+#include <limits>
+
 
 namespace hesfm {
 
@@ -234,19 +236,69 @@ double AdaptiveKernel::computeUncertaintyAdaptiveLengthScale(
     // Base geometric length scale
     double base_ls = computeAdaptiveLengthScale(covariance, max_trace);
 
-    // Adaptive scaling: certain observations → tight kernel (precise mapping).
-    //                  uncertain observations → expanded kernel (fill observation gaps).
-    // adaptive_factor = exp(-1 + 3 * uncertainty)
-    //   uncertainty=0.0 → exp(-1)   = 0.37 → clamped to 0.5 (tight, certain)
-    //   uncertainty=0.3 → exp(-0.1) = 0.90 → near-baseline
-    //   uncertainty=0.5 → exp(+0.5) = 1.65 → moderate expansion
-    //   uncertainty=0.7 → exp(+1.1) = 3.00 → clamped to 2.0 (wide, uncertain)
+    // Vacuity scaling, following E²-BKI Eq. 8, whose support radius is
+    // ℓ·β·e^{1−u_j}: a CONFIDENT primitive propagates further, an uncertain
+    // one stays local rather than smearing its doubt over its neighbours.
+    // adaptive_factor = exp(-1 + b * (1 - uncertainty))
+    //   uncertainty=0.0 → exp(+2.0) = 7.39 → clamped to 2.0 (wide, certain)
+    //   uncertainty=0.3 → exp(+1.1) = 3.00 → clamped to 2.0
+    //   uncertainty=2/3 → exp( 0.0) = 1.00 → baseline
+    //   uncertainty=1.0 → exp(-1.0) = 0.37 → clamped to 0.5 (tight, uncertain)
     constexpr double b = 3.0;
-    double adaptive_factor = std::exp(-1.0 + b * uncertainty);
+    double adaptive_factor = std::exp(-1.0 + b * (1.0 - uncertainty));
     adaptive_factor = std::clamp(adaptive_factor, 0.5, 2.0);
 
     double ls = base_ls * adaptive_factor;
     return std::clamp(ls, config_.length_scale_min, config_.length_scale_max * 2.0);
+}
+
+double AdaptiveKernel::supportReachPerUnitLengthScale(
+    const Matrix3d& covariance) const {
+
+    // Half-width along world axis i is ℓ·√(Σ̃_ii + ε); the Euclidean reach of
+    // the support is ℓ times the largest of the three.
+    Matrix3d cov = gatedCovariance(covariance);
+    double reach = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        reach = std::max(reach,
+                         std::sqrt(std::max(cov(i, i) + kCovRegularization, EPSILON)));
+    }
+    return reach;
+}
+
+double AdaptiveKernel::clampLengthScaleToSupportRadius(
+    double length_scale,
+    const Matrix3d& covariance) const {
+
+    const bool cap = config_.max_support_radius > 0.0;
+    const bool floor = config_.min_support_radius > 0.0;
+    if (!cap && !floor) {
+        return length_scale;
+    }
+
+    double reach_per_l = supportReachPerUnitLengthScale(covariance);
+    if (reach_per_l < EPSILON) {
+        return length_scale;
+    }
+
+    // ℓ is a Mahalanobis multiplier, so the metric reach ℓ·max_i √(Σ̃_ii)
+    // grows with the primitive on BOTH factors. Scaling ℓ down is the
+    // shape-preserving way to bound that reach in metres: the support stays
+    // the same ellipsoid, just smaller, so the kernel and its AABB agree.
+    //
+    // The cap is on the halo BEYOND support_core_sigma standard deviations,
+    // so a large cluster still covers the points it was built from — capping
+    // the whole support instead shrinks it to a ball around the centroid and
+    // the map loses coverage (98.6 % → 85.4 % at an absolute 0.5 m cap).
+    if (cap) {
+        const double max_l = std::max(config_.support_core_sigma, 0.0)
+                             + config_.max_support_radius / reach_per_l;
+        length_scale = std::min(length_scale, max_l);
+    }
+    if (floor) {
+        length_scale = std::max(length_scale, config_.min_support_radius / reach_per_l);
+    }
+    return length_scale;
 }
 
 double AdaptiveKernel::effectiveLengthScale(
@@ -254,13 +306,46 @@ double AdaptiveKernel::effectiveLengthScale(
     double max_trace,
     double uncertainty) const {
 
-    // Paper mode (FA gating on): extent-adaptive trace-based ℓ_j only; the
-    // uncertainty is handled by κ_unc, so it must not also inflate ℓ.
+    double length_scale;
     if (config_.use_fa_gating) {
-        return computeAdaptiveLengthScale(covariance, max_trace);
+        switch (config_.length_scale_mode) {
+        case LengthScaleMode::METRIC:
+            // State the support in metres and let ℓ follow: the reach is
+            // support_core_sigma·σ_max + max_support_radius, so
+            // ℓ = support_core_sigma + max_support_radius / σ_max. With no cap
+            // configured there is no metric law to apply, so fall back to the
+            // paper's Eq. adaptive_length.
+            if (config_.max_support_radius > 0.0) {
+                const double reach_per_l = supportReachPerUnitLengthScale(covariance);
+                length_scale = std::max(config_.support_core_sigma, 0.0)
+                               + config_.max_support_radius
+                                 / std::max(reach_per_l, EPSILON);
+            } else {
+                length_scale = computeAdaptiveLengthScale(covariance, max_trace);
+            }
+            break;
+        case LengthScaleMode::FIXED:
+            // Drop the extent term entirely (ablation).
+            length_scale = config_.length_scale_max;
+            break;
+        case LengthScaleMode::ADAPTIVE:
+        default:
+            // Paper mode: extent-adaptive trace-based ℓ_j (Eq. adaptive_length);
+            // the uncertainty is handled by κ_unc, so it must not also inflate ℓ.
+            length_scale = computeAdaptiveLengthScale(covariance, max_trace);
+            break;
+        }
+    } else {
+        // Legacy mode: vacuity-scaled length scale.
+        length_scale = computeUncertaintyAdaptiveLengthScale(
+            covariance, max_trace, uncertainty);
     }
-    // Legacy mode: uncertainty-expanded length scale.
-    return computeUncertaintyAdaptiveLengthScale(covariance, max_trace, uncertainty);
+
+    // Eq. adaptive_length keeps ℓ_j growing with the primitive's extent, as
+    // the paper specifies; this is what stops that growth from turning into an
+    // unbounded metric reach. For anything above a ~0.5 m primitive the cap is
+    // the binding constraint, which is the intended behaviour.
+    return clampLengthScaleToSupportRadius(length_scale, covariance);
 }
 
 Matrix3d AdaptiveKernel::kernelCovariance(const GaussianPrimitive& primitive) const {
@@ -274,16 +359,44 @@ Matrix3d AdaptiveKernel::kernelCovariance(const GaussianPrimitive& primitive) co
     return primitive.covariance;
 }
 
+double AdaptiveKernel::fractionalAnisotropy(const Matrix3d& covariance) {
+    // FA² = (3/2)·‖λ − λ̄‖² / ‖λ‖², and for a symmetric Σ both are matrix
+    // invariants: ‖λ‖² = tr(Σ²) = ‖Σ‖_F², ‖λ − λ̄‖² = tr(Σ²) − (tr Σ)²/3.
+    const double frob_sq = covariance.squaredNorm();
+    if (frob_sq < EPSILON) {
+        return 0.0;
+    }
+    const double tr = covariance.trace();
+    const double dev_sq = frob_sq - tr * tr / 3.0;
+    if (dev_sq <= 0.0) {
+        return 0.0;
+    }
+    return std::clamp(std::sqrt(1.5 * dev_sq / frob_sq), 0.0, 1.0);
+}
+
+Matrix3d AdaptiveKernel::gatedCovariance(const Matrix3d& covariance) const {
+    if (!config_.use_fa_gating) {
+        return covariance;
+    }
+    // Σ̃ = V diag(FA·λ_d + (1−FA)·λ̄) Vᵀ = FA·Σ + (1−FA)·λ̄·I (Eq. fa_gate).
+    const double fa = fractionalAnisotropy(covariance);
+    const double mean = covariance.trace() / 3.0;
+    return fa * covariance + (1.0 - fa) * mean * Matrix3d::Identity();
+}
+
 std::vector<double> AdaptiveKernel::computeAllLengthScales(
     const std::vector<GaussianPrimitive>& primitives,
     double max_trace) const {
-    
+
     std::vector<double> scales(primitives.size());
-    
+
+    // The same ℓ_j the map update uses, metric cap included — a caller that
+    // pairs these with getInfluenceBounds() must not get an uncapped value.
     for (size_t i = 0; i < primitives.size(); ++i) {
-        scales[i] = computeAdaptiveLengthScale(primitives[i].covariance, max_trace);
+        scales[i] = effectiveLengthScale(primitives[i].covariance, max_trace,
+                                         primitives[i].uncertainty);
     }
-    
+
     return scales;
 }
 
@@ -331,7 +444,10 @@ bool AdaptiveKernel::isInSupport(const Vector3d& query,
                                   const GaussianPrimitive& primitive,
                                   double length_scale) const {
     
-    double d_M = mahalanobisDistance(query, primitive.centroid, primitive.covariance);
+    // Same (FA-gated) covariance the geometric factor uses, so "in support"
+    // means exactly "κ_geo > 0".
+    double d_M = mahalanobisDistance(query, primitive.centroid,
+                                     kernelCovariance(primitive));
     return d_M < length_scale;
 }
 
@@ -352,14 +468,30 @@ void AdaptiveKernel::getInfluenceBounds(
     // Enforce a minimum Euclidean influence so that tight, homogeneous clusters
     // (small covariance) still update at least a local neighbourhood of cells.
     const double min_eucl = std::sqrt(0.01) * config_.length_scale_min;  // ~0.15m
+
+    // Hard metric cap (KernelConfig::max_support_radius), per axis:
+    // support_core_sigma·σ_i + max_support_radius. effectiveLengthScale() has
+    // normally already shrunk ℓ enough that this cannot bind — it shrinks ℓ
+    // using the LARGEST axis, so every axis is inside its own cap — and it is
+    // a safety net for a caller that passed an unclamped ℓ, costing a
+    // truncated box rather than an unbounded one.
+    const bool capped = config_.max_support_radius > 0.0;
+
     Vector3d extent;
     for (int i = 0; i < 3; ++i) {
-        double mahal_extent = length_scale * std::sqrt(std::max(cov(i, i), EPSILON));
-        extent(i) = std::max(mahal_extent, min_eucl);
+        // + kCovRegularization: SemanticMap::update() inverts Σ̃ + εI, so the
+        // support it evaluates is that slightly larger ellipsoid. Using the
+        // same ε here keeps the box from truncating the kernel.
+        const double sigma_i = std::sqrt(std::max(cov(i, i) + kCovRegularization, EPSILON));
+        const double cap_i = capped
+            ? std::max(config_.support_core_sigma, 0.0) * sigma_i + config_.max_support_radius
+            : std::numeric_limits<double>::infinity();
+        extent(i) = std::min(std::max(length_scale * sigma_i, min_eucl), cap_i);
     }
 
     min_bound = primitive.centroid - extent;
     max_bound = primitive.centroid + extent;
+
 }
 
 // =============================================================================

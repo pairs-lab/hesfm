@@ -39,7 +39,6 @@ find_package(catkin REQUIRED COMPONENTS
   tf2
   tf2_ros
   tf2_eigen
-  tf2_sensor_msgs
   tf2_geometry_msgs
   pcl_ros
   message_filters
@@ -85,6 +84,11 @@ add_message_files(
   SemanticPoint.msg
   SemanticPointCloud.msg
   UncertaintyInfo.msg
+  HelixUtilityTerms.msg
+  HelixGoal.msg
+  HelixGoalArray.msg
+  ObjectLandmark.msg
+  ObjectLandmarkArray.msg
 )
 
 # Custom services
@@ -131,7 +135,6 @@ catkin_package(
     tf2 
     tf2_ros
     tf2_eigen
-    tf2_sensor_msgs
     tf2_geometry_msgs 
     pcl_ros 
     message_filters
@@ -174,9 +177,12 @@ add_library(hesfm_core
   src/hesfm_core/uncertainty.cpp
   src/hesfm_core/gaussian_primitives.cpp
   src/hesfm_core/adaptive_kernel.cpp
+  src/hesfm_core/functional.cpp
+  src/hesfm_core/corridor.cpp
   src/hesfm_core/semantic_map.cpp
   src/hesfm_core/config.cpp
   src/hesfm_core/exploration.cpp
+  src/hesfm_core/helix_utility.cpp
 )
 
 add_dependencies(hesfm_core
@@ -265,6 +271,25 @@ target_link_libraries(exploration_node
   ${PCL_LIBRARIES}
 )
 
+## ==========================================================================
+## HELIX Planner Node
+## ==========================================================================
+
+add_executable(helix_planner_node
+  src/nodes/helix_planner_node.cpp
+)
+
+add_dependencies(helix_planner_node
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+
+target_link_libraries(helix_planner_node
+  hesfm_core
+  ${catkin_LIBRARIES}
+  ${PCL_LIBRARIES}
+)
+
 
 ## Semantic Cloud Node
 add_executable(semantic_cloud_node
@@ -298,6 +323,26 @@ target_link_libraries(visualization_node
   ${PCL_LIBRARIES}
 )
 
+
+## ==========================================================================
+## Offline Benchmark Runner (drives HESFMPipeline on precomputed .hbf frames;
+## no ROS master required — hesfm_core only uses the ROS_* log macros)
+## ==========================================================================
+
+add_executable(hesfm_benchmark
+  src/tools/hesfm_benchmark.cpp
+)
+
+add_dependencies(hesfm_benchmark
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+
+target_link_libraries(hesfm_benchmark
+  hesfm_core
+  ${catkin_LIBRARIES}
+  ${PCL_LIBRARIES}
+)
 
 ## ==========================================================================
 ## Nodelets
@@ -336,9 +381,11 @@ install(TARGETS
   costmap_node
   semantic_costmap_3d_node
   exploration_node
+  helix_planner_node
   hesfm_mapper_node
   semantic_cloud_node
   visualization_node
+  hesfm_benchmark
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
@@ -369,6 +416,7 @@ install(DIRECTORY rviz/
 ## Install helper shell scripts
 install(PROGRAMS
   scripts/tmux_hesfm_pipeline.sh
+  scripts/tmux_helix_pipeline.sh
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
@@ -402,6 +450,14 @@ if(CATKIN_ENABLE_TESTING)
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}
   )
+
+  ## Uncertainty-aware BKI voxel update (true-alpha Dirichlet path)
+  catkin_add_gtest(test_uabki test/test_uabki.cpp)
+  target_link_libraries(test_uabki
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
   
   catkin_add_gtest(test_primitives test/test_primitives.cpp)
   target_link_libraries(test_primitives
@@ -416,6 +472,46 @@ if(CATKIN_ENABLE_TESTING)
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}
     yaml-cpp
+  )
+
+  ## Functional layer + evidential costmap + doorway + FA gating
+  catkin_add_gtest(test_functional test/test_functional.cpp)
+  target_link_libraries(test_functional
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## HELIX seven-term viewpoint utility
+  catkin_add_gtest(test_helix_utility test/test_helix_utility.cpp)
+  target_link_libraries(test_helix_utility
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## Tractography-style affordance corridors
+  catkin_add_gtest(test_corridor test/test_corridor.cpp)
+  target_link_libraries(test_corridor
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## Map save/load: full-state round-trip, legacy format, double precision
+  catkin_add_gtest(test_map_io test/test_map_io.cpp)
+  target_link_libraries(test_map_io
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## End-to-end core pipeline (uncertainty → primitives → map → costmap → corridors)
+  catkin_add_gtest(test_integration test/test_integration.cpp)
+  target_link_libraries(test_integration
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
   )
 
   ## Python tests
