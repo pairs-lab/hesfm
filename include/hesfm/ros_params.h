@@ -61,6 +61,18 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
               config.uncertainty.geo_range_sigma);
     pnh.param("uncertainty/coherence_sigma", config.uncertainty.coherence_sigma,
               config.uncertainty.coherence_sigma);
+    // Per-source ablation switches. Without these four the flags would parse from
+    // YAML and from the benchmark's --set but be silently ignored by the ROS
+    // nodes, which is the silent-no-op failure mode that made conflict-driven
+    // splitting look implemented when it was inert.
+    pnh.param("uncertainty/use_evidential", config.uncertainty.use_evidential,
+              config.uncertainty.use_evidential);
+    pnh.param("uncertainty/use_coherence", config.uncertainty.use_coherence,
+              config.uncertainty.use_coherence);
+    pnh.param("uncertainty/use_geometric", config.uncertainty.use_geometric,
+              config.uncertainty.use_geometric);
+    pnh.param("uncertainty/use_temporal", config.uncertainty.use_temporal,
+              config.uncertainty.use_temporal);
 
     // --- Map: evidential accumulator aging ---------------------------------
     pnh.param("map/evidential_ema_decay", config.map.evidential_ema_decay,

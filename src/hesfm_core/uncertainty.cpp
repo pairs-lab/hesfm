@@ -251,7 +251,7 @@ double UncertaintyDecomposer::computeTotalUncertainty(
     // shipped weights 0.4 + 0.2 + 0.25 + 0.15, w_sum is exactly 1.0 in IEEE-754
     // and division by exactly 1.0 is exact, so the default path is bit-identical
     // to the plain weighted sum this replaced (pinned by
-    // Fusion_AveragingDefaultIsBitIdenticalToWeightedSum).
+    // UncertaintyTest.Ablation_DefaultAveragingIsBitIdenticalToTheWeightedSum).
     //
     // One deliberate behaviour change for non-default weights: weights that do
     // NOT sum to one are now normalised, where before they silently scaled the

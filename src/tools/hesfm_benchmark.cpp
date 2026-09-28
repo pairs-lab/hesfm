@@ -1773,7 +1773,7 @@ int main(int argc, char** argv) {
         }
         std::printf("[hesfm_benchmark] frames=%d input=%d query=%d bins=%zu bin_size=%d mode=%s stride=%d "
                     "gate=%.2f query_voxel=%.3g clustering=%s C=%d res=%.3f fusion=%s fa_gating=%s conflict_thr=%.3g "
-                    "support=%s prims=%d env=%s\n",
+                    "support=%s prims=%d env=%s sources=%d/4[%s%s%s%s]\n",
                     total_frames, total_input, total_query, bins.size(), bin_size,
                     reset_per_bin ? "reset-per-bin" : "accumulate", input_stride, drop_top_pct, query_voxel,
                     classPartitionedOf(cfg.primitive, 0) == "true" ? "per-class(core)" : "spatial",
@@ -1782,7 +1782,12 @@ int main(int argc, char** argv) {
                     cfg.kernel.use_fa_gating ? "on" : "off", cfg.primitive.conflict_threshold,
                     support,
                     cfg.primitive.target_primitives,
-                    cfg.functional.environment == hesfm::Environment::OUTDOOR ? "outdoor" : "indoor");
+                    cfg.functional.environment == hesfm::Environment::OUTDOOR ? "outdoor" : "indoor",
+                    cfg.uncertainty.numEnabledSources(),
+                    cfg.uncertainty.use_evidential ? "e" : "-",
+                    cfg.uncertainty.use_coherence  ? "c" : "-",
+                    cfg.uncertainty.use_geometric  ? "g" : "-",
+                    cfg.uncertainty.use_temporal   ? "t" : "-");
     }
 
     // ---- pipeline factory ------------------------------------------------------
@@ -2028,6 +2033,11 @@ int main(int argc, char** argv) {
       << ", \"margin\": " << jsonNum(opt.margin)
       << ", \"max_cells\": " << cfg.map.max_cells
       << ", \"fusion_mode\": " << jsonStr(cfg.uncertainty.fusion_mode == hesfm::FusionMode::DST ? "dst" : "averaging")
+      << ", \"use_evidential\": " << jsonBool(cfg.uncertainty.use_evidential)
+      << ", \"use_coherence\": " << jsonBool(cfg.uncertainty.use_coherence)
+      << ", \"use_geometric\": " << jsonBool(cfg.uncertainty.use_geometric)
+      << ", \"use_temporal\": " << jsonBool(cfg.uncertainty.use_temporal)
+      << ", \"num_sources\": " << cfg.uncertainty.numEnabledSources()
       << ", \"use_fa_gating\": " << jsonBool(cfg.kernel.use_fa_gating)
       << ", \"use_paper_sparse_kernel\": " << jsonBool(cfg.kernel.use_paper_sparse_kernel)
       << ", \"conflict_threshold\": " << jsonNum(cfg.primitive.conflict_threshold)

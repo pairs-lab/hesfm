@@ -1,21 +1,61 @@
-# HESFM: Hierarchical Evidential Semantic-Functional Mapping
+<h1 align="center">HESFM</h1>
+<h3 align="center">Hierarchical Evidential Semantic-Functional Mapping<br/>for Uncertainty-Aware Robot Navigation</h3>
 
-**Anonymous Authors**
+<p align="center">
+  <b>Anonymous Authors</b><br/>
+  <i>Under review, 2026</i>
+</p>
 
-Under review, 2026
+<p align="center">
+  <a href="#citation"><img src="https://img.shields.io/badge/paper-under%20review-b31b1b" alt="paper"/></a>
+  <a href="#installation"><img src="https://img.shields.io/badge/ROS-Noetic-22314E?logo=ros&logoColor=white" alt="ROS Noetic"/></a>
+  <img src="https://img.shields.io/badge/Ubuntu-20.04-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 20.04"/>
+  <img src="https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white" alt="C++17"/>
+  <img src="https://img.shields.io/badge/CUDA-12.4-76B900?logo=nvidia&logoColor=white" alt="CUDA 12.4"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--3--Clause-blue" alt="license"/></a>
+  <img src="https://img.shields.io/badge/tests-121%20passing-brightgreen" alt="tests"/>
+</p>
 
-[Paper](#citation) | [Protocol](#benchmark) | [Report an issue](https://github.com/pairs-lab/hesfm/issues)
+<p align="center">
+  <a href="#results">Results</a> &nbsp;·&nbsp;
+  <a href="#installation">Installation</a> &nbsp;·&nbsp;
+  <a href="#run">Run</a> &nbsp;·&nbsp;
+  <a href="#benchmark">Benchmark</a> &nbsp;·&nbsp;
+  <a href="#training">Training</a> &nbsp;·&nbsp;
+  <a href="https://github.com/pairs-lab/hesfm/issues">Issues</a>
+</p>
 
 <p align="center">
   <img src="docs/images/hesfm_overview.png" alt="HESFM pipeline overview" width="900"/>
 </p>
 
-HESFM is a ROS Noetic package for uncertainty-aware semantic mapping. One evidential signal is
-carried from pixel to plan: an evidential deep-learning head emits a per-pixel Dirichlet, four
-uncertainty sources are fused by Dempster–Shafer combination, anisotropic Gaussian primitives are
-integrated by Bayesian Kernel Inference with a fractional-anisotropy-gated, metric-bounded kernel,
-and a functional layer reads traversability, obstacle risk and affordance corridors directly from
-the map state instead of a hand-written class-to-cost table.
+## Overview
+
+HESFM is a ROS Noetic package for uncertainty-aware semantic mapping. **One evidential signal is
+carried from pixel to plan** — nothing is thresholded into a hard label until the very last step.
+
+| Stage | What it produces | Where |
+|---|---|---|
+| 1. Evidential perception | a per-pixel Dirichlet `α`, so vacuity `u = C/S` comes free with the label | `scripts/segformer_evidential_node.py` |
+| 2. Uncertainty decomposition | four sources — evidential, coherence, geometric, temporal — fused by Dempster–Shafer | `src/hesfm_core/uncertainty.cpp` |
+| 3. Anisotropic primitives | Gaussian primitives clustered within each predicted class | `src/hesfm_core/gaussian_primitives.cpp` |
+| 4. Uncertainty-aware BKI | a fractional-anisotropy-gated, **metric-bounded** kernel integrates them into the map | `src/hesfm_core/adaptive_kernel.cpp` |
+| 5. Functional layer | traversability, obstacle risk and affordance corridors read from the map state, not from a hand-written class-to-cost table | `src/hesfm_core/functional.cpp` |
+
+### Quick start
+
+```bash
+# build (assumes ROS Noetic; full instructions under Installation)
+mkdir -p ~/hesfm_ws/src && cd ~/hesfm_ws/src
+git clone https://github.com/pairs-lab/hesfm.git
+cd ~/hesfm_ws && source /opt/ros/noetic/setup.bash
+catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm -DCMAKE_BUILD_TYPE=Release -j$(nproc)
+source devel/setup.bash
+
+# reproduce the outdoor table on one RELLIS-3D fold (needs precomputed frames, see Benchmark)
+./devel/lib/hesfm/hesfm_benchmark --frames <frames_dir> \
+    --config src/hesfm/config/benchmark_rellis.yaml --accumulate --input-stride 5
+```
 
 ## Table of Contents
 
@@ -34,35 +74,75 @@ the map state instead of a hand-written class-to-cost table.
 ## Results
 
 RELLIS-3D, five-fold hold-one-sequence-out, Ouster scans, confusion matrices pooled across folds
-before computing IoU. Baseline rows are reproduced from the published tables of the respective
-papers under their original protocol.
+before computing IoU (averaging per-fold mIoU understates every row by ~5 points, because a class
+can have no ground truth in a given sequence). Baseline rows are reproduced from the published
+tables of the respective papers under their original protocol.
 
-| Method | mIoU ↑ | Acc ↑ | BS ↓ |
-|---|---|---|---|
-| S-BKI | 43.8 | 78.9 | 16.3 |
-| SEE-CSOM | 44.6 | 80.0 | 14.1 |
-| EBS | 45.1 | 80.9 | 13.2 |
-| E²-BKI | **47.3** | **83.5** | **13.0** |
-| No-kernel control (ours) | 40.1 | 74.8 | – |
-| **HESFM (ours)** | 41.7 | 81.7 | 16.7 |
+| Method | water | object | paved | dirt | grass | veg. | **mIoU** ↑ | **Acc** ↑ | BS ↓ |
+|---|---|---|---|---|---|---|---|---|---|
+| S-BKI | 35.9 | 8.3 | 49.4 | 19.0 | 73.8 | 76.6 | 43.8 | 78.9 | 16.3 |
+| SEE-CSOM | 36.5 | 10.0 | 51.5 | 18.6 | 74.0 | 77.2 | 44.6 | 80.0 | 14.1 |
+| EBS | 39.8 | 8.2 | 55.0 | 15.6 | 74.4 | 77.6 | 45.1 | 80.9 | 13.2 |
+| E²-BKI | 44.8 | 10.7 | **57.9** | 16.1 | **75.3** | **79.2** | **47.3** | **83.5** | **13.0** |
+| No-kernel control *(ours)* | 33.6 | 9.7 | 35.7 | **24.5** | 67.9 | 69.4 | 40.1 | 74.8 | – |
+| **HESFM** *(ours)* | 36.4 | **11.9** | 38.0 | 18.5 | 70.5 | 74.7 | 41.7 | 81.7 | 16.7 |
 
-Read these honestly. The comparison is **system-to-system, not mapper-to-mapper**: our perception
-front-end differs from the baselines', and its own per-point score (45.8 mIoU) already sits below
-E²-BKI's map, so the absolute gap is not evidence about the mapping layer. The controlled comparison
-is the *no-kernel control*, which consumes identical input and accumulates it by voxel-majority vote:
-against it HESFM gains **+1.6 mIoU and +6.9 Acc**, winning on five of six classes. HESFM is also the
-best entry in the table on the rarest class, `object` (11.9).
+**Read these honestly.** The comparison across rows is **system-to-system, not mapper-to-mapper**:
+our perception front-end differs from the baselines', and its own per-point score (45.8 mIoU) already
+sits below E²-BKI's *map*, so the absolute gap is not evidence about the mapping layer. The
+controlled comparison is the **no-kernel control** — identical input, accumulated by voxel-majority
+vote instead of by the kernel. Against it HESFM gains **+1.6 mIoU and +6.9 Acc**, winning five of six
+classes. HESFM is also the best entry in the table on the rarest class, `object`.
 
-Ablation, same protocol, each row removing one component:
+### Ablations
+
+Same protocol, same pooling. Each row removes one component of the shipped system.
 
 | Configuration | mIoU ↑ | Δ |
 |---|---|---|
-| Full | **41.7** | — |
+| **Full (shipped)** | **41.7** | — |
 | w/o metric support bound | 37.7 | −4.0 |
 | w/o class-partitioned clustering | 41.2 | −0.5 |
 | w/o conflict-driven splitting | 41.7 | ±0.0 |
 
-Conflict-driven splitting changes nothing on any fold. We report that rather than omit the row.
+The metric support bound is the load-bearing component: removing it also produces 4× the map cells
+and 2.6× the runtime. Conflict-driven splitting changes nothing on any fold — we report the null
+rather than omit the row.
+
+#### Uncertainty sources: a negative result
+
+HESFM decomposes vacuity into four sources and fuses them by Dempster–Shafer combination. We ablated
+every source. **It does not work, and the table says so.** AUPRC<sub>vac</sub> is how well a map
+cell's own vacuity flags a *wrong* label — the thing the decomposition exists to provide; chance is
+20.6.
+
+| Sources fused | mIoU ↑ | Acc ↑ | ECE ↓ | BS ↓ | AUPRC<sub>vac</sub> ↑ |
+|---|---|---|---|---|---|
+| `u_evi` only | 42.4 | 81.5 | **17.7** | **13.7** | **33.6** |
+| `+ u_coh` | **42.5** | **81.9** | 17.8 | 15.9 | 27.3 |
+| `+ u_geo` | 41.5 | 81.7 | **17.7** | 16.7 | 23.3 |
+| `+ u_tem` (full, shipped) | 41.7 | 81.7 | **17.7** | 16.7 | 23.4 |
+| DST → weighted averaging | 42.4 | 81.6 | 18.1 | 13.9 | 22.5 |
+
+Adding sources leaves mIoU flat and **monotonically degrades the vacuity**: 33.6 → 27.3 → 23.3 → 23.4.
+The mechanism is the product. Dempster's rule makes the fused vacuity
+`u_evi·u_coh·u_geo·u_tem`, every factor in [0,1], and on these frames `u_coh` is exactly 0 for 68.6 %
+of points and `u_tem` for 30.8 %, so the fused value is **exactly zero on 73.4 % of the map** — a
+score that cannot rank anything. Two of the four sources are also weaker than the method describes:
+`u_geo` reduces to its range term because nothing computes point density or surface normals, and
+`u_tem` is effectively a binary revisit flag.
+
+If you want one uncertainty number from this system, use the evidential vacuity alone:
+
+```bash
+hesfm_benchmark --frames <dir> --config config/benchmark_rellis.yaml --accumulate --input-stride 5 \
+    --set uncertainty.use_coherence=false \
+    --set uncertainty.use_geometric=false \
+    --set uncertainty.use_temporal=false
+```
+
+The four-source fusion remains the shipped default so the numbers above correspond to the system as
+published. Fixing `u_geo` and `u_tem` and re-running is the obvious next experiment.
 
 ## Installation
 
@@ -102,7 +182,7 @@ catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm -DCMAKE_BUILD_TYPE=Release -j$(npr
 source devel/setup.bash
 ```
 
-5. Run the tests. All nine suites should pass, 112 tests.
+5. Run the tests. All nine suites should pass, 121 tests.
 
 ```bash
 SUITES="test_core test_primitives test_functional test_corridor test_helix_utility \
@@ -273,7 +353,7 @@ scripts/benchmark/    RELLIS loaders, projection, frame format, pooling, diagnos
 scripts/evidential/   EDL heads, losses, checkpoint I/O, shared inference
 scripts/training/     trainers
 config/ launch/ rviz/ runtime configuration
-test/                 nine gtest suites, 112 tests
+test/                 nine gtest suites, 121 tests
 ```
 
 ## Troubleshooting
