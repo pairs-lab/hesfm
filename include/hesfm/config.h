@@ -76,6 +76,53 @@ struct UncertaintyConfig {
     bool use_temporal   = true;   ///< u^tem, label instability over revisits
     /// @}
 
+    /// @name Source repairs, motivated by a measured defect (Sec. IV, tab:ablation2)
+    ///
+    /// All default FALSE, so the shipped configuration and every published number
+    /// are unchanged. Each addresses one finding from instrumenting the mapper with
+    /// `--dump-sources` over 1.08 M points:
+    ///
+    ///  - u^coh takes one of its two ENDPOINTS for 86.9 % of points: exactly 0 when
+    ///    the neighbourhood is unanimous (68.5 %) and exactly 1 when fewer than
+    ///    min_neighbors fall inside spatial_radius (18.4 %).
+    ///  - u^tem takes one of {0.0, 0.5} for 97.6 % of points: 0.5 is a hard-coded
+    ///    constant on a cell's first observation (65.0 %) and 0 whenever every
+    ///    revisit agreed (32.5 %).
+    ///  - Together those exact zeros make the DST product exactly zero for 74.4 % of
+    ///    points, so the fused vacuity cannot rank anything.
+    ///  - u^geo never receives its density or incidence factor: all call sites of
+    ///    computeObservationUncertainty pass two arguments, and computeLocalDensity
+    ///    has no caller at all.
+    ///
+    /// The diagnosis is a TYPE ERROR. Dempster's rule combines *ignorance masses* --
+    /// how much belief is uncommitted -- but the shipped u^coh and u^tem are
+    /// *disagreement ratios*. A disagreement of 0 means "the neighbours I sampled
+    /// happened to agree", which is evidence; an ignorance mass of 0 asserts
+    /// certainty and annihilates the product. Under `evidential_coherence` and
+    /// `evidential_temporal` each source instead reports the Dirichlet vacuity
+    /// u = C/S over its own evidence, which is the same form u^evi already uses, is
+    /// 1 when there is no evidence and approaches 0 without reaching it. The
+    /// disagreement these sources measure is dissonance, not vacuity, and belongs in
+    /// the conflict mass the map already carries separately.
+    /// @{
+    /// C in the Dirichlet vacuity u = C/S used by the two evidential forms above.
+    /// Cross-filled from map.num_classes by HESFMConfig::loadFromYAML, the same way
+    /// primitives.num_classes is, so it cannot silently disagree with the map.
+    int num_classes = DEFAULT_NUM_CLASSES;
+
+    bool evidential_coherence = false;  ///< u^coh = C/(W+C), W = total neighbour weight
+    bool evidential_temporal  = false;  ///< u^tem = C/(N+C), N = observations of the cell
+    bool geo_use_density      = false;  ///< feed rho/rho_max, rho = neighbours in spatial_radius
+    bool geo_use_incidence    = false;  ///< feed |cos theta| from a PCA neighbourhood normal
+    /// @}
+
+    /// True when any source repair is active, i.e. the configuration is not the one
+    /// the published tables were produced with.
+    bool anySourceRepair() const {
+        return evidential_coherence || evidential_temporal ||
+               geo_use_density || geo_use_incidence;
+    }
+
     /// Number of sources currently enabled (0-4).
     int numEnabledSources() const {
         return (use_evidential ? 1 : 0) + (use_coherence ? 1 : 0) +

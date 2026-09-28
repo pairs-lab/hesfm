@@ -186,6 +186,33 @@ double UncertaintyDecomposer::computeTemporalUncertainty_nolock(
         history.class_counts[current_class]++;
     history.total_observations++;
 
+    if (config_.evidential_temporal) {
+        // Eviction is counted inside each branch rather than before them. Hoisting it
+        // would make the counter advance on first observations too, which it does not
+        // do today, and so would change eviction timing on the shipped path.
+        if (++temporal_access_count_ % 10000 == 0)
+            evictStaleHistory();
+
+        // Dirichlet vacuity over the temporal class counts: alpha_c = n_c + 1, so
+        // S = N + C and u = C/S with N the cell's observation count.
+        //
+        // This replaces two hard-coded values that between them covered 97.6 % of
+        // points and broke Eq. fused_vacuity's product:
+        //   * the constant 0.5 on a first observation, which asserts "half unstable"
+        //     where the honest statement is "no temporal evidence"; here N = 1 gives
+        //     C/(1+C), near 1 for C = 7, and N = 0 would give exactly 1;
+        //   * the exact 0 once every revisit agreed, which asserts certainty from as
+        //     few as two samples and annihilates the product; here u decreases with
+        //     N and never reaches 0.
+        //
+        // Like the evidential coherence form this reports ignorance rather than
+        // instability. The instability statistic 1 - max_c n_c / N is dissonance; it
+        // is what the paper's Eq. u_tem defines, and it belongs in the conflict mass.
+        const double C = static_cast<double>(std::max(config_.num_classes, 1));
+        return std::clamp(C / (static_cast<double>(history.total_observations) + C),
+                          0.0, 1.0);
+    }
+
     if (history.total_observations < 2)
         return 0.5;
 
@@ -412,25 +439,88 @@ void UncertaintyDecomposer::processPointCloud(
             }
         }
 
-        // Coherence inline (Eq. u_spatial): Gaussian-weighted same-class vote.
+        // Coherence. Two forms; the shipped one is the disagreement ratio.
+        const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
+        const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+        double w_sum = 0.0, w_same = 0.0;
+        for (int k = 0; k < nb_count; ++k) {
+            const double w = std::exp(-neighbor_d2[k] * inv_2s2);
+            w_sum += w;
+            if (points[neighbor_indices[k]].semantic_class == pt.semantic_class)
+                w_same += w;
+        }
+
         double u_spa;
-        if (nb_count < config_.min_neighbors) {
+        if (config_.evidential_coherence) {
+            // Dirichlet vacuity over the weighted class votes: treat the Gaussian
+            // weight of each agreeing neighbour as evidence, so alpha_c = e_c + 1,
+            // S = W + C with W = sum of all neighbour weights, and u = C/S.
+            //
+            // This is deliberately a different QUANTITY from the branch below. It
+            // reports how much neighbourhood evidence exists, not how much of it
+            // disagrees -- an ignorance mass, which is what Eq. fused_vacuity's
+            // product requires. Disagreement is dissonance and reaches the map
+            // through the conflict channel instead.
+            //
+            // No min_neighbors branch is needed: W -> 0 gives u -> 1 continuously,
+            // where the ratio form had to special-case it with a hard 1.0.
+            const double C = static_cast<double>(std::max(config_.num_classes, 1));
+            u_spa = std::clamp(C / (w_sum + C), 0.0, 1.0);
+        } else if (nb_count < config_.min_neighbors) {
             u_spa = 1.0;
         } else {
-            const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
-            const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
-            double w_sum = 0.0, w_same = 0.0;
-            for (int k = 0; k < nb_count; ++k) {
-                double w = std::exp(-neighbor_d2[k] * inv_2s2);
-                w_sum += w;
-                if (points[neighbor_indices[k]].semantic_class == pt.semantic_class) {
-                    w_same += w;
-                }
-            }
             u_spa = (w_sum < EPSILON)
                 ? 1.0 : std::clamp(1.0 - w_same / w_sum, 0.0, 1.0);
         }
-        double u_obs = computeObservationUncertainty(pt.position, sensor_origin);
+
+        // Geometric. The shipped call passes neither factor, so Eq. u_geo reduces to
+        // its range term; these two flags supply them from the neighbour set that
+        // was just collected, at no extra search cost.
+        double density = -1.0;                    // -1 keeps the factor at 1.0
+        Vector3d normal = Vector3d::Zero();       // zero keeps the factor at 1.0
+
+        if (config_.geo_use_density) {
+            // rho is a COUNT inside spatial_radius, which is how
+            // config/benchmark_rellis.yaml documents max_density ("points inside
+            // spatial_radius at ~10 m for an OS1-64 / VLP scan"). Note this differs
+            // from computeLocalDensity(), which divides by the sphere volume and so
+            // is ~30x larger; feeding that in would saturate rho/rho_max at 1.0 for
+            // 89 % of points and do nothing. Measured median count here is 10.
+            density = static_cast<double>(nb_count);
+        }
+
+        if (config_.geo_use_incidence && nb_count >= 3) {
+            // PCA normal: the eigenvector of the neighbourhood covariance with the
+            // smallest eigenvalue. The neighbours are already in hand, so this costs
+            // one 3x3 accumulation and one symmetric eigendecomposition per point.
+            Vector3d mean = pt.position;
+            for (int k = 0; k < nb_count; ++k) mean += points[neighbor_indices[k]].position;
+            mean /= static_cast<double>(nb_count + 1);
+
+            Matrix3d cov = Matrix3d::Zero();
+            Vector3d d0 = pt.position - mean;
+            cov += d0 * d0.transpose();
+            for (int k = 0; k < nb_count; ++k) {
+                const Vector3d dk = points[neighbor_indices[k]].position - mean;
+                cov += dk * dk.transpose();
+            }
+            cov /= static_cast<double>(nb_count + 1);
+
+            Eigen::SelfAdjointEigenSolver<Matrix3d> es(cov);
+            if (es.info() == Eigen::Success) {
+                // Reject a degenerate neighbourhood: if the surface is not locally
+                // planar the smallest eigenvalue is not separated from the middle
+                // one and the "normal" is arbitrary. Leaving normal at zero keeps
+                // the incidence factor at 1.0, i.e. claims nothing.
+                const Vector3d ev = es.eigenvalues();          // ascending
+                if (ev(2) > EPSILON && ev(1) > EPSILON && ev(0) / ev(1) < 0.5)
+                    normal = es.eigenvectors().col(0);
+                // The sign is irrelevant: Eq. u_geo uses |cos theta|.
+            }
+        }
+
+        double u_obs = computeObservationUncertainty(pt.position, sensor_origin,
+                                                    density, normal);
 
         partial[i] = {u_sem, u_spa, u_obs};
     }

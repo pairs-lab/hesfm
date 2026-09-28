@@ -59,6 +59,10 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  use_coherence: "  << (uncertainty.use_coherence  ? "true" : "false") << "\n";
     file << "  use_geometric: "  << (uncertainty.use_geometric  ? "true" : "false") << "\n";
     file << "  use_temporal: "   << (uncertainty.use_temporal   ? "true" : "false") << "\n";
+    file << "  evidential_coherence: " << (uncertainty.evidential_coherence ? "true" : "false") << "\n";
+    file << "  evidential_temporal: "  << (uncertainty.evidential_temporal  ? "true" : "false") << "\n";
+    file << "  geo_use_density: "      << (uncertainty.geo_use_density      ? "true" : "false") << "\n";
+    file << "  geo_use_incidence: "    << (uncertainty.geo_use_incidence    ? "true" : "false") << "\n";
     file << "\n";
     
     // Primitive configuration
@@ -259,6 +263,10 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         uncertainty.use_coherence  = getB(u, "use_coherence",  uncertainty.use_coherence);
         uncertainty.use_geometric  = getB(u, "use_geometric",  uncertainty.use_geometric);
         uncertainty.use_temporal   = getB(u, "use_temporal",   uncertainty.use_temporal);
+        uncertainty.evidential_coherence = getB(u, "evidential_coherence", uncertainty.evidential_coherence);
+        uncertainty.evidential_temporal  = getB(u, "evidential_temporal",  uncertainty.evidential_temporal);
+        uncertainty.geo_use_density      = getB(u, "geo_use_density",      uncertainty.geo_use_density);
+        uncertainty.geo_use_incidence    = getB(u, "geo_use_incidence",    uncertainty.geo_use_incidence);
         // Source-fusion rule: "dst" (default) or "averaging" (ablation).
         std::string fm = getS(u, "fusion_mode",
                               uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging");
@@ -448,6 +456,10 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
                   << map.num_classes << "); using map.num_classes for both\n";
         primitive.num_classes = map.num_classes;
     }
+
+    // The evidential coherence and temporal forms need C for u = C/S, and it must be
+    // the same C the map indexes by. It is never read from the uncertainty section.
+    uncertainty.num_classes = map.num_classes;
 
     return true;
 }
