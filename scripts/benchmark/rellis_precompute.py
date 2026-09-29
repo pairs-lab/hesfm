@@ -88,7 +88,17 @@ GT_SOURCES = ("lidar_label", "image_projection")
 FINGERPRINT_KEYS = ("sequence", "lidar", "num_classes", "lidar_chain",
                     "vel2os1_convention", "checkpoint", "checkpoint_sha256",
                     "scale", "fp16", "min_range", "max_range", "keep_ignore",
-                    "gt_source", "pixel_gather", "world_pose_index", "image_size")
+                    "gt_source", "pixel_gather", "world_pose_index", "image_size",
+                    "semantic_transport")
+
+# What the stored alpha column means. "alpha" is the head's raw concentration, which
+# is the head's own uncertainty only for vanilla EDL; "alpha+tau*p" folds F-EDL's
+# anchor in so the runner's C/S and alpha/S reproduce F-EDL's vacuity and mean.
+# An index written before this field existed is treated as "alpha", which makes every
+# pre-fix F-EDL frame set a MISMATCH rather than an unknown -- deliberately, because
+# those frames carry F-EDL alpha read as vanilla vacuity and are invalid. Reusing them
+# silently is exactly how the invalid numbers would come back wearing the fix's name.
+LEGACY_FINGERPRINT_DEFAULTS = {"semantic_transport": "alpha"}
 
 DEFAULT_DATA_ROOT = os.environ.get("RELLIS_ROOT") or os.path.join(
     os.path.expanduser("~"), "hesfm_dataset", "Rellis-3D", "Rellis-3D")
@@ -157,7 +167,47 @@ class EvidentialSegmenter:
                else contextlib.nullcontext())
         with torch.no_grad(), ctx:
             out = self.model(x, target_size=(h, w))
-        return out["alpha"][0].float()
+
+        # F-EDL transport. The head emits (alpha, p, tau); the frame format carries
+        # only alpha, and the C++ runner recomputes the map's vacuity as C/S and its
+        # mean as alpha/S from it. For vanilla EDL that is exactly the head's own
+        # uncertainty. For F-EDL it is not: the flexible part lives in tau and p, and
+        # keeping alpha alone delivers "F-EDL's alpha read with vanilla vacuity",
+        # which is neither method. Every F-EDL frame set written before this line
+        # existed is invalid for that reason.
+        #
+        # Folding the anchor into the concentration fixes it with no format or C++
+        # change, because the algebra collapses:
+        #
+        #   alpha_eff = mu * (C / u_fedl)                       (what we want stored)
+        #             = ((alpha + tau*p)/(alpha0 + tau)) * (alpha0 + tau)
+        #             = alpha + tau*p
+        #
+        # using C/u_fedl = alpha0 + tau. So the runner's own C/S reproduces F-EDL's
+        # vacuity and its alpha/S reproduces F-EDL's mean, exactly.
+        #
+        # Write it additively, NOT as mu*(C/u). The two are algebraically identical
+        # and numerically are not: mu*(C/u) lands below 1.0 for ~14% of entries in
+        # fp64 and fp16, where frame_format.write_frame's clip at 1 fires and
+        # silently corrupts both the mean and the vacuity. alpha + tau*p cannot:
+        # alpha_c = softplus(.) + 1 >= 1 and tau*p_c > 0, so alpha_eff_c > 1 by
+        # construction, and the clip is a provable no-op.
+        #
+        # Vanilla stays bit-identical: evidential_head sets tau = zeros for
+        # flexible=False, so tau*p is exactly +0.0 and alpha + 0.0 == alpha bitwise.
+        # That is what keeps the published tab:offroad numbers and the three
+        # ablation tables reproducible from the existing frame sets.
+        a = out["alpha"][0].float()
+        if "tau" in out and "p" in out:
+            a = a + out["tau"][0].float() * out["p"][0].float()
+
+        if not bool(torch.isfinite(a).all()) or float(a.min()) < 1.0:
+            raise ValueError(
+                "alpha_eff has a non-finite entry or one below 1.0; write_frame's "
+                "clip would corrupt the stored mean and vacuity. This cannot happen "
+                "for the shipped heads and means the evidence function changed."
+            )
+        return a
 
     def gather(self, alpha_chw, u: np.ndarray, v: np.ndarray) -> np.ndarray:
         """alpha (C,H,W) at integer pixels -> (M, C) float32 numpy."""
@@ -268,6 +318,13 @@ def compare_fingerprint(old_index: Dict[str, Any], new_index: Dict[str, Any]
         if key not in new_index:
             continue
         if key not in old_index:
+            if key in LEGACY_FINGERPRINT_DEFAULTS:
+                old = LEGACY_FINGERPRINT_DEFAULTS[key]
+                if not _fingerprint_equal(old, new_index[key]):
+                    mismatches.append(
+                        "{}: {!r} (existing, assumed from a pre-{} index) != {!r} "
+                        "(requested)".format(key, old, key, new_index[key]))
+                continue
             unknowns.append(key)
             continue
         old, new = old_index[key], new_index[key]
@@ -524,6 +581,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                   "for these folds IS the held-out benchmark sequence; use last.pth for "
                   "numbers that go into a table.", file=sys.stderr)
 
+    # What the stored alpha column will mean, derived from the checkpoint's own head
+    # rather than from a flag, so it cannot disagree with what was actually written.
+    # A flexible head contributes tau*p; a vanilla one contributes exactly zero.
+    semantic_transport = "alpha"
+    if args.checkpoint:
+        try:
+            from evidential.ckpt_io import load_checkpoint as _lc
+            if str(_lc(args.checkpoint).get("edl_mode", "vanilla")) == "flexible":
+                semantic_transport = "alpha+tau*p"
+        except Exception as exc:                      # pragma: no cover - provenance only
+            print(f"[precompute] WARNING: could not read edl_mode ({exc}); recording "
+                  f"semantic_transport='alpha'", file=sys.stderr)
+
     fingerprint = dict(prov)
     fingerprint.update({
         "sequence": args.seq, "lidar": args.lidar,
@@ -533,6 +603,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "fp16": bool(args.fp16), "min_range": args.min_range, "max_range": args.max_range,
         "keep_ignore": bool(args.keep_ignore), "gt_source": args.gt_source,
         "pixel_gather": "round", "world_pose_index": 0,
+        "semantic_transport": semantic_transport,
     })
 
     old_index = read_existing_index(args.out)
@@ -622,6 +693,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                        min_range=args.min_range, max_range=args.max_range,
                        keep_ignore=bool(args.keep_ignore), frames_mode=os.path.basename(args.frames),
                        gt_source=args.gt_source, pixel_gather="round",
+                       semantic_transport=semantic_transport,
                        timestamps="image-filename", **{k: v for k, v in prov.items()
                                                        if k != "checkpoint"})
     # make_index reduces `checkpoint` to a basename ("best.pth" for every model);
