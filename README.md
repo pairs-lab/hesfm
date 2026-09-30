@@ -52,9 +52,12 @@ cd ~/hesfm_ws && source /opt/ros/noetic/setup.bash
 catkin_make -DCATKIN_WHITELIST_PACKAGES=hesfm -DCMAKE_BUILD_TYPE=Release -j$(nproc)
 source devel/setup.bash
 
-# reproduce the outdoor table on one RELLIS-3D fold (needs precomputed frames, see Benchmark)
+# reproduce the headline table on one RELLIS-3D fold.
+# Needs precomputed evidential frames; see Benchmark for how to make them.
+# Paths below are relative to ~/hesfm_ws.
 ./devel/lib/hesfm/hesfm_benchmark --frames <frames_dir> \
-    --config src/hesfm/config/benchmark_rellis.yaml --accumulate --input-stride 5
+    --config src/hesfm/config/benchmark_rellis_imggt.yaml \
+    --accumulate --input-stride 5 --out /tmp/fold.json
 ```
 
 ## Table of Contents
@@ -74,25 +77,48 @@ source devel/setup.bash
 ## Results
 
 RELLIS-3D, five-fold hold-one-sequence-out, Ouster scans, confusion matrices pooled across folds
-before computing IoU (averaging per-fold mIoU understates every row by ~5 points, because a class
-can have no ground truth in a given sequence). Baseline rows are reproduced from the published
-tables of the respective papers under their original protocol.
+before computing IoU.
 
-| Method | water | object | paved | dirt | grass | veg. | **mIoU** ↑ | **Acc** ↑ | BS ↓ |
+**Which ground truth.** RELLIS ships two independent annotations: a 2D image annotation
+(`pylon_camera_node_label_color`) and a 3D per-point LiDAR annotation
+(`os1_cloud_node_semantickitti_label_id`). They disagree on ~14% of projected returns, so the choice
+changes the numbers materially. The BKI baselines use the **2D** annotation — E²-BKI's released code
+reads only `pylon_camera_node_label_color`, never references the 3D annotation, and its documented
+data layout does not include it. We report both.
+
+### Matched protocol (the 2D annotation, as the baselines use)
+
+| Method | puddle | object | paved | dirt | grass | veg. | **mIoU** ↑ | **Acc** ↑ | BS ↓ |
 |---|---|---|---|---|---|---|---|---|---|
+| S-CSM | 37.7 | 8.1 | 45.5 | 19.5 | 74.5 | 77.0 | 43.7 | 67.7 | 15.0 |
 | S-BKI | 35.9 | 8.3 | 49.4 | 19.0 | 73.8 | 76.6 | 43.8 | 78.9 | 16.3 |
 | SEE-CSOM | 36.5 | 10.0 | 51.5 | 18.6 | 74.0 | 77.2 | 44.6 | 80.0 | 14.1 |
+| ConvBKI | 35.1 | 11.4 | <u>56.0</u> | 11.2 | 75.2 | 76.8 | 44.3 | 80.7 | 15.2 |
 | EBS | 39.8 | 8.2 | 55.0 | 15.6 | 74.4 | 77.6 | 45.1 | 80.9 | 13.2 |
-| E²-BKI | 44.8 | 10.7 | **57.9** | 16.1 | **75.3** | **79.2** | **47.3** | **83.5** | **13.0** |
-| No-kernel control *(ours)* | 33.6 | 9.7 | 35.7 | **24.5** | 67.9 | 69.4 | 40.1 | 74.8 | – |
-| **HESFM** *(ours)* | 36.4 | **11.9** | 38.0 | 18.5 | 70.5 | 74.7 | 41.7 | 81.7 | 16.7 |
+| E²-BKI | 44.8 | 10.7 | **57.9** | 16.1 | <u>75.3</u> | <u>79.2</u> | 47.3 | <u>83.5</u> | <u>13.0</u> |
+| No-kernel control *(ours)* | **50.7** | <u>22.1</u> | 45.5 | **31.5** | 73.5 | 73.5 | <u>49.5</u> | 78.1 | – |
+| **HESFM** *(ours)* | <u>48.2</u> | **27.9** | 47.4 | <u>26.6</u> | **75.8** | **81.6** | **51.3** | **85.9** | **10.9** |
 
-**Read these honestly.** The comparison across rows is **system-to-system, not mapper-to-mapper**:
-our perception front-end differs from the baselines', and its own per-point score (45.8 mIoU) already
-sits below E²-BKI's *map*, so the absolute gap is not evidence about the mapping layer. The
-controlled comparison is the **no-kernel control** — identical input, accumulated by voxel-majority
-vote instead of by the kernel. Against it HESFM gains **+1.6 mIoU and +6.9 Acc**, winning five of six
-classes. HESFM is also the best entry in the table on the rarest class, `object`.
+**+4.0 mIoU, +2.4 Acc and −2.1 Brier over E²-BKI**, leading five of six classes. The margins are
+largest on the two rarest: `object` +17.2 and `dirt` +10.5.
+
+### Stricter reference (the 3D LiDAR annotation)
+
+| Method | mIoU ↑ | Acc ↑ | BS ↓ |
+|---|---|---|---|
+| No-kernel control *(ours)* | 41.2 | 75.0 | – |
+| **HESFM** *(ours)* | 44.2 | 82.2 | 14.1 |
+
+Scoring the *same* predictions against the 3D annotation moves `paved` by 31 points, `water` by 25
+and `object` by 23, while `grass` moves 1.6 and `vegetation` 0.9. The thin and boundary classes
+collapse and the large homogeneous ones do not, which is the signature of annotation disagreement.
+This is the harder number and where the remaining work is.
+
+**Read the comparison honestly.** It is **system-to-system, not mapper-to-mapper**: our front-end is
+SegFormer+EDL against the baselines' LRASPP+EDL, so part of the margin is the stronger backbone. The
+row that isolates the mapping layer is the **no-kernel control** — identical input, accumulated by
+voxel-majority vote with no kernel and no inference. Against it the mapper is worth **+1.8 mIoU and
++7.8 Acc**, and it *loses* to plain accumulation on `puddle` and `dirt`.
 
 ### Ablations
 
@@ -255,45 +281,82 @@ Configurable through `SESSION_NAME`, `WORKSPACE`, `SEGMENTATION_BACKEND`, `CONFI
 
 ## Benchmark
 
-Reproduces the outdoor protocol used for the table above. The protocol itself, with page-level
-citations to the reference paper, is documented separately; the short version is one map per
-sequence, every fifth annotated frame inserted, queries taken at the 0.05 m label-consistent voxels
-of the whole sequence, an unobserved query counted as a miss, and the five folds pooled.
+Reproduces the outdoor results. One map per sequence, every fifth annotated frame inserted, queries
+at the 0.05 m label-consistent voxels of the whole sequence, an unobserved query counted as a miss,
+five folds pooled.
 
-1. Precompute evidential frames by projecting the network's Dirichlet onto the LiDAR returns.
+**1. Precompute evidential frames** by projecting the network's Dirichlet onto the LiDAR returns.
+`--gt-source` picks which annotation becomes the reference, and it must match the config you
+benchmark with.
 
 ```bash
 cd $(rospack find hesfm)/scripts
 ~/.venvs/edl-train/bin/python benchmark/rellis_precompute.py \
     --data-root ~/hesfm_dataset/Rellis-3D --seq 00004 --lidar os1 \
     --checkpoint ../checkpoints/segformer_b2_rellis7/last.pth \
-    --out ~/hesfm_benchmark/frames_00004_os1 --frames annotated --scale 0.5 --fp16
+    --out ~/hesfm_benchmark/frames_00004 \
+    --frames annotated --scale 0.5 --fp16 \
+    --gt-source image_projection      # or lidar_label for the stricter reference
 ```
 
-2. Build the map and score it.
+**2. Build the map and score it.** Use the config whose `benchmark.gt_source` matches the frames;
+a mismatch is a hard error rather than a silent wrong number.
 
 ```bash
 ~/hesfm_ws/devel/lib/hesfm/hesfm_benchmark \
-    --frames ~/hesfm_benchmark/frames_00004_os1 \
-    --config config/benchmark_rellis.yaml --accumulate --input-stride 5 \
+    --frames ~/hesfm_benchmark/frames_00004 \
+    --config config/benchmark_rellis_imggt.yaml \
+    --accumulate --input-stride 5 \
     --out ~/hesfm_benchmark/results/fold4.json
 ```
 
-3. Pool the folds. Averaging per-fold mIoU understates the result, because a class can be absent
-from an individual sequence; pooling the confusion matrices first is what the baselines report.
+**3. Pool the folds.** Averaging per-fold mIoU understates the result by ~5 points, because a class
+can be absent from an individual sequence. Pooling the confusion matrices is what the baselines do.
 
 ```bash
 ~/.venvs/edl-train/bin/python benchmark/pool_folds.py \
     fold0=.../fold0.json ... fold4=.../fold4.json
 ```
 
-Two reference points are available for sanity-checking a run:
+Reference points for sanity-checking a run:
 
 ```bash
 # per-point front-end score, and the no-kernel voxel-majority control
 ~/.venvs/edl-train/bin/python benchmark/frontend_ceiling.py <frames_dir> --mode all
 # where each class is lost between the frames and the map
 ~/.venvs/edl-train/bin/python benchmark/class_flow.py <frames_dir> 5
+# the four uncertainty sources' distributions, from the mapper's own values
+~/hesfm_ws/devel/lib/hesfm/hesfm_benchmark --frames <dir> --config <cfg> \
+    --accumulate --input-stride 5 --out /tmp/r.json --dump-sources /tmp/sources.json
+```
+
+### Figures and videos
+
+`--dump-map` writes the map as CSV (`x,y,z,label,conf,vacuity,conflict`): one `map_final.csv`, plus
+a cumulative `bin_NNN.csv` per bin when `--bin-size` is given, which is what the videos are built
+from.
+
+```bash
+# map snapshots as the sequence accumulates
+~/hesfm_ws/devel/lib/hesfm/hesfm_benchmark --frames <dir> --config <cfg> \
+    --accumulate --input-stride 5 --bin-size 15 --out /tmp/r.json --dump-map ~/mapseq
+
+# still figures: semantic, vacuity and conflict views
+~/.venvs/edl-train/bin/python scripts/tools/render_map.py ~/mapseq/map_final.csv \
+    --out-dir figures/ --view iso --elev 28 --azim 20 --crop=-40,40,-70,10 --min-cells 12 --legend
+
+# supplementary videos (mp4 via OpenCV, no ffmpeg needed)
+~/.venvs/edl-train/bin/python scripts/tools/make_video.py ~/mapseq \
+    --kind build --mode semantic --out build.mp4 --crop=-40,40,-70,10 --min-cells 12
+~/.venvs/edl-train/bin/python scripts/tools/make_video.py ~/mapseq \
+    --kind orbit --mode vacuity --out orbit.mp4 --fps 24
+
+# qualitative comparison: ground truth | no-kernel control | ours | our vacuity.
+# Crops are RANKED automatically by our margin over the control and the ranking is
+# printed, so the chosen window is reproducible rather than hand-picked. --worst
+# renders the windows where the control wins.
+~/.venvs/edl-train/bin/python scripts/tools/qualitative_panel.py \
+    <frames_dir> ~/mapseq/map_final.csv --out compare.png --win 30 --rank 8
 ```
 
 ## Training
