@@ -1,0 +1,485 @@
+# =============================================================================
+# RELLIS-3D outdoor benchmark, E2-BKI's OWN GROUND TRUTH.
+#
+# Identical to benchmark_rellis.yaml except benchmark.gt_source.
+#
+# WHY THIS FILE EXISTS. RELLIS ships two independent annotations:
+#   pylon_camera_node_label_color          2D image labels
+#   os1_cloud_node_semantickitti_label_id  3D LiDAR point labels
+# E2-BKI (EvSemMap) uses the 2D image annotation and never touches the 3D one.
+# Verified three ways in their repo: EvSemSeg/datasets/loader_rellis.py:34-35 sets
+# LBL_POSTFIX = 'pylon_camera_node_label_color'; the strings semantickitti,
+# label_id and .label have zero hits repo-wide; and their README's required RELLIS
+# layout lists only os1_cloud_node_kitti_bin, pylon_camera_node,
+# pylon_camera_node_label_color and poses.txt, so the 3D labels are never even
+# downloaded.
+#
+# We had been scoring against the 3D annotation, which is a different and harder
+# target. Measured on fold 2 with identical predictions and identical projection,
+# only the reference swapped:
+#     paved   81.6 (image GT)  vs  50.1 (LiDAR GT)
+#     water   35.7             vs  10.7
+#     object  25.5             vs   2.3
+#     grass   73.1             vs  71.5
+#     veg     65.8             vs  64.9
+# The thin and boundary classes collapse; the large homogeneous ones do not. That
+# is the signature of annotation disagreement, not of a mapping defect.
+#
+# Use THIS config for any number compared against E2-BKI's Table II. Use
+# benchmark_rellis.yaml for the stricter 3D-label evaluation, and never mix the
+# two in one table.
+# =============================================================================
+# =============================================================================
+# HESFM — Outdoor benchmark preset (RELLIS-3D, off-road 7-class)
+# =============================================================================
+#
+# Reproduces the E2-BKI / EBS mapping protocol so HESFM numbers are comparable
+# to the published BKI-family baselines (E2-BKI Table II, arXiv:2509.11964v1).
+# The full protocol, page-cited, is in paper/results/protocol_rellis.md.
+#
+# Schema: every key in the sections uncertainty / primitives / kernel / map /
+# navigation / functional / corridor / exploration / processing / sensor is
+# parsed by HESFMConfig::loadFromYAML (src/hesfm_core/config.cpp). Keys marked
+# [node-only] are read by the ROS nodes (include/hesfm/ros_params.h,
+# src/nodes/hesfm_mapper_node.cpp) and silently ignored by loadFromYAML; the
+# offline runner must set them on the struct itself. The `benchmark:` section
+# is NOT parsed by config.cpp at all; see the note above that section for
+# exactly which of its keys are applied, which are checked against the frames,
+# and which are a declarative record of the protocol.
+#
+# Class order (offroad7, scripts/datasets/rellis_offroad.py, = E2-BKI Table II
+# column order with puddle->water):
+#   0 water(puddle)  1 object  2 paved  3 unpaved  4 dirt  5 grass  6 vegetation
+# `unpaved` (3) has no RELLIS-3D source id and is dashed in E2-BKI Table II;
+# it is kept in the 7-way Dirichlet but excluded from RELLIS mIoU.
+#
+# Citations: "E2-BKI p.N" = page of paper/refs/E2-BKI ... .pdf (arXiv v1);
+#            "EBS cfg"    = EvSemMap/SemanticMap/src/SemanticMap/config/
+#                           datasets/deploy_rellisv3_4_1-30.yaml + methods/ebs.yaml
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Semantic map
+# -----------------------------------------------------------------------------
+map:
+  # E2-BKI Sec. V-B.1 (p.5): "we set the voxel resolution to 0.2m"; EBS cfg
+  # resolution: 0.2. Reference queries are voxelised at 0.05 m (E2-BKI p.13).
+  resolution: 0.2
+
+  # World frame = frame of the FIRST pose of the held-out sequence (EBS
+  # rellis_acc_inference.py: inv(first_pose) @ pose_now; first_pose is set once
+  # per sequence, not per bin). frame_id is cosmetic for the offline runner.
+  frame_id: "map"
+
+  # Bounds. SemanticMap has hard bounds (MapConfig::isInBounds): a query outside
+  # them is reported as unobserved, so they must enclose the whole held-out
+  # sequence expressed in its first-pose frame. Measured extents of the five
+  # RELLIS-3D trajectories in that frame (poses.txt, this machine):
+  #   00000 x[-145,0] y[-1,215]   00001 x[-251,0] y[-21,0]   00002 x[-29,0] y[-117,0]
+  #   00003 x[-240,0] y[-17,8]    00004 x[-187,0] y[-108,0]  z within [-1,14] m
+  # plus LiDAR returns up to ~130 m from the sensor. The symmetric box below
+  # covers every sequence with >= 70 m margin; cells are hash-allocated, so a
+  # large box costs nothing except the max_cells budget. The runner MAY
+  # override with a tighter per-map bounding box (points + sensor origins +
+  # margin); it must never shrink below the query set.
+  origin_x: -320.0
+  origin_y: -320.0
+  origin_z: -20.0
+  size_x: 640.0
+  size_y: 640.0
+  size_z: 60.0
+
+  # E2-BKI Sec. IX-B (p.12): labels remapped into 7 off-road classes.
+  num_classes: 7
+
+  # Live map stores log-odds (not raw Dirichlet alpha); keep the defaults.
+  # E2-BKI's alpha0 = 0.001 (Table I, p.5) has NO configurable equivalent here
+  # (map/prior_prob is 1/num_classes and node-only) — see protocol_rellis.md.
+  log_odds_min: -10.0
+  log_odds_max: 10.0
+
+  # 1.0 = no forgetting: the benchmark accumulates evidence over the whole
+  # sequence exactly as BKI does (E2-BKI Eq. 9 / Eq. 12); an EMA on the
+  # reported vacuity/conflict would bias Conf = 1 - u used by the Brier score.
+  evidential_ema_decay: 1.0
+
+  # [node-only] runner must set MapConfig::max_cells itself. A whole-sequence
+  # RELLIS map at 0.2 m holds a few million occupied cells (00004: ~187x108 m
+  # footprint); the default 1e6 would silently prune low-confidence cells.
+  max_cells: 20000000
+  # [node-only] uniform prior 1/7 (nodes recompute it from num_classes).
+  prior_prob: 0.142857142857
+
+# -----------------------------------------------------------------------------
+# Uncertainty decomposition (HESFM Sec. III-C) — no E2-BKI equivalent except
+# u_evi = C/S, which E2-BKI also uses as the per-point EDL uncertainty (p.3,
+# Eq. 16 p.10).
+# -----------------------------------------------------------------------------
+uncertainty:
+  fusion_mode: dst                # paper default; "averaging" = ablation row
+  # weights: only used by the averaging ablation (normalised to 1)
+  w_semantic: 0.40
+  w_spatial: 0.20
+  w_observation: 0.25
+  w_temporal: 0.15
+
+  # Coherence vote neighbourhood. Set to the kernel length scale l = 0.2 m
+  # (E2-BKI Table I) so "neighbour" means "inside one kernel support".
+  spatial_radius: 0.2
+  min_neighbors: 3
+  coherence_sigma: 0.1            # sigma_s = spatial_radius / 2 (Eq. u_spatial)
+
+  # Geometric uncertainty (Eq. u_geo): u = 1 - exp(-r^2/2 sigma_r^2) (rho/rho_max)|cos|.
+  # The indoor default sigma_r = 3 m saturates u_geo to 1 beyond ~8 m, which
+  # is meaningless for a LiDAR whose useful range is 10-60 m. 30 m gives
+  # reliability 0.95 @ 10 m, 0.61 @ 20 m, 0.25 @ 50 m. E2-BKI has no absolute
+  # range term; its distance handling is the RELATIVE pruning rule
+  # delta_j > eps * delta_i with eps = 2.5 (Eq. 6 p.4, Table I p.5) —
+  # not configurable in HESFM (needs code).
+  use_paper_geometric: true
+  geo_range_sigma: 30.0
+  # [node-only] rho_max: points inside spatial_radius at ~10 m for an OS1-64 /
+  # VLP scan; the runner must set UncertaintyConfig::max_density itself.
+  max_density: 50.0
+  # legacy additive form only (use_paper_geometric: false)
+  sigma_range: 0.5
+  sigma_density: 0.3
+  sigma_angle: 0.2
+
+# -----------------------------------------------------------------------------
+# Gaussian primitives (E2-BKI Sec. IV-B/IV-C)
+# -----------------------------------------------------------------------------
+primitives:
+  # E2-BKI Sec. V-B.1 (p.5) and IX-B (p.12): "256 clusters for RELLIS-3D"
+  # (1024 for OffRoad / KITTI-360). K-Means++ per frame, class-partitioned.
+  target_primitives: 256
+  min_points_per_primitive: 5
+
+  # delta_max — conflict-driven split (HESFM only; E2-BKI has no split).
+  # split_on_conflict: a cluster whose DST conflict exceeds delta_max is SPLIT
+  # (by class, then by principal axis) instead of dropped. Dropping discarded
+  # 6.4 % of every frame, concentrated on class boundaries; splitting recovers
+  # 4.9 of those 6.4 points. `false` is the paper's "w/o conflict-driven split"
+  # ablation row.
+  conflict_threshold: 0.6
+  split_on_conflict: true
+  max_split_depth: 2
+
+  # class_partitioned: K-Means++ inside each predicted class (E2-BKI Sec. IV-B)
+  # rather than one spatial K-Means over the frame. budget_voxel shares the
+  # frame's cluster budget by OCCUPIED VOLUME (voxel count at this size) rather
+  # than by point count: LiDAR density falls off with range, so a point-count
+  # share gives a sparse, spread-out minority class too few clusters and each
+  # one spans metres. Set budget_voxel to the map resolution; 0 = share by
+  # point count (measured 5.3 mIoU points worse on seq 00004).
+  class_partitioned: true
+  budget_voxel: 0.2
+
+  # Hard metres cap on a primitive's largest sigma (recursive principal-axis
+  # halving). OFF: measured harmful on its own (0.2 m -> 0.232 mIoU vs 0.266
+  # uncapped) because l_j is normalised by the FRAME's max trace, so shrinking
+  # every primitive shrinks the support in proportion. The kernel's
+  # max_support_radius is the correct place to bound the support.
+  max_extent: 0.0
+
+  # Deterministic K-Means++ seeding. -1 = std::random_device (the old
+  # behaviour). A benchmark preset should be reproducible: run-to-run spread
+  # on seq 00004 was +-0.008 mIoU seeded and +-0.038 unseeded.
+  random_seed: 42
+
+  # Covariance regulariser eps*I (HESFM Eq. covariance). Manuscript says 1e-4;
+  # 1e-3 m^2 (sigma ~ 3 cm, the LiDAR range noise) is used here and the
+  # manuscript value should be reconciled. NOTE: E2-BKI's "eps = 2.5" is the
+  # pruning sensitivity, an unrelated quantity.
+  regularization: 0.001
+  uncertainty_weight_lambda: 1.0
+
+  # E2-BKI re-runs K-Means++ from scratch on every frame (Sec. IV-B, p.4) and
+  # handles temporal redundancy by merging (d_L = 5l, d_S = l; Sec. V-B.1 p.5).
+  # With every-5th-frame input the frames barely overlap, so seed reuse
+  # would only bias the clustering; rebuild every frame.
+  use_incremental_updates: false
+  incremental_max_distance: 0.5
+  full_rebuild_interval: 0
+
+  num_classes: 7
+
+# -----------------------------------------------------------------------------
+# Adaptive (FA-gated) kernel (HESFM Sec. III-E) vs E2-BKI ellipsoidal kernel
+# -----------------------------------------------------------------------------
+kernel:
+  # UNITS: in hesfm_core the length scale l_j is a MAHALANOBIS multiplier, not
+  # metres: a cell is inside a primitive's support iff
+  #   (x - mu_j)^T Sigma~_j^-1 (x - mu_j) < l_j^2
+  # (AdaptiveKernel::isInSupport / getInfluenceBounds, SemanticMap::update),
+  # i.e. l_j counts standard deviations of the (FA-gated) primitive covariance.
+  # E2-BKI Eq. 8 (p.5) instead bounds a METRIC support
+  #   l * beta * e^(1-u_j) = 0.15 m (u=1) ... 0.408 m (u=0),  l = 0.2 m,
+  #   beta = 0.75 (Table I p.5).
+  #
+  # Neither reading of "l = 0.2" transcribes directly, and BOTH earlier
+  # attempts were wrong:
+  #   * copying 0.15/0.408 as Mahalanobis multipliers confines the support to
+  #     < 0.4 sigma and the map covers almost nothing (1.8 % of queries);
+  #   * raising them to 1.0/4.0 to recover coverage made the support grow as
+  #     l_j * sigma_i with BOTH factors increasing in cluster size (~size^1.33),
+  #     so a 2 m grass cluster reached 8 m and buried the small dirt/paved
+  #     clusters beside it. Measured on seq 00004 (Ouster, last.pth frames,
+  #     full sequence, stride 5): mIoU 0.261, Acc 0.722, 541 ms/frame,
+  #     492 k cells -- BELOW a plain 0.2 m voxel-majority map of the same
+  #     input (mIoU 0.326), i.e. the kernel was destroying information.
+  #
+  # The support is therefore bounded in METRES and calibrated to primitive
+  # size, the way E2-BKI's is:
+  #   reach = support_core_sigma * sigma_max  +  max_support_radius   [m]
+  # A core of one standard deviation keeps a large cluster covering its own
+  # points; the metre cap bounds the halo beyond it. Measured same protocol:
+  # mIoU 0.320, Acc 0.775, ECE 0.188, 249 ms/frame, 337 k cells.
+  #
+  # length_scale_mode:
+  #   metric   (default, shipped) reach = core*sigma_max + max_support_radius
+  #   adaptive Eq. adaptive_length l_j = l_min + (l_max-l_min)(tr_j/tr_max)^(1/3),
+  #            then clamped to the same metric bound -- the paper's law, kept
+  #            as the ablation (measured 0.285 / 0.680 with the cap binding)
+  #   fixed    l_j = length_scale_max, no extent term (ablation)
+  # length_scale_min/max are read ONLY by the adaptive and fixed modes.
+  length_scale_mode: metric
+  max_support_radius: 0.5     # m, halo beyond the core (0 disables the bound)
+  support_core_sigma: 1.0     # Mahalanobis core the cap is measured from
+  min_support_radius: 0.0     # m, metric floor applied after the cap (0 = off)
+  length_scale_min: 1.0
+  length_scale_max: 4.0
+
+  # Static hard gate u_max on primitive vacuity. E2-BKI instead drops the
+  # top u~ = 10 % most uncertain primitives per update with a DYNAMIC
+  # percentile threshold U_thr (Eq. 8 p.5, Table I p.5; EBS cfg unc_thres 0.9
+  # = keep u <= 90th percentile). That percentile is not expressible here:
+  # the runner computes the per-frame 90th percentile of primitive vacuity
+  # and writes it into KernelConfig::uncertainty_threshold before each
+  # update (see benchmark.drop_top_uncertain_pct). 1.0 disables the static
+  # gate so nothing is dropped twice.
+  uncertainty_threshold: 1.0
+  # kappa_unc(u) = exp(-gamma (u - tau_u)_+^2) — HESFM's soft attenuation
+  # (Eq. unc_factor). E2-BKI does not attenuate the weight; it shrinks the
+  # support (beta e^(1-u)). Paper defaults kept.
+  uncertainty_onset: 0.3
+  uncertainty_low: 0.3
+  gamma: 2.0
+  reachability_lambda: 1.0
+
+  # true  = HESFM (FA-gated anisotropy, Table tab:fa row 3)
+  # false = raw covariance ellipsoid (E2-BKI-style fixed anisotropic, row 2)
+  use_fa_gating: true
+  # true  = Wendland quintic (HESFM Eq. geo_factor)
+  # false = Gan et al. trigonometric sparse kernel = E2-BKI Eq. 15 (p.9)
+  use_paper_sparse_kernel: true
+
+  # offroad7 indices: paved, unpaved, dirt, grass
+  traversable_classes: [2, 3, 4, 5]
+
+# -----------------------------------------------------------------------------
+# Functional layer (HESFM Sec. III-F) — outdoor scoping (Sec. III-B):
+# f_trav / f_obs only; f_supp / f_door and the door cost term are disabled.
+# Not part of the E2-BKI protocol; it does not affect the semantic metrics.
+# -----------------------------------------------------------------------------
+functional:
+  enable: true
+  environment: outdoor
+  # Y_trav: paved, unpaved, dirt, grass (drivable ground for a UGV).
+  traversable_classes: [2, 3, 4, 5]
+  # Y_obs: water(puddle), object (pole/vehicle/building/person/...), and
+  # vegetation (RELLIS "tree" + "bush" — solid for a ground vehicle; grass is
+  # a separate, traversable class). Drop 6 for a vegetation-permissive
+  # platform.
+  obstacle_classes: [0, 1, 6]
+  support_classes: []             # outdoor: no support surfaces
+  door_classes: []                # outdoor: no doorways
+  lambda_u: 0.3
+  lambda_delta: 0.3
+  normal_z_threshold: 0.9
+  w_trav: 1.0
+  w_obs: 1.0
+  w_unc: 0.5
+  w_conf: 0.5
+  w_door: 0.0                     # door term is inert outdoors anyway
+  w_door_sem: 0.4
+  w_door_trav: 0.3
+  w_door_geo: 0.3
+
+# -----------------------------------------------------------------------------
+# Affordance corridors — not evaluated by the semantic benchmark; off to save time.
+# -----------------------------------------------------------------------------
+corridor:
+  enable: false
+  step: 0.2                       # = voxel size
+  max_steps: 200
+  search_radius: 1.0
+  fa_min: 0.15
+  conflict_max: 0.6
+  f_trav_min: 0.3
+  angle_max: 0.785
+  half_width_scale: 1.5
+  half_width_max: 3.0
+
+# -----------------------------------------------------------------------------
+# Navigation — [node-only] keys except the four parsed by loadFromYAML.
+# -----------------------------------------------------------------------------
+navigation:
+  # identity remap: the 7 offroad classes are the map classes (node-only)
+  relevant_classes: [0, 1, 2, 3, 4, 5, 6]
+  traversable_classes: [2, 3, 4, 5]          # node-only
+  costmap_height_min: -1.0        # metres relative to the first pose (unused)
+  costmap_height_max: 1.5
+  inflation_radius: 0.5
+  min_confidence: 0.3
+
+# -----------------------------------------------------------------------------
+# Exploration — unused by the benchmark; defaults.
+# -----------------------------------------------------------------------------
+exploration:
+  max_distance: 10.0
+  min_info_gain: 0.1
+  max_goals: 10
+  sensor_range: 60.0
+  sensor_fov_horizontal: 0.62     # RELLIS Basler: 2*atan(1920/(2*2813.6)) rad
+  sensor_fov_vertical: 0.42       # 2*atan(1200/(2*2808.3)) rad
+
+# -----------------------------------------------------------------------------
+# Processing
+# -----------------------------------------------------------------------------
+processing:
+  map_publish_rate: 0.0           # offline
+  costmap_publish_rate: 0.0
+  # No pixel subsampling: the point set is defined by the LiDAR projection
+  # (every camera-visible LiDAR return, EBS rellis_acc_inference.py).
+  downsample_factor: 1
+  num_threads: 8                  # runner may override (-j)
+  use_async_processing: false
+
+# -----------------------------------------------------------------------------
+# Sensor model — E2-BKI / EBS apply NO range cap (EBS cfg max_range: -1);
+# 130 m exceeds the OS1-64 / VLP-16 maximum, i.e. no effective cap. Range only
+# enters u_geo (geo_range_sigma above) and the semantic-cloud filter.
+# -----------------------------------------------------------------------------
+sensor:
+  min_range: 0.5
+  max_range: 130.0
+
+# =============================================================================
+# benchmark: protocol contract — NOT parsed by config.cpp.
+# Every value is justified in paper/results/protocol_rellis.md.
+#
+# Three kinds of key, so nothing here looks more binding than it is:
+#   APPLIED  by src/tools/hesfm_benchmark.cpp (the runner reads them and they
+#            change the run): bin_frames, reset_map_per_bin, input_frame_stride,
+#            input_frame_offset, drop_top_uncertain_pct, query_voxel,
+#            query_consistent_only, class_partitioned_clustering,
+#            unobserved_query, miou_classes.
+#   CHECKED  by the runner against <frames>/index.json, which records what the
+#            precompute actually did: gt_source (mismatch = hard error, the two
+#            ground truths disagree on ~26 % of points), lidar, checkpoint and
+#            sequences (mismatch = warning).
+#   DECLARED the rest: a record of the protocol for the reader and for
+#            scripts/benchmark/run_rellis_benchmark.sh, which takes its
+#            --lidar / --checkpoint / --gt-source / --scale defaults from this
+#            file so a default run matches the preset it cites.
+# An unknown key in this block is reported by the runner, not ignored.
+# The projection settings that produced the frames (scale, fp16, range gate,
+# vel2os1 convention, checkpoint hash, gt source) are copied from index.json
+# into every results JSON under "frames_index".
+# =============================================================================
+benchmark:
+  dataset: rellis
+  class_names: [water, object, paved, unpaved, dirt, grass, vegetation]
+  ignore_label: 255
+  # Classes counted in RELLIS mIoU (E2-BKI Table II dashes `unpaved`): 6 of 7.
+  miou_classes: [0, 1, 2, 4, 5, 6]
+
+  # E2-BKI Sec. V-A.1 (p.5) + IX-A (p.12): 5-fold, hold out each sequence once,
+  # report the fold average. Our only trained fold today is "-4"
+  # (checkpoints/segformer_b2_rellis7: train 00000-00003, test 00004).
+  sequences: ["00004"]
+  fold_of_sequence: {"00004": "-4", "00003": "-3", "00002": "-2", "00001": "-1", "00000": "-0"}
+  # last.pth, NOT best.pth: the trainer's validation split is the held-out
+  # sequence itself, so "best" is selected on the test data. Benchmark numbers
+  # must come from the final epoch. The runner records which kind was used
+  # (index.json checkpoint_kind) and warns when the two disagree.
+  checkpoint: checkpoints/segformer_b2_rellis7/last.pth   # relative to the package
+  checkpoint_of_sequence:
+    "00004": checkpoints/segformer_b2_rellis7/last.pth      # fold -4
+    "00003": checkpoints/segformer_b2_rellis7_fold3/last.pth
+    "00002": checkpoints/segformer_b2_rellis7_fold2/last.pth
+    "00001": checkpoints/segformer_b2_rellis7_fold1/last.pth
+    "00000": checkpoints/segformer_b2_rellis7_fold0/last.pth
+  # Protocol LiDAR is the Ouster OS1-64 (E2-BKI p.5, p.12). Velodyne is the
+  # stop-gap while os1_cloud_node_kitti_bin is not on disk; chain
+  # Velodyne -> Ouster (vel2os1.yaml) -> camera (transforms.yaml), and move
+  # Velodyne points into the Ouster frame BEFORE applying poses.txt.
+  lidar: os1                      # os1 | vel
+  lidar_today: vel
+
+  # Frame set: annotated image frames with a matching scan and pose
+  # ("matched RGB-LiDAR-annotation triplets", E2-BKI p.12). Map INPUT uses
+  # every 5th such frame (20 % availability, E2-BKI p.12-13, Fig. 6a);
+  # REFERENCE queries use all of them.
+  frame_source: annotated         # annotated | all_scans
+  input_frame_stride: 5
+  input_frame_offset: 0
+
+  # One map per held-out sequence, in the frame of the sequence's first pose;
+  # evidence is accumulated over the whole sequence (E2-BKI Eq. 9; EBS
+  # mapping.cpp inserts bins 1..N into ONE octomap and never resets).
+  # bin_frames only chunks the insertion (EBS binning_num = 30); it must NOT
+  # reset the map. A per-bin fresh map is a different, easier protocol.
+  world_frame: first_pose
+  bin_frames: 30
+  reset_map_per_bin: false
+
+  # Camera projection (EBS lidar2img.py): pinhole from camera_info.txt,
+  # DIST_COEFF below with cv2.projectPoints, FOV pre-filter with +10 deg
+  # margin, LiDAR->camera = inverse of transforms.yaml
+  # 'os1_cloud_node-pylon_camera_node'. Per point: Dirichlet alpha at the
+  # projected pixel (nearest, no interpolation), full frame at 0.5 scale
+  # (960x600) bilinearly upsampled to 1920x1200.
+  dist_coeff: [-0.134313, -0.025905, 0.002181, 0.00084, 0.0]
+  inference_scale: 0.5
+  # torch.autocast fp16 forward: measured identical mIoU/ECE to fp32 on
+  # RELLIS-3D and ~36 % faster, and it is what every frame set on disk was
+  # built with, so it is part of the frames fingerprint.
+  inference_fp16: true
+
+  # Reference queries (E2-BKI p.13): accumulate ALL annotated frames,
+  # voxelise at resolution/4 = 0.05 m, keep only voxels whose points all
+  # carry the same GT label; query the map at those coordinates.
+  query_voxel: 0.05
+  query_consistent_only: true
+  # GT label per query point = the scan's own SemanticKITTI-style label
+  # (<lidar>_cloud_node_semantickitti_label_id) through _RELLIS_ORGID2OFFROAD7.
+  # E2-BKI "query the maps at ground truth point coordinates" (p.5): the label
+  # belongs to the point, and this is what rellis_precompute.py writes into
+  # every .hbf. The alternative, image_projection (the image annotation at the
+  # projected pixel, which is what the EBS projection script sampled), is
+  # implemented behind `rellis_precompute.py --gt-source image_projection` but
+  # is NOT the default: the two references agree on only ~72-74 % of projected
+  # returns (rellis_lidar.load_vel2os1, measured on seq 00004), so runs under
+  # the two settings cannot be compared with each other. The runner refuses to
+  # score frames whose index.json disagrees with this key.
+  gt_source: image_projection   # E2-BKI protocol: see the header note
+
+  # Uncertainty gate: drop the top 10 % most uncertain primitives per update
+  # (E2-BKI u~ = 10 %, Table I p.5, Eq. 8). EBS applied the same 10 % at the
+  # point level per inserted bin (unc_thres 0.9). Level: primitive (E2-BKI).
+  drop_top_uncertain_pct: 0.10
+  uncertainty_gate_level: primitive
+
+  # Metrics (E2-BKI Eq. 34 p.13): per-query IoU_c, mIoU over miou_classes,
+  # Acc = sum_c TP_c / Q over ALL queries (an unobserved query is a miss),
+  # BS = mean over OCCUPIED queries of (1_correct - Conf)^2 with
+  # Conf = 1 - u (ours) — E2-BKI reports BS, not ECE. ECE (HESFM manuscript):
+  # 15 equal-width bins on Conf = max class probability, over occupied
+  # queries (scripts/tools/evaluate_mapping.py).
+  ece_bins: 15
+  ece_confidence: max_prob
+  brier_confidence: one_minus_vacuity
+  unobserved_query: count_as_wrong   # for IoU (FN of the GT class) and Acc
+  report_percent: true
