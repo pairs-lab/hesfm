@@ -1988,12 +1988,17 @@ int main(int argc, char** argv) {
             bs.all = computeMetrics(bs.acc, true, excl_classes);
             bs.has_metrics = true;
             agg.merge(bs.acc);
-            if (!opt.dump_dir.empty()) {
-                char name[64];
-                std::snprintf(name, sizeof(name), "/bin_%03d.csv", b.id);
-                if (!dumpMap(pipeline->getMap(), opt.dump_dir + name)) {
-                    std::cerr << "[warn] cannot write map dump into " << opt.dump_dir << " (does it exist?)\n";
-                }
+        }
+
+        // Per-bin map snapshot. Outside the reset_per_bin branch on purpose: under
+        // --accumulate the map is cumulative, so the snapshots are the map building
+        // up over the sequence, which is what a supplementary video shows. Writing
+        // is gated on --dump-map, a diagnostic flag, so no measured path changes.
+        if (!opt.dump_dir.empty()) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "/bin_%03d.csv", b.id);
+            if (!dumpMap(pipeline->getMap(), opt.dump_dir + name)) {
+                std::cerr << "[warn] cannot write map dump into " << opt.dump_dir << " (does it exist?)\n";
             }
         }
 
