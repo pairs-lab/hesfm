@@ -36,6 +36,24 @@ EOCD64_SIG = b"PK\x06\x06"
 CEN_SIG = b"PK\x01\x02"
 
 
+class QuotaExceeded(RuntimeError):
+    """The host refused the range because the file is over its download quota.
+
+    Google Drive signals this with HTTP 200 and an HTML page, not an error status,
+    so it reads as a successful empty read unless the content type is checked.
+    """
+
+
+def _quota_reason(body: bytes) -> str:
+    """Pull the human sentence out of an HTML refusal page."""
+    t = body.decode("utf-8", "replace")
+    m = re.search(r"<title>(.*?)</title>", t, re.S)
+    title = re.sub(r"\s+", " ", m.group(1)).strip() if m else "HTML page, not data"
+    m = re.search(r"(Sorry,[^<]{0,300}?\.)", t)
+    msg = re.sub(r"&#39;", "'", m.group(1)).strip() if m else ""
+    return f"{title}. {msg}".strip()
+
+
 class RemoteFile:
     """A seekable, read-only view of a URL that supports byte ranges."""
 
@@ -47,6 +65,8 @@ class RemoteFile:
         h = self.s.get(url, params=self.params, stream=True, timeout=60,
                        headers={"Range": "bytes=0-0"})
         if h.status_code != 206:
+            if "text/html" in h.headers.get("Content-Type", ""):
+                raise QuotaExceeded(_quota_reason(h.content))
             raise RuntimeError(
                 f"the server does not support range requests (HTTP {h.status_code}); "
                 "selective extraction is impossible, the whole archive must be fetched")
@@ -58,15 +78,17 @@ class RemoteFile:
         self.size = int(m.group(1))
 
     # Read in slices, 1 MiB at a time. This size is measured, not guessed: on
-    # 2026-10-01 Drive served 1 MiB ranges at ~1 MB/s but answered every range of
-    # 2 MiB or more with "HTTP 200" and an EMPTY body, which is a refusal dressed
-    # as a success. A larger chunk therefore does not go faster, it fails.
-    CHUNK = 1 << 20
+    # 2026-10-01, under an active quota block, Drive served 4 KiB, 256 KiB and
+    # 512 KiB ranges but refused 64 KiB and 1 MiB in the same minute, so refusal is
+    # random rather than size-based. Per-request latency is ~1.1 s whatever the
+    # size, so throughput rises with the chunk: 256 KiB gave 0.24 MB/s and 512 KiB
+    # gave 0.46 MB/s. 1 MiB was refused often enough to be a bad bet.
+    CHUNK = 512 << 10
 
     # Per-attempt ceiling. Keep it low: a hung socket costs ATTEMPTS*TIMEOUT per
     # chunk, and an earlier 180 s version spent 25 minutes producing nothing.
     TIMEOUT = 45
-    ATTEMPTS = 6
+    ATTEMPTS = 12
 
     def read(self, offset: int, length: int, progress: str = "") -> bytes:
         """Fetch [offset, offset+length). `progress` labels the stderr ticker."""
@@ -80,26 +102,43 @@ class RemoteFile:
             hi = min(lo + self.CHUNK, offset + length) - 1
             want = hi - lo + 1
             got = b""
+            quota = ""
             for attempt in range(self.ATTEMPTS):
                 try:
                     h = self.s.get(self.url, params=self.params, stream=True,
                                    timeout=self.TIMEOUT,
                                    headers={"Range": f"bytes={lo}-{hi}"})
+                    ctype = h.headers.get("Content-Type", "")
                     got = h.content if h.status_code in (200, 206) else b""
                     h.close()
-                    if len(got) == want:
+                    # A quota refusal arrives as "HTTP 200" plus an HTML page, so
+                    # the status line alone cannot be trusted. It is also NOT
+                    # permanent: measured on 2026-10-01, a 64 KiB range drew the
+                    # quota page in the same minute a 512 KiB range was served. So
+                    # this is a retryable event, and the whole read succeeds by
+                    # being patient rather than by asking for less.
+                    if "text/html" in ctype:
+                        quota = _quota_reason(got)
+                        got = b""
+                    elif len(got) == want:
                         break
-                    got = b""                     # short or empty: a throttle
+                    else:
+                        got = b""                 # short: a throttle
                 except requests.RequestException:
                     got = b""
                 # Back off: Drive throttles by request rate, so retrying at once
                 # just earns another refusal.
                 time.sleep(min(2.0 * (attempt + 1), 15.0))
             if not got:
+                if quota:
+                    raise QuotaExceeded(
+                        f"bytes {lo}-{hi} refused on all {self.ATTEMPTS} attempts. "
+                        f"The host says: {quota} This is a limit on the FILE, shared "
+                        "by everyone downloading it, so waiting is the only remedy; "
+                        "a different account or IP does not help.")
                 raise RuntimeError(
-                    f"bytes {lo}-{hi} refused after {self.ATTEMPTS} attempts. "
-                    "Drive is rate-limiting; wait and resume, or fetch the whole "
-                    "archive instead.")
+                    f"bytes {lo}-{hi} came back short on all {self.ATTEMPTS} "
+                    "attempts, without a quota page.")
             out += got
             if progress and (len(out) % (8 << 20) < self.CHUNK or len(out) == length):
                 el = time.time() - t0
