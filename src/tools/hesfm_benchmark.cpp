@@ -508,7 +508,8 @@ void printUsage() {
         "                            (fails if this build of hesfm_core has no random_seed)\n"
         "  --margin M                map-bounds margin around the bounding box, metres (default 2.0)\n"
         "  --set section.key=value   config override applied after loadFromYAML (repeatable)\n"
-        "  --dump-map <dir>          write cell CSVs (x,y,z,label,conf,vacuity,conflict)\n"
+        "  --dump-map <dir>          write cell CSVs (x,y,z,label,conf,vacuity,conflict,\n"
+        "                            f_trav,f_obs,nav_cost)\n"
         "  --dump-sources <file>     write the four per-source uncertainty distributions as JSON\n"
         "                            (measures the DST product collapse from the mapper's own values)\n"
         "  --print-frame <file.hbf>  debug: print the header, per-point sample and checksums of one frame, then exit\n"
@@ -1374,10 +1375,11 @@ void evalVoxels(const hesfm::SemanticMap& map, const QueryVoxels& qv, bool consi
 bool dumpMap(const hesfm::SemanticMap& map, const std::string& path) {
     std::ofstream dump(path);
     if (!dump) return false;
-    dump << "x,y,z,label,conf,vacuity,conflict\n";
+    dump << "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost\n";
     for (const auto& v : map.getCellViews()) {
         dump << v.x << ',' << v.y << ',' << v.z << ',' << static_cast<int>(v.pred_class) << ','
-             << v.confidence << ',' << v.vacuity << ',' << v.conflict << '\n';
+             << v.confidence << ',' << v.vacuity << ',' << v.conflict << ','
+             << v.trav << ',' << v.obs << ',' << static_cast<int>(v.nav_cost) << '\n';
     }
     return true;
 }

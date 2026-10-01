@@ -591,6 +591,8 @@ std::vector<SemanticMap::CellView> SemanticMap::getCellViews() const {
         v.confidence  = static_cast<float>(cell.state.getConfidence());
         v.vacuity   = static_cast<float>(cell.vacuity);
         v.conflict  = static_cast<float>(cell.conflict);
+        v.trav      = static_cast<float>(cell.functional.traversable);
+        v.obs       = static_cast<float>(cell.functional.obstacle);
         v.nav_cost  = cell.nav_cost;
         result.push_back(v);
     }

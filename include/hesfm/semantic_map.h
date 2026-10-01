@@ -197,6 +197,8 @@ public:
         float   confidence;
         float  vacuity;    // DST vacuity kappa(x)
         float  conflict;   // DST conflict delta(x)
+        float  trav;       // f_trav, Eq. traversability
+        float  obs;        // f_obs,  Eq. obstacle_risk
         int8_t nav_cost;   // -1 unknown, 0 free .. 100 lethal
     };
 
