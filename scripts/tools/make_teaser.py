@@ -76,6 +76,10 @@ def crop(d, b):
     return {k: v[s] for k, v in d.items()}
 
 
+COST_CMAP = LinearSegmentedColormap.from_list(
+    "cost", ["#17632a", "#6fae3d", "#e8c547", "#d1621f", "#8c0f1a"])
+
+
 def panel(ax, d, mode, box, res, hi=None):
     ax.set_xlim(box[0], box[1]); ax.set_ylim(box[2], box[3])
     ax.set_aspect("equal"); ax.set_xticks([]); ax.set_yticks([])
@@ -88,6 +92,13 @@ def panel(ax, d, mode, box, res, hi=None):
         c = plt.get_cmap("inferno")(np.clip(d["vac"][o] / hi, 0, 1))
     elif mode == "trav":
         c = TRAV_CMAP(np.clip(d["trav"][o], 0, 1))
+    elif mode == "cost":
+        # nav_cost is the planner-facing occupancy cost the C++ functional layer
+        # emits: -1 unknown, 0 free .. 100 lethal. Unknown cells are drawn grey
+        # rather than coloured, since "we do not know" is not a cost.
+        v = d["nav"][o]
+        c = COST_CMAP(np.clip(v / 100.0, 0, 1))
+        c[v < 0] = (0.72, 0.72, 0.72, 1.0)
     w_in = ax.get_window_extent().width / ax.figure.dpi
     s = max((1.18 * res * w_in * 72.0 / max(box[1] - box[0], 1e-9)) ** 2, 1.0)
     ax.scatter(d["xyz"][o, 0], d["xyz"][o, 1], c=c, s=s, marker="s",
@@ -141,18 +152,21 @@ def main() -> int:
         rgb = None if im is None else cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
 
     titles = ["(a) camera", "(b) evidential semantic map",
-              "(c) vacuity $u$", "(d) traversability $f_{trav}$"]
+              "(c) vacuity $u$", "(d) traversability $f_{trav}$",
+              "(e) evidential costmap"]
     sub = ["what the robot sees", "where prior evidential mapping stops",
-           "no baseline emits this", "what the planner consumes"]
+           "no baseline emits this", "read from $(\\mathbf{p},u,\\delta)$",
+           "what the planner consumes"]
     # 2x2 fits an IEEE single column, which is the only way a float reaches page 1
     # in a two-column class; 1x4 has to be a figure* and lands on page 2.
     if a.layout == "2x2":
-        # 3.46 in = IEEEtran \columnwidth. Draw at that size so printed point
+        # Six cells, five used: 3.46 in = IEEEtran \columnwidth, so printed point
         # sizes are the ones set here.
-        fig, ax2 = plt.subplots(2, 2, figsize=(3.46, 3.30))
-        axes = [ax2[0][0], ax2[0][1], ax2[1][0], ax2[1][1]]
-        fig.subplots_adjust(wspace=0.035, hspace=0.17, left=0.006, right=0.994,
-                            top=0.935, bottom=0.075)
+        fig, ax2 = plt.subplots(2, 3, figsize=(3.46, 2.42))
+        axes = [ax2[0][0], ax2[0][1], ax2[0][2], ax2[1][0], ax2[1][1]]
+        ax2[1][2].axis("off")
+        fig.subplots_adjust(wspace=0.035, hspace=0.21, left=0.006, right=0.994,
+                            top=0.925, bottom=0.085)
     else:
         fig, axes = plt.subplots(1, 4, figsize=(11.2, 3.05))
         fig.subplots_adjust(wspace=0.05, left=0.006, right=0.994, top=0.90,
@@ -166,6 +180,7 @@ def main() -> int:
     panel(axes[1], c, "semantic", box, a.res)
     panel(axes[2], c, "vacuity", box, a.res, hi)
     panel(axes[3], c, "trav", box, a.res)
+    panel(axes[4], c, "cost", box, a.res)
     if a.layout == "2x2":
         for ax, t in zip(axes, titles):
             ax.set_title(t, fontsize=7.0, fontweight="bold", pad=2)
@@ -188,7 +203,7 @@ def main() -> int:
                                          color="#c2690f", alpha=0.85))
 
     sm = plt.cm.ScalarMappable(cmap=TRAV_CMAP, norm=plt.Normalize(0, 1))
-    cb = fig.colorbar(sm, ax=axes[3], fraction=0.035, pad=0.012)
+    cb = fig.colorbar(sm, ax=axes[3], fraction=0.045, pad=0.015)
     cbfs = 6.0 if a.layout == "2x2" else 7.0
     cb.set_ticks([0, 1]); cb.set_ticklabels(["0", "1"])
     cb.ax.tick_params(labelsize=cbfs)
@@ -196,6 +211,10 @@ def main() -> int:
     cb2 = fig.colorbar(sm2, ax=axes[2], fraction=0.035, pad=0.012)
     cb2.set_ticks([0, hi]); cb2.set_ticklabels(["0", f"{hi:.2f}"])
     cb2.ax.tick_params(labelsize=cbfs)
+    sm3 = plt.cm.ScalarMappable(cmap=COST_CMAP, norm=plt.Normalize(0, 100))
+    cb3 = fig.colorbar(sm3, ax=axes[4], fraction=0.045, pad=0.015)
+    cb3.set_ticks([0, 100]); cb3.set_ticklabels(["free", "lethal"])
+    cb3.ax.tick_params(labelsize=cbfs)
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight", facecolor="white")

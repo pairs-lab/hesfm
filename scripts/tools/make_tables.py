@@ -87,7 +87,7 @@ def main() -> int:
         "~/hesfm_benchmark/results/ship_iso"))
     ap.add_argument("--kernels", default=os.path.expanduser(
         "~/hesfm_benchmark/results/kernels"))
-    ap.add_argument("--headline", default=os.path.expanduser(
+    ap.add_argument("--headline-dir", dest="headline_dir", default=os.path.expanduser(
         "~/hesfm_benchmark/results/unc_ablation"))
     ap.add_argument("--table", required=True, choices=["fa", "ablation", "offroad"])
     ap.add_argument("--out", default=None)
@@ -110,7 +110,7 @@ def main() -> int:
                 ("w/o class-partitioned clustering",    f"{R}/nocp_f{{k}}.json"),
                 ("w/o conflict-driven splitting",       f"{R}/nosplit_f{{k}}.json"),
                 ("kernel gate $=c_p$ (planar)",         f"{K}/planar_f{{k}}.json"),
-                ("kernel gate $=\\mathrm{FA}$",         f"{a.headline}/f{{k}}_imggt.json"),
+                ("kernel gate $=\\mathrm{FA}$",         f"{a.headline_dir}/f{{k}}_imggt.json"),
                 ("kernel gate $=1$ (raw ellipsoid)",    f"{K}/e2bki_f{{k}}.json")]
         cols = ("miou", "acc")
     else:

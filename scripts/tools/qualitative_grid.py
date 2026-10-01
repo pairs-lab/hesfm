@@ -211,6 +211,14 @@ def main() -> int:
     ap.add_argument("--mvox", type=float, default=0.2)
     ap.add_argument("--win", type=float, default=40.0)
     ap.add_argument("--pick", choices=["best", "worst"], default="best")
+    ap.add_argument("--rank-against", choices=["control", "best-baseline"],
+                    default="control",
+                    help="what the window score is a margin OVER. 'control' ranks by "
+                         "our gain over plain accumulation; 'best-baseline' ranks by "
+                         "our gain over the STRONGEST competing column in that window, "
+                         "which is the harder test and the one worth showing when "
+                         "baselines are present. Either way the full ranking is "
+                         "printed, so the choice is visible and reproducible.")
     ap.add_argument("--min-fill", type=float, default=0.12,
                     help="reject a window unless our map occupies this fraction "
                          "of it at map resolution; a mostly-white panel shows "
@@ -264,6 +272,14 @@ def main() -> int:
                                     cx=ctl["xyz"], cl=ctl["label"], nc=nc)
         ours = load_dump(dump)
 
+        extra_maps = []
+        for lab, tpl in extras:
+            path = os.path.join(a.frames_root, tpl.format(k=k))
+            if os.path.exists(path):
+                extra_maps.append((lab, load_dump(path)))
+            else:
+                print(f"  {lab}: {path} missing", file=sys.stderr)
+
         x0, x1 = ours["xyz"][:, 0].min(), ours["xyz"][:, 0].max()
         y0, y1 = ours["xyz"][:, 1].min(), ours["xyz"][:, 1].max()
         # Slide the window at half-window steps rather than tiling: a tiled grid
@@ -290,24 +306,27 @@ def main() -> int:
                 ic_, n2 = miou_on(ctl, gt, nc, a.mvox, b)
                 if io_ is None or ic_ is None:
                     continue
-                cands.append((io_ - ic_, io_, ic_, n1, b, fill))
+                rival = ic_
+                if a.rank_against == "best-baseline" and extra_maps:
+                    for _l, m in extra_maps:
+                        sc, _ = miou_on(m, gt, nc, a.mvox, b)
+                        if sc is not None:
+                            rival = max(rival, sc)
+                cands.append((io_ - rival, io_, ic_, n1, b, fill))
         if not cands:
             print(f"seq {k}: no window passed fill >= {a.min_fill}", file=sys.stderr)
             continue
         cands.sort(key=lambda t: t[0], reverse=(a.pick == "best"))
         print(f"  {len(cands)} windows scored ({rejected} rejected for fill < "
-              f"{a.min_fill}), {a.pick} first:")
+              f"{a.min_fill}), ranked by margin over "
+              f"{'the best baseline' if a.rank_against == 'best-baseline' else 'the control'}, "
+              f"{a.pick} first:")
         for d, io_, ic_, n, b, f in cands[:4]:
             print(f"    dmIoU {d:+.3f}  ours {io_:.3f}  control {ic_:.3f}  "
                   f"cells {n:6d}  fill {f:.2f}")
         d, io_, ic_, n, box, fill = cands[0]
         ex = []
-        for lab, tpl in extras:
-            path = os.path.join(a.frames_root, tpl.format(k=k))
-            if not os.path.exists(path):
-                print(f"  {lab}: {path} missing, column left blank", file=sys.stderr)
-                ex.append((lab, None, None)); continue
-            m = load_dump(path)
+        for lab, m in extra_maps:
             sc, _ = miou_on(m, gt, nc, a.mvox, box)
             ex.append((lab, crop(m, box), sc))
             print(f"  {lab}: window mIoU {sc:.3f}" if sc is not None else
