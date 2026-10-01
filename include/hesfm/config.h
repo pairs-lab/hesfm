@@ -370,6 +370,26 @@ struct KernelConfig {
     /// well-defined structure and reverts to isotropic diffusion where weak.
     bool use_fa_gating = true;
 
+    /// Which statistic gates the kernel shape (Sec. III-E).
+    ///   "fa"     fractional anisotropy, the shipped gate. Cannot distinguish a
+    ///            needle from a disk: both score high.
+    ///   "planar" Westin's planar coefficient c_p = 2(l2-l3)/l1. Keeps genuine
+    ///            surface patches anisotropic and collapses needles toward a
+    ///            sphere. Measured on RELLIS fold 2, 45.3 % of our primitives are
+    ///            needles (scan-line artifacts of the sensor) and 45.3 % are
+    ///            disks (real surface), so FA gates the two identically while
+    ///            only one of them is worth propagating along.
+    ///   "none"   equivalent to force_isotropic.
+    std::string anisotropy_gate = "fa";
+
+    /// Force the kernel to be isotropic: replace Σ with (tr Σ/3)·I before any
+    /// gating, so a primitive influences a sphere rather than an ellipsoid.
+    /// This is what the original S-BKI kernel does, and it exists so the
+    /// isotropic baseline can be run on EXACTLY our input and our pipeline,
+    /// isolating the kernel from the front-end. Overrides use_fa_gating, since
+    /// gating a sphere is a no-op.
+    bool force_isotropic = false;
+
     /// Sparse geometric kernel form. When true, use the paper's Wendland
     /// quintic κ_s(r)=(1−r)₊⁴(4r+1) (Eq. geo_factor); when false, the legacy
     /// Gan et al. trigonometric sparse kernel.

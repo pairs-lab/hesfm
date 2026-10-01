@@ -101,6 +101,8 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  gamma: " << kernel.gamma << "\n";
     file << "  reachability_lambda: " << kernel.reachability_lambda << "\n";
     file << "  use_fa_gating: " << (kernel.use_fa_gating ? "true" : "false") << "\n";
+    file << "  force_isotropic: " << (kernel.force_isotropic ? "true" : "false") << "\n";
+    file << "  anisotropy_gate: " << kernel.anisotropy_gate << "\n";
     file << "  use_paper_sparse_kernel: " << (kernel.use_paper_sparse_kernel ? "true" : "false") << "\n";
     file << "  traversable_classes: [";
     bool first = true;
@@ -317,6 +319,8 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         kernel.gamma                 = getD(k, "gamma",                  kernel.gamma);
         kernel.reachability_lambda   = getD(k, "reachability_lambda",    kernel.reachability_lambda);
         kernel.use_fa_gating          = getB(k, "use_fa_gating",          kernel.use_fa_gating);
+        kernel.force_isotropic        = getB(k, "force_isotropic",        kernel.force_isotropic);
+        kernel.anisotropy_gate        = getS(k, "anisotropy_gate",        kernel.anisotropy_gate);
         kernel.use_paper_sparse_kernel = getB(k, "use_paper_sparse_kernel", kernel.use_paper_sparse_kernel);
         if (k["traversable_classes"]) {
             kernel.traversable_classes.clear();

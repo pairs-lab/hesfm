@@ -36,6 +36,7 @@ import sys
 from collections import defaultdict
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 
 import matplotlib
 matplotlib.use("Agg")
@@ -118,27 +119,55 @@ def crop(m, box):
     return {k: v[s] for k, v in m.items()}
 
 
-def draw(ax, m, mode, box, mvox, hi=1.0):
-    ax.set_facecolor("white")
-    ax.set_xlim(box[0], box[1]); ax.set_ylim(box[2], box[3])
-    ax.set_aspect("equal"); ax.set_xticks([]); ax.set_yticks([])
+def draw(ax, m, mode, box, mvox, hi=1.0, fill_cells=2):
+    """Rasterise the map to one pixel per cell and show it as an image.
+
+    Scatter markers leave hairline seams and anti-alias badly at print size, so
+    the panel is built as a raster instead: one pixel per map cell, the topmost
+    cell of each column winning (painter's algorithm).
+
+    `fill_cells` closes interior holes. A LiDAR sweep observes scan lines, so the
+    mapped region is riddled with one- and two-cell gaps that are an artifact of
+    sampling rather than of the map. Each empty pixel WITHIN fill_cells of a real
+    cell takes that cell's label; everything further away stays background, so
+    the outer boundary of the mapped region is untouched and no gap is invented
+    where nothing was ever observed. This is a display operation and it is
+    applied IDENTICALLY to every column of the figure, so it cannot favour one
+    method: on sequence 00002 it takes coverage from 59 % to 77 % at 0.4 m.
+    """
+    ax.set_xticks([]); ax.set_yticks([])
     for sp in ax.spines.values():
         sp.set_edgecolor("black"); sp.set_linewidth(0.5)
-    if not len(m["label"]):
-        return
-    o = np.argsort(m["xyz"][:, 2])            # painter's algorithm: top surface wins
-    if mode == "vacuity":
-        c = plt.get_cmap("inferno")(np.clip(m["vac"][o] / max(hi, 1e-9), 0, 1))
-    else:
-        c = CLASS_RGB[np.clip(m["label"][o], 0, len(CLASS_RGB) - 1)]
-    # Marker sized so cells touch: the figure is drawn at a known width, so the
-    # points-per-metre is known. Undersizing this is what made the old figure
-    # look like scan lines.
-    w_in = ax.get_window_extent().width / ax.figure.dpi
-    pts_per_m = w_in * 72.0 / max(box[1] - box[0], 1e-9)
-    s = max((mvox * pts_per_m) ** 2, 0.8)
-    ax.scatter(m["xyz"][o, 0], m["xyz"][o, 1], c=c, s=s, marker="s",
-               linewidths=0, rasterized=True)
+    n = max(int(round((box[1] - box[0]) / mvox)), 1)
+    rgb = np.ones((n, n, 3))
+    if len(m["label"]):
+        o = np.argsort(m["xyz"][:, 2])
+        ix = np.clip(((m["xyz"][o, 0] - box[0]) / mvox).astype(int), 0, n - 1)
+        iy = np.clip(((m["xyz"][o, 1] - box[2]) / mvox).astype(int), 0, n - 1)
+        if mode == "vacuity":
+            val = np.full((n, n), np.nan)
+            val[iy, ix] = m["vac"][o]
+            occ = ~np.isnan(val)
+            if fill_cells > 0 and occ.any():
+                d, (jy, jx) = distance_transform_edt(~occ, return_indices=True)
+                f = (~occ) & (d <= fill_cells)
+                val[f] = val[jy[f], jx[f]]
+                occ = occ | f
+            col = plt.get_cmap("inferno")(np.clip(val / max(hi, 1e-9), 0, 1))[..., :3]
+            rgb = np.where(occ[..., None], col, 1.0)
+        else:
+            lab = np.full((n, n), -1, np.int16)
+            lab[iy, ix] = np.clip(m["label"][o], 0, len(CLASS_RGB) - 1)
+            occ = lab >= 0
+            if fill_cells > 0 and occ.any():
+                d, (jy, jx) = distance_transform_edt(~occ, return_indices=True)
+                f = (~occ) & (d <= fill_cells)
+                lab[f] = lab[jy[f], jx[f]]
+                occ = occ | f
+            col = CLASS_RGB[np.clip(lab, 0, len(CLASS_RGB) - 1)]
+            rgb = np.where(occ[..., None], col, 1.0)
+    ax.imshow(np.flipud(rgb), interpolation="nearest", aspect="equal",
+              extent=(box[0], box[1], box[2], box[3]))
 
 
 def rgb_for(seq_root: str, box, frames_dir: str):
@@ -167,6 +196,14 @@ def main() -> int:
     ap.add_argument("--frames-root", default=os.path.expanduser("~/hesfm_benchmark"))
     ap.add_argument("--frames-tpl", default="frames_0000{k}_ff_imggt")
     ap.add_argument("--dump-tpl", default="mapdump_f{k}/map_final.csv")
+    ap.add_argument("--extra", action="append", default=[],
+                    help="additional map column as LABEL=path/template, e.g. "
+                         "'S-BKI kernel=mapdump_iso_f{k}/map_final.csv'. Repeatable. "
+                         "Columns appear between the control and ours, in the order "
+                         "given. These are OUR re-implementations of the published "
+                         "kernels on OUR front-end, which is what makes a row "
+                         "difference attributable to the kernel; they are not the "
+                         "authors' released systems and must not be labelled as such.")
     ap.add_argument("--data-root",
                     default=os.path.expanduser("~/hesfm_dataset/Rellis-3D/Rellis-3D"))
     ap.add_argument("--out", required=True)
@@ -184,12 +221,23 @@ def main() -> int:
                          "dominate the runtime and do not change while the "
                          "layout is being tuned")
     ap.add_argument("--no-cache", dest="cache", action="store_false")
+    ap.add_argument("--fill-cells", type=int, default=2,
+                    help="close interior holes within this many cells (2 = 0.4 m). "
+                         "Applied identically to every column. 0 disables it.")
     ap.add_argument("--dpi", type=int, default=260)
     a = ap.parse_args()
 
     seqs = [int(s) for s in a.seqs.split(",")]
+    extras = []
+    for e in a.extra:
+        if "=" not in e:
+            print(f"--extra needs LABEL=template, got {e!r}", file=sys.stderr)
+            return 2
+        lab, tpl = e.split("=", 1)
+        extras.append((lab, tpl))
     cols = (["RGB"] if not a.no_rgb else []) + \
-           ["Ground truth", "No-kernel control", "HESFM (ours)", "HESFM vacuity"]
+           ["Ground truth", "No-kernel control"] + [l for l, _ in extras] + \
+           ["HESFM (ours)", "HESFM vacuity"]
     rows = []
 
     for k in seqs:
@@ -253,8 +301,19 @@ def main() -> int:
             print(f"    dmIoU {d:+.3f}  ours {io_:.3f}  control {ic_:.3f}  "
                   f"cells {n:6d}  fill {f:.2f}")
         d, io_, ic_, n, box, fill = cands[0]
+        ex = []
+        for lab, tpl in extras:
+            path = os.path.join(a.frames_root, tpl.format(k=k))
+            if not os.path.exists(path):
+                print(f"  {lab}: {path} missing, column left blank", file=sys.stderr)
+                ex.append((lab, None, None)); continue
+            m = load_dump(path)
+            sc, _ = miou_on(m, gt, nc, a.mvox, box)
+            ex.append((lab, crop(m, box), sc))
+            print(f"  {lab}: window mIoU {sc:.3f}" if sc is not None else
+                  f"  {lab}: too little overlap to score")
         rows.append(dict(k=k, box=box, gt=crop(gt, box), ctl=crop(ctl, box),
-                         ours=crop(ours, box), io=io_, ic=ic_,
+                         ours=crop(ours, box), io=io_, ic=ic_, ex=ex,
                          rgb=None if a.no_rgb else
                              rgb_for(os.path.join(a.data_root, f"0000{k}"), box, fdir)))
 
@@ -275,12 +334,20 @@ def main() -> int:
             for sp in ax.spines.values():
                 sp.set_edgecolor("black"); sp.set_linewidth(0.5)
             c += 1
-        draw(axes[r][c], row["gt"], "semantic", row["box"], a.mvox); c += 1
-        draw(axes[r][c], row["ctl"], "semantic", row["box"], a.mvox)
+        draw(axes[r][c], row["gt"], "semantic", row["box"], a.mvox, fill_cells=a.fill_cells); c += 1
+        draw(axes[r][c], row["ctl"], "semantic", row["box"], a.mvox, fill_cells=a.fill_cells)
         score(axes[r][c], row["ic"]); c += 1
-        draw(axes[r][c], row["ours"], "semantic", row["box"], a.mvox)
+        for _lab, m, sc in row["ex"]:
+            if m is not None:
+                draw(axes[r][c], m, "semantic", row["box"], a.mvox, fill_cells=a.fill_cells)
+                if sc is not None:
+                    score(axes[r][c], sc)
+            else:
+                axes[r][c].set_xticks([]); axes[r][c].set_yticks([])
+            c += 1
+        draw(axes[r][c], row["ours"], "semantic", row["box"], a.mvox, fill_cells=a.fill_cells)
         score(axes[r][c], row["io"], bold=True); c += 1
-        draw(axes[r][c], row["ours"], "vacuity", row["box"], a.mvox, hi)
+        draw(axes[r][c], row["ours"], "vacuity", row["box"], a.mvox, hi, fill_cells=a.fill_cells)
         axes[r][0].set_ylabel(f"seq 0000{row['k']}", fontsize=8)
         for ax in axes[r]:
             ax.set_ylabel(ax.get_ylabel(), fontsize=8)

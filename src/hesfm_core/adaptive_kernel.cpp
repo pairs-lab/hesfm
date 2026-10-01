@@ -375,13 +375,31 @@ double AdaptiveKernel::fractionalAnisotropy(const Matrix3d& covariance) {
 }
 
 Matrix3d AdaptiveKernel::gatedCovariance(const Matrix3d& covariance) const {
+    const double mean = covariance.trace() / 3.0;
+    if (config_.force_isotropic || config_.anisotropy_gate == "none") {
+        // A sphere of the same mean extent. Applied before gating because gating
+        // a sphere does nothing (every shape coefficient is 0 by construction).
+        return mean * Matrix3d::Identity();
+    }
     if (!config_.use_fa_gating) {
         return covariance;
     }
-    // Σ̃ = V diag(FA·λ_d + (1−FA)·λ̄) Vᵀ = FA·Σ + (1−FA)·λ̄·I (Eq. fa_gate).
-    const double fa = fractionalAnisotropy(covariance);
-    const double mean = covariance.trace() / 3.0;
-    return fa * covariance + (1.0 - fa) * mean * Matrix3d::Identity();
+    // Σ̃ = g·Σ + (1−g)·λ̄·I. g = 1 keeps the raw ellipsoid, g = 0 gives a sphere.
+    double g;
+    if (config_.anisotropy_gate == "planar") {
+        // Westin's planar coefficient c_p = 2(λ2−λ3)/λ1. A disk scores high and
+        // keeps its shape; a needle scores LOW and collapses toward a sphere.
+        // This is the distinction fractional anisotropy cannot make, and it
+        // matters because a LiDAR sweep makes needle-shaped clusters along its
+        // scan lines that are an artifact of the sensor, not of the scene.
+        Eigen::SelfAdjointEigenSolver<Matrix3d> es(covariance);
+        const Vector3d l = es.eigenvalues();              // ascending
+        const double l1 = std::max(l(2), 1e-12);
+        g = std::clamp(2.0 * (std::max(l(1), 0.0) - std::max(l(0), 0.0)) / l1, 0.0, 1.0);
+    } else {
+        g = fractionalAnisotropy(covariance);             // Eq. fa_gate, the default
+    }
+    return g * covariance + (1.0 - g) * mean * Matrix3d::Identity();
 }
 
 std::vector<double> AdaptiveKernel::computeAllLengthScales(

@@ -456,6 +456,7 @@ struct Options {
     std::string config_path;
     std::string out_path;
     std::string dump_sources;   // --dump-sources: per-source uncertainty histogram
+    std::string dump_shapes;    // --dump-shapes: Westin shape decomposition of primitives
     std::string dump_dir;
     std::string print_frame;        // debug: dump one .hbf and exit
     int bin_size = -1;              // -1: YAML benchmark.bin_frames, else 30
@@ -547,6 +548,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
         else if (a == "--config") { if (!(v = need(i, "--config"))) return false; o.config_path = v; }
         else if (a == "--out") { if (!(v = need(i, "--out"))) return false; o.out_path = v; }
         else if (a == "--dump-sources") { if (!(v = need(i, "--dump-sources"))) return false; o.dump_sources = v; }
+        else if (a == "--dump-shapes") { if (!(v = need(i, "--dump-shapes"))) return false; o.dump_shapes = v; }
         else if (a == "--bin-size") { if (!(v = need(i, "--bin-size"))) return false; o.bin_size = std::atoi(v); }
         else if (a == "--reset-per-bin") { o.reset_per_bin = 1; }
         else if (a == "--accumulate") { o.reset_per_bin = 0; }
@@ -728,6 +730,13 @@ bool applyOverride(hesfm::HESFMConfig& cfg, const std::string& key,
         if (k == "uncertainty_onset") return D(kc.uncertainty_onset);
         if (k == "gamma") return D(kc.gamma);
         if (k == "use_fa_gating") return B(kc.use_fa_gating);
+        if (k == "force_isotropic") return B(kc.force_isotropic);
+        if (k == "anisotropy_gate") {
+            if (val != "fa" && val != "planar" && val != "none") {
+                err = "anisotropy_gate must be fa|planar|none"; return false;
+            }
+            kc.anisotropy_gate = val; return true;
+        }
         if (k == "use_paper_sparse_kernel") return B(kc.use_paper_sparse_kernel);
         if (k == "reachability_lambda") return D(kc.reachability_lambda);
         if (k == "confidence_weight_beta") return D(kc.confidence_weight_beta);
@@ -1200,6 +1209,48 @@ struct SourceHist {
 static SourceHist g_source_hist;
 static bool g_dump_sources = false;
 
+/// Westin's shape decomposition of a primitive's covariance (Westin et al. 2002),
+/// the standard diffusion-tensor way to tell a NEEDLE from a DISK:
+///     c_l = (l1-l2)/l1   linear    -- here, a LiDAR scan line, a sensor artifact
+///     c_p = 2(l2-l3)/l1  planar    -- here, a genuine ground surface patch
+///     c_s = 3*l3/l1      spherical
+/// Fractional anisotropy cannot separate the first two: a needle and a disk both
+/// score high. This records which of the two our primitives actually are, which
+/// decides whether anisotropy is worth keeping at all.
+struct ShapeHist {
+    long long n = 0, needle = 0, disk = 0, ball = 0;
+    double sum_fa = 0, sum_cl = 0, sum_cp = 0, sum_cs = 0;
+    void add(const hesfm::Matrix3d& cov) {
+        Eigen::SelfAdjointEigenSolver<hesfm::Matrix3d> es(cov);
+        hesfm::Vector3d l = es.eigenvalues();           // ascending
+        double l1 = std::max(l(2), 1e-12), l2 = std::max(l(1), 0.0), l3 = std::max(l(0), 0.0);
+        double cl = (l1 - l2) / l1, cp = 2.0 * (l2 - l3) / l1, cs = 3.0 * l3 / l1;
+        double mean = (l1 + l2 + l3) / 3.0;
+        double dev = (l1-mean)*(l1-mean) + (l2-mean)*(l2-mean) + (l3-mean)*(l3-mean);
+        double nrm = l1*l1 + l2*l2 + l3*l3;
+        double fa = nrm > 0 ? std::sqrt(1.5 * dev / nrm) : 0.0;
+        ++n; sum_fa += fa; sum_cl += cl; sum_cp += cp; sum_cs += cs;
+        if (cl >= cp && cl >= cs) ++needle;
+        else if (cp >= cl && cp >= cs) ++disk;
+        else ++ball;
+    }
+    void write(const std::string& path) const {
+        std::ofstream f(path);
+        if (!f || n == 0) return;
+        f << "{\n  \"n_primitives\": " << n
+          << ",\n  \"mean_FA\": " << sum_fa / n
+          << ",\n  \"mean_linear_cl\": " << sum_cl / n
+          << ",\n  \"mean_planar_cp\": " << sum_cp / n
+          << ",\n  \"mean_spherical_cs\": " << sum_cs / n
+          << ",\n  \"pct_needle_linear\": " << 100.0 * needle / n
+          << ",\n  \"pct_disk_planar\": "   << 100.0 * disk / n
+          << ",\n  \"pct_ball\": "          << 100.0 * ball / n
+          << "\n}\n";
+    }
+};
+static ShapeHist g_shape_hist;
+static bool g_dump_shapes = false;
+
 int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoint>& pts,
                  const hesfm::Vector3d& origin, double drop_top_pct, bool class_partitioned,
                  ProcessState& st) {
@@ -1241,6 +1292,8 @@ int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoin
             ? pipeline.getPrimitiveBuilder().buildPrimitives(pts)
             : pipeline.getPrimitiveBuilder().updatePrimitives(st.last, pts, pc.incremental_max_distance);
     }
+
+    if (g_dump_shapes) for (const auto& g : st.last) g_shape_hist.add(g.covariance);
 
     const hesfm::FunctionalLayer& fl = pipeline.getMap().getFunctionalLayer();
     for (auto& g : st.last) {
@@ -1710,11 +1763,12 @@ int main(int argc, char** argv) {
     // --dump-sources needs the per-point fields, which only the non-fast path in
     // processFrame fills. Rather than silently writing an empty histogram, force
     // that path by giving the gate a value that keeps every primitive.
-    if (!opt.dump_sources.empty()) {
-        g_dump_sources = true;
+    if (!opt.dump_sources.empty()) g_dump_sources = true;
+    if (!opt.dump_shapes.empty())  g_dump_shapes  = true;
+    if (g_dump_sources || g_dump_shapes) {
         if (drop_top_pct <= 0.0) {
             drop_top_pct = 1e-9;
-            std::cerr << "--dump-sources: forcing the decompose path "
+            std::cerr << "--dump-sources/--dump-shapes: forcing the decompose path "
                          "(drop_top_uncertain_pct was 0; set to 1e-9, which drops nothing)\n";
         }
     }
@@ -2137,6 +2191,8 @@ int main(int argc, char** argv) {
       << ", \"use_temporal\": " << jsonBool(cfg.uncertainty.use_temporal)
       << ", \"num_sources\": " << cfg.uncertainty.numEnabledSources()
       << ", \"use_fa_gating\": " << jsonBool(cfg.kernel.use_fa_gating)
+      << ", \"force_isotropic\": " << jsonBool(cfg.kernel.force_isotropic)
+      << ", \"anisotropy_gate\": \"" << cfg.kernel.anisotropy_gate << "\""
       << ", \"use_paper_sparse_kernel\": " << jsonBool(cfg.kernel.use_paper_sparse_kernel)
       << ", \"conflict_threshold\": " << jsonNum(cfg.primitive.conflict_threshold)
       << ", \"target_primitives\": " << cfg.primitive.target_primitives
@@ -2173,5 +2229,6 @@ int main(int argc, char** argv) {
     if (!opt.quiet) std::printf("results -> %s\n", opt.out_path.c_str());
 
     if (!opt.dump_sources.empty()) g_source_hist.write(opt.dump_sources);
+    if (!opt.dump_shapes.empty())  g_shape_hist.write(opt.dump_shapes);
     return 0;
 }

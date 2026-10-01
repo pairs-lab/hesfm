@@ -50,17 +50,29 @@ COMPRESSION_DEPTH = {0: "raw_ushort", 1: "zlib_ushort", 2: "occi_ushort"}
 
 
 class SensFrame:
-    __slots__ = ("pose", "color_bytes", "depth_bytes", "index")
+    __slots__ = ("pose", "color_bytes", "depth_bytes", "index",
+                 "stamp_color_us", "stamp_depth_us")
 
-    def __init__(self, index, pose, color_bytes, depth_bytes):
+    def __init__(self, index, pose, color_bytes, depth_bytes,
+                 stamp_color_us=0, stamp_depth_us=0):
         self.index = index
         self.pose = pose
         self.color_bytes = color_bytes
         self.depth_bytes = depth_bytes
+        # Capture time in MICROSECONDS, as stored. Real on the files checked
+        # (scene0019_00: 40696845025, 40696878363, ... i.e. 33338 us steps =
+        # 30.0 Hz), so a consumer does not have to invent index/30.
+        self.stamp_color_us = stamp_color_us
+        self.stamp_depth_us = stamp_depth_us
 
     @property
     def pose_valid(self) -> bool:
         return bool(np.isfinite(self.pose).all())
+
+    @property
+    def stamp(self) -> float:
+        """Colour capture time in SECONDS (0 if the file stores none)."""
+        return float(self.stamp_color_us) * 1e-6
 
 
 class SensReader:
@@ -123,7 +135,7 @@ class SensReader:
         for i in range(int(self.num_frames)):
             pose = np.asarray(struct.unpack("f" * 16, r.read(64)),
                               np.float32).reshape(4, 4)
-            r.read(16)                                   # the two timestamps
+            tc, td = struct.unpack("QQ", r.read(16))      # the two timestamps, us
             (cs,) = struct.unpack("Q", r.read(8))
             (ds,) = struct.unpack("Q", r.read(8))
             if i % stride:
@@ -131,10 +143,58 @@ class SensReader:
                 continue
             cb = r.read(cs)
             db = r.read(ds)
-            yield SensFrame(i, pose, cb, db)
+            yield SensFrame(i, pose, cb, db, tc, td)
             yielded += 1
             if limit is not None and yielded >= limit:
                 return
+
+    def scan_index(self) -> tuple:
+        """One pass over the record headers -> (poses, offsets).
+
+        ``poses`` is (num_frames, 4, 4) float64 and ``offsets`` is (num_frames,)
+        int64 holding the byte offset of each frame record, so a caller can then
+        read an arbitrary subset with :meth:`frame_at` instead of streaming the
+        whole 0.2-2 GB file.  No payload is decoded here.
+
+        Both are needed before the frame loop: the benchmark world frame is the
+        frame of the first *valid* pose, and a scan whose frame 0 failed to
+        localise (scene0414_00: 391 of 1161 frames) would otherwise anchor the
+        map on an inf matrix.
+        """
+        r = self._f
+        r.seek(self._data_start)
+        n = int(self.num_frames)
+        poses = np.empty((n, 4, 4), dtype=np.float64)
+        offsets = np.empty(n, dtype=np.int64)
+        for i in range(n):
+            offsets[i] = r.tell()
+            poses[i] = np.asarray(struct.unpack("f" * 16, r.read(64)),
+                                  np.float64).reshape(4, 4)
+            r.read(16)
+            (cs,) = struct.unpack("Q", r.read(8))
+            (ds,) = struct.unpack("Q", r.read(8))
+            r.seek(cs + ds, os.SEEK_CUR)
+        return poses, offsets
+
+    def scan_poses(self) -> np.ndarray:
+        """(num_frames, 4, 4) float64 poses, read WITHOUT decoding any payload."""
+        return self.scan_index()[0]
+
+    def frame_at(self, index: int, offset: int) -> SensFrame:
+        """Read one frame given its record ``offset`` from :meth:`scan_index`."""
+        r = self._f
+        r.seek(int(offset))
+        pose = np.asarray(struct.unpack("f" * 16, r.read(64)),
+                          np.float32).reshape(4, 4)
+        tc, td = struct.unpack("QQ", r.read(16))
+        (cs,) = struct.unpack("Q", r.read(8))
+        (ds,) = struct.unpack("Q", r.read(8))
+        cb = r.read(cs)
+        db = r.read(ds)
+        if len(cb) != cs or len(db) != ds:
+            raise ValueError(f"{self.path}: frame {index} truncated at offset "
+                             f"{offset}")
+        return SensFrame(int(index), pose, cb, db, tc, td)
 
     def decode_color(self, fr: SensFrame) -> np.ndarray:
         import cv2

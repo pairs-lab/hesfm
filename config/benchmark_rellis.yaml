@@ -239,6 +239,22 @@ kernel:
   # true  = HESFM (FA-gated anisotropy, Table tab:fa row 3)
   # false = raw covariance ellipsoid (E2-BKI-style fixed anisotropic, row 2)
   use_fa_gating: true
+
+  # ---------------------------------------------------------------------------
+  # SHIPPED SETTING: no anisotropy.  Measured, five folds pooled, matched GT,
+  # identical input, only this gate changing:
+  #     gate = 1 (raw ellipsoid, E2-BKI's shape)   49.4 mIoU / 84.3 Acc
+  #     gate = FA        (mean 0.766)              51.3 / 85.9
+  #     gate = c_p planar(mean 0.642)              52.2 / 86.3
+  #     gate = 0 (isotropic)                       52.7 / 86.7
+  # Performance is monotone in how much anisotropy the gate lets through, so the
+  # best gate is none. The cause is the sensor: 45.3 % of primitives on RELLIS are
+  # Westin-LINEAR (needles along LiDAR scan lines, an artifact of sampling) against
+  # 45.3 % planar (real surface), and FA cannot tell the two apart. The planar gate
+  # can, and recovers most of the gap, but still loses to no anisotropy at all.
+  # Set anisotropy_gate: fa or planar to reproduce the ablation rows.
+  anisotropy_gate: none
+
   # true  = Wendland quintic (HESFM Eq. geo_factor)
   # false = Gan et al. trigonometric sparse kernel = E2-BKI Eq. 15 (p.9)
   use_paper_sparse_kernel: true
