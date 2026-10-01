@@ -391,6 +391,9 @@ def format_stats_table(
 ) -> str:
     counts = np.asarray(stats["counts"], dtype=np.float64)
     tot = counts.sum()
+    # The table used to hardcode the off-road 7 names. A dataset that carries its
+    # own `class_names` (STONE's 3 traversability classes) now prints its own.
+    names = list(stats.get("class_names") or OFFROAD7_NAMES)
     lines = []
     if title:
         lines.append(title)
@@ -399,7 +402,7 @@ def format_stats_table(
         hdr += f"{'weight':>10}"
     lines.append(hdr)
     lines.append("  " + "-" * (len(hdr) - 2))
-    for i, name in enumerate(OFFROAD7_NAMES):
+    for i, name in enumerate(names):
         share = 100.0 * counts[i] / max(tot, 1.0)
         invf = (tot / counts[i]) if counts[i] > 0 else float("inf")
         row = (f"  {name:<12}{int(counts[i]):>16,d}{share:>10.4f}"
@@ -409,10 +412,15 @@ def format_stats_table(
             row += f"{weights[i]:>10.3f}"
         lines.append(row)
     lines.append(f"  {'TOTAL':<12}{int(tot):>16,d}{100.0:>10.4f}")
-    lines.append(f"  frames {stats['frames']}, ignored pixels "
-                 f"{int(stats['ignored_pixels']):,d} "
-                 f"({100.0 * stats['ignored_pixels'] / max(tot + stats['ignored_pixels'], 1):.2f}% "
-                 f"of all pixels)")
+    ign = stats.get("ignored_pixels")
+    if ign is None:
+        lines.append(f"  frames {stats['frames']}, ignored-pixel count not "
+                     f"recorded for this dataset")
+    else:
+        lines.append(f"  frames {stats['frames']}, ignored pixels "
+                     f"{int(ign):,d} "
+                     f"({100.0 * ign / max(tot + ign, 1):.2f}% "
+                     f"of all pixels)")
     return "\n".join(lines)
 
 

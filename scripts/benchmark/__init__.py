@@ -12,6 +12,10 @@ frame_format      Reader/writer for the ``.hbf`` benchmark frame binary format
                   plus the ``index.json`` sidecar.
 rellis_precompute CLI: 2-D evidential segmentation -> Dirichlet alpha per LiDAR
                   return -> world-frame ``.hbf`` frames.
+stone_eval        CLI: score a dumped HESFM map against STONE's voxel ground
+                  truth on the grid STONE released (0.4 m, 200x200x16 per
+                  keyframe), pooling confusion matrices over keyframes and
+                  scenes before any IoU is formed.
 
 Author: Anonymous Authors
 """
