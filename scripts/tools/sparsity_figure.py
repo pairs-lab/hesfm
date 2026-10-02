@@ -107,9 +107,9 @@ def main() -> int:
             A = ax[r][c]
             draw(A, m, "semantic", box, a.mvox, fill_cells=0)
             if fill is not None:
-                A.set_xlabel(f"{fill:.0f}\% filled", fontsize=8, labelpad=1.5,
+                A.set_xlabel(f"{fill:.0f}% filled", fontsize=8, labelpad=1.5,
                              fontweight="bold" if c == 2 else "normal")
-        ax[r][0].set_ylabel(f"{row['avail']}\% of frames", fontsize=9)
+        ax[r][0].set_ylabel(f"{row['avail']}% of frames", fontsize=9)
     for c, t in enumerate(cols):
         ax[0][c].set_title(t, fontsize=8.5, pad=2)
     fig.subplots_adjust(wspace=0.04, hspace=0.10, left=0.065, right=0.995,
