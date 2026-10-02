@@ -64,6 +64,7 @@ from evidential.fedl_loss import FEDLSegLoss  # noqa: E402
 from datasets.rellis_offroad import RellisOffroad  # noqa: E402
 from datasets.rugd_offroad import RugdOffroad  # noqa: E402
 from datasets.sunrgbd_indoor import SunRgbdIndoor  # noqa: E402
+from datasets.stone_traversability import StoneTraversability  # noqa: E402
 from datasets import class_stats  # noqa: E402
 
 
@@ -120,6 +121,42 @@ def build_datasets(args, crop):
                            ds_factor=val_ds,
                            partial=args.partial_val, shuffle=False)
         meta = RellisOffroad
+    elif args.dataset == "stone":
+        # STONE publishes train and val only. --stone-holdout-scenes carves a
+        # recipe-selection split out of TRAIN so `val` is read once, at the end,
+        # instead of being tuned against (the project's insight 5).
+        from datasets.stone_traversability import holdout_scenes
+        hold = holdout_scenes(args.data_root, args.stone_holdout_scenes)
+        if hold and args.stone_val_stride % args.stone_stride:
+            raise SystemExit(
+                f"--stone-val-stride {args.stone_val_stride} must be a multiple "
+                f"of --stone-stride {args.stone_stride} when validating on a "
+                f"train holdout, or the precomputed labels will not cover it.")
+        # STONE has NO 2D annotation: the labels are the released voxel GT
+        # projected onto the image via the LiDAR (see
+        # datasets/stone_traversability.py and
+        # benchmark/stone_precompute_labels.py). Sparse by construction --
+        # ~7 % of a 512x512 crop carries supervision against RELLIS' ~74 % --
+        # so `ignore_index` covers the rest and the loss sees point labels.
+        tr = StoneTraversability(
+            args.data_root, "train", is_train=True, crop_size=crop,
+            ds_factor=args.ds_factor, stride=args.stone_stride,
+            cameras=args.stone_cameras, labels_dir=args.stone_labels_dir,
+            reject_occluded=not args.stone_keep_occluded,
+            exclude_scenes=hold,
+            dilate=args.stone_dilate, **jit)
+        va = StoneTraversability(
+            args.data_root, "train" if hold else "val", is_train=False,
+            crop_size=crop,
+            ds_factor=val_ds, stride=args.stone_val_stride,
+            cameras=args.stone_cameras,
+            labels_dir=(args.stone_labels_dir if hold
+                        else (args.stone_val_labels_dir or args.stone_labels_dir)),
+            reject_occluded=not args.stone_keep_occluded,
+            only_scenes=(hold or None),
+            dilate=args.stone_dilate,
+            partial=args.partial_val, shuffle=False)
+        meta = StoneTraversability
     elif args.dataset == "sunrgbd":
         tr = SunRgbdIndoor(args.data_root, "train", is_train=True, crop_size=crop)
         va = SunRgbdIndoor(args.data_root, "test", is_train=False, crop_size=crop,
@@ -182,6 +219,32 @@ def resolve_class_weights(args, n_classes, class_names):
     """
     if args.class_weights == "none" and args.focal_gamma <= 0:
         return None, None
+    if args.dataset == "stone":
+        if args.class_weights == "none":
+            return None, None
+        if not args.stone_labels_dir:
+            raise SystemExit(
+                "--class-weights on STONE counts the precomputed point lists; "
+                "pass --stone-labels-dir (see scripts/benchmark/"
+                "stone_precompute_labels.py) or use --class-weights none.")
+        from datasets.stone_traversability import count_classes
+        from datasets.stone_traversability import holdout_scenes
+        stats = count_classes(args.data_root, "train", args.stone_stride,
+                              args.stone_labels_dir, args.stone_cameras,
+                              exclude_scenes=holdout_scenes(
+                                  args.data_root, args.stone_holdout_scenes))
+        weights = class_stats.class_weights_from_counts(
+            stats["counts"], args.class_weights,
+            args.class_weight_beta, args.class_weight_cap)
+        print(class_stats.format_stats_table(
+            stats, f"[class frequencies] {stats['source']}", weights))
+        for m in class_stats.check_weight_spread(
+                weights, args.class_weights, args.class_weight_beta):
+            print(f"  WARNING: {m}")
+        if weights is not None and len(weights) != n_classes:
+            raise SystemExit(f"weight vector has {len(weights)} entries, "
+                             f"model has {n_classes} classes")
+        return weights, stats
     if args.dataset == "sunrgbd":
         if args.class_weights != "none":
             raise SystemExit(
@@ -384,9 +447,10 @@ def main():
     ap = argparse.ArgumentParser(description="SegFormer + EDL outdoor trainer")
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--dataset", default="rellis",
-                    choices=["rellis", "rugd", "rellis_rugd", "sunrgbd"],
+                    choices=["rellis", "rugd", "rellis_rugd", "sunrgbd", "stone"],
                     help="rellis/rugd/rellis_rugd = 7-class off-road; "
-                         "sunrgbd = 37-class indoor")
+                         "sunrgbd = 37-class indoor; "
+                         "stone = 3-class traversability from STONE's voxel GT")
     ap.add_argument("--backbone", default="nvidia/mit-b2")
     ap.add_argument("--num-classes", type=int, default=None,
                     help="derived from --dataset when omitted")
@@ -459,6 +523,41 @@ def main():
                     help="KL annealed to kl-max over this fraction of epochs")
     ap.add_argument("--ce-warmup", type=int, default=0)
     ap.add_argument("--lambda-p", type=float, default=1.0, help="flexible F-EDL only")
+    # --- STONE only (ignored by every other dataset) ---
+    ap.add_argument("--stone-stride", type=int, default=10,
+                    help="STONE: keep every n-th keyframe per scene. The raw "
+                         "keyframe rate is 10.01 Hz and the platform moves "
+                         "0.059 m between keyframes (median), so 10 = 1 Hz is a "
+                         "redundancy cut, not a data cut.")
+    ap.add_argument("--stone-val-stride", type=int, default=50,
+                    help="STONE: keyframe stride for the val split (102,090 "
+                         "images at stride 1 is far too many to score each epoch)")
+    ap.add_argument("--stone-labels-dir", default=None,
+                    help="STONE: precomputed projected-label dir from "
+                         "scripts/benchmark/stone_precompute_labels.py. Omit to "
+                         "derive labels on the fly (3x the CPU, same labels).")
+    ap.add_argument("--stone-val-labels-dir", default=None,
+                    help="STONE: label dir for the val split (defaults to "
+                         "--stone-labels-dir)")
+    ap.add_argument("--stone-cameras", nargs="+",
+                    default=["CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT",
+                             "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"],
+                    help="STONE: which of the six cameras to train on")
+    ap.add_argument("--stone-holdout-scenes", type=int, default=0,
+                    help="STONE: hold out the last N TRAIN scenes (by name) and "
+                         "validate on them instead of on the official val split, "
+                         "so recipe and epoch are not selected on the set the "
+                         "table is scored on. 0 = validate on val (selection on "
+                         "test). --stone-val-stride must then be a multiple of "
+                         "--stone-stride.")
+    ap.add_argument("--stone-dilate", type=int, default=0,
+                    help="STONE: stamp each sparse label point as a (2d+1)^2 "
+                         "square. 0 (sparse) is the recommended default; a "
+                         "held-out test puts nearest-seed densification at "
+                         "94.5 %% correct, and only where another return exists.")
+    ap.add_argument("--stone-keep-occluded", action="store_true",
+                    help="STONE: keep returns hidden behind a nearer surface "
+                         "(6.5 %% of projected returns, measured over 181 scenes)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--val-every", type=int, default=1)

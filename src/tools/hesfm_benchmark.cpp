@@ -729,7 +729,25 @@ bool applyOverride(hesfm::HESFMConfig& cfg, const std::string& key,
         if (k == "uncertainty_low") return D(kc.uncertainty_low);
         if (k == "uncertainty_onset") return D(kc.uncertainty_onset);
         if (k == "gamma") return D(kc.gamma);
-        if (k == "use_fa_gating") return B(kc.use_fa_gating);
+        if (k == "use_fa_gating") {
+            // Refuse a combination that would silently run a DIFFERENT experiment.
+            // gatedCovariance short-circuits on anisotropy_gate=="none" before it
+            // ever reads use_fa_gating, so asking for the raw ellipsoid while the
+            // gate is off returns an isotropic kernel instead, with no warning.
+            // That cost 25 benchmark runs and nearly put four identical curves in a
+            // figure labelled as four different methods.
+            bool want = kc.use_fa_gating;
+            if (!parseBool(val, want)) { err = "bad bool"; return false; }
+            if (!want && (kc.anisotropy_gate == "none" || kc.force_isotropic)) {
+                err = "use_fa_gating=false asks for the raw covariance ellipsoid, "
+                      "but anisotropy_gate=none/force_isotropic=true already force "
+                      "an isotropic kernel and take precedence. Set "
+                      "kernel.anisotropy_gate=fa first if you want the ellipsoid.";
+                return false;
+            }
+            kc.use_fa_gating = want;
+            return true;
+        }
         if (k == "force_isotropic") return B(kc.force_isotropic);
         if (k == "anisotropy_gate") {
             if (val != "fa" && val != "planar" && val != "none") {
