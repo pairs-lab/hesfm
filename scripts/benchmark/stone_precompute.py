@@ -879,9 +879,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         "split_sha256": infos_fingerprint(split_pkl(data_root, split)),
         "category_sha256": cat_meta["category_sha256"],
         "semantic_transport": semantic_transport,
-        "occlusion_filter": ("none" if args.keep_occluded else
-                             "zbuffer_cell{}_margin{:g}".format(
-                                 args.occl_cell, args.occl_margin)),
+        # "none" == no occlusion rejection was applied to this frame set. That is
+        # the truth for oracle and vacuous too: neither gathers from a camera, so
+        # there is nothing to occlude. Keeping it a plain "none" rather than None
+        # means a frame set written before this key existed (LEGACY default
+        # "none") still compares equal to a new oracle/vacuous run, instead of
+        # refusing to resume for a difference that does not exist.
+        "occlusion_filter": (
+            "zbuffer_cell{}_margin{:g}".format(args.occl_cell, args.occl_margin)
+            if (args.alpha_source == "checkpoint" and not args.keep_occluded)
+            else "none"),
     })
 
     old_index = rp.read_existing_index(args.out)
@@ -1009,6 +1016,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                        category_names_raw=cat_meta["category_names_raw"],
                        category_verified=cat_meta["category_verified"],
                        semantic_transport=semantic_transport,
+                       occlusion_filter=fingerprint["occlusion_filter"],
                        timestamps="keyframe-microseconds/1e6",
                        **{k: v for k, v in prov.items() if k != "checkpoint"})
     # make_index reduces `checkpoint` to a basename ("last.pth" for every model);
@@ -1198,14 +1206,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["skipped"] = skipped
     if cam_counts:
         summary["points_per_camera"] = cam_counts
-        summary["occlusion_filter"] = index["occlusion_filter"]
+        summary["occlusion_filter"] = index.get("occlusion_filter", "none")
         summary["points_rejected_occluded"] = int(n_occluded_total)
         kept = sum(cam_counts.values())
         if n_occluded_total or kept:
             den = kept + n_occluded_total
             print("[stone] occlusion filter {}: rejected {} of {} in-image "
                   "returns ({:.2f} %)".format(
-                      index["occlusion_filter"], n_occluded_total, den,
+                      index.get("occlusion_filter", "none"), n_occluded_total, den,
                       100.0 * n_occluded_total / max(den, 1)))
     summary["seconds_total"] = time.perf_counter() - t_start
     summary["seconds_model"] = t_model

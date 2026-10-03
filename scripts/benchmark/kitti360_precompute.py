@@ -36,6 +36,31 @@ a check on the projection -- the projection is checked separately and
 independently by ``kitti360_geometry_check.py``.  Run that first on any new
 sequence.
 
+ALPHA (``--alpha-source``)
+--------------------------
+No 11-class KITTI-360 urban checkpoint exists in ``checkpoints/`` yet, so alpha
+comes from a pluggable source, exactly as in ``stone_precompute.py``:
+
+  ``checkpoint``  the normal path: run the evidential checkpoint on the
+                  rectified image_00 frame and gather alpha at the projected
+                  pixel.  Refused unless the head has 11 classes, because the
+                  reference written into every .hbf is an urban11 id.
+  ``oracle``      alpha = 1 + evidence * onehot(reference), evidence chosen so
+                  the per-point vacuity C/S equals ``--oracle-vacuity``;
+                  ignore points (gt == 255) stay vacuous (alpha = 1, u = 1).
+                  THIS IS A CEILING, NEVER A RESULT.  The run stamps
+                  ``is_oracle: true`` into index.json, sets ``checkpoint`` to
+                  "oracle:gt-alpha" and writes an ``oracle_warning`` string, and
+                  ``is_oracle`` is part of the fingerprint, so an oracle frame
+                  set can never be extended by, or mistaken for, a checkpoint
+                  run.  Its point accuracy is 1.0 by construction.  Its purpose
+                  is to exercise the mapper and the metric code END TO END
+                  before any checkpoint exists: a chain that cannot reach a high
+                  mIoU on oracle alpha is broken independently of any model.
+  ``vacuous``     alpha = 1 everywhere (projection / label check, no GPU, no
+                  checkpoint, no ground-truth leak).  ``--no-model`` is kept as
+                  a spelling of this.
+
 Frame set and world frame
 -------------------------
 The frame list is the sequence's annotated frames that also have a scan, an
@@ -49,10 +74,13 @@ Examples
 --------
   PY=~/.venvs/edl-train/bin/python
   # projection-only check, no GPU and no checkpoint (alpha = 1, vacuous):
-  $PY scripts/benchmark/kitti360_precompute.py --seq 10 --no-model \
+  $PY scripts/benchmark/kitti360_precompute.py --seq 10 --alpha-source vacuous \
       --out /tmp/k360_frames --max-frames 5 --viz-dir /tmp/k360_viz
+  # CEILING frames that exercise the mapper and the metrics without a model:
+  $PY scripts/benchmark/kitti360_precompute.py --seq 10 --alpha-source oracle \
+      --out /tmp/k360_oracle --max-frames 5
   # the real thing, once an 11-class urban checkpoint exists:
-  $PY scripts/benchmark/kitti360_precompute.py --seq 10 \
+  $PY scripts/benchmark/kitti360_precompute.py --seq 10 --alpha-source checkpoint \
       --checkpoint checkpoints/segformer_b2_kitti360_urban11/last.pth \
       --out ~/hesfm_benchmark/kitti360/seq10_frames --fp16
 
@@ -89,6 +117,8 @@ from benchmark.rellis_precompute import (  # noqa: E402
 from datasets import kitti360_urban11 as k11  # noqa: E402
 
 GT_SOURCES = ("image_projection",)
+# Same three sources, same names and same meaning as stone_precompute.ALPHA_SOURCES.
+ALPHA_SOURCES = ("checkpoint", "oracle", "vacuous")
 
 # index.json keys that describe HOW the .hbf payload was produced.  A frames
 # directory may only be extended with identical values; see
@@ -100,6 +130,9 @@ FINGERPRINT_KEYS = (
     "fp16", "min_range", "max_range", "keep_ignore", "gt_source",
     "pixel_gather", "image_size", "semantic_transport", "label_map",
     "pose_source", "occlusion_filter", "world_frame_index", "camera",
+    # alpha provenance: an oracle frame set may never be extended by, or
+    # confused with, a checkpoint one (same rule as stone_precompute.py).
+    "alpha_source", "is_oracle", "oracle_vacuity",
 )
 # KITTI-360 frame sets only exist from this script on, so there is no legacy
 # index that predates a fingerprint field.
@@ -157,6 +190,34 @@ def select_frames(usable: List[int], mode: str, start: int, stop: Optional[int],
     return frames
 
 
+def oracle_evidence(num_classes: int, vacuity: float) -> float:
+    """Evidence mass that makes a one-hot point's vacuity u = C / S equal ``vacuity``.
+
+    S = C + evidence and u = C / S give evidence = C * (1/u - 1).  Identical
+    formula to ``stone_precompute.oracle_evidence``; kept here rather than
+    imported because the two scripts must not acquire a shared mutable default.
+    """
+    if not (0.0 < float(vacuity) <= 1.0):
+        raise ValueError(f"--oracle-vacuity must be in (0, 1], got {vacuity}")
+    return float(num_classes) * (1.0 / float(vacuity) - 1.0)
+
+
+def oracle_alpha(gt: np.ndarray, num_classes: int, vacuity: float) -> np.ndarray:
+    """alpha = 1 + evidence * onehot(reference); ignore points stay vacuous.
+
+    This is a CEILING: the reference is exactly the answer the front-end is
+    supposed to predict.  It exists to drive the mapper and the metric code with
+    a known-correct input, so that a low mIoU out of ``hesfm_benchmark`` proves a
+    bug in the chain rather than a weak model.
+    """
+    evidence = oracle_evidence(num_classes, vacuity)
+    alpha = np.ones((gt.shape[0], num_classes), dtype=np.float32)
+    valid = (gt != k11.URBAN11_IGNORE_INDEX) & (gt < num_classes)
+    if valid.any():
+        alpha[valid, gt[valid].astype(np.int64)] += np.float32(evidence)
+    return alpha
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -208,8 +269,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="keep gt==255 points, marked 255 (default; the runner decides)")
     g.add_argument("--drop-ignore", dest="keep_ignore", action="store_false",
                    help="drop gt==255 points before writing")
+    p.add_argument("--alpha-source", choices=ALPHA_SOURCES, default=None,
+                   help="checkpoint = run the evidential head (the normal path, needs "
+                        "--checkpoint with 11 classes); oracle = alpha from the "
+                        "reference label, a CEILING stamped is_oracle=true that exercises "
+                        "the mapper and the metrics before any checkpoint exists; "
+                        "vacuous = alpha 1 (projection check). Default: 'checkpoint' if "
+                        "--checkpoint is given, else 'vacuous'.")
+    p.add_argument("--oracle-vacuity", type=float, default=0.1,
+                   help="per-point vacuity C/S of an oracle point (default 0.1 -> "
+                        "evidence 99 for C=11); ignore points stay fully vacuous")
     p.add_argument("--no-model", action="store_true",
-                   help="skip inference, write vacuous alpha=1 (projection check only)")
+                   help="spelling of --alpha-source vacuous (kept for existing scripts)")
     p.add_argument("--viz-dir", default=None,
                    help="write <index>_gt.jpg / <index>_pred.jpg overlays")
     p.add_argument("--viz-every", type=int, default=1)
@@ -220,7 +291,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         "selected frame list, then exit (0 = usable, 3 = mismatch)")
     p.add_argument("--index-every", type=int, default=20)
     p.add_argument("--quiet", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # One resolved alpha_source for the rest of the script, so no branch has to
+    # re-derive it from the flag combination.
+    if args.alpha_source is None:
+        args.alpha_source = "vacuous" if args.no_model else (
+            "checkpoint" if args.checkpoint else "vacuous")
+    elif args.no_model and args.alpha_source != "vacuous":
+        p.error(f"--no-model means --alpha-source vacuous, not {args.alpha_source}")
+    if args.alpha_source != "checkpoint" and args.checkpoint:
+        p.error(f"--alpha-source {args.alpha_source} does not use a checkpoint; "
+                "drop --checkpoint or ask for --alpha-source checkpoint")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -248,12 +330,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Checkpoint identity first: part of the fingerprint, needs no torch, so
     # --check-only stays cheap.
-    if args.no_model:
-        prov: Dict[str, Any] = {"checkpoint": "none", "checkpoint_kind": "none",
-                                "checkpoint_sha256": "none"}
+    is_oracle = args.alpha_source == "oracle"
+    if is_oracle:
+        try:
+            oracle_ev = oracle_evidence(k11.NUM_URBAN11_CLASSES, args.oracle_vacuity)
+        except ValueError as e:
+            print(f"[precompute] {e}", file=sys.stderr)
+            return 2
+        prov: Dict[str, Any] = {"checkpoint": "oracle:gt-alpha",
+                                "checkpoint_kind": "oracle",
+                                "checkpoint_sha256": "oracle"}
+    elif args.alpha_source == "vacuous":
+        oracle_ev = None
+        prov = {"checkpoint": "none", "checkpoint_kind": "none",
+                "checkpoint_sha256": "none"}
     else:
+        oracle_ev = None
         if not args.checkpoint:
-            print("[precompute] --checkpoint is required unless --no-model",
+            print("[precompute] --alpha-source checkpoint needs --checkpoint",
                   file=sys.stderr)
             return 2
         if not os.path.isfile(args.checkpoint):
@@ -277,7 +371,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         "label_map": args.label_map, "pose_source": args.pose_source,
         "occlusion_filter": args.occlusion_filter,
         "world_frame_index": int(world_frame_index),
-        "semantic_transport": semantic_transport_of(args.checkpoint),
+        "semantic_transport": ("oracle-onehot" if is_oracle else
+                               "vacuous" if args.alpha_source == "vacuous" else
+                               semantic_transport_of(args.checkpoint)),
+        "alpha_source": args.alpha_source,
+        "is_oracle": bool(is_oracle),
+        "oracle_vacuity": (float(args.oracle_vacuity) if is_oracle else None),
     })
 
     old_index = read_existing_index(args.out)
@@ -330,7 +429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     seg: Optional[EvidentialSegmenter] = None
-    if args.no_model:
+    if args.alpha_source != "checkpoint":
         num_classes = k11.NUM_URBAN11_CLASSES
         class_names = list(k11.URBAN11_NAMES)
     else:
@@ -345,11 +444,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Hard error, not a warning: the reference written into every .hbf is
             # an urban11 id in 0..10, so a C != 11 head cannot be scored against
             # it and the C++ runner would read the alpha column as a different
-            # class set.  Use --no-model for a projection-only frame set.
+            # class set.  Use --alpha-source oracle/vacuous for a model-free set.
             print(f"[precompute] checkpoint has {num_classes} classes; the KITTI-360 "
                   f"reference is urban11 ({k11.NUM_URBAN11_CLASSES} classes). Train "
-                  "an 11-class urban head, or use --no-model for a projection-only "
-                  "frame set.", file=sys.stderr)
+                  "an 11-class urban head, or use --alpha-source oracle (ceiling "
+                  "frames that exercise the mapper and the metrics) / "
+                  "--alpha-source vacuous (projection check only).", file=sys.stderr)
             return 2
     ckpt_name = prov["checkpoint"]
     palette = list(k11.URBAN11_PALETTE)
@@ -374,6 +474,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                        occlusion_filter=args.occlusion_filter,
                        world_frame_index=int(world_frame_index),
                        semantic_transport=fingerprint["semantic_transport"],
+                       alpha_source=args.alpha_source, is_oracle=bool(is_oracle),
+                       oracle_vacuity=fingerprint["oracle_vacuity"],
+                       oracle_evidence=oracle_ev,
                        timestamps="velodyne_points/timestamps.txt",
                        **{k: v for k, v in prov.items() if k != "checkpoint"})
     # make_index reduces `checkpoint` to a basename ("last.pth" for every model);
@@ -382,6 +485,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     # frame_format.make_index names the world frame "first-pose-of-sequence";
     # here it is the first ANNOTATED frame that also has scan+image+pose.
     index["world_frame"] = f"velodyne-frame-of-frame-{int(world_frame_index)}"
+    if is_oracle:
+        index["oracle_warning"] = (
+            "alpha was built from the reference label. Every metric computed from these "
+            "frames is a CEILING on what a front-end could deliver, not a measurement of "
+            "any model. Do not put it in a results table as HESFM's number.")
+        print("[precompute] " + "=" * 68, file=sys.stderr)
+        print(f"[precompute] ORACLE ALPHA: alpha = 1 + {oracle_ev:.4g} * "
+              f"onehot(reference), per-point vacuity {args.oracle_vacuity:.4g}.",
+              file=sys.stderr)
+        print("[precompute] This is a CEILING, not a measurement. index.json is "
+              "stamped is_oracle=true; nothing downstream may report it as a result.",
+              file=sys.stderr)
+        print("[precompute] " + "=" * 68, file=sys.stderr)
     stats = Stats(num_classes)
     skipped: Dict[str, int] = {}
 
@@ -450,6 +566,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if seg.device.type == "cuda":
                 seg.torch.cuda.synchronize()
             t_model += time.perf_counter() - t0
+        elif is_oracle:
+            alpha_full = None
+            alpha = oracle_alpha(gt, num_classes, args.oracle_vacuity)
         else:
             alpha_full = None
             alpha = np.ones((n_img, num_classes), dtype=np.float32)
@@ -463,7 +582,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         index["frames"].append({"file": os.path.basename(out_path), "index": idx,
                                 "n": n_written})
         rec = stats.add(idx, int(scan.shape[0]), int(geom["n_range"]), n_img, gt,
-                        alpha if seg is not None else None, n_written)
+                        alpha if (seg is not None or is_oracle) else None, n_written)
         n_done += 1
 
         if args.viz_dir and (n_done - 1) % max(1, args.viz_every) == 0:
@@ -498,6 +617,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["occlusion_filter"] = args.occlusion_filter
     summary["world_frame_index"] = int(world_frame_index)
     summary["provenance"] = prov
+    summary["alpha_source"] = args.alpha_source
+    summary["is_oracle"] = bool(is_oracle)
+    summary["oracle_vacuity"] = fingerprint["oracle_vacuity"]
+    summary["oracle_evidence"] = oracle_ev
+    if is_oracle:
+        summary["oracle_warning"] = index["oracle_warning"]
     summary["skipped"] = skipped
     summary["seconds_total"] = time.perf_counter() - t_start
     summary["seconds_model"] = t_model
@@ -519,9 +644,10 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"written={summary['points_per_frame_written']:.0f} (all "
           f"{summary['frames']} frames); gt!=255 fraction="
           f"{summary['fraction_gt_valid_projected']:.3f}")
+    tag = (" (ORACLE: 1.0 by construction, NOT a measurement)" if is_oracle else "")
     print(f"[precompute] argmax(alpha) vs {args.gt_source} reference: point "
           f"accuracy={summary['point_accuracy']:.3f} "
-          f"mIoU(present)={summary['mean_iou_present']:.3f}  "
+          f"mIoU(present)={summary['mean_iou_present']:.3f}{tag}  "
           "(a 2-D segmentation number: the reference comes from the same pixel. "
           "The projection is checked by kitti360_geometry_check.py.)")
     print(f"[precompute] {'class':<12}{'gt':>10}{'pred':>10}{'recall':>8}{'iou':>7}")
@@ -529,6 +655,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         r = "-" if rec["recall"] is None else f"{rec['recall']:.3f}"
         i = "-" if rec["iou"] is None else f"{rec['iou']:.3f}"
         print(f"[precompute] {name:<12}{rec['gt']:>10}{rec['pred']:>10}{r:>8}{i:>7}")
+    if is_oracle:
+        print("[precompute] " + index["oracle_warning"], file=sys.stderr)
     return 0
 
 

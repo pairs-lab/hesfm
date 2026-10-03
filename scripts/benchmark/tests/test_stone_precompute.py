@@ -234,15 +234,21 @@ def test_project_into_camera_pinhole_and_rejections():
         [0.0, 0.0, 0.1],       # closer than min_depth
         [100.0, 0.0, 10.0],    # way off the right edge
     ])
-    u, v, ok, cen = sp.project_into_camera(pts, cam, 1920, 1280)
+    u, v, ok, cen, depth = sp.project_into_camera(pts, cam, 1920, 1280)
     assert ok.tolist() == [True, True, False, False, False]
     assert (u[0], v[0]) == (960, 640) and cen[0] == 0.0
     assert (u[1], v[1]) == (1060, 640)
     assert np.isinf(cen[2:]).all()          # rejected points never win the owner race
+    # depth is z in the camera frame, which the occlusion test consumes; it is
+    # reported for every point, rejected ones included.
+    assert depth.shape == (pts.shape[0],)
+    assert np.allclose(depth, [10.0, 10.0, -10.0, 0.1, 10.0])
     # a translated camera: the same world point lands on the axis again
     cam2 = dict(cam, sensor2lidar_translation=np.array([1.0, 0.0, 0.0]))
-    u2, v2, ok2, _ = sp.project_into_camera(np.array([[1.0, 0.0, 10.0]]), cam2, 1920, 1280)
+    u2, v2, ok2, _, d2 = sp.project_into_camera(
+        np.array([[1.0, 0.0, 10.0]]), cam2, 1920, 1280)
     assert ok2.all() and (u2[0], v2[0]) == (960, 640)
+    assert np.allclose(d2, [10.0])
 
 
 # ---------------------------------------------------------------------------

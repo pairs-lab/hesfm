@@ -443,3 +443,22 @@ precompute:
        are not comparable and nothing currently says so."
     - "benchmark.pose_source / occlusion_filter: record them in the results
        JSON frames_index block for traceability."
+    # Both MEASURED on 2026-10-03 against a 5-frame seq-0010 frame set; see the
+    # run report of that date.
+    - "benchmark.sequences never matches: kitti360_precompute.py writes
+       index.json sequence = the full dirname ('2013_05_28_drive_0010_sync',
+       kitti360_precompute.py `\"sequence\": calib.seq`) while this file lists
+       '0010', so the check at hesfm_benchmark.cpp:1753-1754 warns on EVERY
+       KITTI-360 run and can never pass. It is only a warning, so it does not
+       block, but the guard is dead for this dataset. Fix one side: either list
+       the dirnames here or normalise with kl.sequence_dirname() in the runner."
+    - "is_oracle is not read by the runner: hesfm_benchmark.cpp knows nothing
+       about it (grep -i oracle finds nothing), unlike stone_eval.py which
+       refuses to pool oracle with non-oracle inputs. The stamp DOES survive
+       verbatim into the results JSON frames_index block (copied at
+       hesfm_benchmark.cpp:1608-1618), but the stdout table says nothing, and
+       worse: checkpoint 'oracle:gt-alpha' has no '/' so it takes the legacy
+       branch at hesfm_benchmark.cpp:1738-1747 and is reported as
+       'index.json predates checkpoint tagging' -- the message buries exactly
+       the fact that must not be missed. Print an ORACLE CEILING banner and
+       mirror is_oracle to the top level of the results JSON."
