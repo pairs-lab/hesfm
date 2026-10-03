@@ -113,6 +113,47 @@ def discover(figs_dir: str, kind: str):
     return dict(sorted(found.items()))
 
 
+def kernel_signature(path: str) -> str:
+    """A short description of the KERNEL a result was produced with.
+
+    Results accumulate over a project's life and silently go stale. Twice on this
+    figure a curve was about to be drawn from runs made before the shipped kernel
+    changed: once an override that had become a no-op, once simply old files. Both
+    times the stored config_effective was the only thing that showed it. This reads
+    that field so a mislabelled curve becomes an error rather than a picture.
+    """
+    try:
+        cfg = json.dumps(json.load(open(path)).get("config_effective", {}))
+    except Exception:
+        return "unreadable"
+    def g(k, d="?"):
+        m = re.search(rf'"{k}":\s*("?\w+"?)', cfg)
+        return m.group(1).strip('"') if m else d
+    gate, iso, fa = g("anisotropy_gate", "absent"), g("force_isotropic"), g("use_fa_gating")
+    if iso == "true" or gate == "none":
+        shape = "isotropic"
+    elif fa == "false":
+        shape = "raw-ellipsoid"
+    elif gate == "planar":
+        shape = "planar-gated"
+    else:
+        shape = "FA-gated"
+    return f"{shape} (gate={gate}, force_iso={iso}, fa={fa})"
+
+
+def check_consistent(label: str, paths, expect: str = None) -> str:
+    """Every fold of a series must share one kernel, and match `expect` if given."""
+    sigs = {kernel_signature(p) for p in paths}
+    if len(sigs) > 1:
+        raise SystemExit(f"{label}: folds disagree on the kernel: {sorted(sigs)}. "
+                         "Re-run the series rather than plotting a mixture.")
+    sig = sigs.pop()
+    if expect and expect not in sig:
+        raise SystemExit(f"{label}: these runs are {sig}, but the series is labelled "
+                         f"as {expect!r}. Plotting them would mislabel the figure.")
+    return sig
+
+
 def _miou_from_iou(iou, support, classes):
     """One mIoU rule, applied to BOTH methods so the curves are comparable.
 
