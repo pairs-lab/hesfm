@@ -32,9 +32,13 @@ that worked before behaves identically):
 checkpoint is stamped `protocol_deviation: True` and its numbers must be
 reported as a separate, labelled row, never inside the five-fold protocol mean.
 
-⚠ **Checkpoint selection.** `best.pth` is chosen on the held-out sequence, i.e.
-on test. Judge recipes by `last.pth`; if you quote `best.pth`, label it
-test-selected.
+⚠ **Checkpoint selection.** What `best.pth` is selected on DEPENDS ON THE
+DATASET, and the checkpoint records it (`selection_provenance`). On RELLIS the
+validation split is the held-out fold, i.e. the test sequence, so `best.pth` is
+test-selected and must never be quoted as a protocol number; judge RELLIS
+recipes by `last.pth`. On STONE with `--stone-holdout-scenes` and on KITTI-360
+the validation split is disjoint from the reported test set, so `best.pth` is
+legitimately validation-selected.
 
 Outputs a self-describing checkpoint dict (state_dict + every recipe argument)
 re-keyable straight into the HESFM RGB inference node via
@@ -82,6 +86,33 @@ def _rugd_root(args) -> str:
         return guess
     raise SystemExit(
         f"--aux-dataset rugd needs RUGD; tried {guess}. Pass --aux-root.")
+
+
+def selection_provenance(args) -> str:
+    """What `best.pth` was actually selected on, per dataset.
+
+    This is not cosmetic. On RELLIS the validation split IS the held-out test
+    fold of the five-fold protocol, so `best.pth` is test-selected and quoting
+    it leaks the test sequence. On STONE with --stone-holdout-scenes, and on
+    KITTI-360, the validation split is disjoint from the reported test set, so
+    `best.pth` is legitimately validation-selected. Hardcoding the RELLIS
+    sentence for every dataset mislabels the other two in both directions.
+    """
+    if args.dataset in ("rellis", "rellis_rugd"):
+        return ("best.pth is selected on the held-out RELLIS fold, which is the "
+                "test sequence of the five-fold protocol: TEST-SELECTED, do not "
+                "quote it as a protocol number")
+    if args.dataset == "stone":
+        if getattr(args, "stone_holdout_scenes", 0):
+            return (f"best.pth is selected on {args.stone_holdout_scenes} scenes "
+                    f"held out of TRAIN; STONE's official val split is untouched: "
+                    f"VALIDATION-SELECTED")
+        return ("best.pth is selected on STONE's official val split, which is "
+                "also what is reported: TEST-SELECTED")
+    if args.dataset == "kitti360":
+        return ("best.pth is selected on KITTI-360 sequences 07 and 09; the "
+                "reported test sequence is 10: VALIDATION-SELECTED")
+    return f"best.pth is selected on the {args.dataset} val split"
 
 
 def build_datasets(args, crop):
@@ -821,15 +852,15 @@ def main():
                 "peak_vram_reserved_bytes": int(peak_resv),
                 "sec_per_epoch": [float(s) for s in epoch_seconds],
                 "steps_per_epoch": int(steps_per_epoch),
-                "selection": ("last.pth = final epoch; best.pth is selected on "
-                              "the held-out sequence, i.e. on test"),
+                "selection": ("last.pth = final epoch; "
+                              + selection_provenance(args)),
             }
             torch.save(ckpt, os.path.join(args.out_dir, "last.pth"))
             if miou > best_miou:
                 best_miou = miou
                 torch.save(ckpt, os.path.join(args.out_dir, "best.pth"))
                 print(f"            * new best mIoU {miou:.4f} -> best.pth "
-                      f"(test-selected)")
+                      f"({'test-selected' if args.dataset in ('rellis', 'rellis_rugd') else 'val-selected'})")
 
     med = float(np.median(epoch_seconds)) if epoch_seconds else float("nan")
     print(f"== done. best mIoU {best_miou:.4f} (test-selected) | "

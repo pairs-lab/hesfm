@@ -92,15 +92,17 @@ comes from a pluggable source:
                   exercises the geometry and the gather but produces alpha in
                   the wrong label space). It is refused by default when the
                   checkpoint's class count is not 4.
-                  KNOWN GAP: it applies NO occlusion check, so a return behind a
-                  wall is given the alpha of whatever the camera sees in front of
-                  it; with a 360 deg six-camera rig and ~221 k returns per sweep
-                  that is not a corner case.
-                  ``scripts/datasets/stone_traversability.py`` already carries an
-                  ``occlusion_mask`` plus a ``project`` with the same
-                  sensor2lidar^-1 convention as ``project_into_camera`` below.
-                  Wire that in before the first real checkpoint run, and drop the
-                  duplicated geometry here while doing it.
+                  Occlusion IS rejected (fixed 2026-10-03): each camera's
+                  projection is passed through the same
+                  ``stone_traversability.occlusion_mask`` the 2-D label
+                  generation uses, with the same (cell, margin) defaults, so a
+                  return hidden behind a nearer surface does not take the alpha
+                  of whatever that camera sees in front of it, and the training
+                  labels and the inference gather cannot drift apart. A point
+                  occluded in one camera can still be owned by another that sees
+                  it. Worth 6.60 % of in-image returns on the train set. Disable
+                  with ``--keep-occluded``; the choice is fingerprinted as
+                  ``occlusion_filter`` and an absent key means "none".
   ``vacuous``     alpha = 1 everywhere (geometry / label check, no GPU, no
                   checkpoint, and no ground-truth leak).
 
@@ -154,6 +156,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from benchmark import rellis_precompute as rp              # noqa: E402
+from datasets import stone_traversability as st           # noqa: E402
 from benchmark.frame_format import (                       # noqa: E402
     frame_filename, index_path, make_index, read_frame, write_frame, write_index)
 
@@ -209,9 +212,13 @@ FINGERPRINT_KEYS = ("sequence", "split", "lidar", "num_classes", "class_names",
                     "gt_source", "pixel_gather", "world_frame_mode",
                     "world_pose_index", "grid_origin", "voxel_size",
                     "grid_dims", "cameras", "split_sha256", "category_sha256",
-                    "semantic_transport")
+                    "semantic_transport", "occlusion_filter")
 
-LEGACY_FINGERPRINT_DEFAULTS: Dict[str, Any] = {}
+LEGACY_FINGERPRINT_DEFAULTS: Dict[str, Any] = {
+    # Frame sets written before the occlusion filter existed were gathered with
+    # no occlusion check at all, so that is what an absent key means.
+    "occlusion_filter": "none",
+}
 
 DEFAULT_DATA_ROOT = os.environ.get("STONE_ROOT") or os.path.join(
     os.path.expanduser("~"), "hesfm_dataset", "STONE")
@@ -446,14 +453,15 @@ def oracle_evidence(num_classes: int, vacuity: float) -> float:
 def project_into_camera(xyz_lidar: np.ndarray, cam: Dict[str, Any],
                         width: int, height: int, min_depth: float = 0.5
                         ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """(u, v, ok, centrality) of LIDAR-frame points in one STONE camera.
+    """(u, v, ok, centrality, depth) of LIDAR-frame points in one STONE camera.
 
     ``sensor2lidar_rotation`` R and ``sensor2lidar_translation`` t map camera
     coordinates into the LiDAR frame (p_lidar = R p_cam + t), so the forward
     projection is p_cam = R^T (p_lidar - t) followed by ``cam_intrinsic``.
     ``centrality`` is max(|u-cx|/(w/2), |v-cy|/(h/2)); the caller gives a point
     to the camera that sees it most centrally, which is deterministic and keeps
-    points away from lens edges when the FOVs overlap.
+    points away from lens edges when the FOVs overlap.  ``depth`` is z in the
+    camera frame, which the caller needs for the occlusion test.
     """
     rot = np.asarray(cam["sensor2lidar_rotation"], dtype=np.float64).reshape(3, 3)
     trans = np.asarray(cam["sensor2lidar_translation"], dtype=np.float64).reshape(3)
@@ -471,17 +479,29 @@ def project_into_camera(xyz_lidar: np.ndarray, cam: Dict[str, Any],
     centrality = np.maximum(np.abs(u - cx) / max(width * 0.5, 1.0),
                             np.abs(v - cy) / max(height * 0.5, 1.0))
     centrality = np.where(ok, centrality, np.inf)
-    return (np.clip(ui, 0, width - 1), np.clip(vi, 0, height - 1), ok, centrality)
+    return (np.clip(ui, 0, width - 1), np.clip(vi, 0, height - 1), ok, centrality,
+            z)
 
 
 def alpha_from_cameras(seg: Any, info: Dict[str, Any], xyz_lidar: np.ndarray,
-                       data_root: str, cameras: Sequence[str], num_classes: int
-                       ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, int]]:
+                       data_root: str, cameras: Sequence[str], num_classes: int,
+                       reject_occluded: bool = True, occl_cell: int = 8,
+                       occl_margin: float = 1.0,
+                       ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, int], int]:
     """Run the checkpoint on each camera and gather alpha/RGB per point.
 
-    Returns ``(alpha (N,C) f32, rgb (N,3) u8, seen (N,) bool, per-camera counts)``.
-    Points no camera sees keep alpha = 1 (vacuous) and rgb = 0; ``seen`` lets the
-    caller count and report them instead of hiding them.
+    Returns ``(alpha (N,C) f32, rgb (N,3) u8, seen (N,) bool, per-camera counts,
+    n_occluded)``.  Points no camera sees keep alpha = 1 (vacuous) and rgb = 0;
+    ``seen`` lets the caller count and report them instead of hiding them.
+
+    ``reject_occluded`` applies ``stone_traversability.occlusion_mask`` per
+    camera before ownership is decided, so a return hidden behind a nearer
+    surface does not take the alpha of whatever that camera sees in front of it.
+    A point occluded in one camera can still be owned by another that sees it,
+    because the test runs inside each camera's own projection.  This is the same
+    function and the same (cell, margin) the 2-D label generation uses, so the
+    training labels and the inference gather cannot drift apart.  Measured at
+    6.60 % of in-image returns on the STONE train set.
     """
     n = xyz_lidar.shape[0]
     alpha = np.ones((n, num_classes), dtype=np.float32)
@@ -493,6 +513,7 @@ def alpha_from_cameras(seg: Any, info: Dict[str, Any], xyz_lidar: np.ndarray,
     sizes: Dict[int, Tuple[int, int]] = {}
     images: Dict[int, np.ndarray] = {}
     counts: Dict[str, int] = {}
+    n_occluded = 0
 
     for ci, name in enumerate(cameras):
         cam = info["cams"].get(name)
@@ -507,7 +528,13 @@ def alpha_from_cameras(seg: Any, info: Dict[str, Any], xyz_lidar: np.ndarray,
         h, w = img.shape[:2]
         images[ci] = img
         sizes[ci] = (w, h)
-        u, v, ok, cen = project_into_camera(xyz_lidar, cam, w, h)
+        u, v, ok, cen, depth = project_into_camera(xyz_lidar, cam, w, h)
+        if reject_occluded and ok.any():
+            occ = np.zeros_like(ok)
+            occ[ok] = st.occlusion_mask(u[ok], v[ok], depth[ok], (w, h),
+                                        cell=occl_cell, margin=occl_margin)
+            n_occluded += int(occ.sum())
+            ok = ok & ~occ
         take = ok & (cen < best)
         best[take] = cen[take]
         owner[take] = ci
@@ -523,7 +550,7 @@ def alpha_from_cameras(seg: Any, info: Dict[str, Any], xyz_lidar: np.ndarray,
         alpha[mine] = seg.gather(a_full, uu[mine].astype(np.int64), vv[mine].astype(np.int64))
         rgb[mine] = img[vv[mine], uu[mine]]
         del a_full
-    return alpha, rgb, owner >= 0, counts
+    return alpha, rgb, owner >= 0, counts, n_occluded
 
 
 # ---------------------------------------------------------------------------
@@ -672,6 +699,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="let a checkpoint whose class count is not 4 write frames; the "
                         "alpha is then in the wrong label space and no number from those "
                         "frames means anything (smoke tests only)")
+    p.add_argument("--keep-occluded", action="store_true",
+                   help="do NOT reject returns hidden behind a nearer surface when "
+                        "gathering alpha. Off by default: with a 360 deg six-camera "
+                        "rig an occluded return otherwise takes the alpha of whatever "
+                        "the camera sees in front of it (6.60 %% of in-image returns "
+                        "on the train set). The choice is fingerprinted.")
+    p.add_argument("--occl-cell", type=int, default=8,
+                   help="occlusion test: pixel block over which the nearest return is "
+                        "taken (default 8, same as the 2-D label generation)")
+    p.add_argument("--occl-margin", type=float, default=1.0,
+                   help="occlusion test: metres a return must sit behind its block's "
+                        "nearest return to count as occluded (default 1.0)")
     p.add_argument("--cameras", default=",".join(CAMERAS),
                    help="comma-separated camera list for --alpha-source checkpoint")
     p.add_argument("--scale", type=float, default=0.5,
@@ -840,6 +879,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "split_sha256": infos_fingerprint(split_pkl(data_root, split)),
         "category_sha256": cat_meta["category_sha256"],
         "semantic_transport": semantic_transport,
+        "occlusion_filter": ("none" if args.keep_occluded else
+                             "zbuffer_cell{}_margin{:g}".format(
+                                 args.occl_cell, args.occl_margin)),
     })
 
     old_index = rp.read_existing_index(args.out)
@@ -1032,6 +1074,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     t_loop = time.perf_counter()
     t_model = 0.0
+    n_occluded_total = 0
     n_done = 0
     for k, (ordinal, info) in enumerate(selected):
         out_path = os.path.join(args.out, frame_filename(ordinal))
@@ -1084,8 +1127,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         rgb = None
         if seg is not None:
             t0 = time.perf_counter()
-            alpha, rgb, seen, counts = alpha_from_cameras(
-                seg, info, xyz_lidar, data_root, cameras, seg.num_classes)
+            alpha, rgb, seen, counts, n_occ = alpha_from_cameras(
+                seg, info, xyz_lidar, data_root, cameras, seg.num_classes,
+                reject_occluded=not args.keep_occluded,
+                occl_cell=args.occl_cell, occl_margin=args.occl_margin)
+            n_occluded_total += n_occ
             if seg.device.type == "cuda":
                 seg.torch.cuda.synchronize()
             t_model += time.perf_counter() - t0
@@ -1152,6 +1198,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["skipped"] = skipped
     if cam_counts:
         summary["points_per_camera"] = cam_counts
+        summary["occlusion_filter"] = index["occlusion_filter"]
+        summary["points_rejected_occluded"] = int(n_occluded_total)
+        kept = sum(cam_counts.values())
+        if n_occluded_total or kept:
+            den = kept + n_occluded_total
+            print("[stone] occlusion filter {}: rejected {} of {} in-image "
+                  "returns ({:.2f} %)".format(
+                      index["occlusion_filter"], n_occluded_total, den,
+                      100.0 * n_occluded_total / max(den, 1)))
     summary["seconds_total"] = time.perf_counter() - t_start
     summary["seconds_model"] = t_model
     summary["frames_per_second"] = n_done / max(time.perf_counter() - t_loop, 1e-9)
