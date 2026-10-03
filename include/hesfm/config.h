@@ -567,7 +567,17 @@ struct FunctionalConfig {
 
     /// Doorway-state thresholds (Eq. door_state).
     double door_theta_thresh = 0.0873;  ///< τ_θ coplanarity angle (≈5°, radians)
-    double door_dist_thresh  = 0.05;    ///< τ_d coplanarity distance (meters)
+    /// τ_d coplanarity distance (meters).  A closed leaf is NOT flush with its
+    /// wall: it hangs inside the reveal, so its fitted plane sits a median
+    /// 0.137 m (p75 0.157, max 0.219) from the wall plane on the 18 closed
+    /// MultiScan leaves, and the reconstructed leaf is itself 0.063 m thick.
+    /// The former default of 0.05 m was therefore below the physical scale of
+    /// the quantity it bounds and only 4 of 27 leaves could pass it, which left
+    /// Eq. door_state at chance.  Raised above the measured maximum.  Note the
+    /// distance term buys nothing even so: τ_d = ∞ scores the same as the best
+    /// finite cell, so this is a loose sanity bound, not a discriminator.
+    /// Measured by scripts/benchmark/multiscan_door_eval.py.
+    double door_dist_thresh  = 0.25;
     double door_vacuity_thresh = 0.7;   ///< U_door above which state is "unknown"
     double door_proximity    = 0.5;     ///< τ_prox door↔crossing match (meters)
 

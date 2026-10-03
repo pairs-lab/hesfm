@@ -303,23 +303,31 @@ def _fingerprint_equal(old: Any, new: Any) -> bool:
     return old == new
 
 
-def compare_fingerprint(old_index: Dict[str, Any], new_index: Dict[str, Any]
+def compare_fingerprint(old_index: Dict[str, Any], new_index: Dict[str, Any],
+                        keys: Tuple[str, ...] = FINGERPRINT_KEYS,
+                        legacy_defaults: Optional[Dict[str, Any]] = None
                         ) -> Tuple[List[str], List[str]]:
     """(mismatches, unknowns) between an existing index.json and this run.
+
+    ``keys`` / ``legacy_defaults`` default to the RELLIS fingerprint, so the
+    RELLIS path is unchanged; ``kitti360_precompute.py`` passes its own sets
+    rather than duplicating this function.
 
     A key the old index does not carry cannot be checked (it predates the
     field); it is reported separately so the caller can warn instead of abort.
     A legacy ``checkpoint`` recorded as a bare basename matches the basename of
     the new tag -- that is all the old format could distinguish.
     """
+    if legacy_defaults is None:
+        legacy_defaults = LEGACY_FINGERPRINT_DEFAULTS
     mismatches: List[str] = []
     unknowns: List[str] = []
-    for key in FINGERPRINT_KEYS:
+    for key in keys:
         if key not in new_index:
             continue
         if key not in old_index:
-            if key in LEGACY_FINGERPRINT_DEFAULTS:
-                old = LEGACY_FINGERPRINT_DEFAULTS[key]
+            if key in legacy_defaults:
+                old = legacy_defaults[key]
                 if not _fingerprint_equal(old, new_index[key]):
                     mismatches.append(
                         "{}: {!r} (existing, assumed from a pre-{} index) != {!r} "

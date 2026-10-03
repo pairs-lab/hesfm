@@ -236,6 +236,13 @@ TEST(DoorwayReasoner, DoorStateClassification) {
     // A flipped normal still describes the same (closed) plane.
     Plane flipped{Vector3d(-1, 0, 0), -1.0};
     EXPECT_EQ(dr.estimateDoorState(flipped, wall, 0.1), DoorState::CLOSED);
+
+    // tau_d must exceed the wall reveal: a closed leaf hangs inside the wall
+    // rather than flush with it, so a 0.15 m offset is still CLOSED.  This
+    // case fails under the former tau_d = 0.05 m, which no real closed door
+    // could satisfy (see config.h and scripts/benchmark/multiscan_door_eval.py).
+    Plane recessed{Vector3d(1, 0, 0), 1.15};
+    EXPECT_EQ(dr.estimateDoorState(recessed, wall, 0.1), DoorState::CLOSED);
 }
 
 TEST(DoorwayReasoner, WallTraversalCrossingPoint) {

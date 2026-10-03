@@ -65,6 +65,7 @@ from datasets.rellis_offroad import RellisOffroad  # noqa: E402
 from datasets.rugd_offroad import RugdOffroad  # noqa: E402
 from datasets.sunrgbd_indoor import SunRgbdIndoor  # noqa: E402
 from datasets.stone_traversability import StoneTraversability  # noqa: E402
+from datasets.kitti360_urban import Kitti360Urban  # noqa: E402
 from datasets import class_stats  # noqa: E402
 
 
@@ -157,6 +158,19 @@ def build_datasets(args, crop):
             dilate=args.stone_dilate,
             partial=args.partial_val, shuffle=False)
         meta = StoneTraversability
+    elif args.dataset == "kitti360":
+        # E2-BKI's split: train 00 and 02-06, val 07 and 09, test 10. The test
+        # sequence is read once, by the mapping benchmark, and never here.
+        tr = Kitti360Urban(args.data_root, "train", is_train=True,
+                           crop_size=crop, ds_factor=args.ds_factor,
+                           label_map=args.kitti360_label_map,
+                           stride=args.kitti360_stride, **jit)
+        va = Kitti360Urban(args.data_root, "val", is_train=False,
+                           crop_size=crop, ds_factor=val_ds,
+                           label_map=args.kitti360_label_map,
+                           stride=args.kitti360_val_stride,
+                           partial=args.partial_val, shuffle=False)
+        meta = Kitti360Urban
     elif args.dataset == "sunrgbd":
         tr = SunRgbdIndoor(args.data_root, "train", is_train=True, crop_size=crop)
         va = SunRgbdIndoor(args.data_root, "test", is_train=False, crop_size=crop,
@@ -447,10 +461,12 @@ def main():
     ap = argparse.ArgumentParser(description="SegFormer + EDL outdoor trainer")
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--dataset", default="rellis",
-                    choices=["rellis", "rugd", "rellis_rugd", "sunrgbd", "stone"],
+                    choices=["rellis", "rugd", "rellis_rugd", "sunrgbd", "stone",
+                             "kitti360"],
                     help="rellis/rugd/rellis_rugd = 7-class off-road; "
                          "sunrgbd = 37-class indoor; "
-                         "stone = 3-class traversability from STONE's voxel GT")
+                         "stone = 3-class traversability from STONE's voxel GT; "
+                         "kitti360 = 11-class urban, E2-BKI split")
     ap.add_argument("--backbone", default="nvidia/mit-b2")
     ap.add_argument("--num-classes", type=int, default=None,
                     help="derived from --dataset when omitted")
@@ -524,6 +540,21 @@ def main():
     ap.add_argument("--ce-warmup", type=int, default=0)
     ap.add_argument("--lambda-p", type=float, default=1.0, help="flexible F-EDL only")
     # --- STONE only (ignored by every other dataset) ---
+    ap.add_argument("--kitti360-label-map", default="strict",
+                    choices=["strict", "folded"],
+                    help="KITTI-360: which semanticId -> 11-class remap to use. "
+                         "strict asserts only what E2-BKI's 11 column headers "
+                         "literally say; folded additionally folds wall/gate "
+                         "into fence, garage into building, etc. They are "
+                         "DIFFERENT protocols, not variants: a run must use the "
+                         "same map here and in kitti360_precompute.py.")
+    ap.add_argument("--kitti360-stride", type=int, default=1,
+                    help="KITTI-360: keep every n-th ANNOTATED frame per "
+                         "sequence. 1 = the full 45,220-frame training split of "
+                         "E2-BKI's Appendix A.")
+    ap.add_argument("--kitti360-val-stride", type=int, default=1,
+                    help="KITTI-360: stride over the validation sequences "
+                         "(07, 09; 13,372 annotated frames at stride 1).")
     ap.add_argument("--stone-stride", type=int, default=10,
                     help="STONE: keep every n-th keyframe per scene. The raw "
                          "keyframe rate is 10.01 Hz and the platform moves "
