@@ -145,7 +145,8 @@ CLASS_NAMES = ["free", "traversable", "potentially", "non_traversable"]
 MIOU_CLASSES = (1, 2, 3)               # STONE convention: free excluded
 OCC_CLASSES = (1, 2, 3)
 
-DEFAULT_ROOT = "/home/thanhnc/hesfm_dataset/STONE"
+DEFAULT_ROOT = os.environ.get("STONE_ROOT") or os.path.join(
+    os.path.expanduser("~"), "hesfm_dataset", "STONE")
 DUMP_HEADER = "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost"
 DUMP_COLS = DUMP_HEADER.split(",")
 
