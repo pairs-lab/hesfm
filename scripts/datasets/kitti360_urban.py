@@ -215,3 +215,114 @@ class Kitti360Urban(data.Dataset):
         img_t = TF.normalize(TF.to_tensor(img), _IMAGENET_MEAN, _IMAGENET_STD)
         lbl_t = torch.from_numpy(np.ascontiguousarray(lbl)).long()
         return img_t, lbl_t
+
+
+# --------------------------------------------------------------------------- #
+# Class frequencies for the loss weights (trainer --class-weights)
+# --------------------------------------------------------------------------- #
+_LUT_CACHE: dict = {}
+
+
+def _count_label_png(job) -> Tuple[np.ndarray, int, int]:
+    """Worker: (11 class counts, ignored pixels, pixels mapped outside 0..10 and 255) of one semantic PNG."""
+    path, label_map = job
+    lut = _LUT_CACHE.get(label_map)
+    if lut is None:
+        lut = _LUT_CACHE.setdefault(label_map, build_lut(label_map))
+    ids = np.array(Image.open(path))
+    if ids.ndim == 3:
+        ids = ids[..., 0]
+    c = np.bincount(lut[ids.astype(np.int64)].reshape(-1), minlength=256)
+    return (c[:NUM_URBAN11_CLASSES].astype(np.int64), int(c[URBAN11_IGNORE_INDEX]),
+            int(c[NUM_URBAN11_CLASSES:URBAN11_IGNORE_INDEX].sum()))
+
+
+def _count_label_paths(paths: Sequence[str], label_map: str, workers: int) -> dict:
+    total = np.zeros(NUM_URBAN11_CLASSES, dtype=np.int64)
+    ignored = other = 0
+    jobs = [(p, label_map) for p in paths]
+    if workers > 1 and len(jobs) > 1:
+        import multiprocessing as mp
+        with mp.get_context("fork").Pool(processes=min(workers, len(jobs))) as pool:
+            for i, (c, ig, ot) in enumerate(pool.imap_unordered(_count_label_png, jobs, chunksize=16), 1):
+                total += c
+                ignored += ig
+                other += ot
+                if i % 2000 == 0:
+                    print(f"    counted {i}/{len(jobs)} frames", flush=True)
+    else:
+        for job in jobs:
+            c, ig, ot = _count_label_png(job)
+            total += c
+            ignored += ig
+            other += ot
+    if other:
+        raise ValueError(f"{other} pixels mapped outside the 11 classes and the ignore index")
+    return {"counts": [int(v) for v in total], "frames": len(jobs),
+            "labelled_pixels": int(total.sum()), "ignored_pixels": int(ignored)}
+
+
+def count_classes(root: str, split: str = "train", stride: int = 1, label_map: str = DEFAULT_LABEL_MAP,
+                  workers: int = 8, force: bool = False, cache_dir: Optional[str] = None) -> dict:
+    """
+    Per-class labelled-pixel counts over the frames the trainer uses for ``split``.
+
+    The frames follow the rule of ``Kitti360Urban.__init__``: the annotated frames of each sequence of the split,
+    every ``stride``-th one, kept when the image exists. Counts are taken at native resolution after the
+    ``label_map`` remap, the label space the loss sees (the crop and the scale jitter are not modelled, as for
+    RELLIS and RUGD in ``datasets.class_stats``). The result is cached per sequence in
+    ``<root>/.hesfm_class_stats/`` (``class_stats._cache_dir``), keyed by label map and stride, and the cache is
+    used only when its frame list is the current one, so a later image download is recounted.
+    """
+    import hashlib
+    import json
+
+    from .class_stats import _cache_dir
+
+    if split not in KITTI360_SPLIT:
+        raise ValueError(f"split must be one of {sorted(KITTI360_SPLIT)}, got {split!r}")
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}")
+    root = os.path.expanduser(root)
+    cdir = _cache_dir(root, cache_dir)
+    total = np.zeros(NUM_URBAN11_CLASSES, dtype=np.int64)
+    frames = ignored = 0
+    for seq in KITTI360_SPLIT[split]:
+        labels = [semantic_label_path(root, seq, f) for f in annotated_frames(root, seq)[::stride]
+                  if os.path.exists(image_path(root, seq, f))]
+        sha = hashlib.sha256("\n".join(labels).encode()).hexdigest()[:16]
+        cpath = None if cdir is None else os.path.join(
+            cdir, f"kitti360_seq{seq}_{label_map}_stride{stride}_urban11.json")
+        st = None
+        if not force and cpath is not None and os.path.isfile(cpath):
+            try:
+                with open(cpath) as fh:
+                    st = json.load(fh)
+            except (OSError, ValueError):
+                st = None
+            if st is not None and (st.get("frame_list_sha") != sha
+                                   or len(st.get("counts", [])) != NUM_URBAN11_CLASSES):
+                st = None
+        if st is None:
+            print(f"  [class_stats] counting KITTI-360 seq {seq}: {len(labels)} frames "
+                  f"(stride {stride}, label map {label_map})", flush=True)
+            st = _count_label_paths(labels, label_map, workers)
+            st.update({"sequence": seq, "label_map": label_map, "stride": stride, "frame_list_sha": sha,
+                       "class_names": list(URBAN11_NAMES)})
+            if cpath is not None:
+                try:
+                    with open(cpath, "w") as fh:
+                        json.dump(st, fh, indent=2, sort_keys=True)
+                except OSError:
+                    pass
+        total += np.asarray(st["counts"], dtype=np.int64)
+        frames += int(st["frames"])
+        ignored += int(st["ignored_pixels"])
+    return {
+        "counts": [int(v) for v in total],
+        "frames": frames,
+        "labelled_pixels": int(total.sum()),
+        "ignored_pixels": ignored,
+        "class_names": list(URBAN11_NAMES),
+        "source": f"kitti360:{split}={'+'.join(KITTI360_SPLIT[split])}:stride{stride}:{label_map}",
+    }

@@ -301,12 +301,21 @@ benchmark:
   # i.e. "frames" means every annotated frame of the sequence, and KITTI-360 is
   # a single fixed split, NOT the 5-fold protocol RELLIS uses. The full split is
   # repeated machine-readably under precompute.split.
-  sequences: ["0010"]
+  # MUST be the on-disk dirname: kitti360_precompute.py writes
+  # index.json "sequence" = sequence_dirname(seq), and hesfm_benchmark
+  # compares the two literally. With the bare "0010" this guard could
+  # never match and only warned, which on a dataset with a single fixed
+  # split is the one check standing between a test-sequence table and a
+  # frame set accidentally built from a training sequence.
+  sequences: ["2013_05_28_drive_0010_sync"]
 
   # PLACEHOLDER. No 11-class urban checkpoint exists yet; nothing has been run
   # with this preset. Unlike the RELLIS folds, 'best.pth' is admissible here
   # because the validation split (07, 09) is not the test sequence (10).
-  checkpoint: checkpoints/segformer_b2_kitti360_urban11/last.pth
+  # The 11-class front-end actually trained for this table (4 epochs on the
+  # E2-BKI train split; validation-selected on sequences 07 and 09, which
+  # are disjoint from test sequence 10, so best.pth leaks nothing).
+  checkpoint: checkpoints/kitti360_urban11_b2/best.pth
 
   # Must equal index.json "lidar" written by kitti360_precompute.py.
   lidar: velodyne_hdl64e

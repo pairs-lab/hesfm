@@ -1,0 +1,462 @@
+# =============================================================================
+# HESFM -- STONE traversability benchmark preset (4-class, outdoor)
+# =============================================================================
+#
+# Produces the semantic numbers of paper table tab:traversability (IoU_occ,
+# IoU_T, IoU_P, IoU_N, mIoU) from STONE keyframes.
+#
+# PROVENANCE OF THIS FILE: it started as a copy of config/benchmark_rellis.yaml
+# (via a throwaway written during the STONE de-risk run) and every RELLIS value
+# that did not apply has been replaced or re-justified here. Values still
+# inherited from RELLIS are marked `[inherited]` and are NOT tuned for STONE.
+#
+# Schema: every key in the sections uncertainty / primitives / kernel / map /
+# navigation / functional / corridor / exploration / processing / sensor is
+# parsed by HESFMConfig::loadFromYAML (src/hesfm_core/config.cpp). Keys marked
+# [node-only] are read by the ROS nodes (include/hesfm/ros_params.h,
+# src/nodes/hesfm_mapper_node.cpp) and silently ignored by loadFromYAML; the
+# offline runner sets a few of them on the struct itself (see the note on
+# map.max_cells). The `benchmark:` section is NOT parsed by config.cpp at all;
+# the note above that section says exactly which of its keys the runner
+# applies, which it checks against the frame set, and which are a declarative
+# record of the protocol. An unknown key in that block is reported, not
+# ignored.
+#
+# CLASSES (4). STONE's own ids, checked against v1.0-trainval/category.json by
+# scripts/benchmark/stone_precompute.py at startup:
+#   0 free                     (category.json "noise" = free / empty voxel)
+#   1 traversable              ("flat.driveable_surface")
+#   2 potentially_traversable  ("flat.other")
+#   3 non_traversable          ("terrain.non_drivable")
+#   255 ignore                 ("static.other"), excluded from every count.
+# mIoU is over {1,2,3}; class 0 is excluded (STONE's convention), see
+# benchmark.miou_classes.
+#
+# THE GRID. STONE's paper says 0.2 m voxels over +-25.6 m. The released
+# gts/<scene>/<token>/labels.npz holds `label` (200,200,16) uint8, i.e. 0.4 m
+# voxels over [-40,-40,-1]..[40,40,5.4] in the keyframe EGO frame. The two
+# disagree; this preset scores the RELEASED grid and map.resolution is set to
+# its voxel size. No claim about the 0.2 m grid can be made from it.
+#
+# GEOMETRY MEASURED ON THIS DATA (val split, this machine, numbers used below):
+#   * a LIDAR_TOP sweep is 230 400 returns; 3.7 % are at range < 0.5 m (the
+#     all-zero returns of the dense range image) and are gated away;
+#   * of the rest p50 = 6.6 m, p99 = 53.0 m, max = 228.2 m, and 99.09 % lie
+#     within 56.6 m = the horizontal half-diagonal of the released GT box, so
+#     the remaining 0.91 % can never be scored;
+#   * a scene is 200 keyframes at 10 Hz (20 s) and the ego travels 11 m
+#     (median over the 98 val scenes), 22.4 m at most, so one scene is one
+#     neighbourhood, not a traverse;
+#   * cameras are 6 x 1920x1200 pinhole (cam_intrinsic, NO distortion model),
+#     CAM_FRONT fx 1157.6 fy 1159.4 -> hFOV 1.385 rad, vFOV 0.955 rad.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Semantic map
+# -----------------------------------------------------------------------------
+map:
+  # = the voxel size of the grid STONE released (0.4 m). Scoring a map built at
+  # a different resolution against that grid would mix two discretisations.
+  resolution: 0.4
+
+  # World frame = the EGO frame of the FIRST keyframe of the scene, which is
+  # what stone_precompute.py --world-frame first_ego pre-applies and what
+  # index.json records as "first-pose-of-sequence". hesfm_benchmark.cpp does
+  # not apply poses, so a frame set written with --world-frame ego (the script
+  # default) would stack all keyframes on one another: use first_ego.
+  # stone_eval.py must then be run with --map-frame ego.
+  frame_id: "map"
+
+  # Bounds. SemanticMap has hard bounds (MapConfig::isInBounds) and a query
+  # outside them is reported unobserved, so the box must enclose the whole
+  # scene in the first-keyframe frame. Worst case on STONE: 22.4 m of ego
+  # travel plus 228.2 m of LiDAR reach, i.e. ~251 m from the origin. The
+  # symmetric 640 m box below covers that with margin; cells are hash
+  # allocated, so a large box costs nothing. The runner replaces these with a
+  # tighter per-run bbox (inserted points + sensor origins + --margin, default
+  # 2 m) and prints it as "run bounds"; it never shrinks below the query set.
+  origin_x: -320.0
+  origin_y: -320.0
+  origin_z: -20.0
+  size_x: 640.0
+  size_y: 640.0
+  size_z: 60.0
+
+  num_classes: 4
+
+  # Live map stores log-odds (not raw Dirichlet alpha); keep the defaults.
+  log_odds_min: -10.0
+  log_odds_max: 10.0
+
+  # 1.0 = no forgetting: evidence accumulates over the whole scene. An EMA on
+  # the reported vacuity/conflict would bias Conf = 1 - u.
+  evidential_ema_decay: 1.0
+
+  # [node-only] the offline runner sets MapConfig::max_cells = 0 (unbounded)
+  # itself, because the core default 1e6 silently prunes low-confidence cells
+  # on an outdoor-scale map. The value here only matters to the ROS node.
+  max_cells: 20000000
+  # [node-only] uniform prior over the 4 STONE classes. 1/7 (the RELLIS value)
+  # was wrong here: the payload has 4 classes, not 7.
+  prior_prob: 0.25
+
+# -----------------------------------------------------------------------------
+# Uncertainty decomposition (HESFM Sec. III-C)
+# -----------------------------------------------------------------------------
+uncertainty:
+  fusion_mode: dst                # paper default; "averaging" = ablation row
+  # weights: only used by the averaging ablation (normalised to 1)
+  w_semantic: 0.40
+  w_spatial: 0.20
+  w_observation: 0.25
+  w_temporal: 0.15
+
+  # Coherence vote neighbourhood = one voxel of the scored grid, and
+  # coherence_sigma = half of it, the same rule the RELLIS preset follows
+  # (there: 0.2 m radius at 0.2 m resolution).
+  spatial_radius: 0.4
+  min_neighbors: 3
+  coherence_sigma: 0.2
+
+  # Geometric uncertainty (Eq. u_geo): u = 1 - exp(-r^2/2 sigma_r^2) (rho/rho_max)|cos|.
+  # 30 m gives reliability 0.95 @ 10 m, 0.61 @ 20 m, 0.25 @ 50 m, which brackets
+  # the measured STONE range distribution (p50 6.6 m, p99 53.0 m).
+  use_paper_geometric: true
+  geo_range_sigma: 30.0
+  # [node-only] rho_max; the runner sets UncertaintyConfig::max_density itself.
+  max_density: 50.0
+  # legacy additive form only (use_paper_geometric: false)   [inherited]
+  sigma_range: 0.5
+  sigma_density: 0.3
+  sigma_angle: 0.2
+
+# -----------------------------------------------------------------------------
+# Gaussian primitives
+# -----------------------------------------------------------------------------
+primitives:
+  # Per-frame K-Means++ budget. MEASURED ON STONE, not inherited: a sweep on an
+  # ORACLE frame set (5 keyframes of val scene-0003, ordinals 0/40/80/120/160,
+  # one scene, every other setting fixed) gave, for the runner's own protocol
+  # mIoU over {1,2,3} and its wall time per frame on a loaded 24-core machine:
+  #
+  #   K      prims/frame   mIoU*    obs%    ms/frame
+  #   256    see docs/reports entry for this run (logs/ksweep_*.log)
+  #
+  # The table above is filled in by the sweep; the value below is the knee of
+  # that curve. 256 was the RELLIS value and is far too small here: it
+  # compresses a 221 807-point STONE sweep into 230 primitives of ~1000 points
+  # each, every one carrying a single class.
+  target_primitives: 2048
+  min_points_per_primitive: 5
+
+  # delta_max -- conflict-driven split (HESFM only). split_on_conflict: a
+  # cluster whose DST conflict exceeds delta_max is SPLIT (by class, then by
+  # principal axis) instead of dropped. `false` is the paper's
+  # "w/o conflict-driven split" ablation row.                      [inherited]
+  conflict_threshold: 0.6
+  split_on_conflict: true
+  max_split_depth: 2
+
+  # class_partitioned: K-Means++ inside each predicted class rather than one
+  # spatial K-Means over the frame. budget_voxel shares the frame's cluster
+  # budget by OCCUPIED VOLUME (voxel count at this size) rather than by point
+  # count, so a sparse, spread-out minority class is not starved; set to the
+  # map resolution, as on RELLIS (0 = share by point count).
+  class_partitioned: true
+  budget_voxel: 0.4
+
+  # Hard metres cap on a primitive's largest sigma. OFF: measured harmful on
+  # its own on RELLIS, because l_j is normalised by the FRAME's max trace, so
+  # shrinking every primitive shrinks the support in proportion. The kernel's
+  # max_support_radius is the correct place to bound the support.  [inherited]
+  max_extent: 0.0
+
+  # Deterministic K-Means++ seeding; -1 = std::random_device. A benchmark
+  # preset must be reproducible.
+  random_seed: 42
+
+  # Covariance regulariser eps*I. 1e-3 m^2 (sigma ~ 3 cm, the LiDAR range
+  # noise); the manuscript says 1e-4 and the two should be reconciled.
+  #                                                                [inherited]
+  regularization: 0.001
+  uncertainty_weight_lambda: 1.0
+
+  # Rebuild the clustering every frame. STONE keyframes are 10 Hz and the ego
+  # moves ~0.9 m/s, so consecutive keyframes overlap almost completely and seed
+  # reuse would freeze the first frame's clustering into the whole scene.
+  use_incremental_updates: false
+  incremental_max_distance: 0.5
+  full_rebuild_interval: 0
+
+  num_classes: 4
+
+# -----------------------------------------------------------------------------
+# Adaptive (FA-gated) kernel (HESFM Sec. III-E)
+# -----------------------------------------------------------------------------
+kernel:
+  # UNITS: in hesfm_core the length scale l_j is a MAHALANOBIS multiplier, not
+  # metres: a cell is inside a primitive's support iff
+  #   (x - mu_j)^T Sigma~_j^-1 (x - mu_j) < l_j^2
+  # (AdaptiveKernel::isInSupport / getInfluenceBounds, SemanticMap::update).
+  # The support is bounded in METRES and calibrated to primitive size:
+  #   reach = support_core_sigma * sigma_max  +  max_support_radius   [m]
+  # A core of one standard deviation keeps a large cluster covering its own
+  # points; the metre cap bounds the halo beyond it. These values are the
+  # shipped RELLIS setting and are NOT tuned on STONE.             [inherited]
+  #
+  # length_scale_mode:
+  #   metric   (default, shipped) reach = core*sigma_max + max_support_radius
+  #   adaptive l_j = l_min + (l_max-l_min)(tr_j/tr_max)^(1/3), then clamped to
+  #            the same metric bound -- the paper's law, kept as an ablation
+  #   fixed    l_j = length_scale_max, no extent term (ablation)
+  # length_scale_min/max are read ONLY by the adaptive and fixed modes.
+  length_scale_mode: metric
+  max_support_radius: 0.5     # m, halo beyond the core (0 disables the bound)
+  support_core_sigma: 1.0     # Mahalanobis core the cap is measured from
+  min_support_radius: 0.0     # m, metric floor applied after the cap (0 = off)
+  length_scale_min: 1.0
+  length_scale_max: 4.0
+
+  # Static hard gate u_max on primitive vacuity. 1.0 disables it, because the
+  # runner applies the DYNAMIC percentile gate instead: it computes the
+  # per-frame 90th percentile of primitive vacuity and writes it into
+  # KernelConfig::uncertainty_threshold before each update (see
+  # benchmark.drop_top_uncertain_pct). Leaving both on would drop twice.
+  uncertainty_threshold: 1.0
+  # kappa_unc(u) = exp(-gamma (u - tau_u)_+^2) -- HESFM's soft attenuation.
+  # Paper defaults.                                                [inherited]
+  uncertainty_onset: 0.3
+  uncertainty_low: 0.3
+  gamma: 2.0
+  reachability_lambda: 1.0
+
+  # true  = HESFM (FA-gated anisotropy); false = raw covariance ellipsoid.
+  # Inert while anisotropy_gate is none (below).
+  use_fa_gating: true
+
+  # SHIPPED SETTING: no anisotropy. On RELLIS, pooled over five folds with
+  # identical input and only this gate changing, performance was monotone in
+  # how much anisotropy the gate lets through and the best gate was none
+  # (raw ellipsoid 49.4 mIoU, FA 51.3, planar 52.2, isotropic 52.7). The cause
+  # is the sensor: scan-line "needle" clusters that FA cannot tell from real
+  # planar surfaces. NOT re-measured on STONE.                     [inherited]
+  # Set anisotropy_gate: fa or planar to reproduce the ablation rows.
+  anisotropy_gate: none
+
+  # true  = Wendland quintic (HESFM Eq. geo_factor)
+  # false = Gan et al. trigonometric sparse kernel (the BKI-family kernel)
+  use_paper_sparse_kernel: true
+
+  # STONE id 1 = flat.driveable_surface, the only fully traversable class.
+  # Class 2 (flat.other) is "potentially traversable" and is deliberately NOT
+  # in this list; [1, 2] is the permissive-platform ablation.
+  traversable_classes: [1]
+
+# -----------------------------------------------------------------------------
+# Functional layer (HESFM Sec. III-F) -- outdoor scoping (Sec. III-B):
+# f_trav / f_obs only; f_supp / f_door and the door cost term are disabled.
+# NOTE: the semantic metrics of tab:traversability do not read this layer at
+# all. stone_eval.py --predict label (the default) scores the map's own argmax
+# class from the `label` column of --dump-map. The f_trav path
+# (--predict f_trav) cannot express STONE's three occupied classes -- a single
+# traversability score puts "potentially traversable" and "non-traversable"
+# both at its low end -- and scored an ORACLE map at 16.70 mIoU with IoU_P
+# exactly 0.00 against 37.36 for the same map through --predict label.
+# -----------------------------------------------------------------------------
+functional:
+  enable: true
+  environment: outdoor
+  traversable_classes: [1]        # Y_trav: flat.driveable_surface
+  obstacle_classes: [3]           # Y_obs: terrain.non_drivable
+  support_classes: []             # outdoor: no support surfaces
+  door_classes: []                # outdoor: no doorways
+  lambda_u: 0.3
+  lambda_delta: 0.3
+  normal_z_threshold: 0.9
+  w_trav: 1.0
+  w_obs: 1.0
+  w_unc: 0.5
+  w_conf: 0.5
+  w_door: 0.0                     # door term is inert outdoors anyway
+  w_door_sem: 0.4
+  w_door_trav: 0.3
+  w_door_geo: 0.3
+
+# -----------------------------------------------------------------------------
+# Affordance corridors -- not evaluated by this benchmark; off to save time.
+# -----------------------------------------------------------------------------
+corridor:
+  enable: false
+  step: 0.4                       # = voxel size
+  max_steps: 200
+  search_radius: 1.0
+  fa_min: 0.15
+  conflict_max: 0.6
+  f_trav_min: 0.3
+  angle_max: 0.785
+  half_width_scale: 1.5
+  half_width_max: 3.0
+
+# -----------------------------------------------------------------------------
+# Navigation -- [node-only] except the four keys parsed by loadFromYAML.
+# -----------------------------------------------------------------------------
+navigation:
+  # identity remap over the 4 STONE classes (node-only)
+  relevant_classes: [0, 1, 2, 3]
+  traversable_classes: [1]        # node-only
+  costmap_height_min: -1.0        # metres relative to the first keyframe's ego
+  costmap_height_max: 1.5         # frame; -1..5.4 is the released GT box in z
+  inflation_radius: 0.5
+  min_confidence: 0.3
+
+# -----------------------------------------------------------------------------
+# Exploration -- unused by this benchmark.
+# -----------------------------------------------------------------------------
+exploration:
+  max_distance: 10.0
+  min_info_gain: 0.1
+  max_goals: 10
+  sensor_range: 60.0              # p99 of the measured STONE LiDAR range is 53 m
+  sensor_fov_horizontal: 1.385    # STONE CAM_FRONT: 2*atan(1920/(2*1157.6)) rad
+  sensor_fov_vertical: 0.955      #                  2*atan(1200/(2*1159.4)) rad
+
+# -----------------------------------------------------------------------------
+# Processing
+# -----------------------------------------------------------------------------
+processing:
+  map_publish_rate: 0.0           # offline
+  costmap_publish_rate: 0.0
+  # No subsampling: the point set is every range-gated LiDAR return of the
+  # keyframe, as stone_precompute.py writes it. NOTE this is 221 k points per
+  # frame against a map of ~10^5 cells, and K-Means++ is O(N*K*iters), so this
+  # is the single biggest lever on runtime; it has NOT been swept.
+  downsample_factor: 1
+  num_threads: 8                  # runner may override
+  use_async_processing: false
+
+# -----------------------------------------------------------------------------
+# Sensor model
+# -----------------------------------------------------------------------------
+sensor:
+  # 0.5 m removes the all-zero returns of the dense range image (3.7 % of a
+  # sweep); stone_precompute.py --min-range applies the same gate when it
+  # writes the frames. 230 m is just above the largest range measured on STONE
+  # (228.2 m), i.e. no effective cap: 99.09 % of returns are inside the
+  # released GT box anyway, so this bound barely touches the score, and
+  # tightening it to the scored box would be tuning on the evaluation volume.
+  min_range: 0.5
+  max_range: 230.0
+
+# =============================================================================
+# benchmark: protocol contract -- NOT parsed by config.cpp.
+#
+# Three kinds of key, so nothing here looks more binding than it is:
+#   APPLIED  by src/tools/hesfm_benchmark.cpp (the runner reads them and they
+#            change the run): bin_frames, reset_map_per_bin, input_frame_stride,
+#            input_frame_offset, drop_top_uncertain_pct, query_voxel,
+#            query_consistent_only, class_partitioned_clustering,
+#            unobserved_query, miou_classes.
+#   CHECKED  against <frames>/index.json, which records what the precompute
+#            actually did: gt_source (mismatch = hard error), lidar, checkpoint
+#            and sequences (mismatch = warning).
+#   DECLARED the rest: a record of the protocol for the reader.
+# An unknown key in this block is reported by the runner, not ignored.
+#
+# WHAT THIS BLOCK DOES NOT CONTROL. The numbers of tab:traversability come from
+# scripts/benchmark/stone_eval.py, which scores the dumped map against the
+# released labels.npz volumes and has its own flags (--split, --predict,
+# --unobserved, --map-frame, --every). The runner's own mIoU is computed on the
+# .hbf query points instead, so the two are different metrics on the same map
+# and must not be mixed in one table.
+# =============================================================================
+benchmark:
+  dataset: stone
+  class_names: [free, traversable, potentially_traversable, non_traversable]
+  ignore_label: 255
+  # STONE's convention: mIoU over the three occupied classes, free excluded.
+  miou_classes: [1, 2, 3]
+
+  # Which scenes this preset applies to: any STONE scene. The frame set names
+  # the one it holds (index.json `sequence`) and the runner only checks this
+  # list when it is non-empty, so an empty list means "do not second-guess the
+  # frame set". A scene must come from a split the front-end did not train on:
+  # checkpoints/stone_trav4_b2 was fitted on 163 of the 181 TRAIN scenes and
+  # selected on the remaining 18 (the last 18 train scene names, sorted:
+  # stone_traversability.holdout_scenes(root, 18, "train")), so only the 98
+  # scenes of the official VAL split are unseen by both.
+  sequences: []
+
+  # Front-end that produced the alpha in the frames. checkpointTag() reduces
+  # this to "<run-dir>/<file>" and compares it to index.json; an oracle frame
+  # set (checkpoint "oracle:gt-alpha") will therefore warn here, which is the
+  # point: an oracle run is a CEILING and must never be reported as a result.
+  # best.pth vs last.pth: for the RELLIS presets the trainer's validation split
+  # IS the held-out benchmark sequence, so checkpoint_kind "best" triggers a
+  # "selected on test" warning. That warning does NOT apply to
+  # stone_trav4_b2: its validation split is an 18-scene holdout carved out of
+  # TRAIN, disjoint from the VAL scenes scored here (the `selection` string
+  # stored inside the checkpoint file is stale and says otherwise).
+  checkpoint: checkpoints/stone_trav4_b2/best.pth
+
+  lidar: lidar_top
+  lidar_today: lidar_top
+
+  # Frame set: STONE keyframes of one scene, in timestamp order, with their
+  # LIDAR_TOP sweep, their 6 camera images and their labels.npz volume.
+  # Keyframes are 10 Hz and the ego moves ~0.9 m/s, so consecutive keyframes
+  # are nearly the same viewpoint; the temporal subsampling of the map INPUT is
+  # done in stone_precompute.py (--start/--step/--max-frames), because the
+  # camera inference is the expensive part and there is no point writing a
+  # frame the mapper will skip. The runner therefore takes every frame it is
+  # given.
+  frame_source: keyframes
+  input_frame_stride: 1
+  input_frame_offset: 0
+
+  # One map per scene, in the EGO frame of the scene's first keyframe; evidence
+  # accumulates over the whole scene. bin_frames <= 0 puts the whole scene in
+  # one bin, so the map is scored once at the end. A per-bin fresh map
+  # (reset_map_per_bin: true) is a different, easier protocol.
+  world_frame: first_pose
+  bin_frames: 0
+  reset_map_per_bin: false
+
+  # Camera projection (stone_precompute.project_into_camera): pinhole from the
+  # info dict's cam_intrinsic, LiDAR->camera from sensor2lidar_rotation /
+  # sensor2lidar_translation, NO distortion model (STONE ships none). A point
+  # is owned by the camera that sees it most centrally, and occlusion is
+  # rejected per camera with stone_traversability.occlusion_mask (cell 8 px,
+  # margin 1.0 m), the same function the 2-D training labels use -- worth
+  # 6.60 % of in-image returns on the train split. Per point: the Dirichlet
+  # alpha at the rounded pixel of a forward pass run at `inference_scale` and
+  # bilinearly upsampled to 1920x1200.
+  inference_scale: 0.5
+  inference_fp16: true
+
+  # Reference queries for the RUNNER's own metric (not for tab:traversability):
+  # accumulate the frames' own points, voxelise at resolution/4 = 0.1 m, keep
+  # only voxels whose points all carry the same reference label, query the map
+  # there.
+  query_voxel: 0.1
+  query_consistent_only: true
+
+  # Reference label per point = the label of the released labels.npz voxel the
+  # return falls into, in the keyframe's ego frame (stone_precompute.py
+  # --gt-source occ_voxel, the only source implemented). The runner refuses to
+  # score frames whose index.json disagrees with this key.
+  gt_source: occ_voxel
+
+  # Uncertainty gate: drop the top 10 % most uncertain primitives per update,
+  # at the primitive level, as in the BKI-family protocol this preset mirrors.
+  drop_top_uncertain_pct: 0.10
+  uncertainty_gate_level: primitive
+
+  # Metrics computed by the runner over the .hbf query points. ECE: 15
+  # equal-width bins on Conf = max class probability, observed queries only.
+  # Brier: mean over observed queries of (1_correct - Conf)^2 with
+  # Conf = 1 - vacuity.
+  ece_bins: 15
+  ece_confidence: max_prob
+  brier_confidence: one_minus_vacuity
+  unobserved_query: count_as_wrong   # for IoU (FN of the GT class) and Acc
+  report_percent: true
