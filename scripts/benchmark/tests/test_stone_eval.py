@@ -109,6 +109,34 @@ def test_classify_boundaries_are_closed_below():
     assert set(out.tolist()) <= {1, 3}
 
 
+def test_majority_per_voxel_takes_the_modal_class():
+    # voxel 3 -> labels [2,2,1] -> 2 ; voxel 7 -> [3,3] -> 3 ; voxel 9 -> [1] -> 1
+    flat = np.array([3, 7, 3, 7, 9, 3])
+    lab = np.array([2, 3, 2, 3, 1, 1])
+    uniq = np.array([3, 7, 9])
+    out = se.majority_per_voxel(flat, lab, uniq, se.NUM_CLASSES)
+    assert np.array_equal(out, [2, 3, 1]), out
+
+
+def test_majority_per_voxel_breaks_ties_to_the_more_hazardous_class():
+    # one cell each of class 1 and class 3 in the same voxel: a tie. STONE's
+    # scale is ordinal, so the tie must go to 3 (non-traversable), never to 1.
+    flat = np.array([5, 5])
+    lab = np.array([1, 3])
+    out = se.majority_per_voxel(flat, lab, np.array([5]), se.NUM_CLASSES)
+    assert np.array_equal(out, [3]), out
+    # and the same when the order is reversed
+    out = se.majority_per_voxel(flat, np.array([3, 1]), np.array([5]),
+                                se.NUM_CLASSES)
+    assert np.array_equal(out, [3]), out
+
+
+def test_majority_per_voxel_empty():
+    out = se.majority_per_voxel(np.zeros(0, np.int64), np.zeros(0, np.int64),
+                                np.zeros(0, np.int64), se.NUM_CLASSES)
+    assert out.size == 0
+
+
 def test_reduce_per_voxel():
     flat = np.array([7, 3, 7, 3, 9])
     vals = np.array([0.1, 1.0, 0.9, 0.0, 0.5])

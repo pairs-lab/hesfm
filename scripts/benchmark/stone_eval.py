@@ -285,7 +285,7 @@ class MapCells:
     """Occupied cells of a dumped HESFM map, in the GLOBAL frame."""
 
     def __init__(self, xyz: np.ndarray, f_trav: np.ndarray, vacuity: np.ndarray,
-                 source: str):
+                 source: str, label: Optional[np.ndarray] = None):
         self.xyz = np.ascontiguousarray(xyz, dtype=np.float64)
         self.f_trav = np.ascontiguousarray(f_trav, dtype=np.float64)
         self.vacuity = np.ascontiguousarray(vacuity, dtype=np.float64)
@@ -293,6 +293,16 @@ class MapCells:
         self.n = int(self.xyz.shape[0])
         if not (self.f_trav.shape == self.vacuity.shape == (self.n,)):
             raise ValueError("column length mismatch in map dump")
+        # The map's OWN argmax class, written by dumpMap as `label`
+        # (src/tools/hesfm_benchmark.cpp). For a 4-class STONE payload this IS
+        # a STONE class id, so it is the thing to score. Older dumps may lack
+        # the column, hence Optional.
+        self.label = None
+        if label is not None:
+            lab = np.ascontiguousarray(label).round().astype(np.int64)
+            if lab.shape != (self.n,):
+                raise ValueError("column length mismatch in map dump")
+            self.label = lab
 
 
 def resolve_map_path(path: str) -> str:
@@ -352,7 +362,8 @@ def load_map(path: str, map_frame: str, origin_info: Optional[Dict[str, Any]]
         keep = ~bad
         xyz, data = xyz[keep], {k: v[keep] for k, v in data.items()}
     warn_text_precision(xyz, map_frame)
-    return MapCells(xyz, data["f_trav"], data["vacuity"], src)
+    return MapCells(xyz, data["f_trav"], data["vacuity"], src,
+                    label=data.get("label"))
 
 
 def warn_text_precision(xyz: np.ndarray, map_frame: str) -> float:
@@ -640,6 +651,24 @@ def reduce_per_voxel(flat: np.ndarray, vals: Sequence[np.ndarray], how: str
     return uniq, counts, out
 
 
+def majority_per_voxel(flat: np.ndarray, labels: np.ndarray,
+                       uniq: np.ndarray, n_bins: int) -> np.ndarray:
+    """Most common ``labels`` value inside each voxel of ``uniq``.
+
+    A categorical column cannot be averaged, so the scalar reductions of
+    ``reduce_per_voxel`` do not apply to it. Ties go to the HIGHER class id,
+    which on STONE's ordinal scale (1 traversable, 2 potentially, 3 non-
+    traversable) is the more hazardous answer, the safe direction for a
+    traversability map.
+    """
+    if flat.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    rank = np.searchsorted(uniq, flat)
+    lin = rank * n_bins + labels
+    cnt = np.bincount(lin, minlength=uniq.size * n_bins).reshape(uniq.size, n_bins)
+    return n_bins - 1 - cnt[:, ::-1].argmax(1)
+
+
 def accumulate_keyframe(acc: Accumulator, cells: MapCells, chash: CellHash,
                         info: Dict[str, Any], lab: np.ndarray, args) -> None:
     R = quat_to_rot(info["ego2global_rotation"])
@@ -674,6 +703,10 @@ def accumulate_keyframe(acc: Accumulator, cells: MapCells, chash: CellHash,
     flat = (idx[:, 0] * GRID_SHAPE[1] + idx[:, 1]) * GRID_SHAPE[2] + idx[:, 2]
     uniq, counts, (t_red, v_red) = reduce_per_voxel(
         flat, [cells.f_trav[sub], cells.vacuity[sub]], args.reduce)
+    lab_red = (majority_per_voxel(flat, cells.label[sub], uniq, NUM_CLASSES)
+               if (getattr(args, "predict", "label") == "label"
+                   and cells.label is not None
+                   and uniq.size) else None)
 
     if uniq.size == 0:
         acc.nocell_nomap += gt_all[:NUM_CLASSES]
@@ -682,6 +715,7 @@ def accumulate_keyframe(acc: Accumulator, cells: MapCells, chash: CellHash,
     gt = lab_flat[uniq].astype(np.int64)
     keep = gt != IGNORE                              # 255 excluded everywhere
     gt_k, t_k, v_k, n_k = gt[keep], t_red[keep], v_red[keep], counts[keep]
+    l_k = lab_red[keep] if lab_red is not None else None
     acc.voxels_with_cells += int(gt_k.size)
 
     # sweep histogram: every non-ignore voxel with a cell, ungated
@@ -699,7 +733,14 @@ def accumulate_keyframe(acc: Accumulator, cells: MapCells, chash: CellHash,
 
     obs = ~gated
     if obs.any():
-        pred = classify(t_k[obs], args.trav_lo, args.trav_hi)
+        # The map's own argmax when we have it. Thresholding f_trav cannot
+        # express STONE's 3-way decision: f_trav is a single traversability
+        # score, so "potentially traversable" and "non-traversable" both sit
+        # at its low end and no pair of thresholds separates them. Measured:
+        # an ORACLE map (per-point accuracy 1.000) scored 16.70 mIoU with
+        # IoU_P exactly 0.00 through the f_trav path.
+        pred = (l_k[obs] if l_k is not None
+                else classify(t_k[obs], args.trav_lo, args.trav_hi))
         lin = gt_k[obs] * NUM_CLASSES + pred
         acc.conf += np.bincount(
             lin, minlength=NUM_CLASSES * NUM_CLASSES
@@ -1112,8 +1153,21 @@ def add_common(p: argparse.ArgumentParser) -> None:
                    help="comma-separated sample tokens, or a file with one per line")
     p.add_argument("--every", type=int, default=1,
                    help="keep every k-th keyframe")
+    p.add_argument("--predict", choices=("label", "f_trav"), default="label",
+                   help="what the map's prediction for a voxel IS. "
+                        "label (default) = the map's own argmax class, the "
+                        "`label` column of --dump-map, combined over the cells "
+                        "in a voxel by majority vote. f_trav = the legacy path, "
+                        "which bands the scalar f_trav with --trav-lo/--trav-hi; "
+                        "it CANNOT express STONE's 3 classes, because "
+                        "potentially- and non-traversable both sit at the low "
+                        "end of a single traversability score, and it scored an "
+                        "ORACLE map at 16.70 mIoU with IoU_P exactly 0.00. Kept "
+                        "only to reproduce earlier numbers.")
     p.add_argument("--reduce", choices=("mean", "min", "max"), default="mean",
-                   help="how to combine several map cells inside one GT voxel")
+                   help="how to combine several map cells inside one GT voxel "
+                        "(f_trav and vacuity only; the label uses a majority "
+                        "vote, ties to the more hazardous class)")
     p.add_argument("--trav-hi", type=float, default=0.65,
                    help="f_trav >= this -> Traversable (DECISION, sweepable)")
     p.add_argument("--trav-lo", type=float, default=0.35,
