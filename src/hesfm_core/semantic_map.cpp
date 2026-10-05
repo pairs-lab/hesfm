@@ -259,12 +259,8 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
 // =============================================================================
 
 size_t SemanticMap::hashFromIndex(int ix, int iy, int iz) {
-    // Must stay byte-identical to positionToHash() and MapCell::getHash().
-    size_t h = 0;
-    h ^= std::hash<int>()(ix) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<int>()(iy) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<int>()(iz) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    return h;
+    // One definition, shared with positionToHash() and MapCell::getHash().
+    return voxelKey(ix, iy, iz);
 }
 
 bool SemanticMap::doorwayReasoningActive() const {
@@ -1451,15 +1447,9 @@ void SemanticMap::setConfig(const MapConfig& config) {
 size_t SemanticMap::positionToHash(const Vector3d& position) const {
     int ix, iy, iz;
     if (!positionToIndex(position, ix, iy, iz)) {
-        return 0;
+        return 0;   // reserved: voxelKey() never returns 0
     }
-    
-    size_t hash = 0;
-    hash ^= std::hash<int>()(ix) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<int>()(iy) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<int>()(iz) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    
-    return hash;
+    return voxelKey(ix, iy, iz);
 }
 
 bool SemanticMap::positionToIndex(const Vector3d& position,

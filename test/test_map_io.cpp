@@ -81,6 +81,68 @@ private:
     int fd_ = -1;
 };
 
+// ---------------------------------------------------------------------------
+// Regression: the cell table must be keyed by the VOXEL INDEX, not a hash of it
+// ---------------------------------------------------------------------------
+// Until 2026-10-05 `cells_` was an unordered_map keyed by hash_combine over
+// (ix,iy,iz), and none of the lookups re-checked the index afterwards. Two
+// voxels whose keys collided therefore shared one cell: the second insert
+// destroyed the first, and a query for an unmapped voxel could be answered by a
+// cell from somewhere else. Measured on a real KITTI-360 map, 2,352,816
+// distinct voxels collapsed onto 2,130,289 keys (9.46 % colliding).
+//
+// (0,66,2) and (0,79,36) are a genuine collision under that old hash: both gave
+// 11093822460527. They are the fixture below.
+TEST(SemanticMapKeying, CollidingVoxelsUnderTheOldHashAreDistinct) {
+    EXPECT_NE(hesfm::voxelKey(0, 66, 2), hesfm::voxelKey(0, 79, 36));
+    // bijective: equal keys iff equal indices, over a spread of signs
+    for (int ix : {-5, 0, 7}) {
+        for (int iy : {-9, 0, 66, 79}) {
+            for (int iz : {-3, 0, 2, 36}) {
+                EXPECT_EQ(hesfm::voxelKey(ix, iy, iz), hesfm::voxelKey(ix, iy, iz));
+                EXPECT_NE(hesfm::voxelKey(ix, iy, iz), hesfm::voxelKey(ix + 1, iy, iz));
+                EXPECT_NE(hesfm::voxelKey(ix, iy, iz), hesfm::voxelKey(ix, iy + 1, iz));
+                EXPECT_NE(hesfm::voxelKey(ix, iy, iz), hesfm::voxelKey(ix, iy, iz + 1));
+            }
+        }
+    }
+    // 0 is reserved for "not in bounds" and must never be produced
+    EXPECT_NE(hesfm::voxelKey(0, 0, 0), 0u);
+}
+
+TEST(SemanticMapKeying, CollidingVoxelsKeepTheirOwnCell) {
+    MapConfig cfg;
+    cfg.resolution = 0.2;
+    cfg.num_classes = 7;
+    cfg.origin_x = 0.0;  cfg.origin_y = 0.0;  cfg.origin_z = 0.0;
+    cfg.size_x = 4.0;    cfg.size_y = 20.0;   cfg.size_z = 10.0;
+    cfg.prior_prob = 1.0 / 7.0;
+    SemanticMap map(cfg);
+
+    // centres of the two colliding voxels
+    const Vector3d a(0.1, 66 * 0.2 + 0.1, 2 * 0.2 + 0.1);
+    const Vector3d b(0.1, 79 * 0.2 + 0.1, 36 * 0.2 + 0.1);
+
+    std::vector<double> pa(cfg.num_classes, 0.01), pb(cfg.num_classes, 0.01);
+    pa[1] = 0.94;   // voxel A is class 1
+    pb[5] = 0.94;   // voxel B is class 5
+    for (int i = 0; i < 6; ++i) {        // several hits so each cell is confident
+        map.updateCell(a, pa, 1.0);
+        map.updateCell(b, pb, 1.0);
+    }
+
+    auto ca = map.getCell(a);
+    auto cb = map.getCell(b);
+    ASSERT_TRUE(ca.has_value());
+    ASSERT_TRUE(cb.has_value());
+    // each cell must report its OWN voxel, not the other's
+    EXPECT_EQ(ca->iy, 66);  EXPECT_EQ(ca->iz, 2);
+    EXPECT_EQ(cb->iy, 79);  EXPECT_EQ(cb->iz, 36);
+    // and its own class: under the old hash one overwrote the other
+    EXPECT_NE(ca->state.getPredictedClass(), cb->state.getPredictedClass());
+    EXPECT_EQ(map.getOccupiedCells().size(), 2u);
+}
+
 MapConfig makeConfig() {
     MapConfig cfg;
     cfg.resolution = 0.2;
