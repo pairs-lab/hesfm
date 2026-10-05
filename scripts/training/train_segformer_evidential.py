@@ -290,6 +290,27 @@ def resolve_class_weights(args, n_classes, class_names):
             raise SystemExit(f"weight vector has {len(weights)} entries, "
                              f"model has {n_classes} classes")
         return weights, stats
+    if args.dataset == "kitti360":
+        # Same shape as the STONE branch: the dataset module counts the frames the trainer uses (train split,
+        # --kitti360-stride, frames with an image) after the --kitti360-label-map remap, cached per sequence.
+        if args.class_weights == "none":
+            return None, None
+        from datasets.kitti360_urban import count_classes as kitti360_count_classes
+        stats = kitti360_count_classes(args.data_root, "train", args.kitti360_stride,
+                                       args.kitti360_label_map, workers=args.stats_workers,
+                                       force=args.force_class_stats)
+        weights = class_stats.class_weights_from_counts(
+            stats["counts"], args.class_weights,
+            args.class_weight_beta, args.class_weight_cap)
+        print(class_stats.format_stats_table(
+            stats, f"[class frequencies] {stats['source']}", weights))
+        for m in class_stats.check_weight_spread(
+                weights, args.class_weights, args.class_weight_beta):
+            print(f"  WARNING: {m}")
+        if weights is not None and len(weights) != n_classes:
+            raise SystemExit(f"weight vector has {len(weights)} entries, "
+                             f"model has {n_classes} classes")
+        return weights, stats
     if args.dataset == "sunrgbd":
         if args.class_weights != "none":
             raise SystemExit(
@@ -863,9 +884,14 @@ def main():
                       f"({'test-selected' if args.dataset in ('rellis', 'rellis_rugd') else 'val-selected'})")
 
     med = float(np.median(epoch_seconds)) if epoch_seconds else float("nan")
-    print(f"== done. best mIoU {best_miou:.4f} (test-selected) | "
+    test_sel = args.dataset in ("rellis", "rellis_rugd")
+    print(f"== done. best mIoU {best_miou:.4f} "
+          f"({'test-selected' if test_sel else 'val-selected'}) | "
           f"median {med:.0f} s/epoch | ckpts in {args.out_dir} ==")
-    print("== judge recipes by last.pth, not best.pth ==")
+    print(f"== {selection_provenance(args)} ==")
+    if test_sel:
+        # Only true where the validation split IS the held-out test fold.
+        print("== judge recipes by last.pth, not best.pth ==")
     summary = {
         "argv": sys.argv[1:], "sec_per_epoch": epoch_seconds,
         "median_sec_per_epoch": med, "steps_per_epoch": steps_per_epoch,
