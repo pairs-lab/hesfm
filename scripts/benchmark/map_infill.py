@@ -82,10 +82,19 @@ def main(argv=None) -> int:
         print("empty map", file=sys.stderr); return 2
     K = int(lab.max()) + 1
 
+    def _f(r, name, default=0.0):
+        j = col.get(name)
+        if j is None or j >= len(r) or r[j] == "":
+            return default
+        return float(r[j])
+
     idx = np.round(xyz / a.voxel).astype(np.int64)
     cells = {}                                  # (ix,iy,iz) -> [label, w, vac, con, filled]
+    extra = {}                                  # (ix,iy,iz) -> (f_trav, f_obs, nav_cost)
     for i in range(len(rows)):
-        cells[tuple(idx[i])] = [lab[i], 1.0, vac[i], con[i], False]
+        k = tuple(idx[i])
+        cells[k] = [lab[i], 1.0, vac[i], con[i], False]
+        extra[k] = (_f(rows[i], 'f_trav'), _f(rows[i], 'f_obs'), _f(rows[i], 'nav_cost', -1.0))
 
     offs = [(dx, dy, dz)
             for dx in range(-a.radius, a.radius + 1)
@@ -127,7 +136,7 @@ def main(argv=None) -> int:
                 continue
             vote = np.zeros(K); cs = []; vs = []
             for s in srcs:
-                l, w, v, c, f = cells[s]
+                l, w, v, c, f = cells[s][:5]
                 ww = w * (1.0 - min(max(v, 0.0), 1.0))      # confident cells count more
                 vote[l] += ww; cs.append(c); vs.append(v)
             tot = vote.sum()
@@ -153,7 +162,11 @@ def main(argv=None) -> int:
             l, w, vv, cc, filled = v[0], v[1], v[2], v[3], v[4]
             conf = v[5] if filled and len(v) > 5 else (1.0 - vv)
             x, y, z = ix * a.voxel, iy * a.voxel, iz * a.voxel
-            fh.write(f"{x:.6f},{y:.6f},{z:.6f},{l},{conf:.4f},{vv:.4f},{cc:.4f},0.0,0.0,-1\n")
+            # an observed cell keeps its own traversability columns; a filled one
+            # gets no f_trav of its own, so it stays at 0 and nav_cost at -1
+            ft, fo, nc = extra.get((ix, iy, iz), (0.0, 0.0, -1.0))
+            fh.write(f"{x:.6f},{y:.6f},{z:.6f},{l},{conf:.4f},{vv:.4f},{cc:.4f},"
+                     f"{ft:.4f},{fo:.4f},{nc:.4f}\n")
     print(f"[infill] {len(rows)} observed + {n_filled} filled = {len(cells)} cells "
           f"(+{100.0*n_filled/max(len(rows),1):.1f} %)")
     return 0
