@@ -352,6 +352,7 @@ private:
         pnh_.param("min_observations", m.min_observations, m.min_observations);
         pnh_.param("shape_smoothing", m.shape_smoothing, m.shape_smoothing);
         pnh_.param("class_theta_floor", m.class_theta_floor, m.class_theta_floor);
+        pnh_.param("birth_overlap_margin", m.birth_overlap_margin, m.birth_overlap_margin);
         pnh_.param("logodds_hit", m.logodds_hit, m.logodds_hit);
         pnh_.param("logodds_miss", m.logodds_miss, m.logodds_miss);
         pnh_.param("logodds_min", m.logodds_min, m.logodds_min);

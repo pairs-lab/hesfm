@@ -134,6 +134,10 @@ min_observations: 2         # fused detections before a landmark is confirmed (P
 shape_smoothing: 0.3        # weight of a new detection in the dimension / yaw average, (0,1]
 class_theta_floor: 0.01     # floor of a landmark's vacuity after Dempster fusion,
                             # so the class belief stays revisable
+birth_overlap_margin: 0.05  # an unmatched detection whose centroid is inside an
+                            # existing same-class landmark's box, grown by this
+                            # margin [m], is a partial view: no new landmark, no
+                            # miss; < 0 = off                          (PLACEHOLDER)
 
 # -----------------------------------------------------------------------------
 # Existence and in-view misses
