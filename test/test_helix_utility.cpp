@@ -2,20 +2,25 @@
  * @file test_helix_utility.cpp
  * @brief Unit tests for the HELIX seven-term viewpoint utility: the sparse
  *        evidential map view (HelixMapView) and every utility term of
- *        HelixUtility, evaluated on synthetic walls and blocks.
+ *        HelixUtility, evaluated on synthetic walls and blocks; exact ray
+ *        casting, the pinhole frustum, the sensor mount and the
+ *        occupancy-aware semantics on a ray-carved box room.
  * @author Anonymous Authors
  * @date 2026
  */
 
 #include <gtest/gtest.h>
+#include "hesfm/helix_occupancy.h"
 #include "hesfm/helix_utility.h"
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
 #include <cmath>
+#include <limits>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace hesfm;
@@ -472,6 +477,591 @@ TEST(HelixUtility, TotalUtilityComposition) {
     EXPECT_GE(t.mc, 0.0);   EXPECT_LE(t.mc, 1.0);
     EXPECT_GE(t.risk, 0.0); EXPECT_LE(t.risk, 1.0);
     EXPECT_GE(t.c3d, 0.0);  EXPECT_LE(t.c3d, 1.0);
+}
+
+// ===========================================================================
+// Exact ray casting, pinhole frustum, sensor mount
+// ===========================================================================
+
+TEST(HelixRayCasting, DiagonalThinWallNoTunnelling) {
+    // One-voxel-thick wall rotated 45 deg about Z (the line x + y = 2 m),
+    // one voxel per 0.05 m step along the line: an 8-connected barrier with
+    // no gap for a face-connected voxel walk. Fixed-step marching skipped
+    // over it. z uses voxel centres so that no layer is lost to rounding.
+    const double res = 0.05;
+    HelixMapView view(res);
+    for (int i = -200; i <= 200; ++i) {
+        for (int iz = -30; iz <= 30; ++iz) {
+            const double s = i * res;
+            view.upsert(Eigen::Vector3d(1.0 + s / std::sqrt(2.0), 1.0 - s / std::sqrt(2.0),
+                                        (iz + 0.5) * res),
+                        makeCell(0, 0.9f, 0.5f, 0.0f, 68));
+        }
+    }
+    view.finalize();
+    ASSERT_EQ(view.size() % 61u, 0u);  // all 61 z layers are present
+
+    HelixUtility util{HelixUtilityConfig()};
+    const double yaws[3] = {M_PI / 4 - 0.3, M_PI / 4, M_PI / 4 + 0.3};
+    const Eigen::Vector3d origins[2] = {Eigen::Vector3d(0.0, 0.0, 0.0),
+                                        Eigen::Vector3d(0.013, -0.027, 0.031)};
+    for (const auto& o : origins) {
+        for (double yaw : yaws) {
+            const auto rays = util.castRays(view, poseAt(o.x(), o.y(), o.z(), yaw));
+            EXPECT_EQ(rays.num_rays, 256);
+            EXPECT_EQ(rays.num_unknown, 0) << "rays tunnelled at yaw " << yaw;
+            EXPECT_EQ(rays.hits.size(), 256u);
+            EXPECT_EQ(rays.num_blocked, 0);
+            EXPECT_EQ(rays.num_free, 0);
+        }
+    }
+}
+
+TEST(HelixRayCasting, OwnVoxelIsSkipped) {
+    HelixMapView view(0.1);
+    // An observed cell exactly where the sensor is, and a wall 1 m ahead.
+    view.upsert(Eigen::Vector3d(0.05, 0.05, 0.05), makeCell(3, 0.9f, 0.9f, 0.0f, 100));
+    buildWall(view, 1.0, -1.5, 1.5, -1.0, 1.0, makeCell(0, 0.5f, 0.2f, 0.0f, 100), 1);
+    view.finalize();
+
+    HelixUtility util{HelixUtilityConfig()};
+    const auto rays = util.castRays(view, poseAt(0.05, 0.05, 0.05));
+    ASSERT_EQ(rays.hits.size(), 256u);
+    for (const auto& hit : rays.hits) {
+        EXPECT_FALSE(hit.key == key(0, 0, 0));
+        EXPECT_EQ(hit.key.x, 10);
+        EXPECT_EQ(hit.cell.pred_class, 0);
+    }
+}
+
+TEST(HelixRayCasting, FrustumIsPinhole) {
+    HelixSensorModel models[2];
+    models[1].fov_h = 2.0;
+    models[1].fov_v = 1.5;
+    models[1].num_rays = 500;
+
+    for (const auto& sensor : models) {
+        const auto rays = HelixUtility::frustumRays(sensor);
+        ASSERT_EQ(rays.size(), static_cast<size_t>(sensor.num_rays));
+        const double half_w = std::tan(0.5 * sensor.fov_h);
+        const double half_h = std::tan(0.5 * sensor.fov_v);
+
+        int outside = 0;
+        double max_y = 0.0, max_z = 0.0, sum_y = 0.0, sum_z = 0.0;
+        for (const auto& d : rays) {
+            EXPECT_NEAR(d.norm(), 1.0, 1e-12);
+            EXPECT_GT(d.x(), 0.0);
+            const double y = d.y() / d.x();
+            const double z = d.z() / d.x();
+            if (std::fabs(y) > half_w + 1e-12 || std::fabs(z) > half_h + 1e-12) {
+                ++outside;
+            }
+            max_y = std::max(max_y, std::fabs(y));
+            max_z = std::max(max_z, std::fabs(z));
+            sum_y += y;
+            sum_z += z;
+        }
+        // Every ray is inside the frustum, and the lattice fills it evenly.
+        EXPECT_EQ(outside, 0);
+        EXPECT_GT(max_y, 0.97 * half_w);
+        EXPECT_GT(max_z, 0.97 * half_h);
+        EXPECT_NEAR(sum_y / rays.size(), 0.0, 0.02 * half_w);
+        EXPECT_NEAR(sum_z / rays.size(), 0.0, 0.02 * half_h);
+
+        // Golden-ratio lattice: ray i sits at (frac(i / phi), (i + 0.5) / N)
+        // of the image-plane rectangle.
+        const double inv_phi = 2.0 / (1.0 + std::sqrt(5.0));
+        for (int i : {0, 1, 2, 17, sensor.num_rays - 1}) {
+            const double u = i * inv_phi - std::floor(i * inv_phi);
+            const double w = (i + 0.5) / sensor.num_rays;
+            EXPECT_NEAR(rays[i].y() / rays[i].x(), (2.0 * u - 1.0) * half_w, 1e-9);
+            EXPECT_NEAR(rays[i].z() / rays[i].x(), (2.0 * w - 1.0) * half_h, 1e-9);
+        }
+    }
+
+    EXPECT_TRUE(HelixUtility::frustumRays([] {
+        HelixSensorModel s;
+        s.num_rays = 0;
+        return s;
+    }()).empty());
+}
+
+TEST(HelixRayCasting, SensorMountPose) {
+    HelixSensorModel sensor;
+    EXPECT_EQ(sensor.mount_pitch_down, 0.0);
+    EXPECT_TRUE(sensor.mount_offset.isZero());
+
+    // Default mount: the sensor pose is the viewpoint.
+    const Eigen::Isometry3d vp = poseAt(1.0, 2.0, 3.0, M_PI / 2);
+    EXPECT_TRUE(HelixUtility::sensorPose(sensor, vp).isApprox(vp, 1e-12));
+
+    // Positive pitch tilts the boresight below the horizon, in the heading
+    // plane; the offset is expressed in the body frame.
+    sensor.mount_pitch_down = 20.0 * M_PI / 180.0;
+    sensor.mount_offset = Eigen::Vector3d(0.1, 0.0, -0.05);
+    const Eigen::Isometry3d sp = HelixUtility::sensorPose(sensor, vp);
+    const Eigen::Vector3d boresight = sp.rotation() * Eigen::Vector3d::UnitX();
+    EXPECT_NEAR(boresight.x(), 0.0, 1e-12);
+    EXPECT_NEAR(boresight.y(), std::cos(sensor.mount_pitch_down), 1e-12);
+    EXPECT_NEAR(boresight.z(), -std::sin(sensor.mount_pitch_down), 1e-12);
+    // Body +X is world +Y at yaw 90 deg.
+    EXPECT_NEAR((sp.translation() - Eigen::Vector3d(1.0, 2.1, 2.95)).norm(), 0.0, 1e-12);
+    // Pitch is about the body +Y axis, which the mount leaves in place.
+    EXPECT_NEAR((sp.rotation() * Eigen::Vector3d::UnitY() -
+                 vp.rotation() * Eigen::Vector3d::UnitY()).norm(), 0.0, 1e-12);
+}
+
+TEST(HelixRayCasting, FloorPatchNeedsMountPitch) {
+    // Floor patch right below and ahead of a camera flying at 1.25 m:
+    // x in [0.3, 1.0], y in [-0.5, 0.5], one voxel thick at z = 0.
+    HelixMapView view(0.1);
+    buildBox(view, Eigen::Vector3d(0.35, -0.45, 0.05), Eigen::Vector3d(0.95, 0.45, 0.05),
+             makeCell(1, 0.9f, 0.4f, 0.0f, 5));
+    view.finalize();
+    const Eigen::Isometry3d vp = poseAt(0.05, 0.05, 1.25);
+
+    // Level camera: the lowest ray (29 deg down) reaches the floor about
+    // 2.1 m ahead, past the patch. Nothing is hit.
+    HelixUtilityConfig level;
+    HelixUtility util_level(level);
+    EXPECT_EQ(util_level.castRays(view, vp).hits.size(), 0u);
+    EXPECT_EQ(util_level.castRays(view, vp).num_unknown, 256);
+
+    // Camera pitched 45 deg down: the patch is in view.
+    HelixUtilityConfig pitched;
+    pitched.sensor.mount_pitch_down = M_PI / 4;
+    HelixUtility util_pitched(pitched);
+    const auto rays = util_pitched.castRays(view, vp);
+    EXPECT_GT(rays.hits.size(), 20u);
+    for (const auto& hit : rays.hits) {
+        EXPECT_EQ(hit.key.z, 0);
+        EXPECT_GE(hit.key.x, 3);
+        EXPECT_LE(hit.key.x, 9);
+    }
+    EXPECT_EQ(static_cast<int>(rays.hits.size()) + rays.num_unknown, 256);
+
+    // Pitching up instead sees nothing.
+    HelixUtilityConfig up;
+    up.sensor.mount_pitch_down = -M_PI / 4;
+    EXPECT_EQ(HelixUtility(up).castRays(view, vp).hits.size(), 0u);
+
+    // A level camera mounted 1 m lower on the body sees the patch too.
+    HelixUtilityConfig low;
+    low.sensor.mount_offset = Eigen::Vector3d(0.0, 0.0, -1.0);
+    EXPECT_GT(HelixUtility(low).castRays(view, vp).hits.size(), 0u);
+}
+
+// ===========================================================================
+// Occupancy-aware semantics (free-space layer)
+// ===========================================================================
+
+namespace {
+
+// Box room, interior [-2, 2] x [-2, 2] x [0, 2.4] m, carved by one depth
+// scan from its centre. At 0.1 m: interior voxels ix, iy in [-20, 19],
+// iz in [0, 23]; wall layers ix = 20 / -21, iy = 20 / -21, iz = -1 / 24.
+// Optional door in the +X wall: iy in [-5, 4], iz in [0, 19].
+const Eigen::Vector3d kRoomCentre(0.05, 0.05, 1.25);
+
+void carveRoom(HelixOccupancy& occ, bool with_door) {
+    const double half = 2.0, height = 2.4, skin = 1e-3, spacing = 0.05;
+    std::vector<Eigen::Vector3d> hits, no_returns;
+    const auto add = [&](const Eigen::Vector3d& p) {
+        const bool door = p.x() > half && std::fabs(p.y()) < 0.5 && p.z() < 2.0;
+        if (!(with_door && door)) {
+            hits.push_back(p);
+        }
+    };
+    for (int i = 0; i < 80; ++i) {
+        const double u = -half + (i + 0.5) * spacing;
+        for (int j = 0; j < 48; ++j) {
+            const double z = (j + 0.5) * spacing;
+            add(Eigen::Vector3d(half + skin, u, z));
+            add(Eigen::Vector3d(-half - skin, u, z));
+            add(Eigen::Vector3d(u, half + skin, z));
+            add(Eigen::Vector3d(u, -half - skin, z));
+        }
+        for (int j = 0; j < 80; ++j) {
+            const double v = -half + (j + 0.5) * spacing;
+            add(Eigen::Vector3d(u, v, -skin));
+            add(Eigen::Vector3d(u, v, height + skin));
+        }
+    }
+    if (with_door) {
+        for (int i = 0; i < 50; ++i) {
+            for (int j = 0; j < 100; ++j) {
+                no_returns.push_back(Eigen::Vector3d(half + skin, -0.5 + (i + 0.5) * 0.02,
+                                                     (j + 0.5) * 0.02) - kRoomCentre);
+            }
+        }
+    }
+    occ.integrateScan(kRoomCentre, hits, no_returns, 4.5);
+}
+
+/// HESFM cells on the +X wall only (the mapper has "seen" just that wall).
+void addEastWallCells(HelixMapView& view, bool with_door, const HelixCell& prototype) {
+    for (int iy = -20; iy <= 19; ++iy) {
+        for (int iz = 0; iz <= 23; ++iz) {
+            const bool door = iy >= -5 && iy <= 4 && iz <= 19;
+            if (!(with_door && door)) {
+                view.upsert(view.centerOf(key(20, iy, iz)), prototype);
+            }
+        }
+    }
+}
+
+int classSum(const HelixUtility::RayStats& rays) {
+    return static_cast<int>(rays.hits.size()) + rays.num_unknown + rays.num_blocked +
+           rays.num_free;
+}
+
+}  // namespace
+
+TEST(HelixOccupancyAware, FourRayClasses) {
+    HelixOccupancy closed, open;
+    carveRoom(closed, false);
+    carveRoom(open, true);
+    HelixMapView view(0.1), view_door(0.1);
+    addEastWallCells(view, false, makeCell(0, 0.6f, 0.5f, 0.0f, 68));
+    addEastWallCells(view_door, true, makeCell(0, 0.6f, 0.5f, 0.0f, 68));
+    view.finalize();
+    view_door.finalize();
+
+    HelixUtility util{HelixUtilityConfig()};
+    const Eigen::Isometry3d east = poseAt(0.05, 0.05, 1.25, 0.0);
+    const Eigen::Isometry3d west = poseAt(0.05, 0.05, 1.25, M_PI);
+
+    // HIT: facing the wall that carries HESFM cells.
+    auto rays = util.castRays(view, east, &closed);
+    EXPECT_EQ(rays.hits.size(), 256u);
+    EXPECT_EQ(rays.num_unknown, 0);
+    EXPECT_EQ(rays.num_blocked, 0);
+    EXPECT_EQ(rays.num_free, 0);
+    for (const auto& hit : rays.hits) {
+        EXPECT_EQ(hit.key.x, 20);
+    }
+
+    // BLOCKED: facing a wall the free-space layer knows but HESFM does not.
+    rays = util.castRays(view, west, &closed);
+    EXPECT_EQ(rays.hits.size(), 0u);
+    EXPECT_EQ(rays.num_blocked, 256);
+    EXPECT_EQ(rays.num_unknown, 0);
+    EXPECT_EQ(rays.num_free, 0);
+    // The legacy semantics call the same rays unknown.
+    EXPECT_EQ(util.castRays(view, west).num_unknown, 256);
+    EXPECT_EQ(util.castRays(view, west, nullptr).num_blocked, 0);
+
+    // FREE: a 1 m sensor inside the 4 m room sees only known-free air.
+    HelixUtilityConfig short_cfg;
+    short_cfg.sensor.range = 1.0;
+    HelixUtility util_short(short_cfg);
+    rays = util_short.castRays(view, west, &closed);
+    EXPECT_EQ(rays.num_free, 256);
+    EXPECT_EQ(rays.hits.size(), 0u);
+    EXPECT_EQ(rays.num_unknown, 0);
+    EXPECT_EQ(rays.num_blocked, 0);
+    // Free rays count in N only: no novelty, no gain. Legacy: all novel.
+    EXPECT_NEAR(util_short.semanticNovelty(rays, view), 0.0, 1e-12);
+    EXPECT_NEAR(util_short.informationGain(rays), 0.0, 1e-12);
+    EXPECT_NEAR(util_short.taskRelevance(rays), 0.0, 1e-12);
+    EXPECT_NEAR(util_short.semanticNovelty(util_short.castRays(view, west), view), 1.0, 1e-12);
+
+    // UNKNOWN: standing in the doorway, every ray leaves the carved space.
+    const Eigen::Isometry3d doorway = poseAt(1.85, 0.05, 1.25, 0.0);
+    rays = util.castRays(view_door, doorway, &open);
+    EXPECT_EQ(rays.num_unknown, 256);
+    EXPECT_EQ(rays.hits.size(), 0u);
+    EXPECT_EQ(rays.num_blocked, 0);
+    EXPECT_EQ(rays.num_free, 0);
+    EXPECT_NEAR(util.semanticNovelty(rays, view_door), 1.0, 1e-12);
+
+    // Mixed views from the room centre: wall hits around the door, and the
+    // rays through the door depend on the sensor range. The space behind
+    // the door was carved out to 4.5 m from this very point.
+    // 6 m sensor: the door rays leave the carved space -> unknown.
+    HelixUtilityConfig long_cfg;
+    long_cfg.sensor.range = 6.0;
+    HelixUtility util_long(long_cfg);
+    rays = util_long.castRays(view_door, east, &open);
+    EXPECT_GT(rays.hits.size(), 0u);
+    EXPECT_GT(rays.num_unknown, 0);
+    EXPECT_EQ(rays.num_blocked, 0);
+    EXPECT_EQ(rays.num_free, 0);
+    EXPECT_EQ(classSum(rays), rays.num_rays);
+    // SN uses |R_u| = the unknown-ray count: here f_0 = 1, so the hits add 0.
+    EXPECT_NEAR(util_long.semanticNovelty(rays, view_door),
+                static_cast<double>(rays.num_unknown) / rays.num_rays, 1e-12);
+    const int door_rays = rays.num_unknown;
+    // 3 m sensor: the same door rays end in carved free air -> free, and
+    // they no longer count as novelty. The legacy rule still calls them
+    // unknown.
+    HelixUtilityConfig mid_cfg;
+    mid_cfg.sensor.range = 3.0;
+    HelixUtility util_mid(mid_cfg);
+    rays = util_mid.castRays(view_door, east, &open);
+    EXPECT_EQ(rays.num_free, door_rays);
+    EXPECT_EQ(rays.num_unknown, 0);
+    EXPECT_EQ(rays.num_blocked, 0);
+    EXPECT_EQ(classSum(rays), rays.num_rays);
+    EXPECT_NEAR(util_mid.semanticNovelty(rays, view_door), 0.0, 1e-12);
+    EXPECT_EQ(util_mid.castRays(view_door, east).num_unknown, door_rays);
+
+    // Every viewpoint keeps the invariant, with and without the layer.
+    for (double yaw : {0.0, 0.7, 1.6, 2.4, M_PI, -2.0, -0.9}) {
+        const Eigen::Isometry3d vp = poseAt(0.45, -0.35, 1.15, yaw);
+        EXPECT_EQ(classSum(util.castRays(view_door, vp, &open)), 256);
+        const auto legacy = util.castRays(view_door, vp);
+        EXPECT_EQ(classSum(legacy), 256);
+        EXPECT_EQ(legacy.num_blocked + legacy.num_free, 0);
+    }
+}
+
+TEST(HelixOccupancyAware, HesfmCellBeatsFreeSpace) {
+    HelixOccupancy occ;
+    carveRoom(occ, false);
+    // A slab of HESFM cells in air the free-space layer calls FREE (kernel
+    // splat around a surface, or an object the carving saw through).
+    HelixMapView view(0.1);
+    for (int iy = -20; iy <= 19; ++iy) {
+        for (int iz = 0; iz <= 23; ++iz) {
+            view.upsert(view.centerOf(key(10, iy, iz)), makeCell(2, 0.7f, 0.3f, 0.0f, 40));
+        }
+    }
+    view.finalize();
+    ASSERT_TRUE(occ.isFree(key(10, 0, 12)));
+
+    HelixUtility util{HelixUtilityConfig()};
+    const auto rays = util.castRays(view, poseAt(0.05, 0.05, 1.25), &occ);
+    ASSERT_EQ(rays.hits.size(), 256u);
+    for (const auto& hit : rays.hits) {
+        EXPECT_EQ(hit.key.x, 10);
+    }
+    // The same precedence holds for the point risk.
+    EXPECT_NEAR(util.pointRisk(view, view.centerOf(key(10, 0, 12)), &occ), 0.4, 1e-12);
+}
+
+TEST(HelixOccupancyAware, PointRisk) {
+    HelixOccupancy occ;
+    carveRoom(occ, false);
+    HelixMapView view(0.1);
+    addEastWallCells(view, false, makeCell(0, 0.9f, 0.1f, 0.0f, 68));
+    // Two cells floating in free air: one costed, one without a cost.
+    view.upsert(Eigen::Vector3d(0.55, 1.05, 0.55), makeCell(4, 0.9f, 0.1f, 0.0f, 30));
+    view.upsert(Eigen::Vector3d(0.55, 1.05, 0.75), makeCell(-1, 0.0f, 1.0f, 0.0f, -1));
+    view.finalize();
+
+    HelixUtilityConfig cfg;  // clearance 0.5, robot_radius 0.3, unknown_risk 0.5
+    HelixUtility util(cfg);
+
+    // rho: free air 0, occupied 1, never-seen space rho_u, HESFM cell cost/100.
+    EXPECT_EQ(util.pointRisk(view, kRoomCentre, &occ), 0.0);
+    EXPECT_EQ(util.pointRisk(view, Eigen::Vector3d(-2.05, 0.05, 1.25), &occ), 1.0);
+    EXPECT_EQ(util.pointRisk(view, Eigen::Vector3d(0.05, 0.05, -0.05), &occ), 1.0);
+    EXPECT_EQ(util.pointRisk(view, Eigen::Vector3d(3.05, 3.05, 1.25), &occ), cfg.unknown_risk);
+    EXPECT_NEAR(util.pointRisk(view, Eigen::Vector3d(2.05, 0.05, 1.25), &occ), 0.68, 1e-12);
+    EXPECT_NEAR(util.pointRisk(view, Eigen::Vector3d(0.55, 1.05, 0.55), &occ), 0.30, 1e-12);
+    EXPECT_EQ(util.pointRisk(view, Eigen::Vector3d(0.55, 1.05, 0.75), &occ), cfg.unknown_risk);
+    // Legacy semantics: everything without a cell is rho_u.
+    EXPECT_EQ(util.pointRisk(view, kRoomCentre), cfg.unknown_risk);
+    EXPECT_EQ(util.pointRisk(view, Eigen::Vector3d(-2.05, 0.05, 1.25), nullptr),
+              cfg.unknown_risk);
+
+    // Known-free air: Risk = 0 and C3D = 0 (legacy: 0.5 and 0.5).
+    const Eigen::Vector3d air(-0.55, -0.55, 1.25);
+    EXPECT_NEAR(util.collisionRisk(view, air, kRoomCentre, &occ), 0.0, 1e-12);
+    EXPECT_NEAR(util.costmap3D(view, air, &occ), 0.0, 1e-12);
+    EXPECT_NEAR(util.collisionRisk(view, air, kRoomCentre), cfg.unknown_risk, 1e-12);
+    EXPECT_NEAR(util.costmap3D(view, air), cfg.unknown_risk, 1e-12);
+
+    // Next to an occupied wall voxel (no HESFM cell there): the clearance
+    // ball reaches rho = 1 and the free approach path adds nothing, so
+    // Risk = 0.7 * 1 + 0.3 * 0.
+    const Eigen::Vector3d by_wall(-1.75, 0.05, 1.25);
+    EXPECT_NEAR(util.collisionRisk(view, by_wall, kRoomCentre, &occ), 0.7, 1e-12);
+    // C3D: mean over the body ball, part of which is inside the wall.
+    const double c3d_wall = util.costmap3D(view, Eigen::Vector3d(-1.85, 0.05, 1.25), &occ);
+    EXPECT_GT(c3d_wall, 0.0);
+    EXPECT_LT(c3d_wall, 0.5);
+    // Inside the wall the body ball is mostly occupied or unknown.
+    EXPECT_GT(util.costmap3D(view, Eigen::Vector3d(-2.05, 0.05, 1.25), &occ), c3d_wall);
+
+    // evaluate() passes the layer to Risk and C3D.
+    const HelixTerms with_occ =
+        util.evaluate(view, poseAt(air.x(), air.y(), air.z()), poseAt(0.05, 0.05, 1.25), &occ);
+    EXPECT_NEAR(with_occ.risk, 0.0, 1e-12);
+    EXPECT_NEAR(with_occ.c3d, 0.0, 1e-12);
+    const HelixTerms legacy =
+        util.evaluate(view, poseAt(air.x(), air.y(), air.z()), poseAt(0.05, 0.05, 1.25));
+    EXPECT_NEAR(legacy.risk, cfg.unknown_risk, 1e-12);
+    EXPECT_NEAR(legacy.c3d, cfg.unknown_risk, 1e-12);
+}
+
+TEST(HelixOccupancyAware, ViewpointValid) {
+    HelixOccupancy occ;
+    carveRoom(occ, false);
+    HelixMapView view(0.1);
+    addEastWallCells(view, false, makeCell(0, 0.9f, 0.1f, 0.0f, 68));
+    view.finalize();
+
+    HelixUtilityConfig cfg;  // robot_radius 0.3, ANY_CELL, unknown not allowed
+    EXPECT_EQ(cfg.body_collision, HelixBodyCollision::ANY_CELL);
+    EXPECT_FALSE(cfg.allow_unknown_viewpoint);
+    HelixUtility util(cfg);
+
+    // Carved free air: valid.
+    EXPECT_TRUE(util.viewpointValid(view, &occ, kRoomCentre));
+    EXPECT_TRUE(util.viewpointValid(view, &occ, Eigen::Vector3d(-1.05, 1.05, 0.65)));
+
+    // Inside a wall: invalid, whether HESFM stores the wall (+X) or only
+    // the free-space layer does (-X).
+    EXPECT_FALSE(util.viewpointValid(view, &occ, Eigen::Vector3d(2.05, 0.05, 1.25)));
+    EXPECT_FALSE(util.viewpointValid(view, &occ, Eigen::Vector3d(-2.05, 0.05, 1.25)));
+    EXPECT_FALSE(util.viewpointValid(view, nullptr, Eigen::Vector3d(2.05, 0.05, 1.25)));
+
+    // Unknown space: invalid, unless explicitly allowed.
+    const Eigen::Vector3d outside(3.05, 3.05, 1.25);
+    EXPECT_FALSE(util.viewpointValid(view, &occ, outside));
+    HelixUtilityConfig lenient = cfg;
+    lenient.allow_unknown_viewpoint = true;
+    HelixUtility util_lenient(lenient);
+    EXPECT_TRUE(util_lenient.viewpointValid(view, &occ, outside));
+    // ... but never inside an occupied voxel.
+    EXPECT_FALSE(util_lenient.viewpointValid(view, &occ, Eigen::Vector3d(-2.05, 0.05, 1.25)));
+    // Without a free-space layer only the stored cells count.
+    EXPECT_TRUE(util.viewpointValid(view, nullptr, outside));
+
+    // The body ball (0.3 m) must clear the walls: 0.15 m from the wall face
+    // is too close, 0.35 m is fine. Same for both kinds of wall.
+    EXPECT_FALSE(util.viewpointValid(view, &occ, Eigen::Vector3d(1.85, 0.05, 1.25)));
+    EXPECT_TRUE(util.viewpointValid(view, &occ, Eigen::Vector3d(1.65, 0.05, 1.25)));
+    EXPECT_FALSE(util.viewpointValid(view, &occ, Eigen::Vector3d(-1.85, 0.05, 1.25)));
+    EXPECT_TRUE(util.viewpointValid(view, &occ, Eigen::Vector3d(-1.65, 0.05, 1.25)));
+    // Floor: 0.25 m above it is too low, 0.35 m is fine.
+    EXPECT_FALSE(util.viewpointValid(view, &occ, Eigen::Vector3d(0.05, 0.05, 0.25)));
+    EXPECT_TRUE(util.viewpointValid(view, &occ, Eigen::Vector3d(0.05, 0.05, 0.35)));
+
+    // Non-finite positions are invalid.
+    EXPECT_FALSE(util.viewpointValid(
+        view, &occ, Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0)));
+}
+
+TEST(HelixOccupancyAware, ViewpointValidBodyCollisionModes) {
+    // Surface-only checks (no free-space layer).
+    HelixMapView view(0.1);
+    view.upsert(view.centerOf(key(5, 0, 0)), makeCell(1, 0.9f, 0.1f, 0.0f, 10));  // x in [0.5, 0.6)
+    view.finalize();
+
+    HelixUtilityConfig any_cfg;  // ANY_CELL, robot_radius 0.3
+    HelixUtility any(any_cfg);
+    HelixUtilityConfig lethal_cfg;
+    lethal_cfg.body_collision = HelixBodyCollision::LETHAL_ONLY;
+    HelixUtility lethal(lethal_cfg);
+
+    // Exact ball-voxel test: the voxel face is at x = 0.5.
+    EXPECT_FALSE(any.viewpointValid(view, nullptr, Eigen::Vector3d(0.25, 0.05, 0.05)));
+    EXPECT_TRUE(any.viewpointValid(view, nullptr, Eigen::Vector3d(0.15, 0.05, 0.05)));
+    EXPECT_FALSE(any.viewpointValid(view, nullptr, Eigen::Vector3d(0.55, 0.05, 0.05)));
+    // A voxel inside the ball's bounding cube but outside the ball: the
+    // corner (0.3, 0.3) is 0.354 m from (0.05, 0.05).
+    HelixMapView diag(0.1);
+    diag.upsert(diag.centerOf(key(3, 3, 0)), makeCell(1, 0.9f, 0.1f, 0.0f, 10));
+    diag.finalize();
+    EXPECT_TRUE(any.viewpointValid(diag, nullptr, Eigen::Vector3d(0.05, 0.05, 0.05)));
+    EXPECT_FALSE(any.viewpointValid(diag, nullptr, Eigen::Vector3d(0.15, 0.15, 0.05)));
+
+    // LETHAL_ONLY ignores a low-cost cell and keeps a lethal one.
+    EXPECT_TRUE(lethal.viewpointValid(view, nullptr, Eigen::Vector3d(0.25, 0.05, 0.05)));
+    EXPECT_TRUE(lethal.viewpointValid(view, nullptr, Eigen::Vector3d(0.55, 0.05, 0.05)));
+    view.upsert(view.centerOf(key(5, 0, 0)), makeCell(0, 0.9f, 0.1f, 0.0f, 95));
+    view.finalize();
+    EXPECT_FALSE(lethal.viewpointValid(view, nullptr, Eigen::Vector3d(0.25, 0.05, 0.05)));
+    EXPECT_TRUE(lethal.viewpointValid(view, nullptr, Eigen::Vector3d(0.15, 0.05, 0.05)));
+}
+
+// ===========================================================================
+// Small contract items
+// ===========================================================================
+
+TEST(HelixUtility, TaskRelevanceIsClamped) {
+    HelixUtilityConfig cfg;
+    cfg.task_relevance = {5.0, -3.0, std::numeric_limits<double>::quiet_NaN(), 0.25};
+
+    // Both the constructor and setConfig clamp phi to [0,1].
+    HelixUtility util(cfg);
+    HelixUtility util2;
+    util2.setConfig(cfg);
+    for (const HelixUtility* u : {&util, &util2}) {
+        ASSERT_EQ(u->config().task_relevance.size(), 4u);
+        EXPECT_EQ(u->config().task_relevance[0], 1.0);
+        EXPECT_EQ(u->config().task_relevance[1], 0.0);
+        EXPECT_EQ(u->config().task_relevance[2], 0.0);
+        EXPECT_EQ(u->config().task_relevance[3], 0.25);
+    }
+
+    // A fully uncertain class-0 wall: u_res = 1, phi = 1 after clamping.
+    HelixMapView view(0.1);
+    buildWall(view, 1.0, -1.5, 1.5, -1.0, 1.0, makeCell(0, 0.0f, 1.0f, 0.0f, 50));
+    view.finalize();
+    EXPECT_NEAR(util.taskRelevance(util.castRays(view, poseAt(0, 0, 0))), 1.0, 1e-12);
+
+    // TR itself is clamped even for out-of-range cell fields.
+    HelixMapView odd(0.1);
+    buildWall(odd, 1.0, -1.5, 1.5, -1.0, 1.0, makeCell(0, -1.0f, 2.0f, 0.0f, 50));
+    odd.finalize();
+    const double tr = util.taskRelevance(util.castRays(odd, poseAt(0, 0, 0)));
+    EXPECT_LE(tr, 1.0);
+    EXPECT_GE(tr, 0.0);
+}
+
+TEST(HelixMapView, EntropyFieldAndSortedOutputs) {
+    // New field: default 1 (maximum entropy), carried through the view.
+    EXPECT_FLOAT_EQ(HelixCell().entropy, 1.0f);
+    HelixMapView one(0.1);
+    HelixCell c = makeCell(2, 0.7f, 0.3f, 0.0f, 20);
+    c.entropy = 0.42f;
+    one.upsert(Eigen::Vector3d(0.05, 0.05, 0.05), c);
+    ASSERT_NE(one.at(key(0, 0, 0)), nullptr);
+    EXPECT_FLOAT_EQ(one.at(key(0, 0, 0))->entropy, 0.42f);
+
+    // The same cells inserted in two different orders give identical
+    // outputs: lists sorted by key, and a bit-identical vacuity sum.
+    std::vector<std::pair<HelixMapView::Key, HelixCell>> cells;
+    for (int ix = -6; ix <= 6; ++ix) {
+        for (int iy = -6; iy <= 6; ++iy) {
+            const float vacuity = 0.05f + 0.07f * static_cast<float>((ix * 7 + iy * 13 + 200) % 13);
+            cells.emplace_back(key(ix, iy, 0), makeCell(1, 0.9f, vacuity, 0.0f, 10));
+        }
+    }
+    HelixMapView forward(0.1), backward(0.1);
+    for (size_t i = 0; i < cells.size(); ++i) {
+        forward.upsert(forward.centerOf(cells[i].first), cells[i].second);
+        const auto& r = cells[cells.size() - 1 - i];
+        backward.upsert(backward.centerOf(r.first), r.second);
+    }
+    forward.finalize();
+    backward.finalize();
+    EXPECT_EQ(forward.totalVacuity(), backward.totalVacuity());
+
+    const auto ff = forward.frontierCells(50);
+    const auto fb = backward.frontierCells(50);
+    const auto hf = forward.highVacuityCells(0.5);
+    const auto hb = backward.highVacuityCells(0.5);
+    ASSERT_EQ(ff.size(), 169u);  // a lone slab: the legacy rule flags every cell
+    ASSERT_EQ(ff.size(), fb.size());
+    ASSERT_EQ(hf.size(), hb.size());
+    ASSERT_GT(hf.size(), 0u);
+    for (size_t i = 0; i < ff.size(); ++i) {
+        EXPECT_TRUE(ff[i] == fb[i]);
+        if (i > 0) {
+            EXPECT_TRUE(forward.keyOf(ff[i - 1]) < forward.keyOf(ff[i]));
+        }
+    }
+    for (size_t i = 0; i < hf.size(); ++i) {
+        EXPECT_TRUE(hf[i] == hb[i]);
+        if (i > 0) {
+            EXPECT_TRUE(forward.keyOf(hf[i - 1]) < forward.keyOf(hf[i]));
+        }
+    }
 }
 
 int main(int argc, char** argv) {
