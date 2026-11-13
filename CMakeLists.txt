@@ -570,6 +570,9 @@ if(CATKIN_ENABLE_TESTING)
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}
   )
+  target_compile_definitions(test_helix_sim PRIVATE
+    HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
 
   ## Python tests
   catkin_add_nosetests(test/test_hesfm.py)

@@ -138,6 +138,9 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"auprc_vacuity\": " << fixed(r.metrics_observed.auprc_vacuity, 6)
       << ", \"misclass_rate\": " << fixed(r.metrics_observed.misclass_rate, 6)
       << ",\n    \"cells\": " << r.cells << ", \"observed_cells\": " << r.observed_cells
+      << ", \"mean_cell_vacuity\": " << fixed(r.mean_cell_vacuity, 6)
+      << ", \"mean_cell_entropy\": " << fixed(r.mean_cell_entropy, 6)
+      << ", \"lethal_cells\": " << r.lethal_cells << ", \"free_cells\": " << r.free_cells
       << ", \"points\": " << r.points_total
       << ", \"primitives_built\": " << r.primitives_built_total
       << ", \"primitives\": " << r.primitives_total
@@ -323,6 +326,12 @@ EpisodeResult Episode::finish() {
     // ---- planner view against the map ----
     mapper_.snapshot(snapshot_);
     r.observed_cells = snapshot_.num_cells;
+    if (snapshot_.num_cells > 0) {
+        r.mean_cell_vacuity = snapshot_.vacuity_sum / static_cast<double>(snapshot_.num_cells);
+        r.mean_cell_entropy = snapshot_.entropy_sum / static_cast<double>(snapshot_.num_cells);
+    }
+    r.lethal_cells = snapshot_.num_lethal;
+    r.free_cells = snapshot_.num_free;
     const MapCoverage via_map = measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()));
     const MapCoverage via_view = measureMapCoverage(voxels_, snapshotQuery(snapshot_));
     r.c_m_snapshot = via_view.coverage;

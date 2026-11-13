@@ -109,6 +109,10 @@ struct EpisodeResult {
 
     std::size_t cells = 0;
     std::size_t observed_cells = 0;
+    double mean_cell_vacuity = 0.0;  ///< mean over the cells of the final map
+    double mean_cell_entropy = 0.0;  ///< mean normalised class entropy of the cells
+    std::size_t lethal_cells = 0;    ///< nav_cost >= 90
+    std::size_t free_cells = 0;      ///< nav_cost in [0, 50]
     std::size_t num_observable = 0;  ///< |V_obs|
     std::size_t num_hit = 0;
 

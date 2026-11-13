@@ -2,7 +2,9 @@
  * @file test_helix_sim.cpp
  * @brief Unit tests of the HELIX teleport simulator: JSON reader, scene
  *        loader, BVH, camera model, renderer, depth noise, grid operations,
- *        path planner and the per-scan ground truth (prepare).
+ *        path planner, the per-scan ground truth (prepare), the semantic
+ *        input model, the mapper adapter, the metrics, the episode runner
+ *        and the human replay.
  * @author Anonymous Authors
  * @date 2026
  */
@@ -11,10 +13,16 @@
 
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
+#include "helix_sim/episode.h"
 #include "helix_sim/json_min.h"
+#include "helix_sim/mapper_adapter.h"
+#include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
 #include "helix_sim/prepare.h"
+#include "helix_sim/replay.h"
 #include "helix_sim/scene.h"
+#include "helix_sim/semantic_model.h"
+#include "helix_sim/sim_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +32,9 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -2187,6 +2197,972 @@ TEST(HelixSimPrepare, ScanSeedDependsOnNameAndBase) {
     EXPECT_EQ(scanSeed(1, "scene0019_00"), scanSeed(1, "scene0019_00"));
     EXPECT_NE(scanSeed(1, "scene0019_00"), scanSeed(1, "scene0019_01"));
     EXPECT_NE(scanSeed(1, "scene0019_00"), scanSeed(2, "scene0019_00"));
+}
+
+// =============================================================================
+// Stage S3: semantic model, mapper adapter, metrics, episode, replay
+// =============================================================================
+
+namespace {
+
+#ifndef HELIX_SIM_SOURCE_DIR
+#define HELIX_SIM_SOURCE_DIR "."
+#endif
+
+std::string sourcePath(const std::string& relative) {
+    return std::string(HELIX_SIM_SOURCE_DIR) + "/" + relative;
+}
+
+/// Hand-made voxel set: a floor patch of nx * ny voxels at iz = 0, all
+/// consistent and observable, label floor.
+VoxelSet makeFloorSet(int ix0, int ix1, int iy0, int iy1) {
+    VoxelSet set;
+    set.resolution = 0.05;
+    for (int ix = ix0; ix < ix1; ++ix) {
+        for (int iy = iy0; iy < iy1; ++iy) {
+            GtVoxel v;
+            v.ix = ix;
+            v.iy = iy;
+            v.iz = 0;
+            v.label = 1;
+            v.flags = kVoxelConsistent | kVoxelObservable;
+            v.num_samples = 25;
+            set.voxels.push_back(v);
+        }
+    }
+    set.finalize();
+    return set;
+}
+
+void addVoxels(VoxelSet& set, int count, int iz, uint8_t label, uint8_t flags) {
+    for (int i = 0; i < count; ++i) {
+        GtVoxel v;
+        v.ix = i;
+        v.iy = 0;
+        v.iz = iz;
+        v.label = label;
+        v.flags = flags;
+        v.num_samples = 25;
+        set.voxels.push_back(v);
+    }
+}
+
+/// Drop the "volatile" object of a step line.
+std::string withoutVolatile(const std::string& line) {
+    const std::size_t at = line.find(", \"volatile\"");
+    return at == std::string::npos ? line : line.substr(0, at) + "}";
+}
+
+MapperSettings protocolMapperSettings() {
+    MapperSettings settings;
+    std::string error;
+    const SimConfig defaults = defaultSimConfig();
+    const bool ok = loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+                                       defaults.mapper_overrides, kNumSun37, settings, &error);
+    EXPECT_TRUE(ok) << error;
+    return settings;
+}
+
+}  // namespace
+
+TEST(HelixSimSemantic, OracleAlphaAndIgnore) {
+    OracleModel model(0.1);
+    EXPECT_TRUE(model.isOracle());
+    EXPECT_EQ(model.name(), "oracle");
+    EXPECT_FLOAT_EQ(model.peakAlpha(), 334.0f);  // 1 + 37 / 0.1 - 37
+
+    RenderedFrame frame;
+    frame.width = 3;
+    frame.height = 1;
+    frame.label = {4, kIgnoreLabel, 36};
+    std::vector<float> alpha(kNumSun37, -1.0f);
+    ASSERT_TRUE(model.alpha(frame, 0, alpha.data()));
+    double sum = 0.0;
+    for (int c = 0; c < kNumSun37; ++c) {
+        EXPECT_FLOAT_EQ(alpha[c], c == 4 ? 334.0f : 1.0f);
+        sum += alpha[c];
+    }
+    EXPECT_DOUBLE_EQ(sum, 370.0);              // S = C / kappa
+    EXPECT_DOUBLE_EQ(kNumSun37 / sum, 0.1);    // vacuity
+    EXPECT_FALSE(model.alpha(frame, 1, alpha.data()));  // ignore: no semantic point
+    ASSERT_TRUE(model.alpha(frame, 2, alpha.data()));
+    EXPECT_FLOAT_EQ(alpha[36], 334.0f);
+
+    SemanticModelConfig config;
+    std::string error;
+    EXPECT_NE(makeSemanticModel(config, &error), nullptr);
+    config.model = "no_such_model";
+    EXPECT_EQ(makeSemanticModel(config, &error), nullptr);
+    EXPECT_NE(error.find("no_such_model"), std::string::npos);
+    config.model = "oracle";
+    config.oracle_vacuity = 0.0;
+    EXPECT_EQ(makeSemanticModel(config, &error), nullptr);
+}
+
+TEST(HelixSimSemantic, IgnorePixelsGiveNoPointButCountForCoverage) {
+    // Room with the +x wall (quad 3) relabelled ignore.
+    Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.98f, 0.02f), Eigen::Vector3f(2.02f, 2.02f, 2.52f));
+    for (int k = 12; k < 16; ++k) {
+        room.vertex_sun37[k] = kIgnoreLabel;
+    }
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 0.0;
+    const Renderer renderer(room, bvh, camera);
+    RenderOptions options;
+    options.noise.enabled = false;
+    RenderedFrame frame;
+    renderer.render(makeBodyPose(0.0, 0.0, 1.2, 0.0), options, frame);  // looks at the +x wall
+
+    int ignore_returns = 0;
+    for (int32_t pixel : frame.returns) {
+        ignore_returns += frame.label[pixel] == kIgnoreLabel ? 1 : 0;
+    }
+    ASSERT_GT(ignore_returns, 5000);
+
+    OracleModel model(0.1);
+    MapperFrame out;
+    FrameBuildStats stats;
+    buildMapperFrame(frame, model, &room, 7, 1.5, out, &stats);
+    EXPECT_EQ(stats.returns, static_cast<int>(frame.returns.size()));
+    EXPECT_EQ(stats.no_semantic, ignore_returns);
+    EXPECT_EQ(stats.semantic_points, stats.returns - ignore_returns);
+    ASSERT_EQ(out.numPoints(), static_cast<uint32_t>(stats.semantic_points));
+    EXPECT_EQ(out.index, 7u);
+    EXPECT_DOUBLE_EQ(out.timestamp, 1.5);
+    EXPECT_FLOAT_EQ(out.origin[2], 1.2f);
+    ASSERT_EQ(out.alpha.size(), out.gt.size() * kNumSun37);
+    for (std::size_t i = 0; i < out.gt.size(); ++i) {
+        ASSERT_LT(out.gt[i], kNumSun37);
+        ASSERT_FLOAT_EQ(out.alpha[i * kNumSun37 + out.gt[i]], 334.0f);
+        ASSERT_EQ(out.rgb[i * 3], 200);
+        // The point is the measured point of its source pixel.
+        ASSERT_EQ(out.xyz[i * 3], frame.point_noisy[out.pixel[i]].x());
+    }
+    // Ascending pixel order.
+    EXPECT_TRUE(std::is_sorted(out.pixel.begin(), out.pixel.end()));
+
+    // Coverage counts the ignore wall: its voxels are part of V_obs.
+    std::vector<SurfaceSample> samples;
+    sampleSurface(room, 0.01, 5, samples);
+    VoxelSet set;
+    buildGtVoxels(samples, 0.05, 0.9, set);
+    for (auto& v : set.voxels) {
+        v.flags |= kVoxelObservable;
+    }
+    CoverageTracker tracker(set);
+    tracker.addFrame(frame);
+    std::size_t ignore_hit = 0;
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        ignore_hit += (tracker.hitMask()[i] != 0 && set.voxels[i].label == kIgnoreLabel) ? 1 : 0;
+    }
+    EXPECT_GT(ignore_hit, 500u);
+}
+
+TEST(HelixSimSemantic, HbfRoundTrip) {
+    MapperFrame frame;
+    frame.index = 12;
+    frame.timestamp = 3.25;
+    frame.num_classes = kNumSun37;
+    frame.origin = {{0.5f, -1.5f, 1.2f}};
+    for (int i = 0; i < 5; ++i) {
+        frame.xyz.insert(frame.xyz.end(), {0.1f * i, -0.2f * i, 0.3f * i});
+        for (int c = 0; c < kNumSun37; ++c) {
+            frame.alpha.push_back(c == i ? 334.0f : 1.0f);
+        }
+        frame.gt.push_back(static_cast<uint8_t>(i));
+        frame.rgb.insert(frame.rgb.end(), {static_cast<uint8_t>(i), 20, 30});
+    }
+    TempDir tmp;
+    const std::string path = tmp.path + "/000012.hbf";
+    std::string error;
+    ASSERT_TRUE(writeHbf(path, frame, &error)) << error;
+    // Header 36 bytes, body N * (12 + 4 C + 1 + 3) (frame_format.py).
+    EXPECT_EQ(std::filesystem::file_size(path), 36u + 5u * (12u + 4u * kNumSun37 + 4u));
+    {
+        std::ifstream in(path, std::ios::binary);
+        char magic[4];
+        uint32_t header[3];
+        double timestamp = 0.0;
+        in.read(magic, 4);
+        in.read(reinterpret_cast<char*>(header), sizeof(header));
+        in.read(reinterpret_cast<char*>(&timestamp), sizeof(timestamp));
+        EXPECT_EQ(std::string(magic, 4), "HBF1");
+        EXPECT_EQ(header[0], 5u);                             // N
+        EXPECT_EQ(header[1], static_cast<uint32_t>(kNumSun37));  // C
+        EXPECT_EQ(header[2], 12u);                            // frame index
+        EXPECT_DOUBLE_EQ(timestamp, 3.25);
+    }
+    MapperFrame back;
+    ASSERT_TRUE(readHbf(path, back, &error)) << error;
+    EXPECT_EQ(back.index, frame.index);
+    EXPECT_EQ(back.timestamp, frame.timestamp);
+    EXPECT_EQ(back.origin, frame.origin);
+    EXPECT_EQ(back.xyz, frame.xyz);
+    EXPECT_EQ(back.alpha, frame.alpha);
+    EXPECT_EQ(back.gt, frame.gt);
+    EXPECT_EQ(back.rgb, frame.rgb);
+
+    // A truncated file is refused.
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    EXPECT_FALSE(readHbf(path, back, &error));
+    frame.rgb.pop_back();
+    EXPECT_FALSE(writeHbf(tmp.path + "/bad.hbf", frame, &error));
+}
+
+TEST(HelixSimCoverage, AnalyticFloorFootprint) {
+    // A camera looking straight down from 1 m sees a rectangle of the floor:
+    // the hit voxels are the product of the voxel columns and rows that the
+    // pixel centres fall in (closed form, no ray casting).
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.98f, 0.02f), Eigen::Vector3f(2.02f, 2.02f, 3.02f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 90.0;
+    const Renderer renderer(room, bvh, camera);
+    const Eigen::Isometry3d pose = makeBodyPose(0.013, -0.007, 1.02, 0.3);
+    RenderOptions options;  // noise on: coverage must use the noise-free hits
+    options.key.seed = 5;
+    RenderedFrame frame;
+    renderer.render(pose, options, frame);
+    ASSERT_EQ(frame.num_in_range, camera.numPixels());
+
+    const VoxelSet set = makeFloorSet(-40, 41, -40, 41);  // floor z in [0, 0.05)
+    std::set<std::pair<int, int>> expected;
+    const Eigen::Vector3d origin = pose.translation();
+    for (int j = 0; j < camera.height; ++j) {
+        for (int i = 0; i < camera.width; ++i) {
+            const Eigen::Vector3d ray = camera.pixelRayWorld(pose, i + 0.5, j + 0.5);
+            const Eigen::Vector3d hit = origin + ray * ((0.02 - origin.z()) / ray.z());
+            expected.insert({static_cast<int>(std::floor(hit.x() / 0.05)),
+                             static_cast<int>(std::floor(hit.y() / 0.05))});
+        }
+    }
+    // About (2 tan 43.5 deg) x (2 tan 29 deg) m^2 = 2.10 m^2 = 841 voxels.
+    ASSERT_GT(expected.size(), 800u);
+    ASSERT_LT(expected.size(), 1000u);
+
+    CoverageTracker tracker(set);
+    EXPECT_EQ(tracker.numObservable(), set.size());
+    EXPECT_DOUBLE_EQ(tracker.coverage(), 0.0);
+    const int fresh = tracker.addFrame(frame);
+    EXPECT_EQ(static_cast<std::size_t>(fresh), expected.size());
+    EXPECT_EQ(tracker.numHit(), expected.size());
+    EXPECT_DOUBLE_EQ(tracker.coverage(), static_cast<double>(expected.size()) / set.size());
+    for (std::size_t k = 0; k < set.size(); ++k) {
+        const GtVoxel& v = set.voxels[k];
+        ASSERT_EQ(tracker.hitMask()[k] != 0, expected.count({v.ix, v.iy}) > 0);
+    }
+    EXPECT_EQ(tracker.numInRangeHits(), camera.numPixels());
+    EXPECT_EQ(tracker.numHitsOutsideGt(), 0);
+    // The same frame again adds nothing.
+    EXPECT_EQ(tracker.addFrame(frame), 0);
+    EXPECT_EQ(tracker.numHit(), expected.size());
+}
+
+TEST(HelixSimCoverage, OnlyObservableVoxelsCount) {
+    VoxelSet set;
+    set.resolution = 0.05;
+    addVoxels(set, 10, 0, 1, kVoxelConsistent | kVoxelObservable);
+    addVoxels(set, 10, 1, 1, kVoxelConsistent);  // in V_gt, not in V_obs
+    set.finalize();
+    CoverageTracker tracker(set);
+    EXPECT_EQ(tracker.numObservable(), 10u);
+    EXPECT_TRUE(tracker.addPoint(Eigen::Vector3f(0.02f, 0.02f, 0.02f)));
+    EXPECT_FALSE(tracker.addPoint(Eigen::Vector3f(0.03f, 0.01f, 0.04f)));   // same voxel
+    EXPECT_FALSE(tracker.addPoint(Eigen::Vector3f(0.02f, 0.02f, 0.07f)));   // not observable
+    EXPECT_FALSE(tracker.addPoint(Eigen::Vector3f(5.0f, 5.0f, 5.0f)));      // not in V_gt
+    EXPECT_TRUE(tracker.addPoint(Eigen::Vector3f(0.07f, 0.02f, 0.02f)));
+    EXPECT_DOUBLE_EQ(tracker.coverage(), 0.2);
+    EXPECT_EQ(tracker.numInRangeHits(), 5);
+    EXPECT_EQ(tracker.numHitsNotObservable(), 1);
+    EXPECT_EQ(tracker.numHitsOutsideGt(), 1);
+}
+
+TEST(HelixSimCoverage, MapCoverageAndVacuityOfAHalfMappedFloor) {
+    // 80 x 80 floor voxels; the map holds the half with x < 0 at vacuity 0.2.
+    VoxelSet set = makeFloorSet(-40, 40, -40, 40);
+    // Voxels outside V_obs never count.
+    addVoxels(set, 50, 3, 0, kVoxelConsistent);
+    set.finalize();
+    int calls = 0;
+    const MapQuery query = [&calls](const Eigen::Vector3d& centre, CellSample& sample) {
+        ++calls;
+        if (centre.x() >= 0.0) {
+            return false;
+        }
+        sample.pred_class = 1;
+        sample.confidence = 0.9;
+        sample.vacuity = 0.2;
+        sample.conflict = 0.0;
+        return true;
+    };
+    const MapCoverage mc = measureMapCoverage(set, query);
+    EXPECT_EQ(calls, 6400);
+    EXPECT_EQ(mc.num_voxels, 6400u);
+    EXPECT_EQ(mc.num_observed, 3200u);
+    EXPECT_DOUBLE_EQ(mc.coverage, 0.5);                    // C_m
+    EXPECT_NEAR(mc.mean_vacuity, 0.5 * 0.2 + 0.5 * 1.0, 1e-12);  // K, unobserved = 1
+    EXPECT_NEAR(mc.mean_observed_vacuity, 0.2, 1e-12);
+
+    // Nothing mapped: C_m = 0, K = 1.
+    const MapCoverage none =
+        measureMapCoverage(set, [](const Eigen::Vector3d&, CellSample&) { return false; });
+    EXPECT_DOUBLE_EQ(none.coverage, 0.0);
+    EXPECT_DOUBLE_EQ(none.mean_vacuity, 1.0);
+    // Empty V_obs.
+    VoxelSet empty;
+    const MapCoverage e = measureMapCoverage(empty, query);
+    EXPECT_EQ(e.num_voxels, 0u);
+    EXPECT_DOUBLE_EQ(e.mean_vacuity, 1.0);
+}
+
+TEST(HelixSimIntegrals, CoverageRateAndEpistemicAuc) {
+    const double B = 20.0;
+    // Linear rise to 1 over 10 m, then the episode ends: (5 + 10) / 20.
+    EXPECT_NEAR(pathAverage({0.0, 5.0, 10.0}, {0.0, 0.5, 1.0}, B, 0.0), 0.75, 1e-12);
+    // Episode longer than the budget: cut at B by interpolation. y(20) = 0.5.
+    EXPECT_NEAR(pathAverage({0.0, 40.0}, {0.0, 1.0}, B, 0.0), 0.25, 1e-12);
+    // Samples beyond the budget are ignored.
+    EXPECT_NEAR(pathAverage({0.0, 20.0, 30.0, 40.0}, {0.2, 0.4, 9.0, 9.0}, B, 0.0), 0.3, 1e-12);
+    // Two frames at the same place: a jump of zero width.
+    EXPECT_NEAR(pathAverage({0.0, 0.0, 10.0}, {0.2, 0.4, 0.4}, B, 0.0), 0.4, 1e-12);
+    // A single frame is carried forward over the whole range.
+    EXPECT_NEAR(pathAverage({0.0}, {0.37}, B, 0.0), 0.37, 1e-12);
+    // First sample after the start: the initial value fills [0, L0).
+    // K: 1 for 2 m, then 0.5: (2 + 9) / 20 = 0.55, EpAUC = 0.45.
+    const double k_mean = pathAverage({2.0, 20.0}, {0.5, 0.5}, B, 1.0);
+    EXPECT_NEAR(k_mean, 0.55, 1e-12);
+    EXPECT_NEAR(1.0 - k_mean, 0.45, 1e-12);
+    // No frame at all.
+    EXPECT_DOUBLE_EQ(pathAverage({}, {}, B, 1.0), 1.0);
+    EXPECT_DOUBLE_EQ(pathAverage({}, {}, B, 0.0), 0.0);
+    // A piecewise curve against a hand sum: 0..4 m 0.1 -> 0.5, 4..12 m 0.5 ->
+    // 0.7, 12..20 m carried at 0.7.
+    EXPECT_NEAR(pathAverage({0.0, 4.0, 12.0}, {0.1, 0.5, 0.7}, B, 0.0),
+                (0.3 * 4.0 + 0.6 * 8.0 + 0.7 * 8.0) / 20.0, 1e-12);
+    // Constant curve: the average is the constant whatever the sampling.
+    EXPECT_NEAR(pathAverage({0.0, 1.0, 7.5, 19.0, 25.0}, {0.6, 0.6, 0.6, 0.6, 0.6}, B, 0.0), 0.6,
+                1e-12);
+
+    const std::vector<double> length = {0.0, 4.0, 4.0, 12.0};
+    const std::vector<double> value = {0.1, 0.5, 0.6, 0.8};
+    EXPECT_NEAR(valueAtLength(length, value, 2.0, 0.0), 0.3, 1e-12);
+    EXPECT_NEAR(valueAtLength(length, value, 4.0, 0.0), 0.6, 1e-12);  // later sample wins
+    EXPECT_NEAR(valueAtLength(length, value, 8.0, 0.0), 0.7, 1e-12);
+    EXPECT_NEAR(valueAtLength(length, value, 20.0, 0.0), 0.8, 1e-12);  // carried forward
+    EXPECT_NEAR(valueAtLength({3.0}, {0.4}, 1.0, 0.25), 0.25, 1e-12);
+    EXPECT_NEAR(firstLengthReaching(length, value, 0.3), 2.0, 1e-12);
+    EXPECT_NEAR(firstLengthReaching(length, value, 0.55), 4.0, 1e-12);  // reached by the jump
+    EXPECT_NEAR(firstLengthReaching(length, value, 0.7), 8.0, 1e-12);
+    EXPECT_DOUBLE_EQ(firstLengthReaching(length, value, 0.9), -1.0);
+    EXPECT_NEAR(firstLengthReaching(length, value, 0.05), 0.0, 1e-12);
+}
+
+TEST(HelixSimEval, ConfusionMatrixAndScoresOnAHandMadeMap) {
+    // Scored: 100 floor (1), 50 wall (0), 10 chair (4). Not scored: 20 ceiling
+    // (21) and 5 ignore. One mixed-label floor voxel, one voxel outside V_obs.
+    VoxelSet set;
+    set.resolution = 0.05;
+    const uint8_t on = kVoxelConsistent | kVoxelObservable;
+    addVoxels(set, 100, 0, 1, on);
+    addVoxels(set, 50, 1, 0, on);
+    addVoxels(set, 10, 2, 4, on);
+    addVoxels(set, 20, 3, 21, on);
+    addVoxels(set, 5, 4, kIgnoreLabel, on);
+    addVoxels(set, 1, 5, 1, kVoxelObservable);   // not label-consistent
+    addVoxels(set, 1, 6, 1, kVoxelConsistent);   // not observable
+    set.finalize();
+
+    // Map: floor 90 right, 6 called wall, 4 unobserved; wall 45 right, 5
+    // called chair; chair never observed. Wrong cells carry vacuity 0.8.
+    const MapQuery query = [](const Eigen::Vector3d& centre, CellSample& sample) {
+        const int i = static_cast<int>(std::floor(centre.x() / 0.05));
+        const int layer = static_cast<int>(std::floor(centre.z() / 0.05));
+        sample.confidence = 0.95;
+        sample.conflict = 0.0;
+        if (layer == 0) {
+            if (i >= 96) {
+                return false;
+            }
+            sample.pred_class = i < 90 ? 1 : 0;
+        } else if (layer == 1) {
+            sample.pred_class = i < 45 ? 0 : 4;
+        } else if (layer == 2) {
+            return false;
+        } else {
+            sample.pred_class = 1;
+        }
+        const bool correct = (layer == 0 && i < 90) || (layer == 1 && i < 45);
+        sample.vacuity = correct ? 0.1 : 0.8;
+        return true;
+    };
+    const std::vector<int>& protocol = protocolClasses();
+    ASSERT_EQ(protocol.size(), 19u);
+    const std::set<int> scored(protocol.begin(), protocol.end());
+    std::set<int> excluded;
+    for (int c = 0; c < kNumSun37; ++c) {
+        if (scored.count(c) == 0) {
+            excluded.insert(c);
+        }
+    }
+    EvalAccumulator acc(kNumSun37);
+    VoxelEvalCounts counts;
+    evaluateVoxels(set, scored, query, acc, &counts);
+    EXPECT_EQ(counts.queries, 160);
+    EXPECT_EQ(counts.observed, 146);
+    EXPECT_EQ(counts.not_scored_class, 25);
+    EXPECT_EQ(counts.not_consistent, 1);
+
+    auto cell = [&](int gt, int pred) { return acc.confusion[gt * kNumSun37 + pred]; };
+    EXPECT_EQ(cell(1, 1), 90);
+    EXPECT_EQ(cell(1, 0), 6);
+    EXPECT_EQ(cell(0, 0), 45);
+    EXPECT_EQ(cell(0, 4), 5);
+    long long total = 0;
+    for (long long v : acc.confusion) {
+        total += v;
+    }
+    EXPECT_EQ(total, 146);
+    EXPECT_EQ(acc.unobserved_gt[1], 4);
+    EXPECT_EQ(acc.unobserved_gt[4], 10);
+    EXPECT_EQ(acc.unobserved(), 14);
+
+    // Primary: unobserved = wrong.
+    const EvalMetrics all = computeEvalMetrics(acc, true, excluded);
+    EXPECT_NEAR(all.iou[1], 90.0 / 100.0, 1e-12);          // tp 90, fn 6 + 4
+    EXPECT_NEAR(all.iou[0], 45.0 / 56.0, 1e-12);           // tp 45, fp 6, fn 5
+    EXPECT_NEAR(all.iou[4], 0.0, 1e-12);                   // tp 0, fp 5, fn 10
+    EXPECT_NEAR(all.miou_excl, (0.9 + 45.0 / 56.0 + 0.0) / 3.0, 1e-12);
+    EXPECT_NEAR(all.miou, all.miou_excl, 1e-12);
+    EXPECT_NEAR(all.miou_protocol, (0.9 + 45.0 / 56.0) / 19.0, 1e-12);
+    EXPECT_FALSE(all.miou_protocol_complete);
+    EXPECT_EQ(all.n_classes_averaged_excl, 3);
+    EXPECT_EQ(all.miou_classes.size(), 19u);
+    EXPECT_EQ(all.miou_missing.size(), 16u);
+    EXPECT_NEAR(all.acc, 135.0 / 160.0, 1e-12);
+    EXPECT_EQ(all.n_points, 160);
+    EXPECT_EQ(all.n_observed, 146);
+    EXPECT_EQ(all.n_unobserved, 14);
+
+    // Secondary: observed queries only.
+    const EvalMetrics obs = computeEvalMetrics(acc, false, excluded);
+    EXPECT_NEAR(obs.iou[1], 90.0 / 96.0, 1e-12);
+    EXPECT_NEAR(obs.iou[0], 45.0 / 56.0, 1e-12);
+    EXPECT_NEAR(obs.iou[4], 0.0, 1e-12);                   // tp 0, fp 5
+    EXPECT_NEAR(obs.acc, 135.0 / 146.0, 1e-12);
+    EXPECT_EQ(obs.n_points, 146);
+
+    // ECE: every confidence is 0.95 (last of 15 bins), accuracy 135 / 146.
+    EXPECT_NEAR(obs.ece, std::fabs(135.0 / 146.0 - 0.95), 1e-12);
+    // Brier with confidence 1 - vacuity: correct cells (1 - 0.9)^2, wrong
+    // cells (0 - 0.2)^2.
+    EXPECT_NEAR(obs.brier_1mu, (135 * 0.01 + 11 * 0.04) / 146.0, 1e-12);
+    EXPECT_NEAR(obs.brier_maxprob, (135 * 0.0025 + 11 * 0.9025) / 146.0, 1e-12);
+    // Vacuity separates wrong from right perfectly.
+    EXPECT_NEAR(obs.auprc_vacuity, 1.0, 1e-12);
+    EXPECT_NEAR(obs.misclass_rate, 11.0 / 146.0, 1e-12);
+    EXPECT_NEAR(obs.vac_correct, 0.1, 1e-12);
+    EXPECT_NEAR(obs.vac_wrong, 0.8, 1e-12);
+    // Conflict is 0 everywhere: one point (recall 1, precision = error rate),
+    // joined to (0, 1) by a trapezoid.
+    EXPECT_NEAR(obs.auprc_conflict, 0.5 * (1.0 + 11.0 / 146.0), 1e-12);
+
+    // The JSON has the layout pool_folds.py reads.
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(evalMetricsJson(all), doc, &error)) << error;
+    const JsonValue* confusion = doc.find("confusion");
+    ASSERT_NE(confusion, nullptr);
+    ASSERT_EQ(confusion->size(), static_cast<std::size_t>(kNumSun37 * kNumSun37));
+    EXPECT_EQ(confusion->numberAt(1 * kNumSun37 + 1), 90.0);
+    EXPECT_EQ(confusion->numberAt(0 * kNumSun37 + 4), 5.0);
+    const JsonValue* unobserved = doc.find("unobserved_gt");
+    ASSERT_NE(unobserved, nullptr);
+    ASSERT_EQ(unobserved->size(), static_cast<std::size_t>(kNumSun37));
+    EXPECT_EQ(unobserved->numberAt(4), 10.0);
+    ASSERT_NE(doc.find("miou_excl_unpaved"), nullptr);
+    EXPECT_NEAR(doc.find("miou_excl_unpaved")->number, all.miou_excl, 1e-6);
+    EXPECT_NEAR(doc.find("acc")->number, 135.0 / 160.0, 1e-6);
+
+    // Merging two accumulators pools the counts.
+    EvalAccumulator twice(kNumSun37);
+    twice.merge(acc);
+    twice.merge(acc);
+    EXPECT_EQ(twice.confusion[1 * kNumSun37 + 1], 180);
+    EXPECT_NEAR(computeEvalMetrics(twice, true, excluded).miou_excl, all.miou_excl, 1e-12);
+}
+
+TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
+    const SimConfig d = defaultSimConfig();
+    SimConfig c;
+    std::string error;
+    ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet.yaml"), c, &error)) << error;
+    EXPECT_EQ(c.camera.width, 212);
+    EXPECT_EQ(c.camera.height, 120);
+    EXPECT_DOUBLE_EQ(c.camera.hfov_deg, 87.0);
+    EXPECT_DOUBLE_EQ(c.camera.vfov_deg, 58.0);
+    EXPECT_DOUBLE_EQ(c.camera.range_min, 0.4);
+    EXPECT_DOUBLE_EQ(c.camera.range_max, 4.5);
+    EXPECT_DOUBLE_EQ(c.camera.mount_pitch_deg, 20.0);
+    EXPECT_DOUBLE_EQ(c.z_flight, 1.2);
+    EXPECT_DOUBLE_EQ(c.noise.sigma_base, d.noise.sigma_base);
+    EXPECT_DOUBLE_EQ(c.noise.sigma_quadratic, d.noise.sigma_quadratic);
+    EXPECT_DOUBLE_EQ(c.noise.dropout_probability, d.noise.dropout_probability);
+    EXPECT_DOUBLE_EQ(c.noise.max_incidence_deg, d.noise.max_incidence_deg);
+    EXPECT_EQ(c.noise.enabled, d.noise.enabled);
+    EXPECT_EQ(c.base_config, d.base_config);
+    EXPECT_EQ(c.mapper_overrides, d.mapper_overrides);
+    EXPECT_DOUBLE_EQ(c.bounds_margin_xy, 12.0);
+    EXPECT_DOUBLE_EQ(c.bounds_z_min, -1.0);
+    EXPECT_DOUBLE_EQ(c.bounds_z_max, 4.0);
+    EXPECT_EQ(c.semantic.model, "oracle");
+    EXPECT_DOUBLE_EQ(c.semantic.oracle_vacuity, 0.1);
+    EXPECT_DOUBLE_EQ(c.budget_path_m, 20.0);
+    EXPECT_EQ(c.budget_steps, 30);
+    EXPECT_DOUBLE_EQ(c.frame_spacing_m, 0.5);
+    EXPECT_EQ(c.scored_classes, protocolClasses());
+    EXPECT_EQ(c.scored_classes, d.scored_classes);
+    EXPECT_EQ(c.coverage_lengths, d.coverage_lengths);
+    EXPECT_EQ(c.val_rooms, d.val_rooms);
+    EXPECT_EQ(c.hash.size(), 16u);
+    EXPECT_EQ(c.base_config_path, sourcePath("config/benchmark_scannet.yaml"));
+
+    EXPECT_EQ(splitOfScan(c, "scene0019_00"), "VAL");
+    EXPECT_EQ(splitOfScan(c, "scene0426_02"), "VAL");
+    EXPECT_EQ(splitOfScan(c, "scene0549_01"), "VAL");
+    EXPECT_EQ(splitOfScan(c, "scene0568_00"), "TEST");
+    EXPECT_EQ(splitOfScan(c, "scene0217_00"), "TEST");
+
+    // The same bytes give the same hash; a typo is an error.
+    SimConfig again;
+    ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet.yaml"), again, &error));
+    EXPECT_EQ(again.hash, c.hash);
+    TempDir tmp;
+    writeText(tmp.path + "/benchmark_scannet.yaml", "map:\n  resolution: 0.05\n");
+    writeText(tmp.path + "/typo.yaml", "camera:\n  widht: 100\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/typo.yaml", again, &error));
+    EXPECT_NE(error.find("camera.widht"), std::string::npos);
+    writeText(tmp.path + "/other.yaml", "budget:\n  path_length_m: 10.0\n");
+    ASSERT_TRUE(loadSimConfig(tmp.path + "/other.yaml", again, &error)) << error;
+    EXPECT_DOUBLE_EQ(again.budget_path_m, 10.0);
+    EXPECT_NE(again.hash, c.hash);
+    EXPECT_EQ(fnv1a64(""), 0xcbf29ce484222325ULL);
+    EXPECT_EQ(hex64(fnv1a64("a")), "af63dc4c8601ec8c");  // FNV-1a 64 test vector
+}
+
+TEST(HelixSimMapper, ProtocolOverridesAndBounds) {
+    const MapperSettings settings = protocolMapperSettings();
+    const hesfm::HESFMConfig& cfg = settings.config;
+    EXPECT_TRUE(cfg.uncertainty.use_evidential);
+    EXPECT_FALSE(cfg.uncertainty.use_coherence);
+    EXPECT_FALSE(cfg.uncertainty.use_geometric);
+    EXPECT_FALSE(cfg.uncertainty.use_temporal);
+    EXPECT_EQ(cfg.uncertainty.numEnabledSources(), 1);
+    EXPECT_DOUBLE_EQ(cfg.map.evidential_ema_decay, 0.9);
+    EXPECT_DOUBLE_EQ(cfg.map.resolution, 0.05);
+    EXPECT_TRUE(cfg.functional.enable);
+    EXPECT_EQ(cfg.functional.traversable_classes, (std::set<int>{1, 19}));
+    EXPECT_EQ(cfg.functional.obstacle_classes.size(), 35u);
+    EXPECT_EQ(cfg.functional.obstacle_classes.count(1), 0u);
+    EXPECT_EQ(cfg.functional.obstacle_classes.count(19), 0u);
+    EXPECT_EQ(cfg.map.num_classes, kNumSun37);
+    EXPECT_EQ(cfg.primitive.num_classes, kNumSun37);
+    EXPECT_DOUBLE_EQ(cfg.map.prior_prob, 1.0 / kNumSun37);
+    // Inherited from the base file, as hesfm_benchmark reads them.
+    EXPECT_DOUBLE_EQ(settings.drop_top_uncertain_pct, 0.10);
+    EXPECT_EQ(cfg.map.max_cells, 20000000u);
+    EXPECT_EQ(cfg.primitive.random_seed, 42);
+    EXPECT_TRUE(cfg.primitive.class_partitioned);
+
+    // An unknown key is refused; the gate has its own pseudo key.
+    hesfm::HESFMConfig scratch;
+    std::string error;
+    EXPECT_FALSE(applyMapperOverride(scratch, "map.no_such_key", "1", error));
+    EXPECT_FALSE(applyMapperOverride(scratch, "functional.enable", "maybe", error));
+    EXPECT_TRUE(applyMapperOverride(scratch, "functional.obstacle_classes", "[0, 2,3]", error));
+    EXPECT_EQ(scratch.functional.obstacle_classes, (std::set<int>{0, 2, 3}));
+    MapperSettings gated;
+    ASSERT_TRUE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+                                   {{"benchmark.drop_top_uncertain_pct", "0"}}, kNumSun37, gated,
+                                   &error))
+        << error;
+    EXPECT_DOUBLE_EQ(gated.drop_top_uncertain_pct, 0.0);
+    EXPECT_FALSE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+                                    {{"kernel.typo", "1"}}, kNumSun37, gated, &error));
+
+    // Start-centred bounds are snapped outwards to the 0.05 m lattice.
+    const MapBounds b =
+        startCentredBounds(Eigen::Vector3d(0.0432, -0.0187, 1.2766), 12.0, -1.0, 4.0, 0.05);
+    EXPECT_NEAR(b.origin.x(), -12.0, 1e-9);
+    EXPECT_NEAR(b.origin.y(), -12.05, 1e-9);
+    EXPECT_NEAR(b.origin.z(), -1.0, 1e-9);
+    EXPECT_NEAR(b.size.x(), 24.05, 1e-9);
+    EXPECT_NEAR(b.size.y(), 24.05, 1e-9);
+    EXPECT_NEAR(b.size.z(), 5.0, 1e-9);
+    for (int k = 0; k < 3; ++k) {
+        EXPECT_NEAR(std::remainder(b.origin[k], 0.05), 0.0, 1e-9);
+    }
+
+    // hesfm_benchmark's rule: bounding box of points and origins plus margin.
+    MapperFrame frame;
+    frame.origin = {{1.0f, 2.0f, 3.0f}};
+    frame.xyz = {0.0f, 0.5f, -1.0f, 4.0f, 2.5f, 0.25f};
+    frame.gt = {0, 0};
+    FrameBoundsAccumulator accumulator;
+    EXPECT_TRUE(accumulator.empty());
+    accumulator.add(frame);
+    const MapBounds fb = accumulator.bounds(2.0);
+    EXPECT_DOUBLE_EQ(fb.origin.x(), -2.0);
+    EXPECT_DOUBLE_EQ(fb.origin.y(), -1.5);
+    EXPECT_DOUBLE_EQ(fb.origin.z(), -3.0);
+    EXPECT_DOUBLE_EQ(fb.size.x(), 8.0);
+    EXPECT_DOUBLE_EQ(fb.size.y(), 6.0);
+    EXPECT_DOUBLE_EQ(fb.size.z(), 8.0);
+}
+
+TEST(HelixSimMapper, BuildPointsFollowsTheBenchmarkConvention) {
+    MapperFrame frame;
+    frame.timestamp = 2.5;
+    frame.origin = {{0.0f, 0.0f, 1.0f}};
+    frame.xyz = {3.0f, 0.0f, 1.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f,
+                 0.0f, 4.0f, 1.0f};
+    for (int p = 0; p < 3; ++p) {
+        for (int c = 0; c < kNumSun37; ++c) {
+            frame.alpha.push_back(c == (p == 0 ? 1 : 5) ? 334.0f : 1.0f);
+        }
+    }
+    frame.alpha[2 * kNumSun37 + 7] = 0.5f;  // below the Dirichlet floor: counted as 1
+    frame.gt = {1, 5, 5};
+    frame.rgb = {10, 20, 30, 0, 0, 0, 40, 50, 60};
+    std::vector<hesfm::SemanticPoint> points;
+    hesfm::Vector3d origin;
+    MapperAdapter::buildPoints(frame, {1, 19}, points, origin);
+    ASSERT_EQ(points.size(), 2u);  // the non-finite point is dropped
+    EXPECT_DOUBLE_EQ(origin.z(), 1.0);
+    EXPECT_EQ(points[0].semantic_class, 1);
+    EXPECT_FLOAT_EQ(points[0].semantic_confidence, 334.0f / 370.0f);
+    EXPECT_DOUBLE_EQ(points[0].uncertainty_semantic, 0.1);       // C / S
+    EXPECT_DOUBLE_EQ(points[0].uncertainty_total, 0.1);
+    ASSERT_EQ(points[0].evidence.size(), static_cast<std::size_t>(kNumSun37));
+    EXPECT_DOUBLE_EQ(points[0].evidence[1], 333.0);              // alpha - 1
+    EXPECT_DOUBLE_EQ(points[0].evidence[0], 0.0);
+    EXPECT_DOUBLE_EQ(points[0].depth, 3.0);
+    EXPECT_TRUE(points[0].is_traversable);
+    EXPECT_EQ(points[0].r, 10);
+    EXPECT_DOUBLE_EQ(points[0].timestamp, 2.5);
+    EXPECT_EQ(points[1].semantic_class, 5);
+    EXPECT_FALSE(points[1].is_traversable);
+    EXPECT_DOUBLE_EQ(points[1].uncertainty_semantic, 0.1);       // the 0.5 counts as 1
+    EXPECT_DOUBLE_EQ(points[1].evidence[7], 0.0);
+    EXPECT_DOUBLE_EQ(points[1].depth, 4.0);
+    EXPECT_EQ(points[1].b, 60);
+}
+
+TEST(HelixSimReplay, CameraFrameAndPathLength) {
+    // Camera looking along world +x: x_cam (right) = -y, y_cam (down) = -z,
+    // z_cam (forward) = +x. The sensor frame is then the world frame.
+    Eigen::Matrix4d camera = Eigen::Matrix4d::Identity();
+    camera.block<3, 1>(0, 0) = Eigen::Vector3d(0.0, -1.0, 0.0);
+    camera.block<3, 1>(0, 1) = Eigen::Vector3d(0.0, 0.0, -1.0);
+    camera.block<3, 1>(0, 2) = Eigen::Vector3d(1.0, 0.0, 0.0);
+    camera.block<3, 1>(0, 3) = Eigen::Vector3d(0.5, -0.25, 1.4);
+    const Eigen::Isometry3d pose = sensorPoseFromCamera(camera);
+    EXPECT_NEAR((pose.linear() - Eigen::Matrix3d::Identity()).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((pose.translation() - Eigen::Vector3d(0.5, -0.25, 1.4)).norm(), 0.0, 1e-12);
+
+    // Pitched 30 deg down and slightly non-orthonormal (9 printed digits).
+    const double p = 30.0 * kDeg;
+    camera.block<3, 1>(0, 2) = Eigen::Vector3d(std::cos(p), 0.0, -std::sin(p)) * 1.0000004;
+    camera.block<3, 1>(0, 1) = Eigen::Vector3d(-std::sin(p), 0.0, -std::cos(p));
+    const Eigen::Isometry3d down = sensorPoseFromCamera(camera);
+    EXPECT_NEAR((down.linear() * down.linear().transpose() - Eigen::Matrix3d::Identity()).norm(),
+                0.0, 1e-12);
+    EXPECT_NEAR(down.linear().determinant(), 1.0, 1e-12);
+    EXPECT_NEAR(-std::asin(down.linear()(2, 0)), p, 1e-6);  // boresight pitch
+    // The rendered centre pixel looks along the real optical axis.
+    CameraModel model;
+    model.mount_pitch_deg = 0.0;
+    const Eigen::Vector3d centre_ray = model.pixelRayWorld(down, model.cx(), model.cy());
+    EXPECT_NEAR((centre_ray - Eigen::Vector3d(std::cos(p), 0.0, -std::sin(p))).norm(), 0.0, 1e-6);
+    // Image "up" (smaller v) is the real camera's -y axis.
+    const Eigen::Vector3d up_ray = model.pixelRayWorld(down, model.cx(), model.cy() - 10.0);
+    EXPECT_GT(up_ray.dot(-camera.block<3, 1>(0, 1)), 0.0);
+    // Image "right" (larger u) is the real camera's +x axis.
+    const Eigen::Vector3d right_ray = model.pixelRayWorld(down, model.cx() + 10.0, model.cy());
+    EXPECT_GT(right_ray.dot(camera.block<3, 1>(0, 0)), 0.0);
+
+    // Poses 1 m apart along x, frames 0, 10, 20, ...
+    std::vector<RealPose> poses;
+    for (int i = 0; i < 8; ++i) {
+        RealPose rp;
+        rp.frame_index = 10 * i;
+        rp.camera_to_world = camera;
+        rp.camera_to_world(0, 3) = 1.0 * i;
+        poses.push_back(rp);
+    }
+    const ReplayPlan all = planReplay(poses, 1, 0.0, 0, 30.0);
+    ASSERT_EQ(all.frames.size(), 8u);
+    EXPECT_EQ(all.stop_reason, "trajectory_end");
+    EXPECT_NEAR(all.full_path_length, 7.0, 1e-12);
+    EXPECT_NEAR(all.frames[3].path_length, 3.0, 1e-12);
+    EXPECT_NEAR(all.frames[3].sim_time, 1.0, 1e-12);  // 30 frames at 30 Hz
+    EXPECT_EQ(all.frames[3].source_frame, 30);
+
+    // Budget 4.5 m: frames at 0..4 m stay, the full length is still reported.
+    const ReplayPlan cut = planReplay(poses, 1, 4.5, 0, 30.0);
+    ASSERT_EQ(cut.frames.size(), 5u);
+    EXPECT_EQ(cut.stop_reason, "budget_path");
+    EXPECT_NEAR(cut.frames.back().path_length, 4.0, 1e-12);
+    EXPECT_NEAR(cut.full_path_length, 7.0, 1e-12);
+    EXPECT_EQ(cut.poses_selected, 8);
+    // A frame exactly on the budget is kept.
+    EXPECT_EQ(planReplay(poses, 1, 4.0, 0, 30.0).frames.size(), 5u);
+
+    // Stride 2: path length between the replayed centres only.
+    const ReplayPlan stride = planReplay(poses, 2, 0.0, 0, 30.0);
+    ASSERT_EQ(stride.frames.size(), 4u);
+    EXPECT_NEAR(stride.frames[1].path_length, 2.0, 1e-12);
+    EXPECT_EQ(stride.frames[1].source_frame, 20);
+    const ReplayPlan limited = planReplay(poses, 1, 0.0, 3, 30.0);
+    EXPECT_EQ(limited.frames.size(), 3u);
+    EXPECT_EQ(limited.stop_reason, "max_frames");
+}
+
+TEST(HelixSimEpisode, BoxRoomEndToEnd) {
+    // Closed room, oracle semantics, the real mapper with the protocol
+    // overrides. A quarter-resolution camera keeps the test fast.
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    std::vector<SurfaceSample> samples;
+    sampleSurface(room, 0.01, 11, samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, 0.05, 0.9, voxels);
+    for (auto& v : voxels.voxels) {
+        v.flags |= kVoxelObservable;  // V_obs = V_gt in this test
+    }
+
+    SimConfig config = defaultSimConfig();
+    config.camera.width = 106;
+    config.camera.height = 60;
+    const MapperSettings settings = protocolMapperSettings();
+    const Renderer renderer(room, bvh, config.camera);
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                                config.bounds_z_min, config.bounds_z_max, 0.05);
+    const double lengths[4] = {0.0, 5.0, 10.0, 30.0};
+
+    auto run = [&](uint64_t seed, std::vector<std::string>& lines, EpisodeResult& result,
+                   std::size_t& entropy_cells, bool& aligned) {
+        OracleModel model(0.1);
+        Episode episode(config, settings, room, voxels, model, bounds, seed);
+        for (int i = 0; i < 4; ++i) {
+            const StepRecord& rec =
+                episode.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, i * kPi / 2.0), lengths[i],
+                                2.0 * i, i, 0);
+            lines.push_back(withoutVolatile(stepJson(rec)));
+        }
+        result = episode.finish();
+        const MapSnapshot& snap = episode.snapshot();
+        entropy_cells = snap.entropy.size();
+        aligned = true;
+        for (const auto& kv : snap.view.cells()) {
+            // Every view cell has an entropy in [0, 1].
+            const float h = snap.entropyAt(kv.first);
+            aligned = aligned && snap.entropy.count(kv.first) == 1 && h >= 0.0f && h <= 1.0f;
+        }
+        EXPECT_FLOAT_EQ(snap.entropyAt(Eigen::Vector3d(50.0, 50.0, 50.0)), 1.0f);
+        EXPECT_EQ(snap.num_cells, snap.view.size());
+        EXPECT_GT(snap.num_lethal, 0u);  // walls are obstacles
+        EXPECT_GT(snap.num_free, 0u);    // the floor is traversable
+        EXPECT_NEAR(snap.vacuity_sum, snap.view.totalVacuity(), 1e-6 * snap.num_cells);
+        // The most confident cell is less entropic than the average cell.
+        MapSnapshot::Key best_key;
+        float best_confidence = -1.0f;
+        for (const auto& kv : snap.view.cells()) {
+            if (kv.second.confidence > best_confidence) {
+                best_confidence = kv.second.confidence;
+                best_key = kv.first;
+            }
+        }
+        const double mean_entropy = snap.entropy_sum / snap.num_cells;
+        EXPECT_GT(mean_entropy, 0.0);
+        EXPECT_LE(mean_entropy, 1.0);
+        EXPECT_LT(snap.entropyAt(best_key), mean_entropy);
+        EXPECT_EQ(episode.steps().size(), 4u);
+        EXPECT_EQ(episode.coverage().numHit(), result.num_hit);
+    };
+
+    std::vector<std::string> lines_a, lines_b, lines_c;
+    EpisodeResult a, b, c;
+    std::size_t entropy_a = 0, entropy_b = 0, entropy_c = 0;
+    bool aligned_a = false, aligned_b = false, aligned_c = false;
+    run(3, lines_a, a, entropy_a, aligned_a);
+    run(3, lines_b, b, entropy_b, aligned_b);
+    run(4, lines_c, c, entropy_c, aligned_c);
+
+    // ---- coverage ----
+    EXPECT_EQ(a.frames, 4);
+    EXPECT_EQ(a.num_observable, voxels.size());
+    EXPECT_NEAR(a.c_s, static_cast<double>(a.num_hit) / voxels.size(), 1e-12);
+    EXPECT_GT(a.c_s, 0.3);
+    EXPECT_LT(a.c_s, 0.95);  // the ceiling and the floor under the camera stay unseen
+    EXPECT_GT(a.c_m, 0.3);
+    EXPECT_LE(a.c_m, 1.0);
+    // ---- vacuity: every observed cell carries the oracle's 0.1 ----
+    EXPECT_NEAR(a.mean_observed_vacuity, 0.1, 1e-6);
+    EXPECT_NEAR(a.k, 1.0 - 0.9 * a.c_m, 1e-6);
+    // ---- the planner view agrees with the map ----
+    EXPECT_TRUE(a.snapshot_matches);
+    EXPECT_NEAR(a.c_m_snapshot, a.c_m, 1e-12);
+    EXPECT_NEAR(a.k_snapshot, a.k, 1e-6);
+    EXPECT_TRUE(aligned_a);
+    EXPECT_EQ(entropy_a, a.observed_cells);
+    EXPECT_EQ(a.observed_cells, a.cells);
+    // ---- integrals from the step values, by hand ----
+    JsonValue s0, s1, s2, s3;
+    ASSERT_TRUE(parseJson(lines_a[0], s0));
+    ASSERT_TRUE(parseJson(lines_a[1], s1));
+    ASSERT_TRUE(parseJson(lines_a[2], s2));
+    ASSERT_TRUE(parseJson(lines_a[3], s3));
+    auto num = [](const JsonValue& v, const char* key) { return v.find(key)->number; };
+    const double cs[4] = {num(s0, "c_s"), num(s1, "c_s"), num(s2, "c_s"), num(s3, "c_s")};
+    const double k[4] = {num(s0, "k"), num(s1, "k"), num(s2, "k"), num(s3, "k")};
+    EXPECT_LE(cs[0], cs[1]);
+    EXPECT_LE(cs[1], cs[2]);
+    EXPECT_LE(cs[2], cs[3]);
+    EXPECT_DOUBLE_EQ(num(s3, "path_length"), 30.0);
+    EXPECT_DOUBLE_EQ(num(s2, "sim_time"), 4.0);
+    // 0-5 m, 5-10 m, then half of the 10-30 m step (cut at 20 m).
+    const double cs20 = 0.5 * (cs[2] + cs[3]);
+    const double k20 = 0.5 * (k[2] + k[3]);
+    EXPECT_NEAR(a.cov_rate,
+                (2.5 * (cs[0] + cs[1]) + 2.5 * (cs[1] + cs[2]) + 5.0 * (cs[2] + cs20)) / 20.0,
+                1e-6);
+    EXPECT_NEAR(a.ep_auc,
+                1.0 - (2.5 * (k[0] + k[1]) + 2.5 * (k[1] + k[2]) + 5.0 * (k[2] + k20)) / 20.0,
+                1e-6);
+    ASSERT_EQ(a.c_s_at.size(), 3u);
+    EXPECT_NEAR(a.c_s_at[0], cs[1], 1e-6);   // 5 m
+    EXPECT_NEAR(a.c_s_at[1], cs[2], 1e-6);   // 10 m
+    EXPECT_NEAR(a.c_s_at[2], cs20, 1e-6);    // 20 m
+    // ---- semantics: walls and floor only, both scored ----
+    EXPECT_GT(a.metrics_observed.miou_excl, 0.9);
+    EXPECT_GT(a.metrics_observed.acc, 0.95);
+    EXPECT_LT(a.metrics_all.acc, a.metrics_observed.acc);  // unobserved = wrong
+    EXPECT_EQ(a.metrics_all.n_points, a.eval_counts.queries);
+    EXPECT_EQ(a.metrics_all.n_observed + a.metrics_all.n_unobserved, a.eval_counts.queries);
+    EXPECT_GT(a.eval_counts.not_scored_class, 0);  // the ceiling (21) is not scored
+    EXPECT_LE(a.primitives_total, a.primitives_built_total);
+    EXPECT_GT(a.primitives_total, 0);
+
+    // ---- determinism: same seed, same bytes; another seed, another noise ----
+    EXPECT_EQ(lines_a, lines_b);
+    EXPECT_EQ(resultJson(a), resultJson(b));
+    EXPECT_NE(lines_a, lines_c);
+    EXPECT_TRUE(aligned_b && aligned_c);
+    EXPECT_EQ(entropy_b, b.observed_cells);
+    EXPECT_EQ(entropy_c, c.observed_cells);
+    // The JSON parses and names the primary numbers.
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(resultJson(a), doc, &error)) << error;
+    EXPECT_NEAR(doc.find("cov_rate")->number, a.cov_rate, 1e-6);
+    EXPECT_NEAR(doc.find("ep_auc")->number, a.ep_auc, 1e-6);
+    EXPECT_NEAR(doc.find("miou")->number, a.metrics_all.miou_excl, 1e-6);
+    ASSERT_TRUE(parseJson(timingJson(a), doc, &error)) << error;
+    ASSERT_TRUE(parseJson(protocolJson(config, settings, bounds, config.camera), doc, &error))
+        << error;
+    Provenance provenance;
+    provenance.overrides = config.mapper_overrides;
+    ASSERT_TRUE(parseJson(provenanceJson(provenance), doc, &error)) << error;
+    ASSERT_TRUE(parseJson(loadAverageJson(), doc, &error)) << error;
+    EXPECT_GE(ompThreadLimit(), 1);
+}
+
+TEST(HelixSimEpisode, MapCsvMatchesTheCellViews) {
+    const MapperSettings settings = protocolMapperSettings();
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d::Zero(), 4.0, -1.0, 3.0, 0.05);
+    MapperAdapter adapter(settings, bounds);
+    // A 1 m x 1 m floor patch seen from above.
+    MapperFrame frame;
+    frame.origin = {{0.5f, 0.5f, 1.5f}};
+    for (int i = 0; i < 40; ++i) {
+        for (int j = 0; j < 40; ++j) {
+            frame.xyz.insert(frame.xyz.end(), {0.0125f + 0.025f * i, 0.0125f + 0.025f * j, 0.02f});
+            for (int c = 0; c < kNumSun37; ++c) {
+                frame.alpha.push_back(c == 1 ? 334.0f : 1.0f);
+            }
+            frame.gt.push_back(1);
+            frame.rgb.insert(frame.rgb.end(), 3, static_cast<uint8_t>(0));
+        }
+    }
+    const InsertStats stats = adapter.insert(frame);
+    EXPECT_EQ(stats.points, 1600);
+    EXPECT_GT(stats.primitives, 0);
+    EXPECT_LE(stats.primitives, stats.primitives_built);
+    EXPECT_EQ(adapter.numFrames(), 1);
+    // An empty frame is a no-op.
+    MapperFrame empty;
+    EXPECT_EQ(adapter.insert(empty).points, 0);
+    const std::size_t cells = adapter.numCells();
+    ASSERT_GT(cells, 100u);
+
+    MapSnapshot snap(0.05);
+    adapter.snapshot(snap);
+    EXPECT_EQ(snap.num_cells, cells);
+    EXPECT_EQ(snap.entropy.size(), cells);
+    // The cell under the patch centre: floor, traversable, vacuity 0.1.
+    const hesfm::HelixCell* cell = snap.view.at(Eigen::Vector3d(0.52, 0.52, 0.02));
+    ASSERT_NE(cell, nullptr);
+    EXPECT_EQ(cell->pred_class, 1);
+    EXPECT_NEAR(cell->vacuity, 0.1f, 1e-5f);
+    EXPECT_GE(cell->nav_cost, 0);
+    EXPECT_LE(cell->nav_cost, 50);
+    // Entropy of that cell, recomputed from the map's class posterior.
+    {
+        const auto map_cell = adapter.map().getCell(Eigen::Vector3d(0.52, 0.52, 0.02));
+        ASSERT_TRUE(static_cast<bool>(map_cell));
+        const hesfm::VectorXd p = map_cell->state.getProbabilities();
+        ASSERT_EQ(p.size(), kNumSun37);
+        double h = 0.0;
+        for (int c = 0; c < p.size(); ++c) {
+            if (p(c) > 0.0) {
+                h -= p(c) * std::log(p(c));
+            }
+        }
+        h /= std::log(static_cast<double>(kNumSun37));
+        EXPECT_NEAR(snap.entropyAt(Eigen::Vector3d(0.52, 0.52, 0.02)), h, 1e-5);
+        EXPECT_GT(h, 0.0);
+        EXPECT_LT(h, 1.0);
+        EXPECT_NEAR(cell->confidence, p.maxCoeff(), 1e-6);
+    }
+    // Both map accessors agree at that cell.
+    CellSample via_map, via_view;
+    ASSERT_TRUE(semanticMapQuery(adapter.map())(Eigen::Vector3d(0.525, 0.525, 0.025), via_map));
+    ASSERT_TRUE(snapshotQuery(snap)(Eigen::Vector3d(0.525, 0.525, 0.025), via_view));
+    EXPECT_EQ(via_map.pred_class, via_view.pred_class);
+    EXPECT_NEAR(via_map.vacuity, via_view.vacuity, 1e-6);
+    EXPECT_NEAR(via_map.confidence, via_view.confidence, 1e-6);
+    EXPECT_FALSE(semanticMapQuery(adapter.map())(Eigen::Vector3d(3.0, 3.0, 2.0), via_map));
+    EXPECT_FALSE(snapshotQuery(snap)(Eigen::Vector3d(3.0, 3.0, 2.0), via_view));
+
+    TempDir tmp;
+    std::string error;
+    ASSERT_TRUE(writeMapCsv(adapter.map(), tmp.path + "/map.csv", &error)) << error;
+    std::ifstream in(tmp.path + "/map.csv");
+    std::string line;
+    ASSERT_TRUE(static_cast<bool>(std::getline(in, line)));
+    EXPECT_EQ(line, "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost");
+    std::size_t rows = 0;
+    std::string previous;
+    while (std::getline(in, line)) {
+        EXPECT_LE(previous, line);  // sorted
+        previous = line;
+        ++rows;
+    }
+    EXPECT_EQ(rows, cells);
 }
 
 int main(int argc, char** argv) {
