@@ -19,6 +19,13 @@
  *   path-check     plan a path between every pair of start poses on the cached
  *                  navigable grid (a check of the cache and of the planner).
  *
+ *   replay-human   replay the scan's real camera trajectory (cached poses, real
+ *                  height and pitch) through renderer -> semantic model ->
+ *                  mapper -> metrics. The reference row of the benchmark and
+ *                  the end-to-end check of everything except the planners.
+ *   dump-hbf       write the frames of the same replay as .hbf files so the
+ *                  stock hesfm_benchmark can map them (independent check).
+ *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
  * render-check writes nothing unless --dump or --json is given.
@@ -26,9 +33,16 @@
 
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
+#include "helix_sim/episode.h"
+#include "helix_sim/json_min.h"
+#include "helix_sim/mapper_adapter.h"
+#include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
 #include "helix_sim/prepare.h"
+#include "helix_sim/replay.h"
 #include "helix_sim/scene.h"
+#include "helix_sim/semantic_model.h"
+#include "helix_sim/sim_config.h"
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +54,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -891,13 +906,395 @@ int runPathCheck(Args& args) {
     return (not_navigable == 0 && found == pairs && bad_segments == 0) ? 0 : 1;
 }
 
+// =============================================================================
+// replay-human and dump-hbf
+// =============================================================================
+
+int usageReplay(const char* name) {
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark %s --scan <scan> [options]\n"
+        "  --config <yaml>        simulator protocol, config/helix_sim_scannet.yaml\n"
+        "                         (default: $HELIX_SIM_CONFIG)\n"
+        "  --scannet-root <dir>   dataset root (default: $HELIX_SIM_SCANNET_ROOT)\n"
+        "  --cache-root <dir>     cache written by `prepare` (default: $HELIX_SIM_CACHE_ROOT)\n"
+        "  --out-dir <dir>        output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
+        "  --seed <n>             depth-noise seed (0)\n"
+        "  --budget-m <m>         stop where the path would pass this length; 0 = the whole\n"
+        "                         trajectory (default: budget.path_length_m of the config)\n"
+        "  --pose-stride <k>      use every k-th cached pose (1)\n"
+        "  --max-frames <n>       stop after n frames (0 = no limit)\n"
+        "  --semantic <model>     semantic input model (default: the config's)\n"
+        "  --no-noise             disable depth noise and dropout\n"
+        "  --tag <text>           appended to the output file names\n"
+        "  --label-source <s>     auto | ply | rebuilt (auto)\n",
+        name);
+    if (std::strcmp(name, "dump-hbf") == 0) {
+        std::fprintf(stderr,
+            "  --margin <m>           hesfm_benchmark map margin for the in-process check (2.0)\n"
+            "  --dump-map <csv>       write the in-process map of the check (hesfm_benchmark\n"
+            "                         --dump-map layout, rows sorted)\n"
+            "writes <out-dir>/NNNNNN.hbf + index.json (scripts/benchmark/frame_format.py),\n"
+            "maps the written frames in-process with hesfm_benchmark's bounds rule and prints\n"
+            "the cell count and the matching hesfm_benchmark command\n");
+    } else {
+        std::fprintf(stderr,
+            "replays the cached real camera trajectory (real height, pitch and roll) through\n"
+            "renderer -> semantic model -> mapper -> metrics and writes\n"
+            "<out-dir>/<scan>_human_replay_<model>_s<seed>[_<tag>].steps.jsonl and .json\n");
+    }
+    return 2;
+}
+
+std::string envOr(Args& args, const char* option, const char* variable) {
+    std::string value = args.str(option);
+    if (value.empty()) {
+        const char* env = std::getenv(variable);
+        if (env != nullptr) {
+            value = env;
+        }
+    }
+    return value;
+}
+
+std::string directoryOf(const std::string& path) {
+    const std::size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+
+std::string classNamesJson() {
+    std::string out = "[";
+    for (int c = 0; c < helix_sim::kNumSun37; ++c) {
+        out += (c ? ", " : "") + helix_sim::jsonString(helix_sim::sun37Name(c));
+    }
+    return out + "]";
+}
+
+std::string shellQuote(const std::string& text) {
+    return "'" + text + "'";
+}
+
+int runReplay(Args& args, bool dump_mode) {
+    using namespace helix_sim;
+    const char* name = dump_mode ? "dump-hbf" : "replay-human";
+    const auto wall0 = std::chrono::steady_clock::now();
+    const std::string load_start = loadAverageJson();
+
+    const std::string scan = args.str("scan");
+    const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
+    const std::string root = scannetRoot(args);
+    const std::string cache_root = envOr(args, "cache-root", "HELIX_SIM_CACHE_ROOT");
+    const std::string out_dir = envOr(args, "out-dir", "HELIX_SIM_RUNS_ROOT");
+    const uint64_t seed = static_cast<uint64_t>(args.integer("seed", 0));
+    const double budget_arg = args.num("budget-m", -1.0);
+    const int pose_stride = static_cast<int>(args.integer("pose-stride", 1));
+    const int max_frames = static_cast<int>(args.integer("max-frames", 0));
+    const std::string semantic = args.str("semantic");
+    const bool no_noise = args.flag("no-noise");
+    const std::string tag = args.str("tag");
+    const std::string label_source = args.str("label-source", "auto");
+    const double margin = dump_mode ? args.num("margin", 2.0) : 2.0;
+    const std::string dump_map = dump_mode ? args.str("dump-map") : std::string();
+
+    if (!args.error().empty() || !args.firstUnknown().empty()) {
+        std::fprintf(stderr, "error: %s\n",
+                     !args.error().empty() ? args.error().c_str()
+                                           : ("unknown option --" + args.firstUnknown()).c_str());
+        return usageReplay(name);
+    }
+    if (scan.empty() || config_path.empty() || root.empty() || cache_root.empty() ||
+        out_dir.empty()) {
+        std::fprintf(stderr, "error: --scan, --config, --scannet-root, --cache-root and "
+                             "--out-dir are required\n");
+        return usageReplay(name);
+    }
+
+    // ---- configuration ----
+    std::string error;
+    SimConfig config;
+    if (!loadSimConfig(config_path, config, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    if (no_noise) {
+        config.noise.enabled = false;
+    }
+    if (!semantic.empty()) {
+        config.semantic.model = semantic;
+    }
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error);
+    if (!model) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    MapperSettings mapper;
+    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
+                            model->numClasses(), mapper, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    const double budget_m = budget_arg >= 0.0 ? budget_arg : config.budget_path_m;
+
+    // ---- scene and cache ----
+    SceneLoadOptions load;
+    load.scannet_root = root;
+    load.scan = scan;
+    if (label_source == "auto") {
+        load.label_source = LabelSource::AUTO;
+    } else if (label_source == "ply") {
+        load.label_source = LabelSource::LABELS_PLY;
+    } else if (label_source == "rebuilt") {
+        load.label_source = LabelSource::REBUILT;
+    } else {
+        std::fprintf(stderr, "error: --label-source must be auto, ply or rebuilt\n");
+        return 2;
+    }
+    Scene scene;
+    if (!loadScanNetScene(load, scene, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    Bvh bvh;
+    bvh.build(scene.vertices, scene.faces);
+
+    const std::string cache_dir = cache_root + "/" + scan;
+    VoxelSet voxels;
+    std::vector<RealPose> real_poses;
+    int skipped_nonfinite = 0;
+    if (!readVoxels(cache_dir + "/voxels.bin", voxels, &error) ||
+        !readRealPoses(cache_dir + "/real_poses.txt", real_poses, &skipped_nonfinite, &error)) {
+        std::fprintf(stderr, "error: %s (run `prepare` first)\n", error.c_str());
+        return 1;
+    }
+    if (std::fabs(voxels.resolution - mapper.config.map.resolution) > 1e-9) {
+        std::fprintf(stderr, "error: cache voxel size %.4f differs from the map resolution %.4f\n",
+                     voxels.resolution, mapper.config.map.resolution);
+        return 1;
+    }
+    long long prepare_seed = -1;
+    {
+        JsonValue summary;
+        if (parseJsonFile(cache_dir + "/summary.json", summary, nullptr)) {
+            if (const JsonValue* s = summary.find("seed")) {
+                prepare_seed = static_cast<long long>(s->number);
+            }
+        }
+    }
+
+    const ReplayPlan plan = planReplay(real_poses, pose_stride, budget_m, max_frames,
+                                       config.replay_frame_rate_hz);
+    if (plan.frames.empty()) {
+        std::fprintf(stderr, "error: no pose to replay in %s\n", cache_dir.c_str());
+        return 1;
+    }
+
+    // The replay camera carries the real orientation, so its mount pitch is 0.
+    CameraModel camera = config.camera;
+    camera.mount_pitch_deg = 0.0;
+    const Renderer renderer(scene, bvh, camera);
+    const MapBounds bounds =
+        startCentredBounds(plan.frames.front().sensor_pose.translation(), config.bounds_margin_xy,
+                           config.bounds_z_min, config.bounds_z_max, mapper.config.map.resolution);
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "error: cannot create %s\n", out_dir.c_str());
+        return 1;
+    }
+    const std::string stem = out_dir + "/" + scan + "_human_replay_" + model->name() + "_s" +
+                             std::to_string(seed) + (tag.empty() ? "" : "_" + tag);
+
+    Episode episode(config, mapper, scene, voxels, *model, bounds, seed);
+    if (!dump_mode && !episode.openStepLog(stem + ".steps.jsonl", &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+
+    // ---- frames ----
+    FrameBoundsAccumulator frame_bounds;
+    std::vector<std::string> dumped;  // index.json entries
+    long long dumped_points = 0;
+    for (std::size_t i = 0; i < plan.frames.size(); ++i) {
+        const ReplayFrame& f = plan.frames[i];
+        episode.observe(renderer, f.sensor_pose, f.path_length, f.sim_time,
+                        static_cast<int64_t>(i), 0, f.source_frame);
+        if (dump_mode) {
+            const MapperFrame& mf = episode.lastMapperFrame();
+            char file[32];
+            std::snprintf(file, sizeof(file), "%06zu.hbf", i);
+            if (!writeHbf(out_dir + "/" + file, mf, &error)) {
+                std::fprintf(stderr, "error: %s\n", error.c_str());
+                return 1;
+            }
+            frame_bounds.add(mf);
+            dumped_points += mf.numPoints();
+            dumped.push_back(std::string("{\"file\": \"") + file + "\", \"index\": " +
+                             std::to_string(mf.index) + ", \"n\": " +
+                             std::to_string(mf.numPoints()) + ", \"source_frame\": " +
+                             std::to_string(f.source_frame) + "}");
+        }
+    }
+    const EpisodeResult result = episode.finish();
+
+    Provenance provenance;
+    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty);
+    provenance.config_hash = config.hash;
+    provenance.config_file = config.path;
+    provenance.base_config_file = config.base_config_path;
+    provenance.overrides = config.mapper_overrides;
+    provenance.noise_seed = seed;
+    provenance.mapper_random_seed = mapper.config.primitive.random_seed;
+    provenance.omp_threads = ompThreadLimit();
+
+    if (dump_mode) {
+        // ---- index.json ----
+        {
+            std::ofstream idx(out_dir + "/index.json");
+            idx << "{\n \"sequence\": " << jsonString(scan) << ",\n \"lidar\": \"sim_depth\",\n"
+                << " \"num_classes\": " << model->numClasses() << ",\n \"class_names\": "
+                << classNamesJson() << ",\n \"checkpoint\": " << jsonString(model->name())
+                << ",\n \"world_frame\": \"scannet_axis_aligned\",\n"
+                << " \"is_oracle\": " << (model->isOracle() ? "true" : "false") << ",\n"
+                << " \"labels\": \"mesh vertex label of the hit triangle (sun37)\",\n"
+                << " \"source\": \"helix_sim_benchmark dump-hbf\",\n"
+                << " \"depth_noise_seed\": " << seed << ",\n \"frames\": [\n";
+            for (std::size_t i = 0; i < dumped.size(); ++i) {
+                idx << "  " << dumped[i] << (i + 1 < dumped.size() ? ",\n" : "\n");
+            }
+            idx << " ]\n}\n";
+            if (!idx) {
+                std::fprintf(stderr, "error: cannot write %s/index.json\n", out_dir.c_str());
+                return 1;
+            }
+        }
+        // ---- in-process map of the WRITTEN frames, hesfm_benchmark bounds ----
+        const MapBounds stock_bounds = frame_bounds.bounds(margin);
+        MapperAdapter check(mapper, stock_bounds);
+        MapperFrame mf;
+        for (std::size_t i = 0; i < dumped.size(); ++i) {
+            char file[32];
+            std::snprintf(file, sizeof(file), "%06zu.hbf", i);
+            if (!readHbf(out_dir + "/" + file, mf, &error)) {
+                std::fprintf(stderr, "error: %s\n", error.c_str());
+                return 1;
+            }
+            check.insert(mf);
+        }
+        if (!dump_map.empty() && !writeMapCsv(check.map(), dump_map, &error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+        MapSnapshot check_view(mapper.config.map.resolution);
+        check.snapshot(check_view);
+
+        std::string stock = "hesfm_benchmark --frames " + shellQuote(out_dir) + " --config " +
+                            shellQuote(config.base_config_path) +
+                            " --accumulate --input-stride 1 --bin-size 0";
+        {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), " --margin %g --drop-top-uncertain-pct %g", margin,
+                          mapper.drop_top_uncertain_pct);
+            stock += buf;
+        }
+        for (const auto& kv : config.mapper_overrides) {
+            if (kv.first != "benchmark.drop_top_uncertain_pct") {
+                stock += " --set " + shellQuote(kv.first + "=" + kv.second);
+            }
+        }
+        {
+            std::ofstream js(out_dir + "/helix_sim_dump.json");
+            js << "{\n  \"scan\": " << jsonString(scan) << ",\n  \"frames\": " << dumped.size()
+               << ",\n  \"points\": " << dumped_points
+               << ",\n  \"margin\": " << jsonNumber(margin)
+               << ",\n  \"cells_stock_bounds\": " << check.numCells()
+               << ",\n  \"observed_cells_stock_bounds\": " << check_view.num_cells
+               << ",\n  \"cells_protocol_bounds\": " << result.cells
+               << ",\n  \"observed_cells_protocol_bounds\": " << result.observed_cells
+               << ",\n  \"provenance\": " << provenanceJson(provenance)
+               << ",\n  \"stock_command\": " << jsonString(stock) << "\n}\n";
+        }
+        std::printf("%s dump-hbf frames %zu points %lld cells_stock_bounds %zu "
+                    "observed_cells_stock_bounds %zu cells_protocol_bounds %zu\n",
+                    scan.c_str(), dumped.size(), dumped_points, check.numCells(),
+                    check_view.num_cells, result.cells);
+        std::printf("stock command: %s\n", stock.c_str());
+        return 0;
+    }
+
+    // ---- result ----
+    const double wall_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    {
+        std::ofstream js(stem + ".json");
+        char buf[512];
+        js << "{\n";
+        js << "  \"tool\": \"helix_sim_benchmark\", \"format\": 1, \"subcommand\": \"replay-human\",\n";
+        js << "  \"method\": \"human_replay\", \"scan\": " << jsonString(scan)
+           << ", \"split\": " << jsonString(splitOfScan(config, scan)) << ",\n";
+        js << "  \"is_oracle\": " << (model->isOracle() ? "true" : "false")
+           << ", \"semantic_model\": " << model->describeJson() << ",\n";
+        js << "  \"num_classes\": " << model->numClasses() << ", \"class_names\": "
+           << classNamesJson() << ",\n";
+        js << "  \"provenance\": " << provenanceJson(provenance) << ",\n";
+        js << "  \"prepare\": {\"seed\": " << prepare_seed << ", \"voxels\": " << voxels.size()
+           << ", \"observable\": " << voxels.numObservable()
+           << ", \"label_source\": \""
+           << (scene.label_source == LabelSource::LABELS_PLY ? "labels_ply" : "rebuilt")
+           << "\"},\n";
+        js << "  \"protocol\": " << protocolJson(config, mapper, bounds, camera) << ",\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"budget\": {\"path_length_m\": %.3f, \"max_frames\": %d, "
+                      "\"pose_stride\": %d, \"poses_in_cache\": %d, \"poses_selected\": %d, "
+                      "\"frames_used\": %zu, \"full_path_length\": %.4f, "
+                      "\"skipped_nonfinite_poses\": %d, \"stop_reason\": \"%s\"},\n",
+                      budget_m, max_frames, pose_stride, plan.poses_available,
+                      plan.poses_selected, plan.frames.size(), plan.full_path_length,
+                      skipped_nonfinite, plan.stop_reason.c_str());
+        js << buf;
+        js << "  \"final\": " << resultJson(result) << ",\n";
+        js << "  \"aggregate\": {\"frames\": " << result.frames << ", \"cells\": " << result.cells
+           << ",\n     \"metrics\": " << evalMetricsJson(result.metrics_all)
+           << ",\n     \"metrics_observed\": " << evalMetricsJson(result.metrics_observed)
+           << ",\n     \"metrics_all\": " << evalMetricsJson(result.metrics_all) << "},\n";
+        std::snprintf(buf, sizeof(buf), "%.3f", wall_s);
+        js << "  \"volatile\": {\"load_average_start\": " << load_start
+           << ", \"load_average_end\": " << loadAverageJson() << ", \"wall_seconds\": " << buf
+           << ",\n     \"ms\": " << timingJson(result)
+           << ",\n     \"paths\": {\"config\": " << jsonString(config_path)
+           << ", \"cache\": " << jsonString(cache_dir) << ", \"steps\": "
+           << jsonString(stem + ".steps.jsonl") << ", \"result\": " << jsonString(stem + ".json")
+           << "}}\n";
+        js << "}\n";
+        if (!js) {
+            std::fprintf(stderr, "error: cannot write %s.json\n", stem.c_str());
+            return 1;
+        }
+    }
+    std::printf("%s human_replay %s seed %llu frames %d path %.2f m (full %.2f, stop %s) "
+                "C_s %.4f C_m %.4f K %.4f CovRate %.4f EpAUC %.4f mIoU %.4f (observed %.4f) "
+                "ECE %.4f cells %zu ms/frame render %.1f semantic %.1f mapper %.1f snapshot %.1f "
+                "metrics %.1f\n",
+                scan.c_str(), model->name().c_str(), static_cast<unsigned long long>(seed),
+                result.frames, result.path_length, plan.full_path_length,
+                plan.stop_reason.c_str(), result.c_s, result.c_m, result.k, result.cov_rate,
+                result.ep_auc, result.metrics_all.miou_excl, result.metrics_observed.miou_excl,
+                result.metrics_observed.ece, result.cells, result.ms_render.mean,
+                result.ms_semantic.mean, result.ms_mapper.mean, result.ms_snapshot.mean,
+                result.ms_metrics.mean);
+    std::printf("result: %s.json\n", stem.c_str());
+    return result.snapshot_matches ? 0 : 1;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: helix_sim_benchmark <subcommand> [options]\n"
         "subcommands:\n"
         "  render-check   render a set of poses of one scan and print statistics\n"
         "  prepare        build the per-scan ground truth cache and the start poses\n"
-        "  path-check     plan paths between the start poses on the cached navigable grid\n");
+        "  path-check     plan paths between the start poses on the cached navigable grid\n"
+        "  replay-human   replay the real camera trajectory through renderer, semantic\n"
+        "                 model, mapper and metrics (the reference row)\n"
+        "  dump-hbf       write the frames of a replay as .hbf for the stock hesfm_benchmark\n");
     return 2;
 }
 
@@ -926,6 +1323,12 @@ int main(int argc, char** argv) {
             return usagePrepare();
         }
         return runPrepare(args);
+    }
+    if (command == "replay-human" || command == "dump-hbf") {
+        if (args.has("help")) {
+            return usageReplay(command.c_str());
+        }
+        return runReplay(args, command == "dump-hbf");
     }
     std::fprintf(stderr, "error: unknown subcommand %s\n", command.c_str());
     return usage();
