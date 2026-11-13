@@ -14,19 +14,29 @@
  *
  * Every term is normalized to [0,1] before weighting, so the weights are
  * commensurable. Gain terms are computed from a single ray-casting pass
- * (Fibonacci-lattice rays inside the depth-camera frustum) over a
- * lightweight evidential map view (HelixMapView) that carries, per voxel,
- * the dominant class, confidence, DST vacuity kappa, conflict delta and the
- * evidential navigation cost produced by the HESFM functional layer.
+ * (Fibonacci-lattice rays inside the pinhole frustum of the depth camera,
+ * exact voxel traversal) over a lightweight evidential map view
+ * (HelixMapView) that carries, per voxel, the dominant class, confidence,
+ * DST vacuity kappa, conflict delta and the evidential navigation cost
+ * produced by the HESFM functional layer.
  *
  * The map view treats every stored voxel as a physical surface (HESFM does
  * not carve free space): a ray terminates at the first observed voxel it
- * enters; a ray that reaches max range without entering any observed voxel
- * is an "unknown ray" looking into unmapped space.
+ * enters.
+ *
+ * Two semantics for everything that is not a surface:
+ *  - Legacy, surface only (no HelixOccupancy given): a ray that reaches max
+ *    range without entering any observed voxel is an "unknown ray", and
+ *    every unobserved point has the risk prior rho_u.
+ *  - Occupancy aware (a HelixOccupancy free-space layer is given): a ray is
+ *    an unknown ray only if it enters space no depth ray ever carved; known
+ *    free air has risk 0 and an occupied voxel has risk 1.
  */
 
 #ifndef HESFM_HELIX_UTILITY_H
 #define HESFM_HELIX_UTILITY_H
+
+#include "hesfm/helix_occupancy.h"
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -48,6 +58,8 @@ struct HelixCell {
     float  vacuity    = 1.0f; ///< DST vacuity kappa(x) [0,1], 1 = ignorant
     float  conflict   = 0.0f; ///< DST conflict delta(x) [0,1]
     int8_t nav_cost   = -1;   ///< evidential nav cost: -1 unknown, 0 free .. 100 lethal
+    float  entropy    = 1.0f; ///< normalised Shannon entropy of the class posterior [0,1]
+                              ///< (not used by HelixUtility; for entropy baselines)
 };
 
 /**
@@ -60,20 +72,9 @@ struct HelixCell {
  */
 class HelixMapView {
 public:
-    struct Key {
-        int x = 0, y = 0, z = 0;
-        bool operator==(const Key& o) const {
-            return x == o.x && y == o.y && z == o.z;
-        }
-    };
-    struct KeyHash {
-        size_t operator()(const Key& k) const {
-            size_t h = std::hash<int>()(k.x);
-            h ^= std::hash<int>()(k.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
-            h ^= std::hash<int>()(k.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
+    /// Same key type and keying (origin 0) as the HelixOccupancy grid.
+    using Key = HelixVoxelKey;
+    using KeyHash = HelixVoxelKeyHash;
     using CellMap = std::unordered_map<Key, HelixCell, KeyHash>;
 
     explicit HelixMapView(double resolution = 0.1);
@@ -100,21 +101,28 @@ public:
 
     double resolution() const { return resolution_; }
     size_t size() const { return cells_.size(); }
+    /// Iteration order is unspecified: sort the keys before letting it reach
+    /// any output.
     const CellMap& cells() const { return cells_; }
 
     /// Sum of vacuity over all observed voxels (global epistemic mass),
-    /// cached by finalize().
+    /// cached by finalize(). Accumulated in fixed point (2^-32 steps), so it
+    /// does not depend on the order in which the voxels were inserted.
     double totalVacuity() const { return total_vacuity_; }
 
     /// Fraction of observed voxels whose dominant class is @p cls,
     /// cached by finalize(). Returns 0 for unseen classes.
     double classFrequency(int cls) const;
 
-    /// Observed traversable voxels (nav_cost in [0, free_threshold]) with
-    /// at least one of their 6 face neighbours unobserved.
+    /// LEGACY surface-only frontier rule: observed traversable voxels
+    /// (nav_cost in [0, free_threshold]) with at least one of their 6 face
+    /// neighbours unobserved. HESFM stores surfaces only, so on a real map
+    /// nearly every floor voxel qualifies (the air above it is unobserved).
+    /// Use HelixOccupancy::frontierVoxels() for real free-space frontiers.
+    /// Returned sorted by voxel key.
     std::vector<Eigen::Vector3d> frontierCells(int8_t free_threshold = 50) const;
 
-    /// Observed voxels with vacuity >= min_vacuity.
+    /// Observed voxels with vacuity >= min_vacuity, sorted by voxel key.
     std::vector<Eigen::Vector3d> highVacuityCells(double min_vacuity) const;
 
 private:
@@ -140,12 +148,28 @@ struct HelixWeights {
     double w_3d   = 0.5;   ///< 3D evidential costmap
 };
 
-/// Depth-camera frustum model (defaults: RealSense D455).
+/// Depth-camera pinhole frustum model (defaults: RealSense D455) and its
+/// mount on the robot body. Sensor frame: +X boresight, +Y left, +Z up.
 struct HelixSensorModel {
     double range   = 4.5;    ///< reliable depth range [m]
     double fov_h   = 1.518;  ///< horizontal FOV [rad] (87 deg)
     double fov_v   = 1.012;  ///< vertical FOV [rad] (58 deg)
     int    num_rays = 256;   ///< Fibonacci-lattice rays inside the frustum
+
+    /// Mount pitch [rad]: rotation about the body +Y axis. Positive tilts
+    /// the boresight below the horizon.
+    double mount_pitch_down = 0.0;
+    /// Sensor position in the body (viewpoint) frame [m].
+    Eigen::Vector3d mount_offset = Eigen::Vector3d::Zero();
+};
+
+/// Which stored HESFM cells make a viewpoint invalid (viewpointValid()).
+enum class HelixBodyCollision : uint8_t {
+    /// Any stored cell touching the body ball. Every stored HESFM voxel is a
+    /// physical surface and HELIX plans for a flying camera.
+    ANY_CELL = 0,
+    /// Only cells with nav_cost >= lethal_cost.
+    LETHAL_ONLY = 1,
 };
 
 struct HelixUtilityConfig {
@@ -154,6 +178,7 @@ struct HelixUtilityConfig {
 
     /// Per-class task-relevance weights phi_c in [0,1] (TR term).
     /// Classes beyond the vector (or an empty vector) default to 0.5.
+    /// HelixUtility clamps every entry to [0,1] (non-finite -> 0).
     std::vector<double> task_relevance;
 
     double obs_decay   = 0.9;   ///< evidential EMA decay gamma (MapConfig::evidential_ema_decay)
@@ -170,6 +195,12 @@ struct HelixUtilityConfig {
     double robot_radius     = 0.3;  ///< body ball for C3D averaging [m]
     double unknown_risk     = 0.5;  ///< rho for unobserved voxels
     int8_t lethal_cost      = 90;   ///< nav_cost >= this is lethal
+
+    // Viewpoint validity
+    HelixBodyCollision body_collision = HelixBodyCollision::ANY_CELL;
+    /// With a free-space layer the viewpoint voxel must be FREE; true also
+    /// accepts an UNKNOWN voxel (never an OCCUPIED one).
+    bool allow_unknown_viewpoint = false;
 };
 
 // =============================================================================
@@ -195,31 +226,72 @@ public:
         HelixMapView::Key key;
         HelixCell cell;
     };
+    /**
+     * Every ray falls in exactly one class:
+     *   num_rays = hits.size() + num_unknown + num_blocked + num_free.
+     *
+     *  - hit      the ray entered an observed HESFM cell (R_h);
+     *  - unknown  R_u. Without a free-space layer: the ray reached max range
+     *             without entering an observed cell. With one: the ray
+     *             entered an occupancy-UNKNOWN voxel first;
+     *  - blocked  (free-space layer only) the ray entered an
+     *             occupancy-OCCUPIED voxel that has no HESFM cell;
+     *  - free     (free-space layer only) the ray reached max range through
+     *             known-free space.
+     * Blocked and free rays count in N only.
+     */
     struct RayStats {
-        int num_rays    = 0;        ///< total rays cast
-        int num_unknown = 0;        ///< rays reaching max range with no observed voxel
+        int num_rays    = 0;        ///< N, total rays cast
+        int num_unknown = 0;        ///< |R_u|
+        int num_blocked = 0;        ///< ended at an occupied voxel with no HESFM cell
+        int num_free    = 0;        ///< reached max range through known-free space
         std::vector<RayHit> hits;   ///< first observed voxel per ray (<= 1 per ray)
     };
 
     HelixUtility();
     explicit HelixUtility(const HelixUtilityConfig& config);
 
+    /// Stores the config. Task-relevance weights are clamped to [0,1].
     void setConfig(const HelixUtilityConfig& config);
     const HelixUtilityConfig& config() const { return config_; }
 
     /**
      * @brief Evaluate all seven terms and the total utility U(v).
      * @param map        evidential map view (finalize() must have been called)
-     * @param viewpoint  candidate viewpoint; boresight is the +X axis
+     * @param viewpoint  candidate body pose; the camera boresight is the +X
+     *                   axis of sensorPose(viewpoint)
      * @param robot_pose current robot pose (for MC and the approach path)
+     * @param occupancy  free-space layer, or nullptr for the legacy
+     *                   surface-only semantics
      */
     HelixTerms evaluate(const HelixMapView& map,
                         const Eigen::Isometry3d& viewpoint,
-                        const Eigen::Isometry3d& robot_pose) const;
+                        const Eigen::Isometry3d& robot_pose,
+                        const HelixOccupancy* occupancy = nullptr) const;
 
-    /// March all frustum rays from @p viewpoint (step = map resolution).
+    /**
+     * @brief Cast all frustum rays from the sensor mounted at @p viewpoint.
+     *
+     * Exact voxel traversal (3D DDA) on the HelixMapView grid out to the
+     * sensor range, so a ray cannot tunnel through a one-voxel wall. The
+     * voxel containing the sensor is skipped: a sensor inside an observed
+     * voxel does not hit itself.
+     *
+     * At each voxel entered, in this order: an observed HESFM cell ends the
+     * ray as a hit (it takes precedence even where @p occupancy says free);
+     * else, with @p occupancy, an UNKNOWN voxel ends it as an unknown ray
+     * and an OCCUPIED voxel as a blocked ray. The occupancy state is read at
+     * the centre of the map voxel, which is exact when the occupancy
+     * resolution is an integer multiple of the map resolution.
+     */
     RayStats castRays(const HelixMapView& map,
-                      const Eigen::Isometry3d& viewpoint) const;
+                      const Eigen::Isometry3d& viewpoint,
+                      const HelixOccupancy* occupancy = nullptr) const;
+
+    /// Sensor pose for a body pose: viewpoint * translate(mount_offset) *
+    /// Ry(mount_pitch_down).
+    static Eigen::Isometry3d sensorPose(const HelixSensorModel& sensor,
+                                        const Eigen::Isometry3d& viewpoint);
 
     // ── individual terms (exposed for unit tests and ablation) ────────────
 
@@ -233,6 +305,7 @@ public:
     /// TR(v) = mean over hits of phi_c * u_res, with residual uncertainty
     /// u_res = 0.5 * (kappa + (1 - confidence)) — task-relevant regions are
     /// only rewarded while they are still uncertain (no confirmation bias).
+    /// Clamped to [0,1].
     double taskRelevance(const RayStats& rays) const;
 
     /// UR(v) = (1 - gamma) * sum over distinct hit voxels of
@@ -247,25 +320,54 @@ public:
 
     /// Risk(v) = 0.7 * max rho over the clearance ball at v
     ///         + 0.3 * mean rho along the straight robot->v segment,
-    /// with rho = nav_cost/100 for observed voxels and unknown_risk otherwise.
+    /// with rho = pointRisk().
     double collisionRisk(const HelixMapView& map,
                          const Eigen::Vector3d& viewpoint_position,
-                         const Eigen::Vector3d& robot_position) const;
+                         const Eigen::Vector3d& robot_position,
+                         const HelixOccupancy* occupancy = nullptr) const;
 
     /// C3D(v) = mean rho over the robot body ball centred at v — the
     /// evidential 3D costmap (occupancy + traversability + uncertainty
     /// mark-up via the functional layer's nav_cost) sampled at the goal.
     double costmap3D(const HelixMapView& map,
-                     const Eigen::Vector3d& viewpoint_position) const;
+                     const Eigen::Vector3d& viewpoint_position,
+                     const HelixOccupancy* occupancy = nullptr) const;
 
-    /// Low-discrepancy (golden-ratio lattice) ray directions inside the
-    /// frustum, in the sensor frame (+X boresight).
+    /**
+     * @brief rho(q) in [0,1]: normalised risk of the point q.
+     *
+     * An HESFM cell at q: nav_cost/100 (nav_cost < 0 gives unknown_risk).
+     * No cell, with @p occupancy: FREE 0, OCCUPIED 1, UNKNOWN unknown_risk.
+     * No cell, no occupancy: unknown_risk.
+     */
+    double pointRisk(const HelixMapView& map,
+                     const Eigen::Vector3d& position,
+                     const HelixOccupancy* occupancy = nullptr) const;
+
+    /**
+     * @brief Can the robot body be at @p position?
+     *
+     * False if a stored HESFM cell selected by config().body_collision has
+     * its voxel intersecting the robot_radius ball at @p position. With
+     * @p occupancy (may be nullptr) also false if the voxel at @p position
+     * is OCCUPIED, or UNKNOWN while allow_unknown_viewpoint is false, or if
+     * any OCCUPIED voxel intersects the body ball.
+     */
+    bool viewpointValid(const HelixMapView& map,
+                        const HelixOccupancy* occupancy,
+                        const Eigen::Vector3d& position) const;
+
+    /**
+     * @brief Ray directions of the pinhole frustum in the sensor frame
+     *        (+X boresight, +Y left, +Z up), unit length.
+     *
+     * Golden-ratio (Fibonacci) lattice over the image-plane rectangle
+     * [-tan(fov_h/2), tan(fov_h/2)] x [-tan(fov_v/2), tan(fov_v/2)] at
+     * depth 1, so every ray lies inside the fov_h x fov_v frustum.
+     */
     static std::vector<Eigen::Vector3d> frustumRays(const HelixSensorModel& sensor);
 
 private:
-    /// rho(q): normalized occupancy risk of the voxel containing q.
-    double pointRisk(const HelixMapView& map, const Eigen::Vector3d& position) const;
-
     /// phi_c with default 0.5 for classes outside task_relevance.
     double relevanceOf(int cls) const;
 
