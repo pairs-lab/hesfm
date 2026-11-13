@@ -345,6 +345,46 @@ target_link_libraries(hesfm_benchmark
 )
 
 ## ==========================================================================
+## HELIX teleport simulator (offline exploration benchmark on ScanNet meshes;
+## no ROS master required, same as hesfm_benchmark)
+## ==========================================================================
+
+add_library(hesfm_helix_sim STATIC
+  src/tools/helix_sim/json_min.cpp
+  src/tools/helix_sim/scene.cpp
+  src/tools/helix_sim/bvh.cpp
+  src/tools/helix_sim/camera.cpp
+)
+
+target_include_directories(hesfm_helix_sim PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
+)
+
+add_dependencies(hesfm_helix_sim
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+
+target_link_libraries(hesfm_helix_sim
+  hesfm_core
+  ${catkin_LIBRARIES}
+)
+
+add_executable(helix_sim_benchmark
+  src/tools/helix_sim_benchmark.cpp
+)
+
+target_link_libraries(helix_sim_benchmark
+  hesfm_helix_sim
+  hesfm_core
+  ${catkin_LIBRARIES}
+)
+
+install(TARGETS helix_sim_benchmark
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+## ==========================================================================
 ## Nodelets
 ## ==========================================================================
 
@@ -509,6 +549,15 @@ if(CATKIN_ENABLE_TESTING)
   ## End-to-end core pipeline (uncertainty → primitives → map → costmap → corridors)
   catkin_add_gtest(test_integration test/test_integration.cpp)
   target_link_libraries(test_integration
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## HELIX teleport simulator: scene loader, BVH, camera, depth noise
+  catkin_add_gtest(test_helix_sim test/test_helix_sim.cpp)
+  target_link_libraries(test_helix_sim
+    hesfm_helix_sim
     hesfm_core
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}

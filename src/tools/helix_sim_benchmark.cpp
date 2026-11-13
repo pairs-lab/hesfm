@@ -1,0 +1,525 @@
+/**
+ * @file helix_sim_benchmark.cpp
+ * @brief Offline teleport-camera exploration benchmark on ScanNet meshes.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * ROS-free. A simulated depth camera is placed at chosen poses; depth and
+ * semantics are rendered from the labelled ground-truth mesh.
+ *
+ * Subcommands
+ *   render-check   load a scan, render a set of poses, print the hit fraction,
+ *                  the in-range fraction, the label histogram and the time per
+ *                  frame. Optionally dump the noise-free depth for an
+ *                  independent check (scripts/benchmark/helix_sim_check_render.py).
+ *
+ * The dataset root comes from --scannet-root or the environment variable
+ * HELIX_SIM_SCANNET_ROOT. Nothing is written unless --dump or --json is given.
+ */
+
+#include "helix_sim/bvh.h"
+#include "helix_sim/camera.h"
+#include "helix_sim/scene.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using helix_sim::Bvh;
+using helix_sim::CameraModel;
+using helix_sim::RenderedFrame;
+using helix_sim::Scene;
+
+constexpr double kPi = 3.14159265358979323846;
+
+// =============================================================================
+// Command line
+// =============================================================================
+
+/// "--key value" options and bare "--flag" switches.
+class Args {
+public:
+    Args(int argc, char** argv, int first) {
+        for (int i = first; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a.rfind("--", 0) != 0) {
+                error_ = "unexpected argument: " + a;
+                return;
+            }
+            a = a.substr(2);
+            // Values may start with '-' (negative numbers) but never with "--".
+            if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+                values_[a] = argv[++i];
+            } else {
+                values_[a] = "";
+            }
+        }
+    }
+
+    const std::string& error() const { return error_; }
+    bool has(const std::string& key) const { return values_.count(key) > 0; }
+
+    std::string str(const std::string& key, const std::string& fallback = "") {
+        used_.push_back(key);
+        const auto it = values_.find(key);
+        return it == values_.end() ? fallback : it->second;
+    }
+    double num(const std::string& key, double fallback) {
+        const std::string s = str(key);
+        return s.empty() ? fallback : std::strtod(s.c_str(), nullptr);
+    }
+    long long integer(const std::string& key, long long fallback) {
+        const std::string s = str(key);
+        return s.empty() ? fallback : std::strtoll(s.c_str(), nullptr, 10);
+    }
+    bool flag(const std::string& key) {
+        used_.push_back(key);
+        return values_.count(key) > 0;
+    }
+
+    /// First option that no accessor asked for (a typo), empty if none.
+    std::string firstUnknown() const {
+        for (const auto& kv : values_) {
+            if (std::find(used_.begin(), used_.end(), kv.first) == used_.end()) {
+                return kv.first;
+            }
+        }
+        return "";
+    }
+
+private:
+    std::map<std::string, std::string> values_;
+    std::vector<std::string> used_;
+    std::string error_;
+};
+
+std::string scannetRoot(Args& args) {
+    std::string root = args.str("scannet-root");
+    if (root.empty()) {
+        const char* env = std::getenv("HELIX_SIM_SCANNET_ROOT");
+        if (env != nullptr) {
+            root = env;
+        }
+    }
+    return root;
+}
+
+/// Seeded 64-bit generator for pose sampling (splitmix64).
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) : state(seed) {}
+    uint64_t next() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    double uniform() { return (static_cast<double>(next() >> 11) + 0.5) / 9007199254740992.0; }
+};
+
+struct Pose4 {
+    double x, y, z, yaw;  // yaw [rad]
+};
+
+bool parsePoses(const std::string& text, std::vector<Pose4>& poses) {
+    std::stringstream all(text);
+    std::string item;
+    while (std::getline(all, item, ';')) {
+        if (item.empty()) {
+            continue;
+        }
+        std::replace(item.begin(), item.end(), ',', ' ');
+        std::istringstream ss(item);
+        Pose4 p;
+        double yaw_deg;
+        if (!(ss >> p.x >> p.y >> p.z >> yaw_deg)) {
+            return false;
+        }
+        p.yaw = yaw_deg * kPi / 180.0;
+        poses.push_back(p);
+    }
+    return !poses.empty();
+}
+
+// =============================================================================
+// render-check
+// =============================================================================
+
+int usageRenderCheck() {
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark render-check --scan <scan> [options]\n"
+        "  --scannet-root <dir>   dataset root (default: $HELIX_SIM_SCANNET_ROOT)\n"
+        "  --poses \"x,y,z,yaw_deg;...\"  explicit body poses (axis-aligned frame)\n"
+        "  --num-poses <N>        number of sampled poses when --poses is absent (8)\n"
+        "  --sample centre|bbox   centre: along the long centre line of the bounding box,\n"
+        "                         yaw stepping 45 deg; bbox: seeded uniform in the box\n"
+        "                         (0.3 m inset) with uniform yaw (default centre)\n"
+        "  --height <m>           z of sampled poses (1.2)\n"
+        "  --pitch-deg <deg>      mount pitch, positive down (20)\n"
+        "  --seed <n>             seed of pose sampling and depth noise (0)\n"
+        "  --no-noise             disable depth noise and dropout\n"
+        "  --label-source auto|ply|rebuilt   (auto)\n"
+        "  --brute-force <K>      also check K rays per pose against brute force (0)\n"
+        "  --dump <file>          write poses + noise-free range + triangle ids\n"
+        "  --json <file>          write the summary as JSON\n");
+    return 2;
+}
+
+int runRenderCheck(Args& args) {
+    using clock = std::chrono::steady_clock;
+
+    helix_sim::SceneLoadOptions load;
+    load.scannet_root = scannetRoot(args);
+    load.scan = args.str("scan");
+    const std::string label_source = args.str("label-source", "auto");
+    const std::string poses_text = args.str("poses");
+    const int num_poses = static_cast<int>(args.integer("num-poses", 8));
+    const std::string sample = args.str("sample", "centre");
+    const double height = args.num("height", 1.2);
+    const uint64_t seed = static_cast<uint64_t>(args.integer("seed", 0));
+    const bool no_noise = args.flag("no-noise");
+    const int brute_force = static_cast<int>(args.integer("brute-force", 0));
+    const std::string dump_path = args.str("dump");
+    const std::string json_path = args.str("json");
+    CameraModel camera;
+    camera.mount_pitch_deg = args.num("pitch-deg", camera.mount_pitch_deg);
+
+    if (!args.error().empty() || !args.firstUnknown().empty()) {
+        std::fprintf(stderr, "error: %s\n",
+                     !args.error().empty() ? args.error().c_str()
+                                           : ("unknown option --" + args.firstUnknown()).c_str());
+        return usageRenderCheck();
+    }
+    if (load.scan.empty() || load.scannet_root.empty()) {
+        std::fprintf(stderr, "error: --scan and a dataset root are required\n");
+        return usageRenderCheck();
+    }
+    if (label_source == "auto") {
+        load.label_source = helix_sim::LabelSource::AUTO;
+    } else if (label_source == "ply") {
+        load.label_source = helix_sim::LabelSource::LABELS_PLY;
+    } else if (label_source == "rebuilt") {
+        load.label_source = helix_sim::LabelSource::REBUILT;
+    } else {
+        std::fprintf(stderr, "error: bad --label-source %s\n", label_source.c_str());
+        return usageRenderCheck();
+    }
+    if (sample != "centre" && sample != "bbox") {
+        std::fprintf(stderr, "error: bad --sample %s\n", sample.c_str());
+        return usageRenderCheck();
+    }
+
+    // ---- scene ----
+    Scene scene;
+    std::string error;
+    const auto t_load0 = clock::now();
+    if (!helix_sim::loadScanNetScene(load, scene, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    const double load_ms = std::chrono::duration<double, std::milli>(clock::now() - t_load0).count();
+
+    std::size_t labelled = 0;
+    std::size_t with_instance = 0;
+    for (std::size_t i = 0; i < scene.numVertices(); ++i) {
+        labelled += scene.vertex_sun37[i] != helix_sim::kIgnoreLabel ? 1U : 0U;
+        with_instance += scene.vertex_instance[i] >= 0 ? 1U : 0U;
+    }
+    const double labelled_frac = static_cast<double>(labelled) / scene.numVertices();
+    const double instance_frac = static_cast<double>(with_instance) / scene.numVertices();
+
+    const auto t_bvh0 = clock::now();
+    Bvh bvh;
+    bvh.build(scene.vertices, scene.faces);
+    const double bvh_ms = std::chrono::duration<double, std::milli>(clock::now() - t_bvh0).count();
+
+    const char* source_name =
+        scene.label_source == helix_sim::LabelSource::LABELS_PLY ? "labels_ply" : "rebuilt";
+    std::printf("scan %s: %zu vertices, %zu faces, %zu instances\n", scene.name.c_str(),
+                scene.numVertices(), scene.numFaces(), scene.instances.size());
+    std::printf("bbox [%.3f %.3f %.3f] .. [%.3f %.3f %.3f] (axis-aligned)\n", scene.bbox_min.x(),
+                scene.bbox_min.y(), scene.bbox_min.z(), scene.bbox_max.x(), scene.bbox_max.y(),
+                scene.bbox_max.z());
+    std::printf("labels: source %s, sun37-labelled vertices %.4f, vertices with an instance %.4f, "
+                "unknown raw labels %d, duplicate segments %d\n",
+                source_name, labelled_frac, instance_frac, scene.num_unknown_raw_labels,
+                scene.num_duplicate_segments);
+    if (scene.rebuilt_vs_labels_ply >= 0.0) {
+        std::printf("rebuilt labels vs labels.ply: agreement %.6f\n", scene.rebuilt_vs_labels_ply);
+    } else {
+        std::printf("rebuilt labels vs labels.ply: n/a (no labels.ply)\n");
+    }
+    std::printf("bvh: %zu nodes, depth %d, build %.1f ms (scene load %.1f ms)\n", bvh.numNodes(),
+                bvh.maxDepth(), bvh_ms, load_ms);
+
+    // ---- poses ----
+    std::vector<Pose4> poses;
+    std::string pose_source;
+    if (!poses_text.empty()) {
+        if (!parsePoses(poses_text, poses)) {
+            std::fprintf(stderr, "error: cannot parse --poses\n");
+            return usageRenderCheck();
+        }
+        pose_source = "explicit";
+    } else if (sample == "centre") {
+        // Along the centre line of the longer horizontal side, 25 % .. 75 %.
+        const Eigen::Vector3d lo = scene.bbox_min.cast<double>();
+        const Eigen::Vector3d hi = scene.bbox_max.cast<double>();
+        const Eigen::Vector3d centre = 0.5 * (lo + hi);
+        const int long_axis = (hi.x() - lo.x()) >= (hi.y() - lo.y()) ? 0 : 1;
+        for (int i = 0; i < num_poses; ++i) {
+            const double s = num_poses > 1 ? 0.25 + 0.5 * i / (num_poses - 1) : 0.5;
+            Pose4 p{centre.x(), centre.y(), height, (i % 8) * kPi / 4.0};
+            (long_axis == 0 ? p.x : p.y) = lo[long_axis] + s * (hi[long_axis] - lo[long_axis]);
+            poses.push_back(p);
+        }
+        pose_source = "centre";
+    } else {
+        SplitMix64 rng(seed);
+        const double inset = 0.3;
+        for (int i = 0; i < num_poses; ++i) {
+            Pose4 p;
+            p.x = scene.bbox_min.x() + inset +
+                  rng.uniform() * std::max(0.0, scene.bbox_max.x() - scene.bbox_min.x() - 2 * inset);
+            p.y = scene.bbox_min.y() + inset +
+                  rng.uniform() * std::max(0.0, scene.bbox_max.y() - scene.bbox_min.y() - 2 * inset);
+            p.z = height;
+            p.yaw = (2.0 * rng.uniform() - 1.0) * kPi;
+            poses.push_back(p);
+        }
+        pose_source = "bbox";
+    }
+
+    // ---- render ----
+    helix_sim::Renderer renderer(scene, bvh, camera);
+    helix_sim::RenderOptions options;
+    options.noise.enabled = !no_noise;
+    options.key.seed = seed;
+
+    std::ofstream dump;
+    if (!dump_path.empty()) {
+        dump.open(dump_path, std::ios::binary);
+        if (!dump) {
+            std::fprintf(stderr, "error: cannot write %s\n", dump_path.c_str());
+            return 1;
+        }
+        const char magic[8] = {'H', 'S', 'I', 'M', 'R', 'C', '1', '\0'};
+        const int32_t header_int[4] = {camera.width, camera.height,
+                                       static_cast<int32_t>(poses.size()), 0};
+        const double header_double[5] = {camera.hfov_deg, camera.vfov_deg, camera.mount_pitch_deg,
+                                         camera.range_min, camera.range_max};
+        dump.write(magic, sizeof(magic));
+        dump.write(reinterpret_cast<const char*>(header_int), sizeof(header_int));
+        dump.write(reinterpret_cast<const char*>(header_double), sizeof(header_double));
+    }
+
+    const long long pixels_per_frame = camera.numPixels();
+    long long rays = 0, hits = 0, in_range = 0, backface = 0, returns = 0, free_rays = 0;
+    long long too_close = 0, drop_random = 0, drop_incidence = 0, noise_out = 0;
+    long long ignore_in_range = 0;
+    long long brute_checked = 0, brute_mismatch = 0;
+    std::vector<long long> label_hist(helix_sim::kNumSun37, 0);
+    std::vector<double> frame_ms;
+    RenderedFrame frame;
+
+    for (std::size_t k = 0; k < poses.size(); ++k) {
+        const Pose4& p = poses[k];
+        const Eigen::Isometry3d body = helix_sim::makeBodyPose(p.x, p.y, p.z, p.yaw);
+        options.key.step = static_cast<int64_t>(k);
+        options.key.frame_index = 0;
+        const auto t0 = clock::now();
+        renderer.render(body, options, frame);
+        frame_ms.push_back(std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+
+        rays += pixels_per_frame;
+        hits += frame.num_hits;
+        in_range += frame.num_in_range;
+        backface += frame.num_backface;
+        returns += static_cast<long long>(frame.returns.size());
+        free_rays += static_cast<long long>(frame.free_rays.size());
+        too_close += frame.num_too_close;
+        drop_random += frame.num_dropout_random;
+        drop_incidence += frame.num_dropout_incidence;
+        noise_out += frame.num_noise_out_of_range;
+        for (long long i = 0; i < pixels_per_frame; ++i) {
+            if (!frame.in_range[i]) {
+                continue;
+            }
+            if (frame.label[i] == helix_sim::kIgnoreLabel) {
+                ++ignore_in_range;
+            } else {
+                ++label_hist[frame.label[i]];
+            }
+        }
+
+        if (brute_force > 0) {
+            SplitMix64 pick(seed * 1000003ULL + k);
+            for (int b = 0; b < brute_force; ++b) {
+                const std::size_t i = static_cast<std::size_t>(pick.next() % pixels_per_frame);
+                const helix_sim::RayHit ref = bvh.bruteForceClosestHit(
+                    frame.origin, frame.sensor_rotation *
+                                      camera.pixelRaySensor((i % camera.width) + 0.5,
+                                                            (i / camera.width) + 0.5));
+                ++brute_checked;
+                const bool same_hit = ref.tri == frame.triangle[i];
+                const bool same_t = !ref.valid() ||
+                                    static_cast<float>(ref.t) == frame.range_true[i];
+                brute_mismatch += (same_hit && same_t) ? 0 : 1;
+            }
+        }
+
+        if (dump.is_open()) {
+            const double pose[4] = {p.x, p.y, p.z, p.yaw};
+            dump.write(reinterpret_cast<const char*>(pose), sizeof(pose));
+            dump.write(reinterpret_cast<const char*>(frame.range_true.data()),
+                       static_cast<std::streamsize>(frame.range_true.size() * sizeof(float)));
+            dump.write(reinterpret_cast<const char*>(frame.triangle.data()),
+                       static_cast<std::streamsize>(frame.triangle.size() * sizeof(int32_t)));
+        }
+    }
+    if (dump.is_open()) {
+        dump.close();
+        if (!dump) {
+            std::fprintf(stderr, "error: write failed: %s\n", dump_path.c_str());
+            return 1;
+        }
+    }
+
+    // ---- report ----
+    std::vector<double> sorted_ms = frame_ms;
+    std::sort(sorted_ms.begin(), sorted_ms.end());
+    double mean_ms = 0.0;
+    for (double v : frame_ms) {
+        mean_ms += v;
+    }
+    mean_ms /= std::max<std::size_t>(1, frame_ms.size());
+    const double median_ms = sorted_ms.empty() ? 0.0 : sorted_ms[sorted_ms.size() / 2];
+    const double max_ms = sorted_ms.empty() ? 0.0 : sorted_ms.back();
+    const double denom = static_cast<double>(std::max(1LL, rays));
+    const double in_range_denom = static_cast<double>(std::max(1LL, in_range));
+
+    std::printf("camera: %dx%d, %.0fx%.0f deg, range %.2f-%.2f m, mount pitch %.1f deg down, "
+                "noise %s, seed %llu\n",
+                camera.width, camera.height, camera.hfov_deg, camera.vfov_deg, camera.range_min,
+                camera.range_max, camera.mount_pitch_deg, no_noise ? "off" : "on",
+                static_cast<unsigned long long>(seed));
+    std::printf("poses: %zu (%s), %lld rays\n", poses.size(), pose_source.c_str(), rays);
+    std::printf("hit fraction (any range)      %.4f\n", hits / denom);
+    std::printf("in-range fraction (%.1f-%.1f m) %.4f\n", camera.range_min, camera.range_max,
+                in_range / denom);
+    std::printf("returns after noise           %.4f\n", returns / denom);
+    std::printf("free rays (no return <= %.1f m) %.4f\n", camera.range_max, free_rays / denom);
+    std::printf("too close %.4f, random dropout %.4f, incidence dropout %.4f, "
+                "noise out of range %.6f\n",
+                too_close / denom, drop_random / denom, drop_incidence / denom, noise_out / denom);
+    std::printf("back-face among in-range hits %.4f\n", backface / in_range_denom);
+    std::printf("label histogram over in-range noise-free hits:\n");
+    for (int c = 0; c < helix_sim::kNumSun37; ++c) {
+        if (label_hist[c] > 0) {
+            std::printf("  %2d %-14s %9lld  %.4f\n", c, helix_sim::sun37Name(c), label_hist[c],
+                        label_hist[c] / in_range_denom);
+        }
+    }
+    std::printf("  %2d %-14s %9lld  %.4f\n", 255, "ignore", ignore_in_range,
+                ignore_in_range / in_range_denom);
+    std::printf("render time per frame: mean %.2f ms, median %.2f ms, max %.2f ms "
+                "(single thread)\n", mean_ms, median_ms, max_ms);
+    if (brute_force > 0) {
+        std::printf("brute-force check: %lld rays, %lld mismatches\n", brute_checked,
+                    brute_mismatch);
+    }
+    if (!dump_path.empty()) {
+        std::printf("dump: %s\n", dump_path.c_str());
+    }
+
+    if (!json_path.empty()) {
+        std::ofstream js(json_path);
+        if (!js) {
+            std::fprintf(stderr, "error: cannot write %s\n", json_path.c_str());
+            return 1;
+        }
+        char buf[256];
+        js << "{\n";
+        js << "  \"scan\": \"" << scene.name << "\",\n";
+        js << "  \"vertices\": " << scene.numVertices() << ",\n";
+        js << "  \"faces\": " << scene.numFaces() << ",\n";
+        js << "  \"instances\": " << scene.instances.size() << ",\n";
+        js << "  \"label_source\": \"" << source_name << "\",\n";
+        std::snprintf(buf, sizeof(buf), "%.6f", scene.rebuilt_vs_labels_ply);
+        js << "  \"rebuilt_vs_labels_ply\": " << buf << ",\n";
+        js << "  \"pose_source\": \"" << pose_source << "\",\n";
+        js << "  \"poses\": " << poses.size() << ",\n";
+        js << "  \"seed\": " << seed << ",\n";
+        js << "  \"noise\": " << (no_noise ? "false" : "true") << ",\n";
+        std::snprintf(buf, sizeof(buf), "%.1f", camera.mount_pitch_deg);
+        js << "  \"mount_pitch_deg\": " << buf << ",\n";
+        js << "  \"rays\": " << rays << ",\n";
+        js << "  \"hits\": " << hits << ",\n";
+        js << "  \"in_range\": " << in_range << ",\n";
+        js << "  \"returns\": " << returns << ",\n";
+        js << "  \"free_rays\": " << free_rays << ",\n";
+        js << "  \"too_close\": " << too_close << ",\n";
+        js << "  \"dropout_random\": " << drop_random << ",\n";
+        js << "  \"dropout_incidence\": " << drop_incidence << ",\n";
+        js << "  \"noise_out_of_range\": " << noise_out << ",\n";
+        js << "  \"backface_in_range\": " << backface << ",\n";
+        js << "  \"ignore_in_range\": " << ignore_in_range << ",\n";
+        js << "  \"label_histogram\": {";
+        bool first = true;
+        for (int c = 0; c < helix_sim::kNumSun37; ++c) {
+            if (label_hist[c] > 0) {
+                js << (first ? "" : ", ") << "\"" << helix_sim::sun37Name(c)
+                   << "\": " << label_hist[c];
+                first = false;
+            }
+        }
+        js << "},\n";
+        js << "  \"brute_force_checked\": " << brute_checked << ",\n";
+        js << "  \"brute_force_mismatch\": " << brute_mismatch << ",\n";
+        // Timing is the only non-deterministic part of this file.
+        std::snprintf(buf, sizeof(buf),
+                      "{\"render_ms_mean\": %.3f, \"render_ms_median\": %.3f, "
+                      "\"render_ms_max\": %.3f, \"bvh_build_ms\": %.1f, \"scene_load_ms\": %.1f}",
+                      mean_ms, median_ms, max_ms, bvh_ms, load_ms);
+        js << "  \"timing\": " << buf << "\n";
+        js << "}\n";
+    }
+    return brute_mismatch == 0 ? 0 : 1;
+}
+
+int usage() {
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark <subcommand> [options]\n"
+        "subcommands:\n"
+        "  render-check   render a set of poses of one scan and print statistics\n");
+    return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        return usage();
+    }
+    const std::string command = argv[1];
+    Args args(argc, argv, 2);
+    if (command == "render-check") {
+        if (args.has("help")) {
+            return usageRenderCheck();
+        }
+        return runRenderCheck(args);
+    }
+    std::fprintf(stderr, "error: unknown subcommand %s\n", command.c_str());
+    return usage();
+}
