@@ -205,7 +205,7 @@ struct HelixObjectDetectorConfig {
     int num_classes = 13;
 
     /// Classes that may form object landmarks.
-    std::vector<int> object_classes = {2, 3, 4, 5, 7, 9};
+    std::vector<int> object_classes = {2, 3, 4, 5, 6, 7, 9};
     /// Classes that are NEVER objects, even when listed above.
     std::vector<int> structural_classes = {0, 1, 8};
     /// Classes clustered together as one object (e.g. table + desk). The
@@ -214,7 +214,7 @@ struct HelixObjectDetectorConfig {
 
     /// Shape per class. A class in neither list is fitted automatically:
     /// cylinder when it is round and tall, ellipsoid otherwise.
-    std::vector<int> cuboid_classes = {2, 3, 4, 5, 7, 9};
+    std::vector<int> cuboid_classes = {2, 3, 4, 5, 6, 7, 9};
     std::vector<int> cylinder_classes = {};
     /// Automatic cylinder rule: w/l >= cylinder_aspect_min (xy aspect near
     /// 1) and h/l >= cylinder_height_ratio (tall).
