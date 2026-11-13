@@ -354,6 +354,10 @@ TEST(HelixTraversal, DegenerateSegments) {
     EXPECT_EQ(traverse(Eigen::Vector3d(0.01, 0.01, 0.01),
                        Eigen::Vector3d(0.09, 0.09, 0.09), res).size(), 1u);
 
+    // A denormal step across a voxel face still ends in the end voxel.
+    checkTraversal(Eigen::Vector3d(0.0, 0.05, 0.05), Eigen::Vector3d(-1e-320, 1.05, 0.05), res);
+    checkTraversal(Eigen::Vector3d(-1e-320, 1.05, 0.05), Eigen::Vector3d(0.0, 0.05, 0.05), res);
+
     // Non-finite input visits nothing.
     const double nan = std::numeric_limits<double>::quiet_NaN();
     EXPECT_TRUE(traverse(Eigen::Vector3d(nan, 0, 0), p, res).empty());

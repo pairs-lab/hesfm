@@ -144,14 +144,14 @@ void helixTraverseVoxels(const Eigen::Vector3d& origin,
             }
             const double boundary =
                 static_cast<double>(cur[a] + (step[a] > 0 ? 1 : 0)) * resolution;
-            const double t = (boundary - origin[a]) * scale[a];
-            if (t < best_t) {
+            double t = (boundary - origin[a]) * scale[a];
+            if (!(t > 0.0)) {
+                t = 0.0;  // also catches NaN from a denormal delta
+            }
+            if (best < 0 || t < best_t) {
                 best_t = t;
                 best = a;
             }
-        }
-        if (best < 0) {
-            return;  // unreachable for finite input
         }
         cur[best] += step[best];
 
