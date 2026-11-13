@@ -1,0 +1,242 @@
+/**
+ * @file executor.h
+ * @brief Goal executor of the HELIX teleport simulator: goal filtering, motion
+ *        along the oracle path, the simulated clock and the episode loop.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * One planning step
+ *   1. the policy returns ranked goals from the current map view;
+ *   2. the executor takes the first goal that
+ *        (i)   snaps into the navigable mask within snap_radius,
+ *        (ii)  is reachable by A* from the robot,
+ *        (iii) is not a stall (path >= min_move or turn >= min_turn);
+ *   3. it moves along the smoothed path, rendering a frame every
+ *      frame_spacing with interpolated yaw and one at the goal with the goal
+ *      yaw. A move that would pass the path budget is cut at the budget.
+ *   4. no goal qualifies: rotate fallback_turn in place (one frame). After
+ *      max_fallbacks consecutive such steps the episode ends as "stuck".
+ *
+ * Clock: every step costs plan_time + path / speed + |dyaw| / yaw_rate.
+ *
+ * The navigable grid is ground truth. It is used here and nowhere else: a
+ * policy never sees it, only which of its goals were rejected and why.
+ */
+
+#ifndef HESFM_HELIX_SIM_EXECUTOR_H
+#define HESFM_HELIX_SIM_EXECUTOR_H
+
+#include "helix_sim/episode.h"
+#include "helix_sim/navgrid.h"
+
+#include <array>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace helix_sim {
+
+// =============================================================================
+// Configuration
+// =============================================================================
+
+struct ExecutorConfig {
+    double snap_radius = 0.2;        ///< [m]
+    double min_move = 0.3;           ///< [m] shorter moves are stalls ...
+    double min_turn_deg = 20.0;      ///< ... unless the turn is at least this
+    double fallback_turn_deg = 90.0; ///< in-place rotation when no goal qualifies
+    int max_fallbacks = 3;           ///< consecutive fallbacks that end the episode
+    double frame_spacing = 0.5;      ///< [m] frames along a move
+    double speed = 0.5;              ///< [m/s]
+    double yaw_rate = 0.6;           ///< [rad/s]
+    double plan_time = 2.0;          ///< [s] per planning step
+    double budget_path = 20.0;       ///< [m]
+    int budget_steps = 30;           ///< planning steps
+    double wall_clock_cap_s = 600.0; ///< real seconds, <= 0 = no cap
+    double z_flight = 1.2;           ///< [m]
+};
+
+/// The protocol executor for a simulator configuration (budgets, frame
+/// spacing and flight height come from `config`).
+ExecutorConfig executorConfigFrom(const SimConfig& config);
+
+std::string executorConfigJson(const ExecutorConfig& config);
+
+// =============================================================================
+// Goal filtering
+// =============================================================================
+
+enum class RejectReason : int {
+    INVALID = 0,        ///< a coordinate or the yaw is not finite
+    NOT_NAVIGABLE = 1,  ///< no navigable cell within snap_radius
+    UNREACHABLE = 2,    ///< A* finds no path
+    STALL = 3,          ///< neither a move nor a turn
+};
+constexpr int kNumRejectReasons = 4;
+const char* rejectReasonName(RejectReason reason);
+
+/// Angle wrapped to (-pi, pi].
+double wrapAngle(double angle);
+
+struct GoalSelection {
+    int index = -1;              ///< executed goal in the list, -1 = none qualifies
+    Goal goal;                   ///< the executed goal after the snap, z = z_flight
+    bool snapped = false;        ///< the goal position was moved into the mask
+    double snap_distance = 0.0;  ///< [m]
+    PathResult path;             ///< robot -> goal
+    double dyaw = 0.0;           ///< signed shortest turn to the goal yaw [rad]
+    /// One entry per goal examined, in list order (the goals before `index`,
+    /// or all of them when none qualifies).
+    std::vector<RejectReason> rejected;
+    std::array<int, kNumRejectReasons> rejected_by_reason{{0, 0, 0, 0}};
+};
+
+/// The first goal of `goals` that passes the three tests. The robot must be
+/// in a navigable cell.
+GoalSelection selectGoal(const NavGrid& grid, const RobotPose& robot,
+                         const std::vector<Goal>& goals, const ExecutorConfig& config);
+
+// =============================================================================
+// Motion and clock
+// =============================================================================
+
+struct MotionFrame {
+    double x = 0.0;
+    double y = 0.0;
+    double yaw = 0.0;
+    double arc = 0.0;    ///< [m] from the start of the move
+    double time = 0.0;   ///< [s] from the start of the planning step
+};
+
+struct MotionPlan {
+    std::vector<MotionFrame> frames;  ///< the last one is where the robot stops
+    double length = 0.0;     ///< [m] executed (after the budget cut)
+    double turn = 0.0;       ///< |yaw change| executed [rad]
+    double duration = 0.0;   ///< [s] plan_time + length / speed + turn / yaw_rate
+    bool truncated = false;  ///< cut by `max_length`
+};
+
+/// Clock cost of one planning step.
+double stepDuration(double path_length, double abs_turn, const ExecutorConfig& config);
+
+/// Frames of a move along `waypoints` (the first one is the robot position)
+/// that ends with `goal_yaw`. The yaw turns the shortest way, linearly in the
+/// arc length. At most `max_length` metres are executed.
+MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
+                      double goal_yaw, double max_length, const ExecutorConfig& config);
+
+/// One frame after turning `turn` radians in place.
+MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config);
+
+// =============================================================================
+// Records
+// =============================================================================
+
+/// One planning step.
+struct CycleRecord {
+    int step = 0;
+    RobotPose pose_before;
+    RobotPose pose_after;
+    int num_goals = 0;
+    int examined = 0;
+    int executed = -1;           ///< goal index, -1 = fallback rotation
+    std::string type;            ///< goal type, "fallback_rotation" if none
+    double score = 0.0;
+    Goal requested;              ///< as the policy gave it
+    bool snapped = false;
+    double snap_distance = 0.0;
+    std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
+    double planned_length = 0.0; ///< [m] full path to the goal
+    double move_length = 0.0;    ///< [m] executed
+    double turn = 0.0;           ///< [rad] executed, absolute
+    bool truncated = false;
+    int frames = 0;
+    double path_length = 0.0;    ///< cumulative, after the step
+    double sim_time = 0.0;       ///< cumulative, after the step
+    double c_s = 0.0;            ///< after the step
+    double c_m = 0.0;
+    double k = 1.0;
+    // ---- volatile ----
+    double ms_snapshot = 0.0;
+    double ms_plan = 0.0;
+    double ms_select = 0.0;
+    double ms_frames = 0.0;
+};
+
+std::string cycleJson(const CycleRecord& record);
+
+struct ExecutorStats {
+    std::string policy;
+    std::string stop_reason;     ///< budget_path, budget_steps, stuck, wall_clock
+    bool stuck = false;
+    int steps = 0;               ///< planning steps taken
+    int frames = 0;              ///< frames rendered, the start frame included
+    double path_length = 0.0;    ///< [m]
+    double sim_time = 0.0;       ///< [s]
+    int goals_offered = 0;
+    int goals_examined = 0;
+    int goals_executed = 0;
+    int moves = 0;               ///< executed goals with a path longer than 0
+    double mean_move_length = 0.0;  ///< [m] path_length / goals_executed
+    int snaps = 0;               ///< executed goals that were moved into the mask
+    double snap_distance_sum = 0.0;
+    int fallback_rotations = 0;
+    int max_consecutive_fallbacks = 0;
+    int empty_plans = 0;         ///< planning steps where the policy gave no goal
+    int truncated_moves = 0;     ///< moves cut by the path budget (0 or 1)
+    std::map<std::string, int> executed_by_type;   ///< sorted by type
+    std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
+    RobotPose start;
+    RobotPose end;
+    // ---- volatile ----
+    double wall_seconds = 0.0;
+    double ms_plan_total = 0.0;
+    double ms_plan_max = 0.0;
+    double ms_select_total = 0.0;
+    double ms_snapshot_total = 0.0;
+};
+
+/// The deterministic part as a JSON object.
+std::string executorStatsJson(const ExecutorStats& stats);
+/// The timing part as a JSON object (volatile).
+std::string executorTimingJson(const ExecutorStats& stats);
+
+// =============================================================================
+// Episode loop
+// =============================================================================
+
+class Executor {
+public:
+    /// All references must outlive the executor. `rng` is the policy's stream.
+    Executor(const ExecutorConfig& config, const NavGrid& grid, Episode& episode,
+             const Renderer& renderer, Policy& policy, const SimRng& rng);
+
+    /// Write one JSON line per planning step to `path`.
+    bool openCycleLog(const std::string& path, std::string* error = nullptr);
+
+    /// Passed to the policy as PolicyInput::extra (the planner's extra layers).
+    void setExtra(void* extra) { extra_ = extra; }
+
+    /// Run one episode from `start` (one frame at the start pose, then
+    /// planning steps until a budget, the wall-clock cap or "stuck").
+    /// Episode::finish() is left to the caller.
+    ExecutorStats run(const RobotPose& start);
+
+    const std::vector<CycleRecord>& cycles() const { return cycles_; }
+
+private:
+    ExecutorConfig config_;
+    const NavGrid& grid_;
+    Episode& episode_;
+    const Renderer& renderer_;
+    Policy& policy_;
+    SimRng rng_;
+    void* extra_ = nullptr;
+    std::vector<CycleRecord> cycles_;
+    std::ofstream cycle_log_;
+};
+
+}  // namespace helix_sim
+
+#endif  // HESFM_HELIX_SIM_EXECUTOR_H

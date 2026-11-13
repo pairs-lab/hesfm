@@ -16,6 +16,11 @@
  *   result     one JSON document: provenance, protocol, budget, final metrics
  *              and an `aggregate.metrics` block in the layout that
  *              scripts/benchmark/pool_folds.py pools.
+ * This header also holds the planner-facing interfaces: FrameObservation and
+ * FrameObserver (a perception layer sees every rendered frame), and
+ * PolicyInput, Goal and Policy (a planner proposes ranked goals). The
+ * executor that turns goals into motion is in executor.h.
+ *
  * Everything that can differ between two runs of the same seed (timing, load
  * average, wall clock, output paths) is under the single key "volatile", in
  * the step log and in the result, so two runs compare byte for byte once
@@ -43,6 +48,149 @@
 namespace helix_sim {
 
 // =============================================================================
+// Frame observers (free-space layer, object layer, ...)
+// =============================================================================
+
+/// What one rendered frame gives to a perception layer. The vectors are
+/// rebuilt for every frame; an observer that keeps data must copy it.
+///
+/// Fields marked GROUND TRUTH are for metrics and for scoring a layer, never
+/// for a planner: `body_pose`, `origin`, `sensor_rotation`, `gt_label`,
+/// `gt_instance`, `true_hits`. The dense map is built with the true pose (the
+/// protocol isolates planning); a layer that must live in the estimated frame
+/// re-expresses the points with sensorPoints() and `estimated_body_pose`.
+struct FrameObservation {
+    int frame = 0;             ///< frame counter of the episode, from 0
+    int plan_step = 0;         ///< planning step that produced the frame (0 = start frame)
+    int frame_in_step = 0;     ///< index of the frame inside its planning step
+    double sim_time = 0.0;     ///< [s]
+    double path_length = 0.0;  ///< cumulative [m]
+
+    Eigen::Isometry3d body_pose = Eigen::Isometry3d::Identity();            ///< true
+    Eigen::Isometry3d estimated_body_pose = Eigen::Isometry3d::Identity();  ///< what a planner knows
+    Eigen::Vector3d origin = Eigen::Vector3d::Zero();              ///< true sensor centre, world
+    Eigen::Matrix3d sensor_rotation = Eigen::Matrix3d::Identity(); ///< true sensor -> world
+    Eigen::Matrix3d mount_rotation = Eigen::Matrix3d::Identity();  ///< sensor -> body
+    double range_min = 0.0;    ///< [m] valid range of a return
+    double range_max = 0.0;    ///< [m] a no-return ray is free out to here
+
+    // ---- semantic points: the noisy returns the semantic model accepted ----
+    int num_classes = 0;
+    std::vector<Eigen::Vector3f> points;  ///< measured hit points, world (true pose)
+    std::vector<int32_t> pixel;           ///< source pixel of each point
+    std::vector<uint8_t> label;           ///< arg max of alpha (lowest id on a tie)
+    std::vector<float> alpha;             ///< points.size() * num_classes, Dirichlet parameters
+    std::vector<uint8_t> gt_label;        ///< GROUND TRUTH sun37 class, 255 = ignore
+    std::vector<int32_t> gt_instance;     ///< GROUND TRUTH objectId, -1 = none
+
+    // ---- geometry ----
+    std::vector<Eigen::Vector3f> returns;          ///< every noisy depth return, world
+    std::vector<Eigen::Vector3f> free_directions;  ///< unit rays with no return, world
+    std::vector<Eigen::Vector3f> true_hits;        ///< GROUND TRUTH noise-free in-range hits
+
+    /// The frame behind the vectors (valid during onFrame only).
+    const RenderedFrame* rendered = nullptr;
+    const MapperFrame* mapper_frame = nullptr;
+
+    /// `world_points` in the sensor frame of the true pose.
+    std::vector<Eigen::Vector3f> sensorPoints(const std::vector<Eigen::Vector3f>& world_points) const;
+};
+
+class FrameObserver {
+public:
+    virtual ~FrameObserver() = default;
+    /// Called once for every rendered frame, after the mapper has fused it.
+    virtual void onFrame(const FrameObservation& observation) = 0;
+};
+
+/// Fill `out` from a rendered frame and the mapper frame built from it.
+/// The step, time and estimated-pose fields are left to the caller.
+void buildFrameObservation(const RenderedFrame& frame, const MapperFrame& mapper_frame,
+                           const CameraModel& camera, FrameObservation& out);
+
+// =============================================================================
+// Policies
+// =============================================================================
+
+/// Seeded 64-bit generator (splitmix64). The only randomness a policy may use.
+class SimRng {
+public:
+    explicit SimRng(uint64_t seed = 0) : state_(seed) {}
+    uint64_t next();
+    /// Uniform in (0, 1).
+    double uniform();
+    double uniform(double lo, double hi) { return lo + (hi - lo) * uniform(); }
+    /// Uniform in {0, ..., n - 1} (0 when n <= 0).
+    int uniformInt(int n);
+    /// An independent stream for `stream`; does not advance this generator.
+    SimRng fork(uint64_t stream) const;
+    uint64_t state() const { return state_; }
+
+private:
+    uint64_t state_;
+};
+
+/// Seed of the policy stream of one episode: a pure function of its identity.
+uint64_t episodeSeed(const std::string& scan, int start_index, uint64_t seed,
+                     const std::string& stream);
+
+struct RobotPose {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double yaw = 0.0;  ///< [rad]
+};
+
+struct Goal {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;     ///< the platform flies at a fixed height: reported, not executed
+    double yaw = 0.0;   ///< [rad]
+    std::string type;   ///< tag counted in the result, e.g. "frontier", "random"
+    double score = 0.0; ///< the policy's own ranking value (logged only)
+};
+
+/// Everything a policy may look at. No ground truth is reachable from here.
+struct PolicyInput {
+    const hesfm::HelixMapView* map = nullptr;  ///< the current map view
+    const MapSnapshot* snapshot = nullptr;     ///< the view plus the entropy side table
+    RobotPose pose;                            ///< pose estimate
+    double sim_time = 0.0;                     ///< [s]
+    double path_length = 0.0;                  ///< [m] travelled so far
+    double remaining_path = 0.0;               ///< [m] left in the budget
+    int step = 0;                              ///< planning step, from 1
+    int remaining_steps = 0;                   ///< including this one
+    SimRng* rng = nullptr;                     ///< seeded stream of the episode
+    void* extra = nullptr;                     ///< extra layers (free space, objects), opaque
+};
+
+/// What the executor did with the goals of one planning step.
+struct CycleFeedback {
+    int step = 0;
+    int num_goals = 0;
+    int executed = -1;          ///< index into the goal list, -1 = fallback rotation
+    /// One entry per goal examined, in list order: "" for the executed goal,
+    /// else the rejection reason (see rejectReasonName).
+    std::vector<std::string> examined;
+    Goal executed_goal;         ///< after the snap
+    double path_length = 0.0;   ///< [m] moved in this step
+    bool truncated = false;     ///< the move was cut by the path budget
+    RobotPose pose;             ///< pose after the step
+};
+
+class Policy {
+public:
+    virtual ~Policy() = default;
+    /// Goals, best first. An empty list makes the executor rotate in place.
+    virtual std::vector<Goal> plan(const PolicyInput& input) = 0;
+    virtual std::string name() const = 0;
+    /// Result of the last plan() (optional: blacklists, statistics).
+    virtual void onCycle(const CycleFeedback& /*feedback*/) {}
+    /// A JSON object describing the policy's parameters and its own counters.
+    virtual std::string describeJson() const { return "{}"; }
+};
+
+// =============================================================================
 // Records
 // =============================================================================
 
@@ -65,6 +213,7 @@ struct StepRecord {
     double mean_observed_vacuity = 0.0;
     std::size_t cells = 0;           ///< SemanticMap::getNumCells()
     std::size_t observed_cells = 0;  ///< cells in the planner view (0 if no snapshot)
+    bool has_snapshot = false;       ///< the planner view was rebuilt for this frame
 
     int in_range = 0;           ///< noise-free in-range hits of the frame
     int returns = 0;            ///< noisy depth returns
@@ -79,6 +228,7 @@ struct StepRecord {
     double ms_mapper = 0.0;
     double ms_snapshot = 0.0;
     double ms_metrics = 0.0;
+    double ms_observers = 0.0;
 };
 
 /// One step as a JSON object (one line, no newline).
@@ -136,7 +286,7 @@ struct EpisodeResult {
     bool snapshot_matches = false;  ///< same number of observed V_obs voxels
 
     // ---- volatile ----
-    StageTiming ms_render, ms_semantic, ms_mapper, ms_snapshot, ms_metrics;
+    StageTiming ms_render, ms_semantic, ms_mapper, ms_snapshot, ms_metrics, ms_observers;
     double ms_final_eval = 0.0;
 };
 
@@ -174,6 +324,13 @@ public:
     /// Rebuild the planner view from the current map.
     void refreshSnapshot();
 
+    /// Call `observer` for every frame from now on (not owned, called in
+    /// registration order).
+    void addObserver(FrameObserver* observer);
+
+    /// Pose estimate reported with the next frame only (default: the true pose).
+    void setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose);
+
     /// Final metrics. Can be called once the last frame is in.
     EpisodeResult finish();
 
@@ -201,6 +358,11 @@ private:
     MapperFrame mapper_frame_;
     std::vector<StepRecord> steps_;
     std::ofstream step_log_;
+
+    std::vector<FrameObserver*> observers_;
+    FrameObservation observation_;
+    bool has_estimate_ = false;
+    Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
 };
 
 // =============================================================================

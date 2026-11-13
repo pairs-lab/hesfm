@@ -26,6 +26,10 @@
  *   dump-hbf       write the frames of the same replay as .hbf files so the
  *                  stock hesfm_benchmark can map them (independent check).
  *
+ *   run            one planned episode from a frozen start pose: a policy
+ *                  proposes ranked goals, the executor moves the camera along
+ *                  the oracle path, every frame is fused and measured.
+ *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
  * render-check writes nothing unless --dump or --json is given.
@@ -34,10 +38,12 @@
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
+#include "helix_sim/executor.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
+#include "helix_sim/policies.h"
 #include "helix_sim/prepare.h"
 #include "helix_sim/replay.h"
 #include "helix_sim/scene.h"
@@ -1285,6 +1291,328 @@ int runReplay(Args& args, bool dump_mode) {
     return result.snapshot_matches ? 0 : 1;
 }
 
+// =============================================================================
+// run: one planned episode
+// =============================================================================
+
+int usageRun() {
+    std::string names;
+    for (const std::string& n : helix_sim::policyNames()) {
+        names += (names.empty() ? "" : ", ") + n;
+    }
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark run --scan <scan> --start-index <k> --policy <name> "
+        "--out <dir> [options]\n"
+        "  --policy <name>        one of: %s\n"
+        "  --policy-set <k=v,..>  parameters of the policy\n"
+        "  --start-index <k>      start pose id in the frozen starts file (0)\n"
+        "  --seed <n>             depth-noise seed, also seeds the policy stream (0)\n"
+        "  --semantic <model>     m0 (oracle); default: the config's\n"
+        "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
+        "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
+        "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
+        "                         the config)\n"
+        "  --scannet-root <dir>   dataset root (default: $HELIX_SIM_SCANNET_ROOT)\n"
+        "  --cache-root <dir>     cache written by `prepare` (default: $HELIX_SIM_CACHE_ROOT)\n"
+        "  --budget-m <m>         path budget (default: the config's)\n"
+        "  --max-steps <n>        planning-step budget (default: the config's)\n"
+        "  --wall-cap-s <s>       wall-clock cap, 0 = none (600)\n"
+        "  --no-noise             disable depth noise and dropout\n"
+        "  --tag <text>           appended to the output file names\n"
+        "  --label-source <s>     auto | ply | rebuilt (auto)\n"
+        "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
+        "frame), .cycles.jsonl (one line per planning step) and .json (the result)\n",
+        names.c_str());
+    return 2;
+}
+
+int runRun(Args& args) {
+    using namespace helix_sim;
+    const auto wall0 = std::chrono::steady_clock::now();
+    const std::string load_start = loadAverageJson();
+
+    const std::string scan = args.str("scan");
+    const int start_index = static_cast<int>(args.integer("start-index", 0));
+    const uint64_t seed = static_cast<uint64_t>(args.integer("seed", 0));
+    const std::string policy_name = args.str("policy");
+    const std::string policy_set = args.str("policy-set");
+    std::string semantic = args.str("semantic");
+    const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
+    const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
+    std::string starts_path = args.str("starts");
+    const std::string root = scannetRoot(args);
+    const std::string cache_root = envOr(args, "cache-root", "HELIX_SIM_CACHE_ROOT");
+    const double budget_arg = args.num("budget-m", -1.0);
+    const long long steps_arg = args.integer("max-steps", -1);
+    const double wall_cap = args.num("wall-cap-s", 600.0);
+    const bool no_noise = args.flag("no-noise");
+    const std::string tag = args.str("tag");
+    const std::string label_source = args.str("label-source", "auto");
+
+    if (!args.error().empty() || !args.firstUnknown().empty()) {
+        std::fprintf(stderr, "error: %s\n",
+                     !args.error().empty() ? args.error().c_str()
+                                           : ("unknown option --" + args.firstUnknown()).c_str());
+        return usageRun();
+    }
+    if (scan.empty() || policy_name.empty() || config_path.empty() || root.empty() ||
+        cache_root.empty() || out_dir.empty()) {
+        std::fprintf(stderr, "error: --scan, --policy, --out, --config, --scannet-root and "
+                             "--cache-root are required\n");
+        return usageRun();
+    }
+
+    // ---- configuration ----
+    std::string error;
+    SimConfig config;
+    if (!loadSimConfig(config_path, config, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    if (no_noise) {
+        config.noise.enabled = false;
+    }
+    if (budget_arg >= 0.0) {
+        config.budget_path_m = budget_arg;
+    }
+    if (steps_arg >= 0) {
+        config.budget_steps = static_cast<int>(steps_arg);
+    }
+    if (semantic == "m0") {
+        semantic = "oracle";
+    }
+    if (!semantic.empty()) {
+        config.semantic.model = semantic;
+    }
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error);
+    if (!model) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    MapperSettings mapper;
+    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
+                            model->numClasses(), mapper, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+
+    PolicyOptions policy_options;
+    policy_options.config = &config;
+    {
+        std::stringstream all(policy_set);
+        std::string item;
+        while (std::getline(all, item, ',')) {
+            const std::size_t eq = item.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::fprintf(stderr, "error: --policy-set wants key=value, got \"%s\"\n",
+                             item.c_str());
+                return 2;
+            }
+            policy_options.params[item.substr(0, eq)] = item.substr(eq + 1);
+        }
+    }
+    std::unique_ptr<Policy> policy = makePolicy(policy_name, policy_options, &error);
+    if (!policy) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
+    }
+
+    // ---- start pose ----
+    if (starts_path.empty()) {
+        starts_path = directoryOf(config_path) + "/helix_sim/starts_" + scan + ".yaml";
+    }
+    StartSet starts;
+    if (!readStartsYaml(starts_path, starts, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    const StartPose* start = nullptr;
+    for (const StartPose& s : starts.starts) {
+        if (s.id == start_index) {
+            start = &s;
+        }
+    }
+    if (start == nullptr || starts.scan != scan) {
+        std::fprintf(stderr, "error: %s has no start %d of %s\n", starts_path.c_str(),
+                     start_index, scan.c_str());
+        return 1;
+    }
+
+    // ---- scene and cache ----
+    SceneLoadOptions load;
+    load.scannet_root = root;
+    load.scan = scan;
+    if (label_source == "auto") {
+        load.label_source = LabelSource::AUTO;
+    } else if (label_source == "ply") {
+        load.label_source = LabelSource::LABELS_PLY;
+    } else if (label_source == "rebuilt") {
+        load.label_source = LabelSource::REBUILT;
+    } else {
+        std::fprintf(stderr, "error: --label-source must be auto, ply or rebuilt\n");
+        return 2;
+    }
+    Scene scene;
+    if (!loadScanNetScene(load, scene, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    Bvh bvh;
+    bvh.build(scene.vertices, scene.faces);
+
+    const std::string cache_dir = cache_root + "/" + scan;
+    VoxelSet voxels;
+    NavGrid grid;
+    if (!readVoxels(cache_dir + "/voxels.bin", voxels, &error) ||
+        !readNavGrid(cache_dir + "/nav.bin", grid, &error)) {
+        std::fprintf(stderr, "error: %s (run `prepare` first)\n", error.c_str());
+        return 1;
+    }
+    if (std::fabs(voxels.resolution - mapper.config.map.resolution) > 1e-9) {
+        std::fprintf(stderr, "error: cache voxel size %.4f differs from the map resolution %.4f\n",
+                     voxels.resolution, mapper.config.map.resolution);
+        return 1;
+    }
+    if (!grid.isNavigableAt(start->x, start->y)) {
+        std::fprintf(stderr, "error: start %d of %s is not in the navigable mask of %s\n",
+                     start_index, starts_path.c_str(), cache_dir.c_str());
+        return 1;
+    }
+    long long prepare_seed = -1;
+    {
+        JsonValue summary;
+        if (parseJsonFile(cache_dir + "/summary.json", summary, nullptr)) {
+            if (const JsonValue* s = summary.find("seed")) {
+                prepare_seed = static_cast<long long>(s->number);
+            }
+        }
+    }
+
+    ExecutorConfig executor_config = executorConfigFrom(config);
+    executor_config.wall_clock_cap_s = wall_cap;
+
+    RobotPose start_pose;
+    start_pose.x = start->x;
+    start_pose.y = start->y;
+    start_pose.z = executor_config.z_flight;
+    start_pose.yaw = start->yaw;
+
+    const Renderer renderer(scene, bvh, config.camera);
+    const MapBounds bounds = startCentredBounds(
+        Eigen::Vector3d(start_pose.x, start_pose.y, start_pose.z), config.bounds_margin_xy,
+        config.bounds_z_min, config.bounds_z_max, mapper.config.map.resolution);
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "error: cannot create %s\n", out_dir.c_str());
+        return 1;
+    }
+    const std::string stem = out_dir + "/" + scan + "_" + policy->name() + "_" + model->name() +
+                             "_st" + std::to_string(start_index) + "_s" + std::to_string(seed) +
+                             (tag.empty() ? "" : "_" + tag);
+
+    Episode episode(config, mapper, scene, voxels, *model, bounds, seed);
+    const uint64_t policy_seed = episodeSeed(scan, start_index, seed, "policy");
+    Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
+    if (!episode.openStepLog(stem + ".steps.jsonl", &error) ||
+        !executor.openCycleLog(stem + ".cycles.jsonl", &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+
+    const ExecutorStats stats = executor.run(start_pose);
+    const EpisodeResult result = episode.finish();
+
+    Provenance provenance;
+    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty);
+    provenance.config_hash = config.hash;
+    provenance.config_file = config.path;
+    provenance.base_config_file = config.base_config_path;
+    provenance.overrides = config.mapper_overrides;
+    provenance.noise_seed = seed;
+    provenance.mapper_random_seed = mapper.config.primitive.random_seed;
+    provenance.omp_threads = ompThreadLimit();
+
+    // ---- result (written to a temporary name: a .json that exists is complete) ----
+    const double wall_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    {
+        std::ofstream js(stem + ".json.tmp");
+        char buf[512];
+        js << "{\n";
+        js << "  \"tool\": \"helix_sim_benchmark\", \"format\": 1, \"subcommand\": \"run\",\n";
+        js << "  \"method\": " << jsonString(policy->name()) << ", \"scan\": " << jsonString(scan)
+           << ", \"split\": " << jsonString(splitOfScan(config, scan))
+           << ", \"start_index\": " << start_index << ", \"seed\": " << seed << ",\n";
+        js << "  \"policy\": {\"name\": " << jsonString(policy->name()) << ", \"seed\": "
+           << policy_seed << ", \"parameters\": " << policy->describeJson() << "},\n";
+        js << "  \"is_oracle\": " << (model->isOracle() ? "true" : "false")
+           << ", \"semantic_model\": " << model->describeJson() << ",\n";
+        js << "  \"num_classes\": " << model->numClasses() << ", \"class_names\": "
+           << classNamesJson() << ",\n";
+        js << "  \"provenance\": " << provenanceJson(provenance) << ",\n";
+        js << "  \"prepare\": {\"seed\": " << prepare_seed << ", \"voxels\": " << voxels.size()
+           << ", \"observable\": " << voxels.numObservable()
+           << ", \"navigable_cells\": " << grid.numNavigable()
+           << ", \"label_source\": \""
+           << (scene.label_source == LabelSource::LABELS_PLY ? "labels_ply" : "rebuilt")
+           << "\"},\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"start\": {\"id\": %d, \"x\": %.3f, \"y\": %.3f, \"z\": %.3f, "
+                      "\"yaw\": %.6f, \"how\": \"%s\", \"starts_seed\": %llu},\n",
+                      start->id, start->x, start->y, start_pose.z, start->yaw,
+                      start->how.c_str(), static_cast<unsigned long long>(starts.seed));
+        js << buf;
+        js << "  \"protocol\": " << protocolJson(config, mapper, bounds, config.camera) << ",\n";
+        js << "  \"executor_config\": " << executorConfigJson(executor_config) << ",\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"budget\": {\"path_length_m\": %.3f, \"max_steps\": %d, "
+                      "\"stop_reason\": \"%s\"},\n",
+                      executor_config.budget_path, executor_config.budget_steps,
+                      stats.stop_reason.c_str());
+        js << buf;
+        js << "  \"executor\": " << executorStatsJson(stats) << ",\n";
+        js << "  \"final\": " << resultJson(result) << ",\n";
+        js << "  \"aggregate\": {\"frames\": " << result.frames << ", \"cells\": " << result.cells
+           << ",\n     \"metrics\": " << evalMetricsJson(result.metrics_all)
+           << ",\n     \"metrics_observed\": " << evalMetricsJson(result.metrics_observed)
+           << ",\n     \"metrics_all\": " << evalMetricsJson(result.metrics_all) << "},\n";
+        std::snprintf(buf, sizeof(buf), "%.3f", wall_s);
+        js << "  \"volatile\": {\"load_average_start\": " << load_start
+           << ", \"load_average_end\": " << loadAverageJson() << ", \"wall_seconds\": " << buf
+           << ",\n     \"ms\": " << timingJson(result)
+           << ",\n     \"executor\": " << executorTimingJson(stats)
+           << ",\n     \"paths\": {\"config\": " << jsonString(config_path)
+           << ", \"starts\": " << jsonString(starts_path)
+           << ", \"cache\": " << jsonString(cache_dir)
+           << ", \"steps\": " << jsonString(stem + ".steps.jsonl")
+           << ", \"cycles\": " << jsonString(stem + ".cycles.jsonl")
+           << ", \"result\": " << jsonString(stem + ".json") << "}}\n";
+        js << "}\n";
+        js.close();
+        if (!js) {
+            std::fprintf(stderr, "error: cannot write %s.json.tmp\n", stem.c_str());
+            return 1;
+        }
+    }
+    std::filesystem::rename(stem + ".json.tmp", stem + ".json", ec);
+    if (ec) {
+        std::fprintf(stderr, "error: cannot write %s.json\n", stem.c_str());
+        return 1;
+    }
+    std::printf("%s %s %s start %d seed %llu stop %s steps %d frames %d path %.2f m "
+                "sim %.1f s goals %d fallbacks %d C_s %.4f C_m %.4f K %.4f CovRate %.4f "
+                "EpAUC %.4f mIoU %.4f wall %.1f s\n",
+                scan.c_str(), policy->name().c_str(), model->name().c_str(), start_index,
+                static_cast<unsigned long long>(seed), stats.stop_reason.c_str(), stats.steps,
+                stats.frames, stats.path_length, stats.sim_time, stats.goals_executed,
+                stats.fallback_rotations, result.c_s, result.c_m, result.k, result.cov_rate,
+                result.ep_auc, result.metrics_all.miou_excl, wall_s);
+    std::printf("result: %s.json\n", stem.c_str());
+    return result.snapshot_matches ? 0 : 1;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: helix_sim_benchmark <subcommand> [options]\n"
@@ -1294,7 +1622,8 @@ int usage() {
         "  path-check     plan paths between the start poses on the cached navigable grid\n"
         "  replay-human   replay the real camera trajectory through renderer, semantic\n"
         "                 model, mapper and metrics (the reference row)\n"
-        "  dump-hbf       write the frames of a replay as .hbf for the stock hesfm_benchmark\n");
+        "  dump-hbf       write the frames of a replay as .hbf for the stock hesfm_benchmark\n"
+        "  run            one planned episode: policy -> executor -> mapper -> metrics\n");
     return 2;
 }
 
@@ -1329,6 +1658,12 @@ int main(int argc, char** argv) {
             return usageReplay(command.c_str());
         }
         return runReplay(args, command == "dump-hbf");
+    }
+    if (command == "run") {
+        if (args.has("help")) {
+            return usageRun();
+        }
+        return runRun(args);
     }
     std::fprintf(stderr, "error: unknown subcommand %s\n", command.c_str());
     return usage();

@@ -79,6 +79,115 @@ std::string firstLineOf(const std::string& command) {
 }  // namespace
 
 // =============================================================================
+// Frame observers
+// =============================================================================
+
+std::vector<Eigen::Vector3f> FrameObservation::sensorPoints(
+    const std::vector<Eigen::Vector3f>& world_points) const {
+    const Eigen::Matrix3f to_sensor = sensor_rotation.transpose().cast<float>();
+    const Eigen::Vector3f centre = origin.cast<float>();
+    std::vector<Eigen::Vector3f> out;
+    out.reserve(world_points.size());
+    for (const Eigen::Vector3f& p : world_points) {
+        out.push_back(to_sensor * (p - centre));
+    }
+    return out;
+}
+
+void buildFrameObservation(const RenderedFrame& frame, const MapperFrame& mapper_frame,
+                           const CameraModel& camera, FrameObservation& out) {
+    out.body_pose = frame.body_pose;
+    out.estimated_body_pose = frame.body_pose;
+    out.origin = frame.origin;
+    out.sensor_rotation = frame.sensor_rotation;
+    out.mount_rotation = camera.mountRotation();
+    out.range_min = camera.range_min;
+    out.range_max = camera.range_max;
+    out.rendered = &frame;
+    out.mapper_frame = &mapper_frame;
+
+    const int C = mapper_frame.num_classes;
+    const std::size_t n = mapper_frame.numPoints();
+    out.num_classes = C;
+    out.points.resize(n);
+    out.pixel.resize(n);
+    out.label.resize(n);
+    out.gt_label.resize(n);
+    out.gt_instance.resize(n);
+    out.alpha = mapper_frame.alpha;
+    for (std::size_t i = 0; i < n; ++i) {
+        out.points[i] = Eigen::Vector3f(mapper_frame.xyz[3 * i], mapper_frame.xyz[3 * i + 1],
+                                        mapper_frame.xyz[3 * i + 2]);
+        const int32_t px = i < mapper_frame.pixel.size() ? mapper_frame.pixel[i] : -1;
+        out.pixel[i] = px;
+        const float* a = mapper_frame.alpha.data() + i * static_cast<std::size_t>(C);
+        int best = 0;
+        for (int c = 1; c < C; ++c) {
+            if (a[c] > a[best]) {
+                best = c;
+            }
+        }
+        out.label[i] = static_cast<uint8_t>(best);
+        out.gt_label[i] = mapper_frame.gt[i];
+        out.gt_instance[i] =
+            (px >= 0 && px < static_cast<int32_t>(frame.instance.size())) ? frame.instance[px] : -1;
+    }
+
+    out.returns.clear();
+    out.returns.reserve(frame.returns.size());
+    for (int32_t px : frame.returns) {
+        out.returns.push_back(frame.point_noisy[px]);
+    }
+    out.free_directions.clear();
+    out.free_directions.reserve(frame.free_rays.size());
+    for (int32_t px : frame.free_rays) {
+        out.free_directions.push_back(frame.direction[px]);
+    }
+    out.true_hits.clear();
+    out.true_hits.reserve(static_cast<std::size_t>(frame.num_in_range));
+    for (std::size_t px = 0; px < frame.in_range.size(); ++px) {
+        if (frame.in_range[px] != 0) {
+            out.true_hits.push_back(frame.point_true[px]);
+        }
+    }
+}
+
+// =============================================================================
+// Policies
+// =============================================================================
+
+uint64_t SimRng::next() {
+    uint64_t z = (state_ += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+double SimRng::uniform() {
+    return (static_cast<double>(next() >> 11) + 0.5) / 9007199254740992.0;
+}
+
+int SimRng::uniformInt(int n) {
+    if (n <= 0) {
+        return 0;
+    }
+    return std::min(n - 1, static_cast<int>(uniform() * n));
+}
+
+SimRng SimRng::fork(uint64_t stream) const {
+    SimRng mixer(state_ ^ (0xD1B54A32D192ED03ULL * (stream + 1)));
+    return SimRng(mixer.next());
+}
+
+uint64_t episodeSeed(const std::string& scan, int start_index, uint64_t seed,
+                     const std::string& stream) {
+    const std::string key = scan + "|" + std::to_string(start_index) + "|" +
+                            std::to_string(seed) + "|" + stream;
+    SimRng mixer(fnv1a64(key));
+    return mixer.next();
+}
+
+// =============================================================================
 // Records
 // =============================================================================
 
@@ -95,7 +204,8 @@ std::string stepJson(const StepRecord& r) {
       << ", \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
       << ", \"k\": " << fixed(r.k, 6)
       << ", \"mean_observed_vacuity\": " << fixed(r.mean_observed_vacuity, 6)
-      << ", \"cells\": " << r.cells << ", \"observed_cells\": " << r.observed_cells
+      << ", \"cells\": " << r.cells << ", \"observed_cells\": "
+      << (r.has_snapshot ? std::to_string(r.observed_cells) : std::string("null"))
       << ", \"in_range\": " << r.in_range << ", \"returns\": " << r.returns
       << ", \"points\": " << r.points << ", \"primitives_built\": " << r.primitives_built
       << ", \"primitives\": " << r.primitives << ", \"new_voxels\": " << r.new_voxels
@@ -103,7 +213,8 @@ std::string stepJson(const StepRecord& r) {
       << ", \"semantic\": " << fixed(r.ms_semantic, 3)
       << ", \"mapper\": " << fixed(r.ms_mapper, 3)
       << ", \"snapshot\": " << fixed(r.ms_snapshot, 3)
-      << ", \"metrics\": " << fixed(r.ms_metrics, 3) << "}}}";
+      << ", \"metrics\": " << fixed(r.ms_metrics, 3)
+      << ", \"observers\": " << fixed(r.ms_observers, 3) << "}}}";
     return o.str();
 }
 
@@ -164,12 +275,13 @@ std::string resultJson(const EpisodeResult& r) {
 
 std::string timingJson(const EpisodeResult& r) {
     const double total = r.ms_render.mean + r.ms_semantic.mean + r.ms_mapper.mean +
-                         r.ms_snapshot.mean + r.ms_metrics.mean;
+                         r.ms_snapshot.mean + r.ms_metrics.mean + r.ms_observers.mean;
     return "{\"render\": " + timingObject(r.ms_render) +
            ", \"semantic\": " + timingObject(r.ms_semantic) +
            ", \"mapper\": " + timingObject(r.ms_mapper) +
            ", \"snapshot\": " + timingObject(r.ms_snapshot) +
            ", \"metrics\": " + timingObject(r.ms_metrics) +
+           ", \"observers\": " + timingObject(r.ms_observers) +
            ", \"per_frame_mean\": " + fixed(total, 3) +
            ", \"final_eval\": " + fixed(r.ms_final_eval, 3) + "}";
 }
@@ -202,6 +314,17 @@ bool Episode::openStepLog(const std::string& path, std::string* error) {
 }
 
 void Episode::refreshSnapshot() { mapper_.snapshot(snapshot_); }
+
+void Episode::addObserver(FrameObserver* observer) {
+    if (observer != nullptr) {
+        observers_.push_back(observer);
+    }
+}
+
+void Episode::setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose) {
+    estimate_ = estimated_body_pose;
+    has_estimate_ = true;
+}
 
 const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isometry3d& body_pose,
                                    double path_length, double sim_time, int64_t noise_step,
@@ -252,7 +375,25 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
         mapper_.snapshot(snapshot_);
         rec.ms_snapshot = msSince(t0);
         rec.observed_cells = snapshot_.num_cells;
+        rec.has_snapshot = true;
     }
+
+    // ---- observers ----
+    if (!observers_.empty()) {
+        t0 = Clock::now();
+        buildFrameObservation(frame_, mapper_frame_, renderer.camera(), observation_);
+        observation_.frame = rec.step;
+        observation_.plan_step = static_cast<int>(noise_step);
+        observation_.frame_in_step = static_cast<int>(noise_frame);
+        observation_.sim_time = sim_time;
+        observation_.path_length = path_length;
+        observation_.estimated_body_pose = has_estimate_ ? estimate_ : body_pose;
+        for (FrameObserver* observer : observers_) {
+            observer->onFrame(observation_);
+        }
+        rec.ms_observers = msSince(t0);
+    }
+    has_estimate_ = false;
 
     // ---- metrics ----
     t0 = Clock::now();
@@ -354,6 +495,7 @@ EpisodeResult Episode::finish() {
     r.ms_mapper = stageTiming(steps_, &StepRecord::ms_mapper);
     r.ms_snapshot = stageTiming(steps_, &StepRecord::ms_snapshot);
     r.ms_metrics = stageTiming(steps_, &StepRecord::ms_metrics);
+    r.ms_observers = stageTiming(steps_, &StepRecord::ms_observers);
     return r;
 }
 

@@ -1,0 +1,529 @@
+/**
+ * @file executor.cpp
+ * @brief Goal executor of the HELIX teleport simulator.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include "helix_sim/executor.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
+
+namespace helix_sim {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kArcEps = 1e-6;  ///< [m] a frame this close to the end is the end frame
+
+double msSince(const Clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+std::string fixed(double value, int digits) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", digits, value);
+    return buf;
+}
+
+std::string poseJson(const RobotPose& p) {
+    return "{\"x\": " + fixed(p.x, 4) + ", \"y\": " + fixed(p.y, 4) + ", \"z\": " +
+           fixed(p.z, 4) + ", \"yaw\": " + fixed(p.yaw, 5) + "}";
+}
+
+std::string rejectedJson(const std::array<int, kNumRejectReasons>& rejected) {
+    std::string out = "{";
+    for (int r = 0; r < kNumRejectReasons; ++r) {
+        out += std::string(r ? ", " : "") + "\"" +
+               rejectReasonName(static_cast<RejectReason>(r)) + "\": " +
+               std::to_string(rejected[r]);
+    }
+    return out + "}";
+}
+
+/// Point at arc length `s` of a polyline (clamped to its ends).
+Eigen::Vector2d pointAtArc(const std::vector<Eigen::Vector2d>& waypoints, double s) {
+    if (waypoints.empty()) {
+        return Eigen::Vector2d::Zero();
+    }
+    double walked = 0.0;
+    for (std::size_t i = 1; i < waypoints.size(); ++i) {
+        const double seg = (waypoints[i] - waypoints[i - 1]).norm();
+        if (seg > 0.0 && s <= walked + seg) {
+            const double t = std::max(0.0, (s - walked) / seg);
+            return waypoints[i - 1] + t * (waypoints[i] - waypoints[i - 1]);
+        }
+        walked += seg;
+    }
+    return waypoints.back();
+}
+
+}  // namespace
+
+// =============================================================================
+// Configuration
+// =============================================================================
+
+ExecutorConfig executorConfigFrom(const SimConfig& config) {
+    ExecutorConfig e;
+    e.budget_path = config.budget_path_m;
+    e.budget_steps = config.budget_steps;
+    e.frame_spacing = config.frame_spacing_m;
+    e.z_flight = config.z_flight;
+    return e;
+}
+
+std::string executorConfigJson(const ExecutorConfig& c) {
+    std::ostringstream o;
+    o << "{\"snap_radius\": " << fixed(c.snap_radius, 3)
+      << ", \"min_move\": " << fixed(c.min_move, 3)
+      << ", \"min_turn_deg\": " << fixed(c.min_turn_deg, 2)
+      << ", \"fallback_turn_deg\": " << fixed(c.fallback_turn_deg, 2)
+      << ", \"max_fallbacks\": " << c.max_fallbacks
+      << ", \"frame_spacing\": " << fixed(c.frame_spacing, 3)
+      << ", \"speed\": " << fixed(c.speed, 3)
+      << ", \"yaw_rate\": " << fixed(c.yaw_rate, 3)
+      << ", \"plan_time\": " << fixed(c.plan_time, 3)
+      << ", \"budget_path\": " << fixed(c.budget_path, 3)
+      << ", \"budget_steps\": " << c.budget_steps
+      << ", \"wall_clock_cap_s\": " << fixed(c.wall_clock_cap_s, 1)
+      << ", \"z_flight\": " << fixed(c.z_flight, 3) << "}";
+    return o.str();
+}
+
+// =============================================================================
+// Goal filtering
+// =============================================================================
+
+const char* rejectReasonName(RejectReason reason) {
+    switch (reason) {
+        case RejectReason::INVALID:
+            return "invalid";
+        case RejectReason::NOT_NAVIGABLE:
+            return "not_navigable";
+        case RejectReason::UNREACHABLE:
+            return "unreachable";
+        case RejectReason::STALL:
+            return "stall";
+    }
+    return "unknown";
+}
+
+double wrapAngle(double angle) {
+    if (!std::isfinite(angle)) {
+        return angle;
+    }
+    double a = std::fmod(angle, 2.0 * kPi);
+    if (a > kPi) {
+        a -= 2.0 * kPi;
+    } else if (a <= -kPi) {
+        a += 2.0 * kPi;
+    }
+    return a;
+}
+
+GoalSelection selectGoal(const NavGrid& grid, const RobotPose& robot,
+                         const std::vector<Goal>& goals, const ExecutorConfig& config) {
+    GoalSelection sel;
+    const Eigen::Vector2d from(robot.x, robot.y);
+    const double min_turn = config.min_turn_deg * kPi / 180.0;
+    for (std::size_t g = 0; g < goals.size(); ++g) {
+        const Goal& goal = goals[g];
+        RejectReason reason = RejectReason::INVALID;
+        bool ok = false;
+        do {
+            if (!std::isfinite(goal.x) || !std::isfinite(goal.y) || !std::isfinite(goal.yaw)) {
+                reason = RejectReason::INVALID;
+                break;
+            }
+            const Eigen::Vector2d wanted(goal.x, goal.y);
+            Eigen::Vector2d snapped;
+            if (!snapToNavigable(grid, wanted, config.snap_radius, snapped)) {
+                reason = RejectReason::NOT_NAVIGABLE;
+                break;
+            }
+            PathResult path = planPath(grid, from, snapped);
+            if (!path.found) {
+                reason = RejectReason::UNREACHABLE;
+                break;
+            }
+            const double dyaw = wrapAngle(goal.yaw - robot.yaw);
+            // A tiny tolerance keeps a move of exactly min_move from being a stall.
+            if (path.length < config.min_move - 1e-9 && std::fabs(dyaw) < min_turn - 1e-9) {
+                reason = RejectReason::STALL;
+                break;
+            }
+            sel.index = static_cast<int>(g);
+            sel.goal = goal;
+            sel.goal.x = snapped.x();
+            sel.goal.y = snapped.y();
+            sel.goal.z = config.z_flight;
+            sel.goal.yaw = wrapAngle(goal.yaw);
+            sel.snap_distance = (snapped - wanted).norm();
+            sel.snapped = sel.snap_distance > 0.0;
+            sel.path = std::move(path);
+            sel.dyaw = dyaw;
+            ok = true;
+        } while (false);
+        if (ok) {
+            break;
+        }
+        sel.rejected.push_back(reason);
+        ++sel.rejected_by_reason[static_cast<int>(reason)];
+    }
+    return sel;
+}
+
+// =============================================================================
+// Motion and clock
+// =============================================================================
+
+double stepDuration(double path_length, double abs_turn, const ExecutorConfig& config) {
+    return config.plan_time + path_length / config.speed + abs_turn / config.yaw_rate;
+}
+
+MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
+                      double goal_yaw, double max_length, const ExecutorConfig& config) {
+    MotionPlan plan;
+    const double full = pathLength(waypoints);
+    const double dyaw = wrapAngle(goal_yaw - from.yaw);
+    double end = full;
+    if (max_length < full - kArcEps) {
+        end = std::max(max_length, 0.0);
+        plan.truncated = true;
+    }
+    // Share of the turn done at arc s: linear in s; a pure turn happens at once.
+    auto share = [&](double s) { return full > 0.0 ? s / full : 1.0; };
+    auto frameAt = [&](double s) {
+        MotionFrame f;
+        const Eigen::Vector2d p =
+            waypoints.empty() ? Eigen::Vector2d(from.x, from.y) : pointAtArc(waypoints, s);
+        f.x = p.x();
+        f.y = p.y();
+        f.arc = s;
+        f.yaw = wrapAngle(from.yaw + share(s) * dyaw);
+        f.time = stepDuration(s, share(s) * std::fabs(dyaw), config);
+        return f;
+    };
+    if (config.frame_spacing > 0.0) {
+        for (int k = 1;; ++k) {
+            const double s = k * config.frame_spacing;
+            if (s >= end - kArcEps) {
+                break;
+            }
+            plan.frames.push_back(frameAt(s));
+        }
+    }
+    MotionFrame last = frameAt(end);
+    if (!plan.truncated) {
+        last.yaw = wrapAngle(goal_yaw);  // exactly the goal yaw
+        if (!waypoints.empty()) {
+            last.x = waypoints.back().x();
+            last.y = waypoints.back().y();
+        }
+    }
+    plan.frames.push_back(last);
+    plan.length = end;
+    plan.turn = share(end) * std::fabs(dyaw);
+    plan.duration = stepDuration(plan.length, plan.turn, config);
+    return plan;
+}
+
+MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config) {
+    MotionPlan plan;
+    MotionFrame f;
+    f.x = from.x;
+    f.y = from.y;
+    f.yaw = wrapAngle(from.yaw + turn);
+    f.arc = 0.0;
+    f.time = stepDuration(0.0, std::fabs(turn), config);
+    plan.frames.push_back(f);
+    plan.turn = std::fabs(turn);
+    plan.duration = f.time;
+    return plan;
+}
+
+// =============================================================================
+// Records
+// =============================================================================
+
+std::string cycleJson(const CycleRecord& r) {
+    std::ostringstream o;
+    o << "{\"step\": " << r.step << ", \"pose_before\": " << poseJson(r.pose_before)
+      << ", \"goals\": " << r.num_goals << ", \"examined\": " << r.examined
+      << ", \"executed\": " << r.executed << ", \"type\": " << jsonString(r.type)
+      << ", \"score\": " << fixed(r.score, 6);
+    if (r.executed >= 0) {
+        o << ", \"requested\": {\"x\": " << fixed(r.requested.x, 4) << ", \"y\": "
+          << fixed(r.requested.y, 4) << ", \"z\": " << fixed(r.requested.z, 4)
+          << ", \"yaw\": " << fixed(r.requested.yaw, 5) << "}";
+    } else {
+        o << ", \"requested\": null";
+    }
+    o << ", \"snapped\": " << (r.snapped ? "true" : "false")
+      << ", \"snap_distance\": " << fixed(r.snap_distance, 4)
+      << ", \"rejected\": " << rejectedJson(r.rejected)
+      << ", \"planned_length\": " << fixed(r.planned_length, 4)
+      << ", \"move_length\": " << fixed(r.move_length, 4)
+      << ", \"turn\": " << fixed(r.turn, 5)
+      << ", \"truncated\": " << (r.truncated ? "true" : "false")
+      << ", \"frames\": " << r.frames << ", \"pose_after\": " << poseJson(r.pose_after)
+      << ", \"path_length\": " << fixed(r.path_length, 4)
+      << ", \"sim_time\": " << fixed(r.sim_time, 4)
+      << ", \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
+      << ", \"k\": " << fixed(r.k, 6)
+      << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
+      << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"select\": " << fixed(r.ms_select, 3)
+      << ", \"frames\": " << fixed(r.ms_frames, 3) << "}}}";
+    return o.str();
+}
+
+std::string executorStatsJson(const ExecutorStats& s) {
+    std::ostringstream o;
+    o << "{\"policy\": " << jsonString(s.policy)
+      << ", \"stop_reason\": " << jsonString(s.stop_reason)
+      << ", \"stuck\": " << (s.stuck ? "true" : "false")
+      << ", \"steps\": " << s.steps << ", \"frames\": " << s.frames
+      << ", \"path_length\": " << fixed(s.path_length, 4)
+      << ", \"sim_time\": " << fixed(s.sim_time, 4)
+      << ",\n    \"goals_offered\": " << s.goals_offered
+      << ", \"goals_examined\": " << s.goals_examined
+      << ", \"goals_executed\": " << s.goals_executed << ", \"moves\": " << s.moves
+      << ", \"mean_move_length\": " << fixed(s.mean_move_length, 4)
+      << ", \"snaps\": " << s.snaps
+      << ", \"snap_distance_sum\": " << fixed(s.snap_distance_sum, 4)
+      << ",\n    \"fallback_rotations\": " << s.fallback_rotations
+      << ", \"max_consecutive_fallbacks\": " << s.max_consecutive_fallbacks
+      << ", \"empty_plans\": " << s.empty_plans
+      << ", \"truncated_moves\": " << s.truncated_moves
+      << ",\n    \"executed_by_type\": {";
+    bool first = true;
+    for (const auto& kv : s.executed_by_type) {  // std::map: sorted
+        o << (first ? "" : ", ") << jsonString(kv.first) << ": " << kv.second;
+        first = false;
+    }
+    o << "}, \"rejected_by_reason\": " << rejectedJson(s.rejected)
+      << ",\n    \"start\": " << poseJson(s.start) << ", \"end\": " << poseJson(s.end) << "}";
+    return o.str();
+}
+
+std::string executorTimingJson(const ExecutorStats& s) {
+    const double steps = std::max(s.steps, 1);
+    return "{\"wall_seconds\": " + fixed(s.wall_seconds, 3) +
+           ", \"plan_ms_mean\": " + fixed(s.ms_plan_total / steps, 3) +
+           ", \"plan_ms_max\": " + fixed(s.ms_plan_max, 3) +
+           ", \"select_ms_mean\": " + fixed(s.ms_select_total / steps, 3) +
+           ", \"snapshot_ms_mean\": " + fixed(s.ms_snapshot_total / steps, 3) + "}";
+}
+
+// =============================================================================
+// Episode loop
+// =============================================================================
+
+Executor::Executor(const ExecutorConfig& config, const NavGrid& grid, Episode& episode,
+                   const Renderer& renderer, Policy& policy, const SimRng& rng)
+    : config_(config),
+      grid_(grid),
+      episode_(episode),
+      renderer_(renderer),
+      policy_(policy),
+      rng_(rng) {}
+
+bool Executor::openCycleLog(const std::string& path, std::string* error) {
+    cycle_log_.open(path);
+    if (!cycle_log_) {
+        if (error != nullptr) {
+            *error = "cannot write " + path;
+        }
+        return false;
+    }
+    return true;
+}
+
+ExecutorStats Executor::run(const RobotPose& start) {
+    const auto wall0 = Clock::now();
+    ExecutorStats stats;
+    stats.policy = policy_.name();
+    stats.start = start;
+    stats.start.z = config_.z_flight;
+    stats.start.yaw = wrapAngle(start.yaw);
+
+    RobotPose pose = stats.start;
+    double path = 0.0;
+    double sim_time = 0.0;
+    int consecutive_fallbacks = 0;
+
+    // The planner view is rebuilt once per planning step, not per frame.
+    episode_.setSnapshotEachStep(false);
+
+    // ---- step 0: one frame at the start pose ----
+    episode_.observe(renderer_, makeBodyPose(pose.x, pose.y, pose.z, pose.yaw), path, sim_time, 0,
+                     0);
+    stats.frames = 1;
+    stats.stop_reason = "budget_steps";
+
+    for (int step = 1; step <= config_.budget_steps; ++step) {
+        if (path >= config_.budget_path - kArcEps) {
+            stats.stop_reason = "budget_path";
+            break;
+        }
+        if (config_.wall_clock_cap_s > 0.0 &&
+            std::chrono::duration<double>(Clock::now() - wall0).count() >
+                config_.wall_clock_cap_s) {
+            stats.stop_reason = "wall_clock";
+            break;
+        }
+
+        CycleRecord rec;
+        rec.step = step;
+        rec.pose_before = pose;
+
+        // ---- plan ----
+        auto t0 = Clock::now();
+        episode_.refreshSnapshot();
+        rec.ms_snapshot = msSince(t0);
+
+        PolicyInput input;
+        input.snapshot = &episode_.snapshot();
+        input.map = &episode_.snapshot().view;
+        input.pose = pose;
+        input.sim_time = sim_time;
+        input.path_length = path;
+        input.remaining_path = config_.budget_path - path;
+        input.step = step;
+        input.remaining_steps = config_.budget_steps - step + 1;
+        input.rng = &rng_;
+        input.extra = extra_;
+        t0 = Clock::now();
+        const std::vector<Goal> goals = policy_.plan(input);
+        rec.ms_plan = msSince(t0);
+
+        // ---- filter (ground truth: the navigable grid) ----
+        t0 = Clock::now();
+        const GoalSelection sel = selectGoal(grid_, pose, goals, config_);
+        rec.ms_select = msSince(t0);
+        rec.num_goals = static_cast<int>(goals.size());
+        rec.examined = static_cast<int>(sel.rejected.size()) + (sel.index >= 0 ? 1 : 0);
+        rec.executed = sel.index;
+        rec.rejected = sel.rejected_by_reason;
+
+        // ---- move ----
+        MotionPlan motion;
+        if (sel.index >= 0) {
+            motion = planMotion(pose, sel.path.waypoints, sel.goal.yaw, config_.budget_path - path,
+                                config_);
+            rec.type = sel.goal.type;
+            rec.score = sel.goal.score;
+            rec.requested = goals[static_cast<std::size_t>(sel.index)];
+            rec.snapped = sel.snapped;
+            rec.snap_distance = sel.snap_distance;
+            rec.planned_length = sel.path.length;
+            consecutive_fallbacks = 0;
+        } else {
+            motion = planRotation(pose, config_.fallback_turn_deg * kPi / 180.0, config_);
+            rec.type = "fallback_rotation";
+            ++consecutive_fallbacks;
+        }
+        t0 = Clock::now();
+        for (std::size_t i = 0; i < motion.frames.size(); ++i) {
+            const MotionFrame& f = motion.frames[i];
+            episode_.observe(renderer_, makeBodyPose(f.x, f.y, config_.z_flight, f.yaw),
+                             path + f.arc, sim_time + f.time, step, static_cast<int64_t>(i));
+        }
+        rec.ms_frames = msSince(t0);
+        const MotionFrame& last = motion.frames.back();
+        pose.x = last.x;
+        pose.y = last.y;
+        pose.yaw = last.yaw;
+        path += motion.length;
+        sim_time += motion.duration;
+
+        // ---- bookkeeping ----
+        rec.move_length = motion.length;
+        rec.turn = motion.turn;
+        rec.truncated = motion.truncated;
+        rec.frames = static_cast<int>(motion.frames.size());
+        rec.pose_after = pose;
+        rec.path_length = path;
+        rec.sim_time = sim_time;
+        const StepRecord& frame = episode_.steps().back();
+        rec.c_s = frame.c_s;
+        rec.c_m = frame.c_m;
+        rec.k = frame.k;
+
+        stats.steps = step;
+        stats.frames += rec.frames;
+        stats.goals_offered += rec.num_goals;
+        stats.goals_examined += rec.examined;
+        stats.empty_plans += goals.empty() ? 1 : 0;
+        for (int r = 0; r < kNumRejectReasons; ++r) {
+            stats.rejected[r] += sel.rejected_by_reason[r];
+        }
+        if (sel.index >= 0) {
+            ++stats.goals_executed;
+            ++stats.executed_by_type[sel.goal.type];
+            stats.moves += motion.length > 0.0 ? 1 : 0;
+            stats.snaps += sel.snapped ? 1 : 0;
+            stats.snap_distance_sum += sel.snap_distance;
+            stats.truncated_moves += motion.truncated ? 1 : 0;
+        } else {
+            ++stats.fallback_rotations;
+            stats.max_consecutive_fallbacks =
+                std::max(stats.max_consecutive_fallbacks, consecutive_fallbacks);
+        }
+        stats.ms_plan_total += rec.ms_plan;
+        stats.ms_plan_max = std::max(stats.ms_plan_max, rec.ms_plan);
+        stats.ms_select_total += rec.ms_select;
+        stats.ms_snapshot_total += rec.ms_snapshot;
+
+        cycles_.push_back(rec);
+        if (cycle_log_.is_open()) {
+            cycle_log_ << cycleJson(rec) << '\n';
+            cycle_log_.flush();
+        }
+
+        CycleFeedback feedback;
+        feedback.step = step;
+        feedback.num_goals = rec.num_goals;
+        feedback.executed = sel.index;
+        for (RejectReason reason : sel.rejected) {
+            feedback.examined.push_back(rejectReasonName(reason));
+        }
+        if (sel.index >= 0) {
+            feedback.examined.push_back("");
+            feedback.executed_goal = sel.goal;
+        }
+        feedback.path_length = motion.length;
+        feedback.truncated = motion.truncated;
+        feedback.pose = pose;
+        policy_.onCycle(feedback);
+
+        if (sel.index < 0 && consecutive_fallbacks >= config_.max_fallbacks) {
+            stats.stop_reason = "stuck";
+            stats.stuck = true;
+            break;
+        }
+        if (path >= config_.budget_path - kArcEps) {
+            stats.stop_reason = "budget_path";
+            break;
+        }
+    }
+
+    stats.path_length = path;
+    stats.sim_time = sim_time;
+    stats.end = pose;
+    stats.mean_move_length = stats.goals_executed > 0 ? path / stats.goals_executed : 0.0;
+    stats.wall_seconds = std::chrono::duration<double>(Clock::now() - wall0).count();
+    return stats;
+}
+
+}  // namespace helix_sim

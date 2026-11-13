@@ -362,6 +362,8 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/sim_config.cpp
   src/tools/helix_sim/episode.cpp
   src/tools/helix_sim/replay.cpp
+  src/tools/helix_sim/executor.cpp
+  src/tools/helix_sim/policies.cpp
 )
 
 target_include_directories(hesfm_helix_sim PUBLIC
