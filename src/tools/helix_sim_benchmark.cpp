@@ -16,6 +16,8 @@
  *   prepare        per-scan ground truth, cached under <cache-root>/<scan>/:
  *                  surface voxels V_gt, the navigable mask, the observable set
  *                  V_obs, the start poses and the per-instance ground truth.
+ *   path-check     plan a path between every pair of start poses on the cached
+ *                  navigable grid (a check of the cache and of the planner).
  *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
@@ -801,12 +803,101 @@ int runPrepare(Args& args) {
     return 0;
 }
 
+// =============================================================================
+// path-check
+// =============================================================================
+
+int usagePathCheck() {
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark path-check --scan <scan> [options]\n"
+        "  --cache-root <dir>   cache written by `prepare` (default: $HELIX_SIM_CACHE_ROOT)\n"
+        "  --starts <file>      start poses (default: <cache-root>/<scan>/starts.yaml)\n"
+        "plans a path between every ordered pair of start poses on the cached navigable\n"
+        "grid and checks every segment; exit code 1 if a start is not navigable, a pair\n"
+        "is unreachable or a segment leaves the mask\n");
+    return 2;
+}
+
+int runPathCheck(Args& args) {
+    using namespace helix_sim;
+    const std::string scan = args.str("scan");
+    std::string cache_root = args.str("cache-root");
+    if (cache_root.empty()) {
+        const char* env = std::getenv("HELIX_SIM_CACHE_ROOT");
+        if (env != nullptr) {
+            cache_root = env;
+        }
+    }
+    std::string starts_path = args.str("starts");
+    const std::string unknown = args.firstUnknown();
+    if (!args.error().empty() || !unknown.empty() || scan.empty() || cache_root.empty()) {
+        return usagePathCheck();
+    }
+    const std::string dir = cache_root + "/" + scan;
+    if (starts_path.empty()) {
+        starts_path = dir + "/starts.yaml";
+    }
+    std::string error;
+    NavGrid grid;
+    StartSet starts;
+    if (!readNavGrid(dir + "/nav.bin", grid, &error) || !readStartsYaml(starts_path, starts, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    int not_navigable = 0;
+    for (const auto& s : starts.starts) {
+        not_navigable += grid.isNavigableAt(s.x, s.y) ? 0 : 1;
+    }
+    int pairs = 0;
+    int found = 0;
+    int bad_segments = 0;
+    int max_expanded = 0;
+    double sum_raw = 0.0;
+    double sum_smooth = 0.0;
+    double sum_straight = 0.0;
+    double max_length = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const auto& a : starts.starts) {
+        for (const auto& b : starts.starts) {
+            if (a.id == b.id) {
+                continue;
+            }
+            ++pairs;
+            const Eigen::Vector2d pa(a.x, a.y);
+            const Eigen::Vector2d pb(b.x, b.y);
+            const PathResult path = planPath(grid, pa, pb);
+            if (!path.found) {
+                continue;
+            }
+            ++found;
+            sum_raw += path.raw_length;
+            sum_smooth += path.length;
+            sum_straight += (pb - pa).norm();
+            max_length = std::max(max_length, path.length);
+            max_expanded = std::max(max_expanded, path.expanded);
+            for (std::size_t k = 1; k < path.waypoints.size(); ++k) {
+                bad_segments += lineOfSight(grid, path.waypoints[k - 1], path.waypoints[k]) ? 0 : 1;
+            }
+        }
+    }
+    const double ms = pairs > 0 ? 1e3 * secondsSince(t0) / pairs : 0.0;
+    const int denom = std::max(found, 1);
+    std::printf("%s starts %zu not_navigable %d pairs %d found %d bad_segments %d "
+                "mean_straight %.3f mean_smooth %.3f mean_raw %.3f max_smooth %.3f "
+                "max_expanded %d ms_per_plan %.3f\n",
+                scan.c_str(), starts.starts.size(), not_navigable, pairs, found, bad_segments,
+                sum_straight / denom, sum_smooth / denom, sum_raw / denom, max_length, max_expanded,
+                ms);
+    return (not_navigable == 0 && found == pairs && bad_segments == 0) ? 0 : 1;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: helix_sim_benchmark <subcommand> [options]\n"
         "subcommands:\n"
         "  render-check   render a set of poses of one scan and print statistics\n"
-        "  prepare        build the per-scan ground truth cache and the start poses\n");
+        "  prepare        build the per-scan ground truth cache and the start poses\n"
+        "  path-check     plan paths between the start poses on the cached navigable grid\n");
     return 2;
 }
 
@@ -823,6 +914,12 @@ int main(int argc, char** argv) {
             return usageRenderCheck();
         }
         return runRenderCheck(args);
+    }
+    if (command == "path-check") {
+        if (args.has("help")) {
+            return usagePathCheck();
+        }
+        return runPathCheck(args);
     }
     if (command == "prepare") {
         if (args.has("help")) {
