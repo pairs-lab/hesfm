@@ -110,8 +110,12 @@ struct MapCoverage {
     double mean_observed_vacuity = 0.0;  ///< mean vacuity of the observed ones (0 if none)
 };
 
-/// C_m and K of the current map (queried at every V_obs voxel centre).
-MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query);
+/// C_m and K of the current map (queried at every V_obs voxel centre). With
+/// `labelled_only` the V_obs voxels whose label is ignore are left out: a
+/// model that gives no semantic point on ignore surfaces (M0) can never map
+/// them, which bounds C_m and K over the full V_obs.
+MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query,
+                               bool labelled_only = false);
 
 // =============================================================================
 // Curves over path length

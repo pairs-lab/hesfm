@@ -10,9 +10,10 @@ Subcommands
 -----------
 compare A B        compare two result JSONs, or two step logs (``.jsonl``).
                    Exit code 0 if identical apart from ``volatile``, else 1.
-table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K,
-                   Cov.Rate, EpAUC, mIoU (unobserved = wrong / observed only),
-                   ECE, cells and ms per frame by stage. ``--tsv`` saves it.
+table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K (over
+                   V_obs, and over its labelled voxels), Cov.Rate, EpAUC, mIoU
+                   (unobserved = wrong / observed only), ECE, cells and ms per
+                   frame by stage. ``--tsv`` saves it.
 
 Example
 -------
@@ -32,7 +33,8 @@ import json
 VOLATILE_KEY = "volatile"
 
 COLUMNS = ("scan", "split", "method", "model", "seed", "frames", "path_m", "full_path_m",
-           "stop", "c_s", "c_m", "k", "cov_rate", "ep_auc", "miou", "miou_observed",
+           "stop", "c_s", "c_m", "k", "c_m_lab", "k_lab", "cov_rate", "ep_auc", "miou",
+           "miou_observed",
            "classes", "acc", "ece", "brier_1mu", "auprc_vac", "cells", "ms_render",
            "ms_semantic", "ms_mapper", "ms_snapshot", "ms_metrics", "load_start")
 
@@ -159,6 +161,8 @@ def row_of(doc: Dict[str, Any]) -> Dict[str, Any]:
         "c_s": final.get("c_s"),
         "c_m": final.get("c_m"),
         "k": final.get("k"),
+        "c_m_lab": final.get("c_m_labelled"),
+        "k_lab": final.get("k_labelled"),
         "cov_rate": final.get("cov_rate"),
         "ep_auc": final.get("ep_auc"),
         "miou": final.get("miou"),

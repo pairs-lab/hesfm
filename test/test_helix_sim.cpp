@@ -2506,6 +2506,29 @@ TEST(HelixSimCoverage, MapCoverageAndVacuityOfAHalfMappedFloor) {
     EXPECT_NEAR(mc.mean_vacuity, 0.5 * 0.2 + 0.5 * 1.0, 1e-12);  // K, unobserved = 1
     EXPECT_NEAR(mc.mean_observed_vacuity, 0.2, 1e-12);
 
+    // 1600 more V_obs voxels with an ignore label, never mapped: they count
+    // in C_m and K, and are left out of the labelled-only variant.
+    for (int ix = 0; ix < 40; ++ix) {
+        for (int iy = 0; iy < 40; ++iy) {
+            GtVoxel v;
+            v.ix = ix;
+            v.iy = iy;
+            v.iz = 10;
+            v.label = kIgnoreLabel;
+            v.flags = kVoxelObservable;
+            set.voxels.push_back(v);
+        }
+    }
+    set.finalize();
+    const MapCoverage with_ignore = measureMapCoverage(set, query);
+    EXPECT_EQ(with_ignore.num_voxels, 8000u);
+    EXPECT_DOUBLE_EQ(with_ignore.coverage, 3200.0 / 8000.0);
+    EXPECT_NEAR(with_ignore.mean_vacuity, (3200 * 0.2 + 4800 * 1.0) / 8000.0, 1e-12);
+    const MapCoverage labelled = measureMapCoverage(set, query, true);
+    EXPECT_EQ(labelled.num_voxels, 6400u);
+    EXPECT_DOUBLE_EQ(labelled.coverage, 0.5);
+    EXPECT_NEAR(labelled.mean_vacuity, 0.6, 1e-12);
+
     // Nothing mapped: C_m = 0, K = 1.
     const MapCoverage none =
         measureMapCoverage(set, [](const Eigen::Vector3d&, CellSample&) { return false; });
@@ -3013,6 +3036,10 @@ TEST(HelixSimEpisode, BoxRoomEndToEnd) {
     // ---- vacuity: every observed cell carries the oracle's 0.1 ----
     EXPECT_NEAR(a.mean_observed_vacuity, 0.1, 1e-6);
     EXPECT_NEAR(a.k, 1.0 - 0.9 * a.c_m, 1e-6);
+    // No ignore surface in this room: the labelled-only variant is the same.
+    EXPECT_EQ(a.num_observable_labelled, a.num_observable);
+    EXPECT_NEAR(a.c_m_labelled, a.c_m, 1e-12);
+    EXPECT_NEAR(a.k_labelled, a.k, 1e-12);
     // ---- the planner view agrees with the map ----
     EXPECT_TRUE(a.snapshot_matches);
     EXPECT_NEAR(a.c_m_snapshot, a.c_m, 1e-12);

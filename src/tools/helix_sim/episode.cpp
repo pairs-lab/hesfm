@@ -116,6 +116,8 @@ std::string resultJson(const EpisodeResult& r) {
       << ",\n    \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
       << ", \"k\": " << fixed(r.k, 6)
       << ", \"mean_observed_vacuity\": " << fixed(r.mean_observed_vacuity, 6)
+      << ", \"c_m_labelled\": " << fixed(r.c_m_labelled, 6)
+      << ", \"k_labelled\": " << fixed(r.k_labelled, 6)
       << ",\n    \"cov_rate\": " << fixed(r.cov_rate, 6)
       << ", \"ep_auc\": " << fixed(r.ep_auc, 6)
       << ", \"c_s_at\": {";
@@ -144,7 +146,9 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"points\": " << r.points_total
       << ", \"primitives_built\": " << r.primitives_built_total
       << ", \"primitives\": " << r.primitives_total
-      << ",\n    \"voxels\": {\"observable\": " << r.num_observable << ", \"hit\": " << r.num_hit
+      << ",\n    \"voxels\": {\"observable\": " << r.num_observable
+      << ", \"observable_labelled\": " << r.num_observable_labelled
+      << ", \"hit\": " << r.num_hit
       << ", \"scored\": " << r.eval_counts.queries
       << ", \"scored_observed\": " << r.eval_counts.observed
       << ", \"not_consistent\": " << r.eval_counts.not_consistent
@@ -334,6 +338,11 @@ EpisodeResult Episode::finish() {
     r.free_cells = snapshot_.num_free;
     const MapCoverage via_map = measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()));
     const MapCoverage via_view = measureMapCoverage(voxels_, snapshotQuery(snapshot_));
+    const MapCoverage labelled =
+        measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()), true);
+    r.c_m_labelled = labelled.coverage;
+    r.k_labelled = labelled.mean_vacuity;
+    r.num_observable_labelled = labelled.num_voxels;
     r.c_m_snapshot = via_view.coverage;
     r.k_snapshot = via_view.mean_vacuity;
     r.snapshot_matches = via_view.num_observed == via_map.num_observed &&

@@ -110,13 +110,14 @@ double CoverageTracker::coverage() const {
                : 0.0;
 }
 
-MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query) {
+MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query,
+                               bool labelled_only) {
     MapCoverage out;
     double vacuity_sum = 0.0;
     double observed_vacuity_sum = 0.0;
     CellSample sample;
     for (const GtVoxel& v : voxels.voxels) {
-        if (!v.observable()) {
+        if (!v.observable() || (labelled_only && v.label == kIgnoreLabel)) {
             continue;
         }
         ++out.num_voxels;

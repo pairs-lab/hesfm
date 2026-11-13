@@ -100,6 +100,9 @@ struct EpisodeResult {
     double c_m = 0.0;
     double k = 1.0;
     double mean_observed_vacuity = 0.0;
+    double c_m_labelled = 0.0;  ///< C_m over the V_obs voxels with a label (not ignore)
+    double k_labelled = 1.0;    ///< K over the same voxels
+    std::size_t num_observable_labelled = 0;
     double cov_rate = 0.0;      ///< (1/B) integral of C_s
     double ep_auc = 0.0;        ///< 1 - (1/B) integral of K
     std::vector<double> coverage_lengths;  ///< [m]
