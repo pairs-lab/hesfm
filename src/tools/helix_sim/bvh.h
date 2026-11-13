@@ -39,6 +39,12 @@ struct RayHit {
     bool valid() const { return tri >= 0; }
 };
 
+/// Optional traversal counters of closestHit (accumulated, never reset).
+struct BvhStats {
+    long long nodes_visited = 0;
+    long long triangles_tested = 0;
+};
+
 class Bvh {
 public:
     /// Build over `faces` (indices into `vertices`). Degenerate triangles are
@@ -47,10 +53,11 @@ public:
                const std::vector<std::array<int32_t, 3>>& faces, int max_leaf_size = 4);
 
     /// Closest intersection with t in (t_min, t_max]. `direction` need not be
-    /// unit; t is measured in units of its length.
+    /// unit; t is measured in units of its length. t_max above 1e300 is
+    /// treated as 1e300.
     RayHit closestHit(const Eigen::Vector3d& origin, const Eigen::Vector3d& direction,
                       double t_max = std::numeric_limits<double>::infinity(),
-                      double t_min = 0.0) const;
+                      double t_min = 0.0, BvhStats* stats = nullptr) const;
 
     /// True if any triangle is hit with t in (t_min, t_max]. Early exit.
     bool occluded(const Eigen::Vector3d& origin, const Eigen::Vector3d& direction, double t_max,
@@ -80,8 +87,7 @@ public:
 
 private:
     struct Node {
-        float lo[3];
-        float hi[3];
+        float bounds[6];  ///< padded box: lo[3], hi[3]
         /// Inner node: index of the right child (the left child is this + 1).
         /// Leaf: index of its first triangle slot.
         int32_t offset;

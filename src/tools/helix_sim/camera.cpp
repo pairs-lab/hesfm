@@ -179,7 +179,8 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
         const Eigen::Vector3d dir = rotation * ray_sensor;
         frame.direction[p] = dir.cast<float>();
 
-        const RayHit hit = bvh_.closestHit(origin, dir, options.max_trace_range);
+        const RayHit hit =
+            bvh_.closestHit(origin, dir, options.max_trace_range, 0.0, options.bvh_stats);
         if (!hit.valid()) {
             frame.free_rays.push_back(static_cast<int32_t>(p));
             continue;

@@ -175,6 +175,8 @@ struct RenderOptions {
     /// surfaces beyond range_max in range_true. Setting it to range_max is
     /// faster and changes nothing inside the valid range.
     double max_trace_range = std::numeric_limits<double>::infinity();
+    /// Optional BVH traversal counters (profiling), accumulated over the frame.
+    BvhStats* bvh_stats = nullptr;
 };
 
 // =============================================================================

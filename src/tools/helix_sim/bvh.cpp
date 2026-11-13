@@ -97,8 +97,8 @@ int Bvh::buildNode(int begin, int end, int depth, int max_leaf_size,
     nodes_.emplace_back();
     for (int k = 0; k < 3; ++k) {
         // Outward padding keeps the slab test conservative.
-        nodes_[index].lo[k] = lo[k] - (1e-5f + 1e-6f * std::fabs(lo[k]));
-        nodes_[index].hi[k] = hi[k] + (1e-5f + 1e-6f * std::fabs(hi[k]));
+        nodes_[index].bounds[k] = lo[k] - (1e-5f + 1e-6f * std::fabs(lo[k]));
+        nodes_[index].bounds[3 + k] = hi[k] + (1e-5f + 1e-6f * std::fabs(hi[k]));
     }
 
     const int count = end - begin;
@@ -187,34 +187,52 @@ bool Bvh::testSlot(int slot, const Eigen::Vector3d& origin, const Eigen::Vector3
 
 namespace {
 
-/// Slab test of a ray against a padded node box, restricted to [t_min, t_max].
-/// NaN-safe for direction components equal to zero.
-template <typename NodeT>
-inline bool slab(const NodeT& node, const Eigen::Vector3d& origin, const Eigen::Vector3d& inv,
-                 double t_min, double t_max, double& t_near) {
+/// Largest ray parameter used internally: keeps the slab test finite, so a
+/// ray parallel to a slab and outside it (entry = +inf) is always rejected.
+constexpr double kHuge = 1e300;
+
+/// Per-ray constants of the slab test.
+struct RaySlab {
+    Eigen::Vector3d origin;
+    Eigen::Vector3d inv;  ///< 1 / direction, +-inf for a zero component
+    int negative[3];      ///< 1 if the ray runs towards -axis
+
+    RaySlab(const Eigen::Vector3d& o, const Eigen::Vector3d& d)
+        : origin(o), inv(1.0 / d.x(), 1.0 / d.y(), 1.0 / d.z()) {
+        for (int a = 0; a < 3; ++a) {
+            negative[a] = inv[a] < 0.0 ? 1 : 0;  // from inv, so -0.0 counts as negative
+        }
+    }
+};
+
+/// Slab test of a ray against a padded node box, restricted to [t_min, t_max]
+/// with t_max finite. `bounds` is {lo[3], hi[3]}.
+/// A zero direction component gives +-inf or NaN (0 * inf, origin exactly on
+/// the box plane); std::max(lo, x) and std::min(hi, x) keep lo / hi when x is
+/// NaN, so a NaN never rejects and never corrupts the interval.
+inline bool slab(const float* bounds, const RaySlab& ray, double t_min, double t_max) {
     double lo = t_min;
     double hi = t_max;
     for (int a = 0; a < 3; ++a) {
-        const double t1 = (static_cast<double>(node.lo[a]) - origin[a]) * inv[a];
-        const double t2 = (static_cast<double>(node.hi[a]) - origin[a]) * inv[a];
-        lo = std::max(lo, std::min(std::min(t1, t2), hi));
-        hi = std::min(hi, std::max(std::max(t1, t2), lo));
+        const double near_plane = static_cast<double>(bounds[3 * ray.negative[a] + a]);
+        const double far_plane = static_cast<double>(bounds[3 * (1 - ray.negative[a]) + a]);
+        lo = std::max(lo, (near_plane - ray.origin[a]) * ray.inv[a]);
+        hi = std::min(hi, (far_plane - ray.origin[a]) * ray.inv[a]);
     }
-    t_near = lo;
     return lo <= hi;
 }
 
 }  // namespace
 
 RayHit Bvh::closestHit(const Eigen::Vector3d& origin, const Eigen::Vector3d& direction,
-                       double t_max, double t_min) const {
+                       double t_max, double t_min, BvhStats* stats) const {
     RayHit best;
-    best.t = t_max;
+    best.t = std::min(t_max, kHuge);
     if (nodes_.empty()) {
         best.t = std::numeric_limits<double>::infinity();
         return best;
     }
-    const Eigen::Vector3d inv(1.0 / direction.x(), 1.0 / direction.y(), 1.0 / direction.z());
+    const RaySlab ray(origin, direction);
 
     int stack[kStackSize];
     int sp = 0;
@@ -222,11 +240,18 @@ RayHit Bvh::closestHit(const Eigen::Vector3d& origin, const Eigen::Vector3d& dir
     while (sp > 0) {
         const int index = stack[--sp];
         const Node& node = nodes_[index];
-        double t_near;
-        if (!slab(node, origin, inv, t_min, best.t, t_near)) {
+        if (stats != nullptr) {
+            ++stats->nodes_visited;
+        }
+        // Nodes whose entry distance equals best.t are still visited, so that
+        // an equal-depth triangle with a lower id can win.
+        if (!slab(node.bounds, ray, t_min, best.t)) {
             continue;
         }
         if (node.count > 0) {
+            if (stats != nullptr) {
+                stats->triangles_tested += node.count;
+            }
             for (int slot = node.offset; slot < node.offset + node.count; ++slot) {
                 testSlot(slot, origin, direction, t_min, best);
             }
@@ -253,15 +278,15 @@ bool Bvh::occluded(const Eigen::Vector3d& origin, const Eigen::Vector3d& directi
     if (nodes_.empty()) {
         return false;
     }
-    const Eigen::Vector3d inv(1.0 / direction.x(), 1.0 / direction.y(), 1.0 / direction.z());
+    t_max = std::min(t_max, kHuge);
+    const RaySlab ray(origin, direction);
     int stack[kStackSize];
     int sp = 0;
     stack[sp++] = 0;
     while (sp > 0) {
         const int index = stack[--sp];
         const Node& node = nodes_[index];
-        double t_near;
-        if (!slab(node, origin, inv, t_min, t_max, t_near)) {
+        if (!slab(node.bounds, ray, t_min, t_max)) {
             continue;
         }
         if (node.count > 0) {
@@ -285,7 +310,7 @@ bool Bvh::occluded(const Eigen::Vector3d& origin, const Eigen::Vector3d& directi
 RayHit Bvh::bruteForceClosestHit(const Eigen::Vector3d& origin, const Eigen::Vector3d& direction,
                                  double t_max, double t_min) const {
     RayHit best;
-    best.t = t_max;
+    best.t = std::min(t_max, kHuge);
     const int n = static_cast<int>(tris_.size());
     for (int slot = 0; slot < n; ++slot) {
         testSlot(slot, origin, direction, t_min, best);

@@ -306,6 +306,8 @@ int runRenderCheck(Args& args) {
     helix_sim::RenderOptions options;
     options.noise.enabled = !no_noise;
     options.key.seed = seed;
+    helix_sim::BvhStats bvh_stats;
+    options.bvh_stats = &bvh_stats;
 
     std::ofstream dump;
     if (!dump_path.empty()) {
@@ -435,6 +437,8 @@ int runRenderCheck(Args& args) {
                 ignore_in_range / in_range_denom);
     std::printf("render time per frame: mean %.2f ms, median %.2f ms, max %.2f ms "
                 "(single thread)\n", mean_ms, median_ms, max_ms);
+    std::printf("bvh traversal per ray: %.1f nodes, %.1f triangle tests\n",
+                bvh_stats.nodes_visited / denom, bvh_stats.triangles_tested / denom);
     if (brute_force > 0) {
         std::printf("brute-force check: %lld rays, %lld mismatches\n", brute_checked,
                     brute_mismatch);
@@ -485,6 +489,8 @@ int runRenderCheck(Args& args) {
             }
         }
         js << "},\n";
+        js << "  \"bvh_nodes_visited\": " << bvh_stats.nodes_visited << ",\n";
+        js << "  \"bvh_triangles_tested\": " << bvh_stats.triangles_tested << ",\n";
         js << "  \"brute_force_checked\": " << brute_checked << ",\n";
         js << "  \"brute_force_mismatch\": " << brute_mismatch << ",\n";
         // Timing is the only non-deterministic part of this file.

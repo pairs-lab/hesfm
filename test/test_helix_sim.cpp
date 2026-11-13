@@ -691,6 +691,56 @@ TEST(HelixSimBvh, RandomSoupsMatchBruteForce) {
     EXPECT_GT(total_rays - total_hits, total_rays / 20);
 }
 
+TEST(HelixSimBvh, TraversalPrunesMostOfTheTree) {
+    // Guards the slab test: a traversal that never rejects a node still gives
+    // correct hits, only thousands of times slower.
+    const int n = 128;
+    Vertices vertices;
+    Faces faces;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            vertices.emplace_back(0.05f * i - 3.2f, 0.05f * j - 3.2f, 0.0f);
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const int32_t a = j * (n + 1) + i;
+            faces.push_back({a, a + 1, a + n + 2});
+            faces.push_back({a, a + n + 2, a + n + 1});
+        }
+    }
+    Bvh bvh;
+    bvh.build(vertices, faces);
+    ASSERT_EQ(bvh.numTriangles(), static_cast<std::size_t>(2 * n * n));
+    EXPECT_LE(bvh.maxDepth(), 16);
+
+    std::mt19937 rng(5u);
+    std::uniform_real_distribution<double> pos(-3.0, 3.0);
+    std::uniform_real_distribution<double> unit(-1.0, 1.0);
+    BvhStats hit_stats, miss_stats;
+    const int rays = 2000;
+    for (int r = 0; r < rays; ++r) {
+        const Eigen::Vector3d o(pos(rng), pos(rng), 1.2);
+        // Downward rays hit the floor grid, upward rays hit nothing.
+        Eigen::Vector3d down(unit(rng), unit(rng), -0.3 - std::fabs(unit(rng)));
+        down.normalize();
+        Eigen::Vector3d up(down.x(), down.y(), -down.z());
+        const RayHit hit = bvh.closestHit(o, down, 1e9, 0.0, &hit_stats);
+        const RayHit miss = bvh.closestHit(o, up, 1e9, 0.0, &miss_stats);
+        ASSERT_FALSE(miss.valid());
+        if (hit.valid()) {
+            ASSERT_NEAR(hit.t, 1.2 / -down.z(), 1e-9);
+        }
+    }
+    // 32768 triangles: a ray touches a few leaves, not the whole tree.
+    EXPECT_LT(hit_stats.triangles_tested, 64LL * rays);
+    EXPECT_LT(hit_stats.nodes_visited, 200LL * rays);
+    EXPECT_GT(hit_stats.triangles_tested, 0);
+    // A ray leaving the scene is rejected at the root.
+    EXPECT_EQ(miss_stats.triangles_tested, 0);
+    EXPECT_EQ(miss_stats.nodes_visited, rays);
+}
+
 TEST(HelixSimBvh, LeafSizeDoesNotChangeResults) {
     Vertices vertices;
     Faces faces;
