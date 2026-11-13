@@ -53,7 +53,11 @@ and its vacuity is ``C / S``.
 
 ``<scan>.bank.json`` carries: scan, checkpoint_sha256, frame_step, frames_used,
 N, C, K, T, frac_vertices_with_view, mean_views_per_vertex (mean of ``count``
-over ALL N vertices), world_frame = "axis_aligned", plus provenance extras.
+over ALL N vertices), world_frame = "axis_aligned", plus provenance extras
+(bank_sha256, bank_bytes, frames_selected, frames_skipped, scale, fp16, ...).
+
+The build is deterministic on one machine: inference runs with deterministic
+cuDNN, so rebuilding a scan reproduces the file bit for bit.
 
 Examples
 --------
@@ -514,6 +518,7 @@ def build_scan(scan: str, data_root: str, bank_dir: str, seg: Any,
         "scale": float(seg.scale),
         "fp16": bool(seg.fp16),
         "bank_bytes": bank_file_size(n, acc.k, acc.t),
+        "bank_sha256": sp.rp.file_sha256(bank_path),
         "seconds": round(time.perf_counter() - t0, 1),
     }
     write_json(json_path, summary)
@@ -683,6 +688,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     seg = sp.rp.EvidentialSegmenter(args.checkpoint, args.device, args.fp16,
                                     args.scale)
+    # The segmenter turns cudnn.benchmark on, which picks convolution
+    # algorithms by timing: two builds of one scan then differ in ~7 % of the
+    # stored alpha values (up to 2e-3 relative, measured on scene0019_00).
+    # Deterministic cuDNN makes a rebuild bit-identical.
+    if seg.device.type == "cuda":
+        seg.torch.backends.cudnn.benchmark = False
+        seg.torch.backends.cudnn.deterministic = True
     if seg.num_classes != sp.NUM_SUN37:
         print(f"[bank] checkpoint has {seg.num_classes} classes; the bank "
               f"contract is C = {sp.NUM_SUN37} (sun37)", file=sys.stderr)
