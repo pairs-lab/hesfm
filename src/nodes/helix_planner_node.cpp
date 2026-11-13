@@ -1,25 +1,22 @@
 /**
  * @file helix_planner_node.cpp
- * @brief ROS node implementing the HELIX four-priority active-SLAM goal pipeline.
+ * @brief ROS adapter around hesfm::HelixPlanner (HELIX active-SLAM goals).
  * @author Anonymous Authors
  * @date 2026
  *
- * Generates candidate viewpoints in four priority tiers and scores every
- * candidate with the seven-term HELIX utility (hesfm::HelixUtility):
- *
- *   P1 LOOP_CLOSURE         revisit drifted object landmarks (cov > tau_lc)
- *   P2 OBJECT_REOBSERVATION ring viewpoints around uncertain landmarks
- *   P3 SEMANTIC_UNCERTAINTY ring viewpoints at high-vacuity cell clusters
- *   P4 FRONTIER             ring viewpoints at frontier cell clusters
- *
- * Candidates whose collision risk exceeds risk_gate are discarded. Survivors
- * are ranked by score = U(v) + type bonus; if any loop-closure candidate
- * survives it strictly preempts the top published goal.
+ * All planning logic lives in the ROS-free library (helix_planner.h):
+ * four-priority candidate generation, the seven-term utility, the validity
+ * and risk gates, ranking and the loop-closure lifecycle. This node only
+ * converts messages, resolves the robot pose, maintains the ray-carved
+ * free-space layer and publishes the result.
  *
  * Subscriptions:
  *   - evidential_map (sensor_msgs/PointCloud2): mapper's evidential voxel map
- *   - robot_pose (geometry_msgs/PoseStamped): robot pose (optional, TF fallback)
+ *   - robot_pose (geometry_msgs/PoseStamped): robot pose (optional; TF is
+ *     used whenever no message younger than pose_timeout exists)
  *   - object_landmarks (hesfm/ObjectLandmarkArray): sparse object landmarks
+ *   - occupancy_cloud (sensor_msgs/PointCloud2): current depth frame in the
+ *     sensor frame (optional, use_occupancy); ray-carved into free space
  *
  * Publications:
  *   - helix/goals (hesfm/HelixGoalArray): ranked goals with term breakdown
@@ -29,6 +26,7 @@
  *
  * Services:
  *   - get_exploration_goals (hesfm/GetExplorationGoals): on-demand goals
+ *     (never changes the loop-closure state)
  */
 
 #include <ros/ros.h>
@@ -36,13 +34,16 @@
 #include <sensor_msgs/PointField.h>
 #include <geometry_msgs/PoseStamped.h>
 #include <geometry_msgs/PoseArray.h>
+#include <geometry_msgs/TransformStamped.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <std_msgs/ColorRGBA.h>
 
 #include <tf2_ros/transform_listener.h>
 #include <tf2_ros/buffer.h>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
+#include "hesfm/helix_occupancy.h"
+#include "hesfm/helix_planner.h"
+#include "hesfm/helix_types.h"
 #include "hesfm/helix_utility.h"
 
 #include <hesfm/HelixGoalArray.h>
@@ -53,19 +54,18 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <limits>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
 /**
- * @brief HELIX planner node: four-priority goal generation scored by the
- *        seven-term viewpoint utility over the evidential map.
+ * @brief HELIX planner node: a thin ROS adapter around hesfm::HelixPlanner.
  */
 class HelixPlannerNode {
 public:
@@ -75,117 +75,194 @@ public:
         loadParameters();
 
         map_ = hesfm::HelixMapView(map_resolution_);
-        utility_.setConfig(utility_config_);
+        occupancy_ = hesfm::HelixOccupancy(occupancy_config_);
+        planner_.setConfig(planner_config_);
 
         setupInterfaces();
 
+        const hesfm::HelixPlannerConfig& cfg = planner_config_;
         ROS_INFO("HELIX Planner Node initialized");
         ROS_INFO("  Map frame: %s", map_frame_.c_str());
         ROS_INFO("  Robot frame: %s", robot_frame_.c_str());
         ROS_INFO("  Planning period: %.2f s", planning_period_);
         ROS_INFO("  Map resolution: %.3f m", map_resolution_);
-        ROS_INFO("  Sensor range: %.2f m", utility_config_.sensor.range);
-        ROS_INFO("  Risk gate: %.2f", risk_gate_);
+        ROS_INFO("  Sensor range: %.2f m", cfg.utility.sensor.range);
+        ROS_INFO("  Risk gate: %.2f", cfg.risk_gate);
+        ROS_INFO("  Tiers: P1 %s, P2 %s, P3 %s, P4 %s",
+                 cfg.enable_p1 ? "on" : "off", cfg.enable_p2 ? "on" : "off",
+                 cfg.enable_p3 ? "on" : "off", cfg.enable_p4 ? "on" : "off");
+        if (use_occupancy_) {
+            ROS_INFO("  Free-space layer: on (%.3f m voxels, carve range %.2f m)",
+                     occupancy_config_.resolution, occupancy_max_range_);
+        } else {
+            ROS_INFO("  Free-space layer: off (legacy surface-only planning)");
+        }
     }
 
 private:
     // =========================================================================
-    // Types
-    // =========================================================================
-
-    /// One scored candidate viewpoint in the four-priority pipeline.
-    struct Candidate {
-        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-        uint8_t type = hesfm::HelixGoal::FRONTIER;
-        hesfm::HelixTerms terms;
-        double score = 0.0;
-        int landmark_id = -1;
-        double target_vacuity = 0.0;
-    };
-
-    /// Greedy spatial cluster; the seed (first member) acts as the center
-    /// during assignment.
-    struct Cluster {
-        Eigen::Vector3d seed = Eigen::Vector3d::Zero();
-        std::vector<Eigen::Vector3d> members;
-    };
-
-    /// Map statistics gathered during one candidate-generation pass.
-    struct PlanStats {
-        size_t num_frontier_cells = 0;
-        size_t num_high_vacuity_cells = 0;
-        size_t num_frontier_clusters = 0;
-        double total_map_vacuity = 0.0;
-        double mean_cell_vacuity = 1.0;
-    };
-
-    // =========================================================================
     // Initialization
     // =========================================================================
 
+    /// Read one private parameter; the current value is the default.
+    template <typename T>
+    void load(const std::string& name, T& value) {
+        const T fallback = value;
+        pnh_.param(name, value, fallback);
+    }
+
     void loadParameters() {
+        hesfm::HelixPlannerConfig& cfg = planner_config_;
+        hesfm::HelixUtilityConfig& util = cfg.utility;
+
         // Node behaviour
-        pnh_.param("planning_period", planning_period_, 2.0);
-        pnh_.param("max_goals", max_goals_, 10);
-        pnh_.param<std::string>("map_frame", map_frame_, "map");
-        pnh_.param<std::string>("robot_frame", robot_frame_, "base_link");
-        pnh_.param("map_resolution", map_resolution_, 0.05);
+        load("planning_period", planning_period_);
+        load("map_frame", map_frame_);
+        load("robot_frame", robot_frame_);
+        load("map_resolution", map_resolution_);
+        load("pose_timeout", pose_timeout_);
+        load("landmark_timeout", landmark_timeout_);
+        if (!(planning_period_ > 0.0) || !std::isfinite(planning_period_)) {
+            ROS_WARN("planning_period must be positive, using 2.0 s");
+            planning_period_ = 2.0;
+        }
+        if (!(map_resolution_ > 0.0) || !std::isfinite(map_resolution_)) {
+            ROS_WARN("map_resolution must be positive, using 0.05 m");
+            map_resolution_ = 0.05;
+        }
 
-        // Goal-generation thresholds
-        pnh_.param("tau_lc", tau_lc_, 0.25);
-        pnh_.param("tau_obs", tau_obs_, 0.15);
-        pnh_.param("lc_cooldown", lc_cooldown_, 15.0);
-        pnh_.param("lc_standoff", lc_standoff_, 1.2);
-        pnh_.param("reobs_standoff", reobs_standoff_, 1.5);
-        pnh_.param("num_ring_viewpoints", num_ring_viewpoints_, 8);
-        pnh_.param("tau_vacuity", tau_vacuity_, 0.25);
-        pnh_.param("cluster_radius", cluster_radius_, 0.8);
-        pnh_.param("min_cluster_size", min_cluster_size_, 5);
-        pnh_.param("max_clusters", max_clusters_, 15);
-        pnh_.param("frontier_free_cost", frontier_free_cost_, 50);
-        pnh_.param("frontier_cluster_radius", frontier_cluster_radius_, 0.5);
-        pnh_.param("min_frontier_cluster", min_frontier_cluster_, 5);
-        pnh_.param("frontier_standoff_factor", frontier_standoff_factor_, 0.7);
-        pnh_.param("risk_gate", risk_gate_, 0.85);
+        // Output and gates
+        load("max_goals", cfg.max_goals);
+        load("risk_gate", cfg.risk_gate);
+        load("enable_p1", cfg.enable_p1);
+        load("enable_p2", cfg.enable_p2);
+        load("enable_p3", cfg.enable_p3);
+        load("enable_p4", cfg.enable_p4);
 
-        // Type prior bonuses
-        pnh_.param("bonus_lc", bonus_lc_, 0.3);
-        pnh_.param("bonus_reobs", bonus_reobs_, 0.2);
-        pnh_.param("bonus_vacuity", bonus_vacuity_, 0.1);
-        pnh_.param("bonus_frontier", bonus_frontier_, 0.0);
+        // P1: loop closure
+        load("tau_lc", cfg.tau_lc);
+        load("lc_standoff", cfg.lc_standoff);
+        load("lc_cooldown", cfg.lc_cooldown);
+        load("lc_reach_dist", cfg.lc_reach_dist);
+        load("lc_reach_yaw", cfg.lc_reach_yaw);
+        load("lc_timeout", cfg.lc_timeout);
+
+        // P2: object re-observation
+        load("tau_obs", cfg.tau_obs);
+        load("reobs_standoff", cfg.reobs_standoff);
+        load("num_ring_viewpoints", cfg.num_ring_viewpoints);
+
+        // P3: semantic uncertainty
+        load("tau_vacuity", cfg.tau_vacuity);
+        load("coarse_factor", cfg.coarse_factor);
+        load("cluster_radius", cfg.cluster_radius);
+        load("min_cluster_size", cfg.min_cluster_size);
+        load("max_clusters", cfg.max_clusters);
+
+        // P4: frontier
+        load("frontier_z_below", cfg.frontier_z_below);
+        load("frontier_z_above", cfg.frontier_z_above);
+        load("frontier_cluster_radius", cfg.frontier_cluster_radius);
+        load("min_frontier_cluster", cfg.min_frontier_cluster);
+        load("frontier_standoff_factors", cfg.frontier_standoff_factors);
+        load("frontier_standoff_factor", cfg.frontier_standoff_factor);
+        load("frontier_free_cost", cfg.frontier_free_cost);
+
+        // Ranking
+        load("bonus_lc", cfg.bonus_lc);
+        load("bonus_reobs", cfg.bonus_reobs);
+        load("bonus_vacuity", cfg.bonus_vacuity);
+        load("bonus_frontier", cfg.bonus_frontier);
+        load("dedup_dist", cfg.dedup_dist);
+        load("dedup_yaw", cfg.dedup_yaw);
 
         // Utility weights
-        pnh_.param("w_ig", utility_config_.weights.w_ig, 1.0);
-        pnh_.param("w_sn", utility_config_.weights.w_sn, 0.5);
-        pnh_.param("w_tr", utility_config_.weights.w_tr, 0.5);
-        pnh_.param("w_ur", utility_config_.weights.w_ur, 0.75);
-        pnh_.param("w_mc", utility_config_.weights.w_mc, 0.5);
-        pnh_.param("w_risk", utility_config_.weights.w_risk, 0.75);
-        pnh_.param("w_3d", utility_config_.weights.w_3d, 0.5);
+        load("w_ig", util.weights.w_ig);
+        load("w_sn", util.weights.w_sn);
+        load("w_tr", util.weights.w_tr);
+        load("w_ur", util.weights.w_ur);
+        load("w_mc", util.weights.w_mc);
+        load("w_risk", util.weights.w_risk);
+        load("w_3d", util.weights.w_3d);
 
-        // Sensor frustum model
-        pnh_.param("sensor_range", utility_config_.sensor.range, 4.5);
-        pnh_.param("sensor_fov_h", utility_config_.sensor.fov_h, 1.518);
-        pnh_.param("sensor_fov_v", utility_config_.sensor.fov_v, 1.012);
-        pnh_.param("num_rays", utility_config_.sensor.num_rays, 256);
+        // Sensor frustum and mount
+        load("sensor_range", util.sensor.range);
+        load("sensor_fov_h", util.sensor.fov_h);
+        load("sensor_fov_v", util.sensor.fov_v);
+        load("num_rays", util.sensor.num_rays);
+        load("mount_pitch_down", util.sensor.mount_pitch_down);
+        std::vector<double> mount_offset = {0.0, 0.0, 0.0};
+        load("mount_offset", mount_offset);
+        if (mount_offset.size() == 3 && std::isfinite(mount_offset[0]) &&
+            std::isfinite(mount_offset[1]) && std::isfinite(mount_offset[2])) {
+            util.sensor.mount_offset = Eigen::Vector3d(
+                mount_offset[0], mount_offset[1], mount_offset[2]);
+        } else {
+            ROS_WARN("mount_offset must be three finite numbers [x, y, z]; "
+                     "using [0, 0, 0]");
+        }
 
         // Remaining utility knobs
-        pnh_.param("task_relevance", utility_config_.task_relevance,
-                   std::vector<double>());
-        pnh_.param("obs_decay", utility_config_.obs_decay, 0.9);
-        pnh_.param("vacuity_min", utility_config_.vacuity_min, 0.05);
-        pnh_.param("max_distance", utility_config_.max_distance, 10.0);
-        pnh_.param("lambda_yaw", utility_config_.lambda_yaw, 0.2);
-        pnh_.param("lambda_alt", utility_config_.lambda_alt, 0.3);
-        pnh_.param("max_altitude_change", utility_config_.max_altitude_change, 2.0);
-        pnh_.param("clearance_radius", utility_config_.clearance_radius, 0.5);
-        pnh_.param("robot_radius", utility_config_.robot_radius, 0.3);
-        pnh_.param("unknown_risk", utility_config_.unknown_risk, 0.5);
+        load("task_relevance", util.task_relevance);
+        load("obs_decay", util.obs_decay);
+        load("vacuity_min", util.vacuity_min);
+        load("max_distance", util.max_distance);
+        load("lambda_yaw", util.lambda_yaw);
+        load("lambda_alt", util.lambda_alt);
+        load("max_altitude_change", util.max_altitude_change);
+        load("clearance_radius", util.clearance_radius);
+        load("robot_radius", util.robot_radius);
+        load("unknown_risk", util.unknown_risk);
 
-        int lethal_cost = 90;
-        pnh_.param("lethal_cost", lethal_cost, 90);
-        utility_config_.lethal_cost =
+        int lethal_cost = util.lethal_cost;
+        load("lethal_cost", lethal_cost);
+        util.lethal_cost =
             static_cast<int8_t>(std::min(std::max(lethal_cost, 0), 100));
+
+        // Viewpoint validity
+        std::string body_collision = "any_cell";
+        load("body_collision", body_collision);
+        std::transform(body_collision.begin(), body_collision.end(),
+                       body_collision.begin(),
+                       [](unsigned char ch) { return std::tolower(ch); });
+        if (body_collision == "lethal_only") {
+            util.body_collision = hesfm::HelixBodyCollision::LETHAL_ONLY;
+        } else {
+            if (body_collision != "any_cell") {
+                ROS_WARN("body_collision '%s' is not 'any_cell' or "
+                         "'lethal_only'; using 'any_cell'",
+                         body_collision.c_str());
+            }
+            util.body_collision = hesfm::HelixBodyCollision::ANY_CELL;
+        }
+        load("allow_unknown_viewpoint", util.allow_unknown_viewpoint);
+
+        // Free-space layer
+        load("use_occupancy", use_occupancy_);
+        load("occupancy_resolution", occupancy_config_.resolution);
+        load("occupancy_log_odds_hit", occupancy_config_.log_odds_hit);
+        load("occupancy_log_odds_miss", occupancy_config_.log_odds_miss);
+        load("occupancy_log_odds_min", occupancy_config_.log_odds_min);
+        load("occupancy_log_odds_max", occupancy_config_.log_odds_max);
+        load("occupancy_threshold", occupancy_config_.occupied_threshold);
+        occupancy_max_range_ = util.sensor.range;
+        load("occupancy_max_range", occupancy_max_range_);
+        load("occupancy_min_range", occupancy_min_range_);
+        load("occupancy_stride", occupancy_stride_);
+        load("occupancy_period", occupancy_period_);
+        load("occupancy_tf_timeout", occupancy_tf_timeout_);
+        occupancy_stride_ = std::max(occupancy_stride_, 1);
+        if (!(occupancy_config_.resolution > 0.0) ||
+            !std::isfinite(occupancy_config_.resolution)) {
+            ROS_WARN("occupancy_resolution must be positive, using 0.1 m");
+            occupancy_config_.resolution = 0.1;
+        }
+        const double ratio = occupancy_config_.resolution / map_resolution_;
+        if (use_occupancy_ && std::fabs(ratio - std::round(ratio)) > 1e-6) {
+            ROS_WARN("occupancy_resolution (%.4f m) is not an integer multiple "
+                     "of map_resolution (%.4f m): the two grids do not line up",
+                     occupancy_config_.resolution, map_resolution_);
+        }
     }
 
     void setupInterfaces() {
@@ -196,6 +273,10 @@ private:
                                   &HelixPlannerNode::poseCallback, this);
         landmark_sub_ = nh_.subscribe("object_landmarks", 1,
                                       &HelixPlannerNode::landmarkCallback, this);
+        if (use_occupancy_) {
+            occupancy_sub_ = nh_.subscribe(
+                "occupancy_cloud", 1, &HelixPlannerNode::occupancyCallback, this);
+        }
 
         // Publishers
         goals_pub_ = nh_.advertise<hesfm::HelixGoalArray>("helix/goals", 1);
@@ -217,7 +298,7 @@ private:
     }
 
     // =========================================================================
-    // Callbacks
+    // Input callbacks
     // =========================================================================
 
     /**
@@ -229,12 +310,21 @@ private:
      *   nav_cost FLOAT32 @28 (-1 = unknown, 0..100).
      *
      * Fields are located by name first; missing fields fall back to the
-     * packed offsets above when the point step is large enough.
+     * packed offsets above when the point step is large enough. An optional
+     * FLOAT32 field "entropy" (found by name only) fills HelixCell::entropy.
      */
     void mapCallback(const sensor_msgs::PointCloud2::ConstPtr& msg) {
+        if (!sameFrame(msg->header.frame_id, map_frame_)) {
+            ROS_WARN_THROTTLE(10.0,
+                "evidential_map is in frame '%s', not map_frame '%s'; its "
+                "cells are used as if they were in '%s'",
+                msg->header.frame_id.c_str(), map_frame_.c_str(),
+                map_frame_.c_str());
+        }
+
         int off_x = -1, off_y = -1, off_z = -1, off_label = -1;
         int off_confidence = -1, off_vacuity = -1, off_conflict = -1;
-        int off_nav_cost = -1;
+        int off_nav_cost = -1, off_entropy = -1;
 
         for (const auto& f : msg->fields) {
             const bool f32 = (f.datatype == sensor_msgs::PointField::FLOAT32);
@@ -247,6 +337,7 @@ private:
             else if (f.name == "vacuity"    && f32) off_vacuity = static_cast<int>(f.offset);
             else if (f.name == "conflict"   && f32) off_conflict = static_cast<int>(f.offset);
             else if (f.name == "nav_cost"   && f32) off_nav_cost = static_cast<int>(f.offset);
+            else if (f.name == "entropy"    && f32) off_entropy = static_cast<int>(f.offset);
         }
 
         const bool packed = (msg->point_step >= 32);
@@ -302,7 +393,7 @@ private:
             if (fits(off_label, 4)) {
                 uint32_t label;
                 std::memcpy(&label, ptr + off_label, sizeof(uint32_t));
-                cell.pred_class = (label == 255u)
+                cell.pred_class = (label > 127u)
                                       ? static_cast<int8_t>(-1)
                                       : static_cast<int8_t>(label);
             }
@@ -331,6 +422,11 @@ private:
                         static_cast<int8_t>(std::lround(std::min(v, 100.0f)));
                 }
             }
+            if (fits(off_entropy, 4)) {
+                float v;
+                std::memcpy(&v, ptr + off_entropy, sizeof(float));
+                if (std::isfinite(v)) cell.entropy = v;
+            }
 
             map_.upsert(Eigen::Vector3d(x, y, z), cell);
         }
@@ -339,18 +435,187 @@ private:
     }
 
     void poseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
+        if (!sameFrame(msg->header.frame_id, map_frame_)) {
+            ROS_WARN_THROTTLE(10.0,
+                "robot_pose is in frame '%s', not map_frame '%s'; it is used "
+                "as if it were in '%s'",
+                msg->header.frame_id.c_str(), map_frame_.c_str(),
+                map_frame_.c_str());
+        }
+        const Eigen::Isometry3d pose = poseToIsometry(msg->pose);
+        if (!pose.matrix().allFinite()) {
+            ROS_WARN_THROTTLE(10.0, "robot_pose is not finite, ignored");
+            return;
+        }
+
         std::lock_guard<std::mutex> lock(data_mutex_);
-        robot_pose_ = poseToIsometry(msg->pose);
-        has_pose_ = true;
+        pose_msg_ = pose;
+        pose_msg_stamp_ = stampOrNow(msg->header.stamp);
+        has_pose_msg_ = true;
     }
 
     void landmarkCallback(const hesfm::ObjectLandmarkArray::ConstPtr& msg) {
+        std::string frame = msg->header.frame_id;
+        if (frame.empty() && !msg->landmarks.empty()) {
+            frame = msg->landmarks.front().header.frame_id;
+        }
+        if (!sameFrame(frame, map_frame_)) {
+            ROS_WARN_THROTTLE(10.0,
+                "object_landmarks are in frame '%s', not map_frame '%s'; they "
+                "are used as if they were in '%s'",
+                frame.c_str(), map_frame_.c_str(), map_frame_.c_str());
+        }
+
+        hesfm::HelixLandmarkList landmarks;
+        landmarks.reserve(msg->landmarks.size());
+        size_t skipped = 0;
+        for (const auto& m : msg->landmarks) {
+            const hesfm::HelixLandmark lm = toHelixLandmark(m);
+            if (!lm.position.allFinite() || !lm.position_cov.allFinite()) {
+                ++skipped;
+                continue;
+            }
+            landmarks.push_back(lm);
+        }
+        if (skipped > 0) {
+            ROS_WARN_THROTTLE(10.0, "object_landmarks: %zu landmark(s) with a "
+                              "non-finite pose or covariance ignored", skipped);
+        }
+
         std::lock_guard<std::mutex> lock(data_mutex_);
-        landmarks_ = *msg;
+        landmarks_.swap(landmarks);
+        landmark_stamp_ = stampOrNow(msg->header.stamp);
+        has_landmarks_ = true;
     }
 
+    /**
+     * @brief Ray-carve one depth frame into the free-space layer.
+     *
+     * The cloud may be in any frame whose origin is the sensor origin. It is
+     * moved to map_frame with TF at the message stamp. Organized clouds are
+     * decimated by occupancy_stride in rows and columns, others by every
+     * occupancy_stride-th point.
+     */
+    void occupancyCallback(const sensor_msgs::PointCloud2::ConstPtr& msg) {
+        const ros::Time now = ros::Time::now();
+        if (has_occupancy_ && occupancy_period_ > 0.0) {
+            const double since = (now - last_occupancy_time_).toSec();
+            if (since >= 0.0 && since < occupancy_period_) {
+                return;  // rate limit; a negative value means the clock was reset
+            }
+        }
+
+        if (msg->header.frame_id.empty() ||
+            sameFrame(msg->header.frame_id, map_frame_)) {
+            ROS_WARN_THROTTLE(10.0,
+                "occupancy_cloud must be in a sensor frame (its origin is the "
+                "ray origin), not '%s'; cloud ignored",
+                msg->header.frame_id.c_str());
+            return;
+        }
+
+        int off_x = -1, off_y = -1, off_z = -1;
+        for (const auto& f : msg->fields) {
+            if (f.datatype != sensor_msgs::PointField::FLOAT32) continue;
+            if      (f.name == "x") off_x = static_cast<int>(f.offset);
+            else if (f.name == "y") off_y = static_cast<int>(f.offset);
+            else if (f.name == "z") off_z = static_cast<int>(f.offset);
+        }
+        const size_t step = msg->point_step;
+        auto fits = [step](int offset) {
+            return offset >= 0 && static_cast<size_t>(offset) + 4 <= step;
+        };
+        if (step == 0 || !fits(off_x) || !fits(off_y) || !fits(off_z)) {
+            ROS_ERROR_THROTTLE(5.0, "occupancy_cloud: FLOAT32 x, y, z fields "
+                               "not found (point_step=%u)", msg->point_step);
+            return;
+        }
+
+        // Sensor pose in the map frame at the time of the frame.
+        Eigen::Isometry3d map_from_sensor;
+        try {
+            map_from_sensor = transformToIsometry(tf_buffer_.lookupTransform(
+                map_frame_, stripSlash(msg->header.frame_id), msg->header.stamp,
+                ros::Duration(std::max(occupancy_tf_timeout_, 0.0))));
+        } catch (tf2::TransformException& ex) {
+            ROS_WARN_THROTTLE(5.0, "occupancy_cloud: no transform %s <- %s at "
+                              "the cloud stamp, cloud ignored: %s",
+                              map_frame_.c_str(), msg->header.frame_id.c_str(),
+                              ex.what());
+            return;
+        }
+        if (!map_from_sensor.matrix().allFinite()) {
+            return;
+        }
+
+        const size_t width = msg->width;
+        const size_t height = msg->height;
+        const size_t available = msg->data.size() / step;
+        const size_t stride = static_cast<size_t>(occupancy_stride_);
+        const double min_range_sq = occupancy_min_range_ > 0.0
+                                        ? occupancy_min_range_ * occupancy_min_range_
+                                        : 0.0;
+
+        std::vector<Eigen::Vector3d> hits;
+        hits.reserve(width * height / (stride * (height > 1 ? stride : 1)) + 1);
+        const size_t row_step = (height > 1) ? stride : 1;
+        const size_t row_bytes = (msg->row_step >= width * step)
+                                     ? static_cast<size_t>(msg->row_step)
+                                     : width * step;
+        for (size_t row = 0; row < height; row += row_step) {
+            for (size_t col = 0; col < width; col += stride) {
+                const size_t byte = row * row_bytes + col * step;
+                if (byte + step > msg->data.size() ||
+                    row * width + col >= available) {
+                    break;
+                }
+                const uint8_t* ptr = msg->data.data() + byte;
+                float x, y, z;
+                std::memcpy(&x, ptr + off_x, sizeof(float));
+                std::memcpy(&y, ptr + off_y, sizeof(float));
+                std::memcpy(&z, ptr + off_z, sizeof(float));
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                    continue;
+                }
+                const Eigen::Vector3d p(x, y, z);
+                if (p.squaredNorm() <= min_range_sq) {
+                    continue;  // invalid depth (0, 0, 0) or the robot itself
+                }
+                hits.push_back(map_from_sensor * p);
+            }
+        }
+        if (hits.empty()) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        occupancy_.integrateScan(map_from_sensor.translation(), hits,
+                                 std::vector<Eigen::Vector3d>(),
+                                 occupancy_max_range_);
+        last_occupancy_time_ = now;
+        if (!has_occupancy_) {
+            has_occupancy_ = true;
+            ROS_INFO("HELIX: first occupancy_cloud integrated (%zu rays, %zu "
+                     "known voxels); planning with the free-space layer",
+                     hits.size(), occupancy_.size());
+        }
+    }
+
+    // =========================================================================
+    // Planning
+    // =========================================================================
+
     void planCallback(const ros::TimerEvent&) {
-        const ros::WallTime t_start = ros::WallTime::now();
+        const ros::Time now = ros::Time::now();
+
+        // TF is looked up outside the data lock.
+        Eigen::Isometry3d robot_pose = Eigen::Isometry3d::Identity();
+        if (!currentRobotPose(now, robot_pose)) {
+            ROS_WARN_THROTTLE(5.0, "HELIX: cannot get robot pose (no fresh "
+                              "robot_pose message, TF %s -> %s failed)",
+                              map_frame_.c_str(), robot_frame_.c_str());
+            return;
+        }
 
         std::lock_guard<std::mutex> lock(data_mutex_);
 
@@ -358,23 +623,18 @@ private:
             ROS_WARN_THROTTLE(10.0, "HELIX: waiting for evidential map...");
             return;
         }
-        if (!has_pose_ && !getRobotPoseFromTF()) {
-            ROS_WARN_THROTTLE(5.0, "HELIX: cannot get robot pose");
-            return;
-        }
 
-        PlanStats stats;
-        const std::vector<Candidate> goals =
-            generateCandidates(robot_pose_, max_goals_, true, stats);
+        hesfm::HelixPlanStats stats;
+        const std::vector<hesfm::HelixCandidate> goals = planner_.plan(
+            map_, occupancyLayer(), robot_pose, freshLandmarks(now),
+            now.toSec(), &stats);
 
-        const float elapsed_ms = static_cast<float>(
-            (ros::WallTime::now() - t_start).toSec() * 1000.0);
-        const ros::Time stamp = ros::Time::now();
+        logLifecycle(stats);
 
-        publishGoalArray(goals, stats, elapsed_ms, stamp);
-        publishTopGoal(goals, stamp);
-        publishPoseArray(goals, stamp);
-        publishMarkers(goals, stamp);
+        publishGoalArray(goals, stats, now);
+        publishTopGoal(goals, now);
+        publishPoseArray(goals, now);
+        publishMarkers(goals, now);
 
         if (goals.empty()) {
             ROS_INFO_THROTTLE(10.0, "HELIX: no viable goals "
@@ -382,301 +642,113 @@ private:
                               stats.num_frontier_cells,
                               stats.num_high_vacuity_cells);
         } else {
-            ROS_DEBUG("HELIX: published %zu goals in %.1f ms (top: type %u, "
-                      "score %.3f)", goals.size(), elapsed_ms,
+            ROS_DEBUG("HELIX: %zu goals in %.1f ms (top: type %u, score %.3f); "
+                      "returned P1 %d, P2 %d, P3 %d, P4 %d",
+                      goals.size(), stats.ms_total,
                       static_cast<unsigned>(goals.front().type),
-                      goals.front().score);
+                      goals.front().score,
+                      stats.tiers[0].returned, stats.tiers[1].returned,
+                      stats.tiers[2].returned, stats.tiers[3].returned);
         }
     }
 
-    // =========================================================================
-    // Candidate pipeline
-    // =========================================================================
-
-    /**
-     * @brief Run the four-priority candidate pipeline. data_mutex_ must be
-     *        held by the caller.
-     *
-     * @param robot_pose         pose used for motion cost / approach path
-     * @param max_goals          maximum number of goals returned
-     * @param record_lc_triggers update last_lc_trigger_ for surviving
-     *                           loop-closure goals (timer only; the service
-     *                           must not mutate cooldown state)
-     * @param stats              filled with map statistics of this pass
-     */
-    std::vector<Candidate> generateCandidates(const Eigen::Isometry3d& robot_pose,
-                                              int max_goals,
-                                              bool record_lc_triggers,
-                                              PlanStats& stats) {
-        const ros::Time now = ros::Time::now();
-        const Eigen::Vector3d robot_pos = robot_pose.translation();
-
-        stats.total_map_vacuity = map_.totalVacuity();
-        stats.mean_cell_vacuity =
-            (map_.size() > 0)
-                ? stats.total_map_vacuity / static_cast<double>(map_.size())
-                : 1.0;
-
-        std::vector<Candidate> candidates;
-
-        // ── P1: loop closure on drifted landmarks ─────────────────────────
-        std::set<uint32_t> p1_handled;
-        for (const auto& lm : landmarks_.landmarks) {
-            if (maxPositionVariance(lm) <= tau_lc_) continue;
-
-            const auto it = last_lc_trigger_.find(lm.id);
-            if (it != last_lc_trigger_.end() &&
-                (now - it->second).toSec() <= lc_cooldown_) {
-                continue;  // still cooling down; P2 may pick it up
-            }
-            p1_handled.insert(lm.id);
-
-            const Eigen::Vector3d lm_pos = pointToEigen(lm.pose.pose.position);
-            Eigen::Vector3d dir = robot_pos - lm_pos;
-            dir.z() = 0.0;
-            if (dir.norm() < 1e-6) {
-                dir = Eigen::Vector3d::UnitX();
-            } else {
-                dir.normalize();
-            }
-            Eigen::Vector3d viewpoint = lm_pos + lc_standoff_ * dir;
-            viewpoint.z() = robot_pos.z();
-
-            Candidate c;
-            c.pose = lookAtViewpoint(viewpoint, lm_pos);
-            c.type = hesfm::HelixGoal::LOOP_CLOSURE;
-            c.landmark_id = static_cast<int>(lm.id);
-            if (!scoreCandidate(robot_pose, c)) continue;
-
-            candidates.push_back(c);
-            if (record_lc_triggers) {
-                last_lc_trigger_[lm.id] = now;
-            }
+    /// The free-space layer, or nullptr while planning is surface-only.
+    /// data_mutex_ must be held by the caller.
+    const hesfm::HelixOccupancy* occupancyLayer() {
+        if (!use_occupancy_) {
+            return nullptr;
         }
-
-        // ── P2: re-observation of uncertain landmarks ─────────────────────
-        for (const auto& lm : landmarks_.landmarks) {
-            if (p1_handled.count(lm.id) > 0) continue;
-            if (maxPositionVariance(lm) <= tau_obs_) continue;
-
-            const Eigen::Vector3d lm_pos = pointToEigen(lm.pose.pose.position);
-            Candidate best;
-            if (bestRingViewpoint(robot_pose, lm_pos, reobs_standoff_,
-                                  hesfm::HelixGoal::OBJECT_REOBSERVATION,
-                                  static_cast<int>(lm.id), 0.0, best)) {
-                candidates.push_back(best);
-            }
+        if (!has_occupancy_) {
+            ROS_WARN_ONCE("HELIX: no occupancy_cloud received yet; planning in "
+                          "legacy surface-only mode until one arrives");
+            return nullptr;
         }
+        return &occupancy_;
+    }
 
-        // ── P3: high-vacuity (semantically uncertain) clusters ────────────
-        const std::vector<Eigen::Vector3d> hv_cells =
-            map_.highVacuityCells(tau_vacuity_);
-        stats.num_high_vacuity_cells = hv_cells.size();
-
-        for (const auto& cluster : greedyCluster(hv_cells, cluster_radius_,
-                                                 min_cluster_size_,
-                                                 max_clusters_)) {
-            const Eigen::Vector3d centroid = clusterCentroid(cluster);
-
-            double mean_vacuity = 0.0;
-            size_t count = 0;
-            for (const auto& p : cluster.members) {
-                const hesfm::HelixCell* cell = map_.at(p);
-                if (cell) {
-                    mean_vacuity += cell->vacuity;
-                    ++count;
-                }
-            }
-            if (count > 0) mean_vacuity /= static_cast<double>(count);
-
-            Candidate best;
-            if (bestRingViewpoint(robot_pose, centroid, reobs_standoff_,
-                                  hesfm::HelixGoal::SEMANTIC_UNCERTAINTY,
-                                  -1, mean_vacuity, best)) {
-                candidates.push_back(best);
-            }
+    /// The landmark list, or an empty one when the last array is older than
+    /// landmark_timeout. data_mutex_ must be held by the caller.
+    const hesfm::HelixLandmarkList& freshLandmarks(const ros::Time& now) {
+        static const hesfm::HelixLandmarkList kNone;
+        if (!has_landmarks_) {
+            return kNone;
         }
-
-        // ── P4: frontier clusters ─────────────────────────────────────────
-        const std::vector<Eigen::Vector3d> frontier_cells = map_.frontierCells(
-            static_cast<int8_t>(std::min(std::max(frontier_free_cost_, 0), 100)));
-        stats.num_frontier_cells = frontier_cells.size();
-
-        const auto frontier_clusters =
-            greedyCluster(frontier_cells, frontier_cluster_radius_,
-                          min_frontier_cluster_, max_clusters_);
-        stats.num_frontier_clusters = frontier_clusters.size();
-
-        const double frontier_standoff =
-            frontier_standoff_factor_ * utility_config_.sensor.range;
-        for (const auto& cluster : frontier_clusters) {
-            Candidate best;
-            if (bestRingViewpoint(robot_pose, clusterCentroid(cluster),
-                                  frontier_standoff,
-                                  hesfm::HelixGoal::FRONTIER,
-                                  -1, 0.0, best)) {
-                candidates.push_back(best);
+        const double age = (now - landmark_stamp_).toSec();
+        if (std::fabs(age) > landmark_timeout_) {
+            if (!landmarks_.empty()) {
+                ROS_WARN_THROTTLE(10.0, "HELIX: object_landmarks are %.1f s old "
+                                  "(landmark_timeout %.1f s), ignored",
+                                  age, landmark_timeout_);
             }
+            return kNone;
         }
+        return landmarks_;
+    }
 
-        // ── Arbitration: score-sorted with strict P1 preemption ───────────
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.score > b.score;
-                  });
-
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            if (candidates[i].type == hesfm::HelixGoal::LOOP_CLOSURE) {
-                std::rotate(candidates.begin(), candidates.begin() + i,
-                            candidates.begin() + i + 1);
+    void logLifecycle(const hesfm::HelixPlanStats& stats) const {
+        switch (stats.lc_ended) {
+            case hesfm::HelixLcEnd::CLEARED:
+                ROS_INFO("HELIX: loop-closure goal for landmark %d ended: "
+                         "trigger cleared", stats.lc_ended_landmark_id);
                 break;
-            }
+            case hesfm::HelixLcEnd::REACHED:
+                ROS_INFO("HELIX: loop-closure goal for landmark %d ended: "
+                         "viewpoint reached, cooldown %.1f s",
+                         stats.lc_ended_landmark_id,
+                         planner_.config().lc_cooldown);
+                break;
+            case hesfm::HelixLcEnd::TIMEOUT:
+                ROS_INFO("HELIX: loop-closure goal for landmark %d ended: "
+                         "timeout, cooldown %.1f s",
+                         stats.lc_ended_landmark_id,
+                         planner_.config().lc_cooldown);
+                break;
+            case hesfm::HelixLcEnd::NONE:
+                break;
         }
-
-        if (max_goals > 0 &&
-            candidates.size() > static_cast<size_t>(max_goals)) {
-            candidates.resize(static_cast<size_t>(max_goals));
+        if (stats.lc_activated) {
+            ROS_INFO("HELIX: loop-closure goal for landmark %d activated",
+                     stats.lc_active_landmark_id);
         }
-        return candidates;
     }
 
-    /**
-     * @brief Evaluate the utility of a candidate and apply the risk gate.
-     * @return false when the candidate is discarded (risk > risk_gate)
-     */
-    bool scoreCandidate(const Eigen::Isometry3d& robot_pose, Candidate& c) const {
-        c.terms = utility_.evaluate(map_, c.pose, robot_pose);
-        if (c.terms.risk > risk_gate_) return false;
-        c.score = c.terms.total + typeBonus(c.type);
-        return true;
-    }
+    // =========================================================================
+    // Robot pose
+    // =========================================================================
 
     /**
-     * @brief Best surviving viewpoint on a horizontal ring around a target.
+     * @brief Current robot pose in the map frame.
      *
-     * Places num_ring_viewpoints poses at the given radius around @p target
-     * at the robot's altitude, each facing the target, and keeps the
-     * highest-scoring one that passes the risk gate.
+     * A robot_pose message younger than pose_timeout wins; otherwise TF
+     * (map_frame -> robot_frame, latest) is looked up, every time. Must be
+     * called WITHOUT data_mutex_ held.
      */
-    bool bestRingViewpoint(const Eigen::Isometry3d& robot_pose,
-                           const Eigen::Vector3d& target, double radius,
-                           uint8_t type, int landmark_id,
-                           double target_vacuity, Candidate& best) const {
-        const int n = std::max(1, num_ring_viewpoints_);
-        bool found = false;
-
-        for (int i = 0; i < n; ++i) {
-            const double angle =
-                2.0 * M_PI * static_cast<double>(i) / static_cast<double>(n);
-            const Eigen::Vector3d position(target.x() + radius * std::cos(angle),
-                                           target.y() + radius * std::sin(angle),
-                                           robot_pose.translation().z());
-
-            Candidate c;
-            c.pose = lookAtViewpoint(position, target);
-            c.type = type;
-            c.landmark_id = landmark_id;
-            c.target_vacuity = target_vacuity;
-            if (!scoreCandidate(robot_pose, c)) continue;
-
-            if (!found || c.score > best.score) {
-                best = c;
-                found = true;
+    bool currentRobotPose(const ros::Time& now, Eigen::Isometry3d& pose) {
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if (has_pose_msg_ &&
+                std::fabs((now - pose_msg_stamp_).toSec()) < pose_timeout_) {
+                pose = pose_msg_;
+                return true;
             }
         }
-        return found;
-    }
-
-    double typeBonus(uint8_t type) const {
-        switch (type) {
-            case hesfm::HelixGoal::LOOP_CLOSURE:         return bonus_lc_;
-            case hesfm::HelixGoal::OBJECT_REOBSERVATION: return bonus_reobs_;
-            case hesfm::HelixGoal::SEMANTIC_UNCERTAINTY: return bonus_vacuity_;
-            case hesfm::HelixGoal::FRONTIER:             return bonus_frontier_;
-            default:                                     return 0.0;
-        }
-    }
-
-    /**
-     * @brief Greedy single-pass clustering: each point joins the first
-     *        cluster whose seed lies within @p radius, else seeds a new one.
-     *        Clusters below @p min_size are dropped; the rest are sorted by
-     *        size (descending) and trimmed to @p max_clusters.
-     */
-    static std::vector<Cluster> greedyCluster(
-            const std::vector<Eigen::Vector3d>& points, double radius,
-            int min_size, int max_clusters) {
-        std::vector<Cluster> clusters;
-        for (const auto& p : points) {
-            bool assigned = false;
-            for (auto& cluster : clusters) {
-                if ((p - cluster.seed).norm() <= radius) {
-                    cluster.members.push_back(p);
-                    assigned = true;
-                    break;
-                }
-            }
-            if (!assigned) {
-                Cluster cluster;
-                cluster.seed = p;
-                cluster.members.push_back(p);
-                clusters.push_back(cluster);
-            }
-        }
-
-        const size_t min_members =
-            static_cast<size_t>(std::max(min_size, 1));
-        clusters.erase(
-            std::remove_if(clusters.begin(), clusters.end(),
-                           [min_members](const Cluster& c) {
-                               return c.members.size() < min_members;
-                           }),
-            clusters.end());
-
-        std::sort(clusters.begin(), clusters.end(),
-                  [](const Cluster& a, const Cluster& b) {
-                      return a.members.size() > b.members.size();
-                  });
-
-        if (max_clusters > 0 &&
-            clusters.size() > static_cast<size_t>(max_clusters)) {
-            clusters.resize(static_cast<size_t>(max_clusters));
-        }
-        return clusters;
-    }
-
-    static Eigen::Vector3d clusterCentroid(const Cluster& cluster) {
-        if (cluster.members.empty()) return cluster.seed;
-        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
-        for (const auto& p : cluster.members) sum += p;
-        return sum / static_cast<double>(cluster.members.size());
-    }
-
-    // =========================================================================
-    // TF
-    // =========================================================================
-
-    /// Refresh robot_pose_ from TF (map_frame -> robot_frame). data_mutex_
-    /// must be held by the caller.
-    bool getRobotPoseFromTF() {
         try {
             const geometry_msgs::TransformStamped transform =
-                tf_buffer_.lookupTransform(map_frame_, robot_frame_,
-                                           ros::Time(0), ros::Duration(0.1));
-
-            Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-            pose.translation() = Eigen::Vector3d(
-                transform.transform.translation.x,
-                transform.transform.translation.y,
-                transform.transform.translation.z);
-            const Eigen::Quaterniond q(transform.transform.rotation.w,
-                                       transform.transform.rotation.x,
-                                       transform.transform.rotation.y,
-                                       transform.transform.rotation.z);
-            if (q.norm() > 1e-6) {
-                pose.linear() = q.normalized().toRotationMatrix();
+                tf_buffer_.lookupTransform(map_frame_, robot_frame_, ros::Time(0));
+            const Eigen::Isometry3d tf_pose = transformToIsometry(transform);
+            if (!tf_pose.matrix().allFinite()) {
+                return false;
             }
-            robot_pose_ = pose;
+            // A static transform has stamp 0 and never goes stale.
+            if (!transform.header.stamp.isZero()) {
+                const double age = (now - transform.header.stamp).toSec();
+                if (age > pose_timeout_) {
+                    ROS_WARN_THROTTLE(10.0, "HELIX: the TF pose %s -> %s is "
+                                      "%.1f s old", map_frame_.c_str(),
+                                      robot_frame_.c_str(), age);
+                }
+            }
+            pose = tf_pose;
             return true;
         } catch (tf2::TransformException& ex) {
             ROS_WARN_THROTTLE(5.0, "TF lookup failed: %s", ex.what());
@@ -690,7 +762,23 @@ private:
 
     bool getGoalsCallback(hesfm::GetExplorationGoals::Request& req,
                           hesfm::GetExplorationGoals::Response& res) {
-        const ros::WallTime t_start = ros::WallTime::now();
+        const ros::Time now = ros::Time::now();
+
+        // Use the request pose when it carries a valid orientation,
+        // otherwise fall back to the current robot pose.
+        Eigen::Isometry3d query_pose = Eigen::Isometry3d::Identity();
+        const auto& q = req.robot_pose.orientation;
+        const bool pose_in_request =
+            (std::fabs(q.w) + std::fabs(q.x) + std::fabs(q.y) +
+             std::fabs(q.z)) > 1e-6;
+        if (pose_in_request) {
+            query_pose = poseToIsometry(req.robot_pose);
+        } else if (!currentRobotPose(now, query_pose)) {
+            res.success = false;
+            res.message = "No robot pose available (request empty, no fresh "
+                          "robot_pose message, TF failed)";
+            return true;
+        }
 
         std::lock_guard<std::mutex> lock(data_mutex_);
 
@@ -700,42 +788,35 @@ private:
             return true;
         }
 
-        // Use the request pose when it carries a valid orientation,
-        // otherwise fall back to the current robot pose.
-        Eigen::Isometry3d query_pose;
-        const auto& q = req.robot_pose.orientation;
-        const bool pose_in_request =
-            (std::fabs(q.w) + std::fabs(q.x) + std::fabs(q.y) +
-             std::fabs(q.z)) > 1e-6;
-        if (pose_in_request) {
-            query_pose = poseToIsometry(req.robot_pose);
+        // preview() is const: the loop-closure lifecycle of the planning
+        // loop is not touched. A different max_goals runs on a copy.
+        hesfm::HelixPlanStats stats;
+        std::vector<hesfm::HelixCandidate> goals;
+        const int max_goals = (req.max_goals > 0)
+                                  ? static_cast<int>(std::min<uint32_t>(
+                                        req.max_goals, 1000000u))
+                                  : planner_.config().max_goals;
+        if (max_goals == planner_.config().max_goals) {
+            goals = planner_.preview(map_, occupancyLayer(), query_pose,
+                                     freshLandmarks(now), now.toSec(), &stats);
         } else {
-            if (!has_pose_ && !getRobotPoseFromTF()) {
-                res.success = false;
-                res.message =
-                    "No robot pose available (request empty, TF failed)";
-                return true;
-            }
-            query_pose = robot_pose_;
+            hesfm::HelixPlanner copy = planner_;
+            hesfm::HelixPlannerConfig cfg = copy.config();
+            cfg.max_goals = max_goals;
+            copy.setConfig(cfg);
+            goals = copy.preview(map_, occupancyLayer(), query_pose,
+                                 freshLandmarks(now), now.toSec(), &stats);
         }
 
-        const int max_goals =
-            (req.max_goals > 0) ? static_cast<int>(req.max_goals) : max_goals_;
-
-        PlanStats stats;
-        const std::vector<Candidate> goals =
-            generateCandidates(query_pose, max_goals, false, stats);
-
-        const float elapsed_ms = static_cast<float>(
-            (ros::WallTime::now() - t_start).toSec() * 1000.0);
-        const ros::Time stamp = ros::Time::now();
+        const float elapsed_ms = static_cast<float>(stats.ms_total);
         const Eigen::Vector3d robot_pos = query_pose.translation();
+        const double risk_gate = planner_.config().risk_gate;
 
-        res.goals.header.stamp = stamp;
+        res.goals.header.stamp = now;
         res.goals.header.frame_id = map_frame_;
         res.goals.goals.reserve(goals.size());
         for (size_t i = 0; i < goals.size(); ++i) {
-            const Candidate& c = goals[i];
+            const hesfm::HelixCandidate& c = goals[i];
 
             hesfm::ExplorationGoal g;
             g.header = res.goals.header;
@@ -750,7 +831,7 @@ private:
                 (c.pose.translation() - robot_pos).norm());
             g.path_safety = static_cast<float>(1.0 - c.terms.risk);
             g.rank = static_cast<uint32_t>(i + 1);
-            g.is_reachable = (c.terms.risk <= risk_gate_);
+            g.is_reachable = (c.terms.risk <= risk_gate);
             g.is_valid = true;
 
             res.goals.goals.push_back(g);
@@ -782,8 +863,8 @@ private:
     // Publishing
     // =========================================================================
 
-    void publishGoalArray(const std::vector<Candidate>& goals,
-                          const PlanStats& stats, float elapsed_ms,
+    void publishGoalArray(const std::vector<hesfm::HelixCandidate>& goals,
+                          const hesfm::HelixPlanStats& stats,
                           const ros::Time& stamp) {
         hesfm::HelixGoalArray msg;
         msg.header.stamp = stamp;
@@ -793,16 +874,16 @@ private:
             static_cast<uint32_t>(stats.num_frontier_cells);
         msg.num_high_vacuity_cells =
             static_cast<uint32_t>(stats.num_high_vacuity_cells);
-        msg.processing_time_ms = elapsed_ms;
+        msg.processing_time_ms = static_cast<float>(stats.ms_total);
 
         msg.goals.reserve(goals.size());
         for (size_t i = 0; i < goals.size(); ++i) {
-            const Candidate& c = goals[i];
+            const hesfm::HelixCandidate& c = goals[i];
 
             hesfm::HelixGoal g;
             g.header = msg.header;
             g.pose = isometryToPose(c.pose);
-            g.goal_type = c.type;
+            g.goal_type = static_cast<uint8_t>(c.type);
             g.terms.ig = c.terms.ig;
             g.terms.sn = c.terms.sn;
             g.terms.tr = c.terms.tr;
@@ -813,7 +894,7 @@ private:
             g.terms.total = c.terms.total;
             g.score = c.score;
             g.rank = static_cast<uint32_t>(i + 1);
-            g.target_landmark_id = c.landmark_id;
+            g.target_landmark_id = c.target_landmark_id;
             g.target_vacuity = c.target_vacuity;
 
             msg.goals.push_back(g);
@@ -821,7 +902,7 @@ private:
         goals_pub_.publish(msg);
     }
 
-    void publishTopGoal(const std::vector<Candidate>& goals,
+    void publishTopGoal(const std::vector<hesfm::HelixCandidate>& goals,
                         const ros::Time& stamp) {
         if (goals.empty()) return;
 
@@ -832,7 +913,7 @@ private:
         top_goal_pub_.publish(msg);
     }
 
-    void publishPoseArray(const std::vector<Candidate>& goals,
+    void publishPoseArray(const std::vector<hesfm::HelixCandidate>& goals,
                           const ros::Time& stamp) {
         geometry_msgs::PoseArray msg;
         msg.header.stamp = stamp;
@@ -844,7 +925,7 @@ private:
         pose_array_pub_.publish(msg);
     }
 
-    void publishMarkers(const std::vector<Candidate>& goals,
+    void publishMarkers(const std::vector<hesfm::HelixCandidate>& goals,
                         const ros::Time& stamp) {
         visualization_msgs::MarkerArray markers;
 
@@ -854,7 +935,7 @@ private:
         markers.markers.push_back(delete_marker);
 
         for (size_t i = 0; i < goals.size(); ++i) {
-            const Candidate& c = goals[i];
+            const hesfm::HelixCandidate& c = goals[i];
 
             // Goal viewpoint (arrow along the boresight)
             visualization_msgs::Marker arrow;
@@ -901,43 +982,99 @@ private:
 
     /// Goal-type color: LC red, re-observation orange, vacuity yellow,
     /// frontier green.
-    static std_msgs::ColorRGBA typeColor(uint8_t type) {
+    static std_msgs::ColorRGBA typeColor(hesfm::HelixGoalType type) {
         std_msgs::ColorRGBA color;
         color.a = 0.9f;
         switch (type) {
-            case hesfm::HelixGoal::LOOP_CLOSURE:
+            case hesfm::HelixGoalType::LOOP_CLOSURE:
                 color.r = 1.0f; color.g = 0.0f; color.b = 0.0f;
                 break;
-            case hesfm::HelixGoal::OBJECT_REOBSERVATION:
+            case hesfm::HelixGoalType::OBJECT_REOBSERVATION:
                 color.r = 1.0f; color.g = 0.5f; color.b = 0.0f;
                 break;
-            case hesfm::HelixGoal::SEMANTIC_UNCERTAINTY:
+            case hesfm::HelixGoalType::SEMANTIC_UNCERTAINTY:
                 color.r = 1.0f; color.g = 1.0f; color.b = 0.0f;
                 break;
-            case hesfm::HelixGoal::FRONTIER:
+            case hesfm::HelixGoalType::FRONTIER:
                 color.r = 0.0f; color.g = 1.0f; color.b = 0.0f;
-                break;
-            default:
-                color.r = color.g = color.b = 0.7f;
                 break;
         }
         return color;
     }
 
     // =========================================================================
-    // Geometry helpers
+    // Conversion helpers
     // =========================================================================
 
-    /// Viewpoint at @p position with yaw facing @p target (boresight = +X).
-    static Eigen::Isometry3d lookAtViewpoint(const Eigen::Vector3d& position,
-                                             const Eigen::Vector3d& target) {
-        const double yaw = std::atan2(target.y() - position.y(),
-                                      target.x() - position.x());
-        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-        pose.translation() = position;
-        pose.linear() =
-            Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-        return pose;
+    /// hesfm/ObjectLandmark -> hesfm::HelixLandmark, every field.
+    static hesfm::HelixLandmark toHelixLandmark(const hesfm::ObjectLandmark& m) {
+        hesfm::HelixLandmark lm;
+        lm.id = m.id;
+        lm.position = Eigen::Vector3d(m.pose.pose.position.x,
+                                      m.pose.pose.position.y,
+                                      m.pose.pose.position.z);
+        // 6x6 row-major (x y z roll pitch yaw): the position block is the
+        // upper-left 3x3.
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                lm.position_cov(r, c) =
+                    m.pose.covariance[static_cast<size_t>(r * 6 + c)];
+            }
+        }
+        lm.class_id =
+            (m.class_id <= static_cast<uint32_t>(std::numeric_limits<int>::max()))
+                ? static_cast<int>(m.class_id)
+                : -1;
+        lm.class_confidence = m.class_confidence;
+        lm.class_vacuity = m.class_vacuity;
+        switch (m.shape_type) {
+            case hesfm::ObjectLandmark::CUBOID:
+                lm.shape = hesfm::HelixShape::CUBOID;
+                break;
+            case hesfm::ObjectLandmark::CYLINDER:
+                lm.shape = hesfm::HelixShape::CYLINDER;
+                break;
+            default:
+                lm.shape = hesfm::HelixShape::ELLIPSOID;
+                break;
+        }
+        lm.dimensions =
+            Eigen::Vector3d(m.dimensions.x, m.dimensions.y, m.dimensions.z);
+        lm.last_seen = m.last_seen.toSec();
+        lm.num_observations = m.num_observations;
+        lm.confirmed = m.confirmed;
+        lm.distance_since_seen = m.distance_since_seen;
+        return lm;
+    }
+
+    static std::string stripSlash(const std::string& frame) {
+        return (!frame.empty() && frame.front() == '/') ? frame.substr(1) : frame;
+    }
+
+    /// True when @p frame names @p expected. An empty frame is not checked.
+    static bool sameFrame(const std::string& frame, const std::string& expected) {
+        return frame.empty() || stripSlash(frame) == stripSlash(expected);
+    }
+
+    /// The message stamp, or the receive time when the stamp is unset.
+    static ros::Time stampOrNow(const ros::Time& stamp) {
+        return stamp.isZero() ? ros::Time::now() : stamp;
+    }
+
+    static Eigen::Isometry3d transformToIsometry(
+            const geometry_msgs::TransformStamped& transform) {
+        Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
+        iso.translation() = Eigen::Vector3d(transform.transform.translation.x,
+                                            transform.transform.translation.y,
+                                            transform.transform.translation.z);
+        const Eigen::Quaterniond q(transform.transform.rotation.w,
+                                   transform.transform.rotation.x,
+                                   transform.transform.rotation.y,
+                                   transform.transform.rotation.z);
+        if (q.norm() > 1e-6) {
+            iso.linear() = q.normalized().toRotationMatrix();
+        }
+        return iso;
     }
 
     static Eigen::Isometry3d poseToIsometry(const geometry_msgs::Pose& pose) {
@@ -965,18 +1102,6 @@ private:
         return pose;
     }
 
-    static Eigen::Vector3d pointToEigen(const geometry_msgs::Point& p) {
-        return Eigen::Vector3d(p.x, p.y, p.z);
-    }
-
-    /// Largest position variance on the landmark covariance diagonal
-    /// (6x6 row-major: indices 0, 7, 14 are var(x), var(y), var(z)).
-    static double maxPositionVariance(const hesfm::ObjectLandmark& lm) {
-        return std::max(lm.pose.covariance[0],
-                        std::max(lm.pose.covariance[7],
-                                 lm.pose.covariance[14]));
-    }
-
     // =========================================================================
     // Member Variables
     // =========================================================================
@@ -992,6 +1117,7 @@ private:
     ros::Subscriber map_sub_;
     ros::Subscriber pose_sub_;
     ros::Subscriber landmark_sub_;
+    ros::Subscriber occupancy_sub_;
 
     // Publishers
     ros::Publisher goals_pub_;
@@ -1003,46 +1129,39 @@ private:
     ros::ServiceServer goals_srv_;
     ros::Timer plan_timer_;
 
-    // Shared planning state (map / pose / landmarks vs. timer / service)
+    // Shared planning state (input callbacks vs. timer / service)
     std::mutex data_mutex_;
     hesfm::HelixMapView map_;
-    hesfm::HelixUtility utility_;
-    hesfm::HelixUtilityConfig utility_config_;
-    hesfm::ObjectLandmarkArray landmarks_;
-    std::map<uint32_t, ros::Time> last_lc_trigger_;
-
-    // Robot state
-    Eigen::Isometry3d robot_pose_ = Eigen::Isometry3d::Identity();
-    bool has_pose_ = false;
+    hesfm::HelixOccupancy occupancy_;
+    hesfm::HelixPlanner planner_;
+    hesfm::HelixLandmarkList landmarks_;
+    ros::Time landmark_stamp_;
+    bool has_landmarks_ = false;
     bool has_map_ = false;
+    bool has_occupancy_ = false;
+    ros::Time last_occupancy_time_;
+
+    // Last robot_pose message
+    Eigen::Isometry3d pose_msg_ = Eigen::Isometry3d::Identity();
+    ros::Time pose_msg_stamp_;
+    bool has_pose_msg_ = false;
 
     // Parameters
-    std::string map_frame_;
-    std::string robot_frame_;
+    hesfm::HelixPlannerConfig planner_config_;
+    hesfm::HelixOccupancyConfig occupancy_config_;
+    std::string map_frame_ = "map";
+    std::string robot_frame_ = "base_link";
     double planning_period_ = 2.0;
-    int max_goals_ = 10;
     double map_resolution_ = 0.05;
+    double pose_timeout_ = 1.0;
+    double landmark_timeout_ = 5.0;
 
-    double tau_lc_ = 0.25;
-    double tau_obs_ = 0.15;
-    double lc_cooldown_ = 15.0;
-    double lc_standoff_ = 1.2;
-    double reobs_standoff_ = 1.5;
-    int num_ring_viewpoints_ = 8;
-    double tau_vacuity_ = 0.25;
-    double cluster_radius_ = 0.8;
-    int min_cluster_size_ = 5;
-    int max_clusters_ = 15;
-    int frontier_free_cost_ = 50;
-    double frontier_cluster_radius_ = 0.5;
-    int min_frontier_cluster_ = 5;
-    double frontier_standoff_factor_ = 0.7;
-    double risk_gate_ = 0.85;
-
-    double bonus_lc_ = 0.3;
-    double bonus_reobs_ = 0.2;
-    double bonus_vacuity_ = 0.1;
-    double bonus_frontier_ = 0.0;
+    bool use_occupancy_ = true;
+    double occupancy_max_range_ = 4.5;
+    double occupancy_min_range_ = 0.1;
+    int occupancy_stride_ = 4;
+    double occupancy_period_ = 0.2;
+    double occupancy_tf_timeout_ = 0.1;
 };
 
 // =============================================================================

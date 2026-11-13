@@ -4,10 +4,12 @@
 #
 # Loaded by `launch/helix.launch` into the *private* namespace of
 # `helix_planner_node`. All keys are flat so the node can read them with
-# `pnh.param("<name>", ...)`.
+# `pnh.param("<name>", ...)`. A missing key keeps the library default
+# (include/hesfm/helix_planner.h, helix_utility.h, helix_occupancy.h).
 #
-# The planner consumes the mapper's `evidential_map` PointCloud2 and ranks
-# candidate viewpoints with the seven-term HELIX utility:
+# The planner consumes the mapper's `evidential_map` PointCloud2, an optional
+# depth cloud for free space (`occupancy_cloud`) and the object landmarks, and
+# ranks candidate viewpoints with the seven-term HELIX utility:
 #
 #   U(v) = w_ig*IG + w_sn*SN + w_tr*TR + w_ur*UR - w_mc*MC - w_risk*Risk - w_3d*C3D
 #
@@ -33,6 +35,8 @@ sensor_range: 4.5       # reliable depth range [m]
 sensor_fov_h: 1.518     # horizontal FOV [rad] (~87 deg)
 sensor_fov_v: 1.012     # vertical FOV [rad] (~58 deg)
 num_rays: 256           # Fibonacci-lattice rays inside the frustum
+mount_pitch_down: 0.0   # sensor pitch below the horizon [rad] (rotation about body +Y)
+mount_offset: [0.0, 0.0, 0.0]   # sensor position in the body frame [x, y, z] [m]
 
 # -----------------------------------------------------------------------------
 # Evidential parameters
@@ -49,51 +53,85 @@ lambda_alt: 0.3             # altitude-change weight inside MC
 max_altitude_change: 2.0    # altitude normalization h_max [m]
 
 # -----------------------------------------------------------------------------
-# Risk / 3D costmap
+# Risk / 3D costmap / viewpoint validity
 # -----------------------------------------------------------------------------
 clearance_radius: 0.5   # neighbourhood ball for the Risk term [m]
-robot_radius: 0.3       # body ball for C3D averaging [m]
+robot_radius: 0.3       # body ball for C3D averaging and the body-fit test [m]
 unknown_risk: 0.5       # rho assigned to unobserved voxels
 lethal_cost: 90         # nav_cost >= this is lethal
 risk_gate: 0.85         # candidates with Risk above this are discarded
+body_collision: "any_cell"      # map cells that block the body: "any_cell" (every stored voxel is a surface) or "lethal_only"
+allow_unknown_viewpoint: false  # false: a viewpoint must be in known-free space; true: unknown space is accepted too
+
+# -----------------------------------------------------------------------------
+# Free-space layer (HelixOccupancy, ray-carved from occupancy_cloud)
+# -----------------------------------------------------------------------------
+use_occupancy: true             # subscribe to occupancy_cloud; until a cloud arrives planning is surface-only (legacy)
+occupancy_resolution: 0.1       # voxel edge [m]; keep an integer multiple of map_resolution
+occupancy_max_range: 4.5        # rays are carved out to this range [m]; farther points count as no return
+occupancy_min_range: 0.1        # points closer than this to the sensor are dropped (invalid depth, own body) [m]
+occupancy_stride: 4             # use every N-th row and column of an organized cloud (every N-th point otherwise)
+occupancy_period: 0.2           # min time between two integrated clouds [s] (0: every cloud)
+occupancy_tf_timeout: 0.1       # wait this long for the sensor transform at the cloud stamp [s]
+occupancy_log_odds_hit: 0.85    # log-odds added to the end voxel of a ray
+occupancy_log_odds_miss: -0.4   # log-odds added to every voxel a ray passes through
+occupancy_log_odds_min: -2.0    # lower clamp of the log-odds
+occupancy_log_odds_max: 3.5     # upper clamp of the log-odds
+occupancy_threshold: 0.0        # a known voxel is occupied when its log-odds is above this
 
 # -----------------------------------------------------------------------------
 # Goal generation
 # -----------------------------------------------------------------------------
 planning_period: 2.0    # replanning period [s]
-max_goals: 10           # max goals published per planning cycle
+max_goals: 10           # max goals published per planning cycle (top-K)
 map_resolution: 0.05    # voxel size of the evidential map view [m]
                         # (keep in sync with map/resolution in hesfm_params.yaml)
 
-# Loop-closure goals (ObjectLandmark covariance triggers)
-tau_lc: 0.25            # landmark pose-covariance trace threshold for LC goals
-lc_cooldown: 15.0       # min time between LC goals to the same landmark [s]
+# Priority tiers (set one to false for an ablation)
+enable_p1: true         # P1 loop-closure goals
+enable_p2: true         # P2 object re-observation goals
+enable_p3: true         # P3 semantic-uncertainty goals
+enable_p4: true         # P4 frontier goals
+
+# P1: loop-closure goals
+tau_lc: 0.25            # trigger: max position variance of a confirmed landmark above this [m^2]
+lc_cooldown: 15.0       # no new LC goal for a landmark this long after its goal was reached or timed out [s]
 lc_standoff: 1.2        # viewing distance from the LC landmark [m]
+lc_reach_dist: 0.3      # the LC goal is reached when the robot is within this distance [m] ...
+lc_reach_yaw: 0.34906585     # ... and within this yaw error [rad] (20 deg)
+lc_timeout: 30.0        # an active LC goal is given up after this long [s]
 
-# Object re-observation goals
-tau_obs: 0.15           # class-confidence threshold below which to re-observe
-reobs_standoff: 1.5     # viewing distance from the re-observed landmark [m]
-num_ring_viewpoints: 8  # candidate viewpoints on the ring around a landmark
+# P2: object re-observation goals
+tau_obs: 0.15           # trigger: max position variance of a confirmed landmark above this [m^2]
+reobs_standoff: 1.5     # ring radius around landmarks and uncertainty clusters [m]
+num_ring_viewpoints: 8  # candidate viewpoints N_v on each ring
+landmark_timeout: 5.0   # an object_landmarks array older than this is ignored [s]
 
-# Semantic-uncertainty (high vacuity) goals
-tau_vacuity: 0.25       # min voxel vacuity to seed an uncertainty cluster
-cluster_radius: 0.8     # high-vacuity cluster linking radius [m]
-min_cluster_size: 5     # min voxels per uncertainty cluster
-max_clusters: 15        # max uncertainty clusters considered per cycle
+# P3: semantic-uncertainty (high vacuity) goals, on the coarse map level
+tau_vacuity: 0.25       # a coarse cell seeds a cluster when its mean vacuity is above this
+coarse_factor: 4        # coarse cell edge = coarse_factor x map_resolution
+cluster_radius: 0.8     # greedy clustering radius r_c [m]
+min_cluster_size: 2     # min coarse cells per uncertainty cluster
+max_clusters: 15        # max clusters kept per cycle (P3 and P4 each)
 
-# Frontier goals
-frontier_free_cost: 50          # nav_cost <= this counts as traversable for frontiers
-frontier_cluster_radius: 0.5    # frontier cell clustering radius [m]
-min_frontier_cluster: 5         # min cells per frontier cluster
-frontier_standoff_factor: 0.7   # goal standoff as a fraction of sensor_range
+# P4: frontier goals
+frontier_z_below: -0.3          # frontier band, lower edge relative to the robot altitude [m]
+frontier_z_above: 0.3           # frontier band, upper edge relative to the robot altitude [m]
+frontier_cluster_radius: 0.5    # frontier voxel clustering radius [m]
+min_frontier_cluster: 5         # min frontier voxels per cluster
+frontier_standoff_factors: [0.7]  # ring radii around a frontier cluster, as fractions of sensor_range
+frontier_standoff_factor: 0.7   # single radius used only when the list above is empty
+frontier_free_cost: 50          # legacy rule only (no free-space layer): nav_cost <= this is traversable
 
 # -----------------------------------------------------------------------------
-# Goal-type bonuses (added to terms.total to form the final score)
+# Ranking: score = U(v) + type bonus
 # -----------------------------------------------------------------------------
 bonus_lc: 0.3           # LOOP_CLOSURE
 bonus_reobs: 0.2        # OBJECT_REOBSERVATION
 bonus_vacuity: 0.1      # SEMANTIC_UNCERTAINTY
 bonus_frontier: 0.0     # FRONTIER
+dedup_dist: 0.25        # a goal within this distance [m] ... (negative: keep duplicates)
+dedup_yaw: 0.34906585        # ... and this yaw [rad] of a better-ranked goal is dropped
 
 # -----------------------------------------------------------------------------
 # Task relevance phi_c in [0,1] (TR term)
@@ -108,7 +146,8 @@ bonus_frontier: 0.0     # FRONTIER
 task_relevance: [0.2, 0.7,  0.5, 0.5,  0.6,  0.8,  0.4, 0.6, 0.2, 0.5, 0.3,  0.6, 0.5]
 
 # -----------------------------------------------------------------------------
-# Frames
+# Frames and robot pose
 # -----------------------------------------------------------------------------
 map_frame: "map"          # overridden by the map_frame launch arg
 robot_frame: "base_link"  # overridden by the base_frame launch arg
+pose_timeout: 1.0         # a robot_pose message older than this is ignored and TF (map_frame -> robot_frame) is used [s]
