@@ -354,6 +354,8 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/scene.cpp
   src/tools/helix_sim/bvh.cpp
   src/tools/helix_sim/camera.cpp
+  src/tools/helix_sim/navgrid.cpp
+  src/tools/helix_sim/prepare.cpp
 )
 
 target_include_directories(hesfm_helix_sim PUBLIC

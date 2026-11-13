@@ -13,12 +13,19 @@
  *                  frame. Optionally dump the noise-free depth for an
  *                  independent check (scripts/benchmark/helix_sim_check_render.py).
  *
+ *   prepare        per-scan ground truth, cached under <cache-root>/<scan>/:
+ *                  surface voxels V_gt, the navigable mask, the observable set
+ *                  V_obs, the start poses and the per-instance ground truth.
+ *
  * The dataset root comes from --scannet-root or the environment variable
- * HELIX_SIM_SCANNET_ROOT. Nothing is written unless --dump or --json is given.
+ * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
+ * render-check writes nothing unless --dump or --json is given.
  */
 
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
+#include "helix_sim/navgrid.h"
+#include "helix_sim/prepare.h"
 #include "helix_sim/scene.h"
 
 #include <algorithm>
@@ -28,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -504,11 +512,301 @@ int runRenderCheck(Args& args) {
     return brute_mismatch == 0 ? 0 : 1;
 }
 
+// =============================================================================
+// prepare
+// =============================================================================
+
+int usagePrepare() {
+    std::fprintf(stderr,
+        "usage: helix_sim_benchmark prepare --scan <scan> [options]\n"
+        "  --scannet-root <dir>   directory holding scans/ and the label tsv\n"
+        "                         (default: $HELIX_SIM_SCANNET_ROOT)\n"
+        "  --cache-root <dir>     cache directory; files go to <dir>/<scan>/\n"
+        "                         (default: $HELIX_SIM_CACHE_ROOT)\n"
+        "  --poses <file>         real trajectory written by helix_sim_export_poses.py\n"
+        "                         (default: <cache-root>/<scan>/real_poses.txt)\n"
+        "  --starts-dir <dir>     also write <dir>/starts_<scan>.yaml (frozen: an existing\n"
+        "                         file with other content is an error)\n"
+        "  --overwrite-starts     replace a differing starts file\n"
+        "  --seed <n>             base seed (default 20261113)\n"
+        "  --label-source <s>     auto | ply | rebuilt (default auto)\n"
+        "writes voxels.bin, nav.bin, nav.pgm, instances.tsv, starts.yaml, summary.json\n");
+    return 2;
+}
+
+std::string readTextFile(const std::string& path, bool& ok) {
+    std::ifstream in(path, std::ios::binary);
+    ok = static_cast<bool>(in);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+double secondsSince(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+int runPrepare(Args& args) {
+    using namespace helix_sim;
+    const auto t_start = std::chrono::steady_clock::now();
+    const std::string scan = args.str("scan");
+    const std::string root = scannetRoot(args);
+    std::string cache_root = args.str("cache-root");
+    if (cache_root.empty()) {
+        const char* env = std::getenv("HELIX_SIM_CACHE_ROOT");
+        if (env != nullptr) {
+            cache_root = env;
+        }
+    }
+    std::string poses_path = args.str("poses");
+    const std::string starts_dir = args.str("starts-dir");
+    const bool overwrite_starts = args.flag("overwrite-starts");
+    PrepareConfig config;
+    config.seed = static_cast<uint64_t>(args.integer("seed", static_cast<long long>(config.seed)));
+    const std::string label_source = args.str("label-source", "auto");
+
+    if (!args.error().empty()) {
+        std::fprintf(stderr, "error: %s\n", args.error().c_str());
+        return usagePrepare();
+    }
+    const std::string unknown = args.firstUnknown();
+    if (!unknown.empty()) {
+        std::fprintf(stderr, "error: unknown option --%s\n", unknown.c_str());
+        return usagePrepare();
+    }
+    if (scan.empty() || root.empty() || cache_root.empty()) {
+        std::fprintf(stderr, "error: --scan, --scannet-root and --cache-root are required\n");
+        return usagePrepare();
+    }
+
+    SceneLoadOptions load;
+    load.scannet_root = root;
+    load.scan = scan;
+    if (label_source == "auto") {
+        load.label_source = LabelSource::AUTO;
+    } else if (label_source == "ply") {
+        load.label_source = LabelSource::LABELS_PLY;
+    } else if (label_source == "rebuilt") {
+        load.label_source = LabelSource::REBUILT;
+    } else {
+        std::fprintf(stderr, "error: --label-source must be auto, ply or rebuilt\n");
+        return 2;
+    }
+
+    const std::string dir = cache_root + "/" + scan;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "error: cannot create %s\n", dir.c_str());
+        return 1;
+    }
+    if (poses_path.empty()) {
+        poses_path = dir + "/real_poses.txt";
+    }
+
+    std::string error;
+    Scene scene;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!loadScanNetScene(load, scene, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    Bvh bvh;
+    bvh.build(scene.vertices, scene.faces);
+    const double t_load = secondsSince(t0);
+
+    std::vector<RealPose> real_poses;
+    int skipped_nonfinite = 0;
+    if (!readRealPoses(poses_path, real_poses, &skipped_nonfinite, &error)) {
+        std::fprintf(stderr, "error: %s (run scripts/benchmark/helix_sim_export_poses.py first)\n",
+                     error.c_str());
+        return 1;
+    }
+    std::vector<Eigen::Vector2d> real_xy;
+    int real_in_bbox = 0;
+    for (const auto& p : real_poses) {
+        const Eigen::Vector3d c = p.camera_to_world.block<3, 1>(0, 3);
+        real_xy.emplace_back(c.x(), c.y());
+        const bool in = c.x() >= scene.bbox_min.x() && c.x() <= scene.bbox_max.x() &&
+                        c.y() >= scene.bbox_min.y() && c.y() <= scene.bbox_max.y();
+        real_in_bbox += in ? 1 : 0;
+    }
+
+    // ---- V_gt ----
+    t0 = std::chrono::steady_clock::now();
+    std::vector<SurfaceSample> samples;
+    sampleSurface(scene, config.sample_spacing, scanSeed(config.seed, scan), samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, config.resolution, config.consistency, voxels);
+    const double t_voxels = secondsSince(t0);
+
+    // ---- navigable mask ----
+    t0 = std::chrono::steady_clock::now();
+    NavGrid grid;
+    NavReport nav;
+    buildNavGrid(samples, scene.bbox_min, scene.bbox_max, real_xy, config, grid, nav);
+    const double t_nav = secondsSince(t0);
+
+    // ---- V_obs ----
+    t0 = std::chrono::steady_clock::now();
+    ObservableReport obs;
+    computeObservable(scene, bvh, grid, config, voxels, obs);
+    const double t_obs = secondsSince(t0);
+
+    // ---- starts ----
+    StartSet starts;
+    selectStarts(grid, real_xy, config, scan, nav.mode, starts);
+    int starts_from_trajectory = 0;
+    for (const auto& s : starts.starts) {
+        starts_from_trajectory += s.how.rfind("trajectory", 0) == 0 ? 1 : 0;
+    }
+
+    // ---- statistics ----
+    std::vector<uint8_t> is_protocol(kNumSun37, 0);
+    for (int c : protocolClasses()) {
+        is_protocol[c] = 1;
+    }
+    std::size_t vgt_protocol = 0;
+    std::size_t vobs_protocol = 0;
+    std::size_t vobs_ignore = 0;
+    std::size_t vobs_consistent = 0;
+    for (const auto& v : voxels.voxels) {
+        const bool prot = v.label < kNumSun37 && is_protocol[v.label] != 0;
+        vgt_protocol += prot ? 1 : 0;
+        if (v.observable()) {
+            vobs_protocol += prot ? 1 : 0;
+            vobs_ignore += v.label == kIgnoreLabel ? 1 : 0;
+            vobs_consistent += v.consistent() ? 1 : 0;
+        }
+    }
+    const std::size_t n_gt = voxels.size();
+    const std::size_t n_obs = voxels.numObservable();
+    const std::size_t n_ignore = voxels.numIgnore();
+    const double obs_ratio = n_gt > 0 ? static_cast<double>(n_obs) / n_gt : 0.0;
+    const double ignore_share = n_gt > 0 ? static_cast<double>(n_ignore) / n_gt : 0.0;
+
+    // ---- cache files ----
+    if (!writeVoxels(dir + "/voxels.bin", voxels, &error) ||
+        !writeNavGrid(dir + "/nav.bin", grid, &error) ||
+        !writeNavPgm(dir + "/nav.pgm", grid, &error) ||
+        !writeInstancesTsv(dir + "/instances.tsv", scene, &error) ||
+        !writeStartsYaml(dir + "/starts.yaml", starts, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+
+    // ---- tracked starts file (frozen) ----
+    std::string starts_state = "not_requested";
+    if (!starts_dir.empty()) {
+        std::filesystem::create_directories(starts_dir, ec);
+        const std::string path = starts_dir + "/starts_" + scan + ".yaml";
+        const std::string fresh = startsToYaml(starts);
+        bool exists = false;
+        const std::string old = readTextFile(path, exists);
+        if (exists && old == fresh) {
+            starts_state = "unchanged";
+        } else if (exists && !overwrite_starts) {
+            std::fprintf(stderr,
+                         "error: %s exists with other content; start poses are frozen "
+                         "(--overwrite-starts replaces it)\n",
+                         path.c_str());
+            return 3;
+        } else {
+            if (!writeStartsYaml(path, starts, &error)) {
+                std::fprintf(stderr, "error: %s\n", error.c_str());
+                return 1;
+            }
+            starts_state = exists ? "overwritten" : "written";
+        }
+    }
+    const double t_total = secondsSince(t_start);
+
+    // ---- summary ----
+    {
+        std::ofstream js(dir + "/summary.json");
+        char buf[1024];
+        js << "{\n";
+        js << "  \"scan\": \"" << scan << "\",\n";
+        js << "  \"seed\": " << config.seed << ",\n";
+        js << "  \"scan_seed\": " << scanSeed(config.seed, scan) << ",\n";
+        js << "  \"label_source\": \""
+           << (scene.label_source == LabelSource::LABELS_PLY ? "labels_ply" : "rebuilt") << "\",\n";
+        js << "  \"vertices\": " << scene.numVertices() << ",\n";
+        js << "  \"faces\": " << scene.numFaces() << ",\n";
+        js << "  \"instances\": " << scene.instances.size() << ",\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"config\": {\"resolution\": %.3f, \"sample_spacing\": %.3f, "
+                      "\"consistency\": %.2f, \"z_flight\": %.2f, \"clearance\": %.2f, "
+                      "\"floor_max_z\": %.2f, \"closing_iterations\": %d, \"viewpoint_spacing\": %.2f, "
+                      "\"num_yaws\": %d, \"mount_pitch_deg\": %.1f, \"range_min\": %.2f, "
+                      "\"range_max\": %.2f, \"width\": %d, \"height\": %d, \"hfov_deg\": %.1f, "
+                      "\"vfov_deg\": %.1f},\n",
+                      config.resolution, config.sample_spacing, config.consistency, config.z_flight,
+                      config.clearance, config.floor_max_z, config.closing_iterations,
+                      config.viewpoint_spacing, config.num_yaws, config.camera.mount_pitch_deg,
+                      config.camera.range_min, config.camera.range_max, config.camera.width,
+                      config.camera.height, config.camera.hfov_deg, config.camera.vfov_deg);
+        js << buf;
+        js << "  \"surface_samples\": " << samples.size() << ",\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"vgt\": {\"voxels\": %zu, \"consistent\": %zu, \"ignore\": %zu, "
+                      "\"ignore_share\": %.6f, \"protocol\": %zu},\n",
+                      n_gt, voxels.numConsistent(), n_ignore, ignore_share, vgt_protocol);
+        js << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  \"vobs\": {\"voxels\": %zu, \"ratio\": %.6f, \"front_face\": %zu, "
+                      "\"consistent\": %zu, \"ignore\": %zu, \"protocol\": %zu, \"viewpoints\": %d, "
+                      "\"frames\": %d, \"in_range_hits\": %lld, \"backface_hits\": %lld, "
+                      "\"hits_outside_vgt\": %lld},\n",
+                      n_obs, obs_ratio, obs.num_observable_front, vobs_consistent, vobs_ignore,
+                      vobs_protocol, obs.num_viewpoints, obs.num_frames, obs.num_in_range_hits,
+                      obs.num_backface_hits, obs.num_hits_outside_vgt);
+        js << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  \"nav\": {\"mode\": \"%s\", \"nx\": %d, \"ny\": %d, \"ix0\": %d, \"iy0\": %d, "
+                      "\"footprint_area\": %.4f, \"free_area\": %.4f, \"navigable_area\": %.4f, "
+                      "\"free_components\": %d, \"navigable_components\": %d, "
+                      "\"largest_navigable_component_area\": %.4f},\n",
+                      nav.mode.c_str(), grid.nx, grid.ny, grid.ix0, grid.iy0, nav.footprint_area,
+                      nav.free_area, nav.navigable_area, nav.num_free_components,
+                      nav.num_navigable_components,
+                      nav.largest_navigable_component_cells * config.resolution * config.resolution);
+        js << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  \"real_poses\": {\"read\": %zu, \"skipped_nonfinite\": %d, "
+                      "\"in_mesh_bbox_xy\": %d, \"in_grid\": %d, \"in_free\": %d, \"in_navigable\": %d},\n",
+                      real_poses.size(), skipped_nonfinite, real_in_bbox, nav.num_real_poses_in_grid,
+                      nav.num_real_poses_in_free, nav.num_real_poses_in_navigable);
+        js << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  \"starts\": {\"count\": %zu, \"from_trajectory\": %d, "
+                      "\"trajectory_cells\": %d, \"min_separation\": %.3f},\n",
+                      starts.starts.size(), starts_from_trajectory, starts.num_trajectory_cells,
+                      starts.min_separation);
+        js << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  \"timing\": {\"load_s\": %.3f, \"voxels_s\": %.3f, \"nav_s\": %.3f, "
+                      "\"observable_s\": %.3f, \"total_s\": %.3f}\n",
+                      t_load, t_voxels, t_nav, t_obs, t_total);
+        js << buf;
+        js << "}\n";
+    }
+
+    std::printf("%s vertices %zu vgt %zu vobs %zu ratio %.4f nav_area %.2f mode %s comps %d "
+                "starts %zu (traj %d, min_sep %.2f) ignore_share %.4f starts_file %s seconds %.1f\n",
+                scan.c_str(), scene.numVertices(), n_gt, n_obs, obs_ratio, nav.navigable_area,
+                nav.mode.c_str(), nav.num_navigable_components, starts.starts.size(),
+                starts_from_trajectory, starts.min_separation, ignore_share, starts_state.c_str(),
+                t_total);
+    return 0;
+}
+
 int usage() {
     std::fprintf(stderr,
         "usage: helix_sim_benchmark <subcommand> [options]\n"
         "subcommands:\n"
-        "  render-check   render a set of poses of one scan and print statistics\n");
+        "  render-check   render a set of poses of one scan and print statistics\n"
+        "  prepare        build the per-scan ground truth cache and the start poses\n");
     return 2;
 }
 
@@ -525,6 +823,12 @@ int main(int argc, char** argv) {
             return usageRenderCheck();
         }
         return runRenderCheck(args);
+    }
+    if (command == "prepare") {
+        if (args.has("help")) {
+            return usagePrepare();
+        }
+        return runPrepare(args);
     }
     std::fprintf(stderr, "error: unknown subcommand %s\n", command.c_str());
     return usage();
