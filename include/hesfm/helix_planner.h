@@ -101,8 +101,11 @@ struct HelixPlannerConfig {
     double frontier_z_above = 0.3;          ///< frontier band above the robot altitude [m]
     double frontier_cluster_radius = 0.5;   ///< greedy clustering radius [m]
     int min_frontier_cluster = 5;           ///< minimum cluster size, in frontier voxels
-    /// Ring radii as fractions of the sensor range. Empty means {0.7}.
+    /// Ring radii as fractions of the sensor range. When the list is empty
+    /// (or holds no finite value >= 0) the scalar below is used instead.
     std::vector<double> frontier_standoff_factors = {0.7};
+    /// Fallback single radius factor (the scalar key older configs carry).
+    double frontier_standoff_factor = 0.7;
     /// Legacy rule only (no free-space layer): nav_cost <= this is traversable.
     int frontier_free_cost = 50;
 
@@ -334,7 +337,7 @@ public:
                                                   HelixPlanStats* stats = nullptr) const;
 
     /// P4 viewpoints: one group per cluster of clusterFrontiers(), ring
-    /// samples at every radius frontier_standoff_factors x sensor range.
+    /// samples at every radius of frontierStandoffRadii().
     std::vector<HelixCandidate> frontierCandidates(const HelixMapView& map,
                                                    const HelixOccupancy* occ,
                                                    const Eigen::Isometry3d& robot_pose,
@@ -386,6 +389,10 @@ public:
 
     /// Type prior added to the utility.
     double typeBonus(HelixGoalType type) const;
+
+    /// P4 ring radii [m]: frontier_standoff_factors x sensor range, in list
+    /// order; if that gives none, frontier_standoff_factor x sensor range.
+    std::vector<double> frontierStandoffRadii() const;
 
     /// The coarse map level: every coarse cell (edge coarse_factor x map
     /// resolution, origin 0) that holds at least one observed fine cell with

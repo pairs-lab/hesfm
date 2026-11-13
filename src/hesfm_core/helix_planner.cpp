@@ -142,6 +142,21 @@ double HelixPlanner::typeBonus(HelixGoalType type) const {
     return 0.0;
 }
 
+std::vector<double> HelixPlanner::frontierStandoffRadii() const {
+    const double range = config_.utility.sensor.range;
+    std::vector<double> radii;
+    for (double factor : config_.frontier_standoff_factors) {
+        if (std::isfinite(factor) && factor >= 0.0) {
+            radii.push_back(factor * range);
+        }
+    }
+    if (radii.empty()) {
+        const double factor = config_.frontier_standoff_factor;
+        radii.push_back(((std::isfinite(factor) && factor >= 0.0) ? factor : 0.7) * range);
+    }
+    return radii;
+}
+
 // =============================================================================
 // Geometry helpers
 // =============================================================================
@@ -511,15 +526,7 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
         stats->legacy_frontiers_used = legacy;
     }
 
-    std::vector<double> radii;
-    for (double factor : config_.frontier_standoff_factors) {
-        if (std::isfinite(factor) && factor >= 0.0) {
-            radii.push_back(factor * config_.utility.sensor.range);
-        }
-    }
-    if (radii.empty()) {
-        radii.push_back(0.7 * config_.utility.sensor.range);
-    }
+    const std::vector<double> radii = frontierStandoffRadii();
 
     std::vector<HelixCandidate> out;
     int group = 0;

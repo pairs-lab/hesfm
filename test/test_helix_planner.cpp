@@ -339,6 +339,7 @@ TEST(HelixPlannerBlocks, ConfigDefaults) {
     EXPECT_EQ(c.min_frontier_cluster, 5);
     ASSERT_EQ(c.frontier_standoff_factors.size(), 1u);
     EXPECT_DOUBLE_EQ(c.frontier_standoff_factors[0], 0.7);
+    EXPECT_DOUBLE_EQ(c.frontier_standoff_factor, 0.7);
     EXPECT_DOUBLE_EQ(c.dedup_dist, 0.25);
     EXPECT_NEAR(c.dedup_yaw, 20.0 * M_PI / 180.0, 1e-12);
 
@@ -1443,9 +1444,19 @@ TEST(HelixPlannerP4, FrontiersOnlyAtTheRoomOpening) {
         EXPECT_TRUE(r == std::lround(0.9e6) || r == std::lround(1.8e6) ||
                     r == std::lround(3.15e6));
     }
-    // An empty list means the default 0.7.
+    // An empty list falls back to the scalar factor (default 0.7).
     config.frontier_standoff_factors.clear();
     EXPECT_TRUE(sameList(HelixPlanner(config).plan(s.view, &s.occ, s.robot, {}, 0.0), goals));
+    config.frontier_standoff_factor = 0.4;
+    const auto fallback = HelixPlanner(config).frontierStandoffRadii();
+    ASSERT_EQ(fallback.size(), 1u);
+    EXPECT_DOUBLE_EQ(fallback[0], 0.4 * config.utility.sensor.range);
+    // A usable list wins over the scalar; unusable entries are skipped.
+    config.frontier_standoff_factors = {kNaN, 0.2, -1.0, 0.7};
+    const auto listed = HelixPlanner(config).frontierStandoffRadii();
+    ASSERT_EQ(listed.size(), 2u);
+    EXPECT_DOUBLE_EQ(listed[0], 0.2 * config.utility.sensor.range);
+    EXPECT_DOUBLE_EQ(listed[1], 0.7 * config.utility.sensor.range);
 
     // A robot far above or below the opening has no frontier in its band.
     EXPECT_TRUE(planner.clusterFrontiers(s.view, &s.occ, 6.0, &num_cells).empty());
