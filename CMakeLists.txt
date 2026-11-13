@@ -183,6 +183,7 @@ add_library(hesfm_core
   src/hesfm_core/config.cpp
   src/hesfm_core/exploration.cpp
   src/hesfm_core/helix_utility.cpp
+  src/hesfm_core/helix_occupancy.cpp
 )
 
 add_dependencies(hesfm_core
@@ -485,6 +486,14 @@ if(CATKIN_ENABLE_TESTING)
   ## HELIX seven-term viewpoint utility
   catkin_add_gtest(test_helix_utility test/test_helix_utility.cpp)
   target_link_libraries(test_helix_utility
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## HELIX free-space layer (ray-carved occupancy, exact voxel traversal)
+  catkin_add_gtest(test_helix_occupancy test/test_helix_occupancy.cpp)
+  target_link_libraries(test_helix_occupancy
     hesfm_core
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}
