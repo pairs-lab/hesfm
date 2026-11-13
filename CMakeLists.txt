@@ -197,6 +197,11 @@ target_link_libraries(hesfm_core
   yaml-cpp
 )
 
+## HELIX sparse object landmark layer (helix_objects.h; ROS-free, Eigen only)
+target_sources(hesfm_core PRIVATE
+  src/hesfm_core/helix_objects.cpp
+)
+
 ## Costmap Node (2D)
 add_executable(costmap_node
   src/nodes/costmap_node.cpp
@@ -501,6 +506,14 @@ if(CATKIN_ENABLE_TESTING)
   ## Map save/load: full-state round-trip, legacy format, double precision
   catkin_add_gtest(test_map_io test/test_map_io.cpp)
   target_link_libraries(test_map_io
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## HELIX sparse object landmark layer (detector, tracker, drift growth)
+  catkin_add_gtest(test_helix_objects test/test_helix_objects.cpp)
+  target_link_libraries(test_helix_objects
     hesfm_core
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}
