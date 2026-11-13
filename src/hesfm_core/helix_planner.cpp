@@ -392,10 +392,17 @@ std::vector<HelixCandidate> HelixPlanner::loopClosureCandidatesFor(
         c.group = group++;
 
         // The viewpoint already commanded for the active goal, as long as it
-        // still stands off the landmark's current position.
+        // still stands off the landmark's current position and still faces it
+        // (the landmark estimate may have moved since activation).
         if (lc.active && lc.landmark_id == lm->id) {
-            const double d = horizontalDistance(lc.viewpoint.translation(), lm->position);
-            if (std::fabs(d - standoff) <= config_.lc_reach_dist) {
+            const Eigen::Vector3d stored = lc.viewpoint.translation();
+            const double d = horizontalDistance(stored, lm->position);
+            const double bearing = std::atan2(lm->position.y() - stored.y(),
+                                              lm->position.x() - stored.x());
+            const double yaw_error =
+                (d > 1e-6) ? std::fabs(wrapAngle(yawOf(lc.viewpoint) - bearing)) : 0.0;
+            if (std::fabs(d - standoff) <= config_.lc_reach_dist &&
+                yaw_error <= config_.lc_reach_yaw) {
                 c.pose = lc.viewpoint;
                 c.preferred = true;
                 out.push_back(c);

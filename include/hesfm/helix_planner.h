@@ -310,7 +310,8 @@ public:
      *        landmark), then num_ring_viewpoints ring samples at the same
      *        radius. For the active landmark the stored viewpoint comes
      *        first (preferred) while it is still lc_standoff +- lc_reach_dist
-     *        from the landmark. Landmarks are processed in ascending id order.
+     *        from the landmark and faces it within lc_reach_yaw. Landmarks
+     *        are processed in ascending id order.
      */
     std::vector<HelixCandidate> loopClosureCandidates(const Eigen::Isometry3d& robot_pose,
                                                       const HelixLandmarkList& landmarks,
