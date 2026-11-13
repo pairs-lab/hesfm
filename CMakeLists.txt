@@ -184,6 +184,7 @@ add_library(hesfm_core
   src/hesfm_core/exploration.cpp
   src/hesfm_core/helix_utility.cpp
   src/hesfm_core/helix_occupancy.cpp
+  src/hesfm_core/helix_planner.cpp
 )
 
 add_dependencies(hesfm_core
@@ -494,6 +495,14 @@ if(CATKIN_ENABLE_TESTING)
   ## HELIX free-space layer (ray-carved occupancy, exact voxel traversal)
   catkin_add_gtest(test_helix_occupancy test/test_helix_occupancy.cpp)
   target_link_libraries(test_helix_occupancy
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  ## HELIX four-priority goal selection (planner library)
+  catkin_add_gtest(test_helix_planner test/test_helix_planner.cpp)
+  target_link_libraries(test_helix_planner
     hesfm_core
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}

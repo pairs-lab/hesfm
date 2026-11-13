@@ -1,0 +1,890 @@
+/**
+ * @file helix_planner.cpp
+ * @brief Implementation of the HELIX four-priority goal selection
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include "hesfm/helix_planner.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+
+namespace hesfm {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+inline double elapsedMs(const Clock::time_point& since) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+}
+
+/// Wrap an angle to [-pi, pi].
+inline double wrapAngle(double angle) {
+    return std::atan2(std::sin(angle), std::cos(angle));
+}
+
+/// Yaw of a pose: heading of the rotated +X axis projected to the xy-plane.
+inline double yawOf(const Eigen::Isometry3d& pose) {
+    const Eigen::Vector3d heading = pose.linear() * Eigen::Vector3d::UnitX();
+    return std::atan2(heading.y(), heading.x());
+}
+
+inline Eigen::Isometry3d poseFromYaw(const Eigen::Vector3d& position, double yaw) {
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    pose.translation() = position;
+    pose.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    return pose;
+}
+
+inline bool poseFinite(const Eigen::Isometry3d& pose) {
+    return pose.matrix().allFinite();
+}
+
+inline bool termsFinite(const HelixTerms& t) {
+    return std::isfinite(t.ig) && std::isfinite(t.sn) && std::isfinite(t.tr) &&
+           std::isfinite(t.ur) && std::isfinite(t.mc) && std::isfinite(t.risk) &&
+           std::isfinite(t.c3d) && std::isfinite(t.total);
+}
+
+/// Floor division (the key of the coarse cell containing a fine cell).
+inline int floorDiv(int a, int b) {
+    int q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) {
+        --q;
+    }
+    return q;
+}
+
+inline double horizontalDistance(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    return std::hypot(a.x() - b.x(), a.y() - b.y());
+}
+
+/// Landmarks in ascending id order, first occurrence of each id only.
+std::vector<const HelixLandmark*> sortedById(const HelixLandmarkList& landmarks) {
+    std::vector<const HelixLandmark*> sorted;
+    sorted.reserve(landmarks.size());
+    for (const auto& lm : landmarks) {
+        sorted.push_back(&lm);
+    }
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const HelixLandmark* a, const HelixLandmark* b) {
+                         return a->id < b->id;
+                     });
+    sorted.erase(std::unique(sorted.begin(), sorted.end(),
+                             [](const HelixLandmark* a, const HelixLandmark* b) {
+                                 return a->id == b->id;
+                             }),
+                 sorted.end());
+    return sorted;
+}
+
+void countReject(HelixTierStats& stats, HelixReject reason) {
+    switch (reason) {
+        case HelixReject::INVALID_VIEWPOINT: ++stats.rejected_invalid; break;
+        case HelixReject::RISK_GATE:         ++stats.rejected_risk; break;
+        case HelixReject::NON_FINITE:        ++stats.rejected_nonfinite; break;
+        case HelixReject::DUPLICATE:         ++stats.rejected_duplicate; break;
+        case HelixReject::NONE:              break;
+    }
+}
+
+inline size_t tierIndex(HelixGoalType type) {
+    return std::min(static_cast<size_t>(type),
+                    static_cast<size_t>(kHelixNumGoalTypes - 1));
+}
+
+}  // namespace
+
+// =============================================================================
+// Construction
+// =============================================================================
+
+HelixPlanner::HelixPlanner() : HelixPlanner(HelixPlannerConfig()) {}
+
+HelixPlanner::HelixPlanner(const HelixPlannerConfig& config)
+    : config_(config), utility_(config.utility) {}
+
+void HelixPlanner::setConfig(const HelixPlannerConfig& config) {
+    config_ = config;
+    utility_.setConfig(config.utility);
+}
+
+void HelixPlanner::reset() {
+    lc_ = LcState();
+}
+
+int HelixPlanner::activeLoopClosureLandmark() const {
+    return lc_.active ? static_cast<int>(lc_.landmark_id) : -1;
+}
+
+bool HelixPlanner::inLoopClosureCooldown(uint32_t landmark_id, double now_sec) const {
+    return inCooldown(lc_, landmark_id, now_sec);
+}
+
+bool HelixPlanner::inCooldown(const LcState& lc, uint32_t landmark_id,
+                              double now_sec) const {
+    const auto it = lc.completed_at.find(landmark_id);
+    return it != lc.completed_at.end() && (now_sec - it->second) < config_.lc_cooldown;
+}
+
+double HelixPlanner::typeBonus(HelixGoalType type) const {
+    switch (type) {
+        case HelixGoalType::LOOP_CLOSURE:         return config_.bonus_lc;
+        case HelixGoalType::OBJECT_REOBSERVATION: return config_.bonus_reobs;
+        case HelixGoalType::SEMANTIC_UNCERTAINTY: return config_.bonus_vacuity;
+        case HelixGoalType::FRONTIER:             return config_.bonus_frontier;
+    }
+    return 0.0;
+}
+
+// =============================================================================
+// Geometry helpers
+// =============================================================================
+
+Eigen::Isometry3d HelixPlanner::lookAt(const Eigen::Vector3d& position,
+                                       const Eigen::Vector3d& target) {
+    return poseFromYaw(position, std::atan2(target.y() - position.y(),
+                                            target.x() - position.x()));
+}
+
+std::vector<Eigen::Isometry3d> HelixPlanner::ringViewpoints(const Eigen::Vector3d& target,
+                                                            double radius,
+                                                            double z,
+                                                            int count) {
+    const int n = std::max(count, 1);
+    std::vector<Eigen::Isometry3d> poses;
+    poses.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const double angle = 2.0 * M_PI * static_cast<double>(i) / static_cast<double>(n);
+        const Eigen::Vector3d position(target.x() + radius * std::cos(angle),
+                                       target.y() + radius * std::sin(angle),
+                                       z);
+        // The target is at heading angle + pi from the sample.
+        poses.push_back(poseFromYaw(position, wrapAngle(angle + M_PI)));
+    }
+    return poses;
+}
+
+double HelixPlanner::maxPositionVariance(const HelixLandmark& landmark) {
+    return std::max(landmark.position_cov(0, 0),
+                    std::max(landmark.position_cov(1, 1), landmark.position_cov(2, 2)));
+}
+
+bool HelixPlanner::rankedBefore(const HelixCandidate& a, const HelixCandidate& b) {
+    if (a.score != b.score) return a.score > b.score;
+    if (a.type != b.type) return a.type < b.type;
+    if (a.target_landmark_id != b.target_landmark_id) {
+        return a.target_landmark_id < b.target_landmark_id;
+    }
+    const Eigen::Vector3d pa = a.pose.translation();
+    const Eigen::Vector3d pb = b.pose.translation();
+    if (pa.x() != pb.x()) return pa.x() < pb.x();
+    if (pa.y() != pb.y()) return pa.y() < pb.y();
+    if (pa.z() != pb.z()) return pa.z() < pb.z();
+    return yawOf(a.pose) < yawOf(b.pose);
+}
+
+// =============================================================================
+// Clustering
+// =============================================================================
+
+std::vector<HelixCluster> HelixPlanner::greedyCluster(
+        const std::vector<Eigen::Vector3d>& points,
+        const std::vector<double>& weights,
+        double radius,
+        int min_size,
+        int max_clusters) {
+    const bool weighted = !points.empty() && weights.size() == points.size();
+    const double radius_sq = radius * radius;
+
+    std::vector<HelixCluster> clusters;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const Eigen::Vector3d& p = points[i];
+        HelixCluster* home = nullptr;
+        for (auto& cluster : clusters) {
+            if ((p - cluster.seed).squaredNorm() <= radius_sq) {
+                home = &cluster;
+                break;
+            }
+        }
+        if (home == nullptr) {
+            clusters.emplace_back();
+            home = &clusters.back();
+            home->seed = p;
+        }
+        home->members.push_back(p);
+        if (weighted) {
+            home->weights.push_back(weights[i]);
+        }
+    }
+
+    const size_t min_members = static_cast<size_t>(std::max(min_size, 1));
+    clusters.erase(std::remove_if(clusters.begin(), clusters.end(),
+                                  [min_members](const HelixCluster& c) {
+                                      return c.members.size() < min_members;
+                                  }),
+                   clusters.end());
+
+    std::stable_sort(clusters.begin(), clusters.end(),
+                     [](const HelixCluster& a, const HelixCluster& b) {
+                         return a.members.size() > b.members.size();
+                     });
+
+    if (max_clusters > 0 && clusters.size() > static_cast<size_t>(max_clusters)) {
+        clusters.resize(static_cast<size_t>(max_clusters));
+    }
+
+    for (auto& cluster : clusters) {
+        Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+        Eigen::Vector3d weighted_sum = Eigen::Vector3d::Zero();
+        double weight_sum = 0.0;
+        for (size_t i = 0; i < cluster.members.size(); ++i) {
+            sum += cluster.members[i];
+            if (weighted) {
+                weighted_sum += cluster.weights[i] * cluster.members[i];
+                weight_sum += cluster.weights[i];
+            }
+        }
+        const double count = static_cast<double>(cluster.members.size());
+        if (weighted && weight_sum > 0.0) {
+            cluster.centroid = weighted_sum / weight_sum;
+        } else {
+            cluster.centroid = sum / count;
+        }
+        cluster.mean_vacuity = weighted ? weight_sum / count : 0.0;
+    }
+    return clusters;
+}
+
+std::vector<HelixCoarseCell> HelixPlanner::coarseCells(const HelixMapView& map,
+                                                       int coarse_factor) {
+    const int factor = std::max(coarse_factor, 1);
+
+    // Vacuity sums in 2^-32 fixed point: integer addition is exact, so the
+    // mean does not depend on the hash iteration order of the map.
+    constexpr double kScale = 4294967296.0;  // 2^32
+    struct Sum {
+        unsigned long long vacuity = 0;
+        int count = 0;
+    };
+    std::unordered_map<HelixVoxelKey, Sum, HelixVoxelKeyHash> sums;
+    for (const auto& entry : map.cells()) {
+        const double vacuity = static_cast<double>(entry.second.vacuity);
+        if (!std::isfinite(vacuity)) {
+            continue;
+        }
+        HelixVoxelKey key;
+        key.x = floorDiv(entry.first.x, factor);
+        key.y = floorDiv(entry.first.y, factor);
+        key.z = floorDiv(entry.first.z, factor);
+        Sum& sum = sums[key];
+        sum.vacuity += static_cast<unsigned long long>(
+            std::llround(std::clamp(vacuity, 0.0, 1.0) * kScale));
+        ++sum.count;
+    }
+
+    const double coarse_resolution = map.resolution() * static_cast<double>(factor);
+    std::vector<HelixCoarseCell> cells;
+    cells.reserve(sums.size());
+    for (const auto& entry : sums) {
+        HelixCoarseCell cell;
+        cell.key = entry.first;
+        cell.center = helixVoxelCenter(entry.first, coarse_resolution);
+        cell.num_cells = entry.second.count;
+        cell.vacuity = static_cast<double>(entry.second.vacuity) /
+                       static_cast<double>(entry.second.count) / kScale;
+        cells.push_back(cell);
+    }
+    std::sort(cells.begin(), cells.end(),
+              [](const HelixCoarseCell& a, const HelixCoarseCell& b) {
+                  return a.key < b.key;
+              });
+    return cells;
+}
+
+std::vector<HelixCluster> HelixPlanner::clusterVacuity(const HelixMapView& map,
+                                                       size_t* num_seeds) const {
+    std::vector<HelixCoarseCell> seeds;
+    for (const auto& cell : coarseCells(map, config_.coarse_factor)) {
+        if (cell.vacuity > config_.tau_vacuity) {
+            seeds.push_back(cell);
+        }
+    }
+    std::sort(seeds.begin(), seeds.end(),
+              [](const HelixCoarseCell& a, const HelixCoarseCell& b) {
+                  if (a.vacuity != b.vacuity) return a.vacuity > b.vacuity;
+                  return a.key < b.key;
+              });
+    if (num_seeds != nullptr) {
+        *num_seeds = seeds.size();
+    }
+
+    std::vector<Eigen::Vector3d> points;
+    std::vector<double> weights;
+    points.reserve(seeds.size());
+    weights.reserve(seeds.size());
+    for (const auto& cell : seeds) {
+        points.push_back(cell.center);
+        weights.push_back(cell.vacuity);
+    }
+    return greedyCluster(points, weights, config_.cluster_radius,
+                         config_.min_cluster_size, config_.max_clusters);
+}
+
+std::vector<HelixCluster> HelixPlanner::clusterFrontiers(const HelixMapView& map,
+                                                         const HelixOccupancy* occ,
+                                                         double robot_z,
+                                                         size_t* num_frontier_cells,
+                                                         bool* legacy_used) const {
+    std::vector<Eigen::Vector3d> cells;
+    if (occ != nullptr) {
+        cells = occ->frontierVoxels(robot_z + config_.frontier_z_below,
+                                    robot_z + config_.frontier_z_above);
+    } else {
+        cells = map.frontierCells(static_cast<int8_t>(
+            std::min(std::max(config_.frontier_free_cost, 0), 100)));
+    }
+    if (num_frontier_cells != nullptr) {
+        *num_frontier_cells = cells.size();
+    }
+    if (legacy_used != nullptr) {
+        *legacy_used = (occ == nullptr);
+    }
+    return greedyCluster(cells, std::vector<double>(), config_.frontier_cluster_radius,
+                         config_.min_frontier_cluster, config_.max_clusters);
+}
+
+// =============================================================================
+// Candidate generation (unscored)
+// =============================================================================
+
+std::vector<HelixCandidate> HelixPlanner::loopClosureCandidates(
+        const Eigen::Isometry3d& robot_pose,
+        const HelixLandmarkList& landmarks,
+        double now_sec) const {
+    return loopClosureCandidatesFor(lc_, robot_pose, landmarks, now_sec);
+}
+
+std::vector<HelixCandidate> HelixPlanner::loopClosureCandidatesFor(
+        const LcState& lc,
+        const Eigen::Isometry3d& robot_pose,
+        const HelixLandmarkList& landmarks,
+        double now_sec) const {
+    const Eigen::Vector3d robot = robot_pose.translation();
+    const double standoff = std::max(config_.lc_standoff, 0.0);
+
+    std::vector<HelixCandidate> out;
+    int group = 0;
+    for (const HelixLandmark* lm : sortedById(landmarks)) {
+        if (!lm->confirmed) continue;
+        if (!(maxPositionVariance(*lm) > config_.tau_lc)) continue;
+        if (inCooldown(lc, lm->id, now_sec)) continue;
+
+        HelixCandidate c;
+        c.type = HelixGoalType::LOOP_CLOSURE;
+        c.target_landmark_id = static_cast<int>(lm->id);
+        c.target = lm->position;
+        c.group = group++;
+
+        // The viewpoint already commanded for the active goal, as long as it
+        // still stands off the landmark's current position.
+        if (lc.active && lc.landmark_id == lm->id) {
+            const double d = horizontalDistance(lc.viewpoint.translation(), lm->position);
+            if (std::fabs(d - standoff) <= config_.lc_reach_dist) {
+                c.pose = lc.viewpoint;
+                c.preferred = true;
+                out.push_back(c);
+            }
+        }
+
+        // Direct viewpoint: on the robot's side of the landmark.
+        Eigen::Vector3d dir = robot - lm->position;
+        dir.z() = 0.0;
+        const double norm = dir.norm();
+        if (norm < 1e-6) {
+            dir = Eigen::Vector3d::UnitX();
+        } else {
+            dir /= norm;
+        }
+        Eigen::Vector3d viewpoint = lm->position + standoff * dir;
+        viewpoint.z() = robot.z();
+        c.pose = lookAt(viewpoint, lm->position);
+        c.preferred = true;
+        out.push_back(c);
+
+        // Fallback ring at the same radius.
+        c.preferred = false;
+        for (const auto& pose : ringViewpoints(lm->position, standoff, robot.z(),
+                                               config_.num_ring_viewpoints)) {
+            c.pose = pose;
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::vector<HelixCandidate> HelixPlanner::reobservationCandidates(
+        const Eigen::Isometry3d& robot_pose,
+        const HelixLandmarkList& landmarks,
+        const std::set<uint32_t>& exclude_ids) const {
+    const double z = robot_pose.translation().z();
+
+    std::vector<HelixCandidate> out;
+    int group = 0;
+    for (const HelixLandmark* lm : sortedById(landmarks)) {
+        if (!lm->confirmed) continue;
+        if (!(maxPositionVariance(*lm) > config_.tau_obs)) continue;
+        if (exclude_ids.count(lm->id) > 0) continue;
+
+        HelixCandidate c;
+        c.type = HelixGoalType::OBJECT_REOBSERVATION;
+        c.target_landmark_id = static_cast<int>(lm->id);
+        c.target = lm->position;
+        c.group = group++;
+        for (const auto& pose : ringViewpoints(lm->position,
+                                               std::max(config_.reobs_standoff, 0.0), z,
+                                               config_.num_ring_viewpoints)) {
+            c.pose = pose;
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::vector<HelixCandidate> HelixPlanner::vacuityCandidates(
+        const HelixMapView& map,
+        const Eigen::Isometry3d& robot_pose,
+        HelixPlanStats* stats) const {
+    const double z = robot_pose.translation().z();
+
+    size_t num_seeds = 0;
+    const std::vector<HelixCluster> clusters = clusterVacuity(map, &num_seeds);
+    if (stats != nullptr) {
+        stats->num_high_vacuity_cells = num_seeds;
+        stats->num_vacuity_clusters = clusters.size();
+    }
+
+    std::vector<HelixCandidate> out;
+    int group = 0;
+    for (const auto& cluster : clusters) {
+        HelixCandidate c;
+        c.type = HelixGoalType::SEMANTIC_UNCERTAINTY;
+        c.target_vacuity = cluster.mean_vacuity;
+        c.target = cluster.centroid;
+        c.group = group++;
+        for (const auto& pose : ringViewpoints(cluster.centroid,
+                                               std::max(config_.reobs_standoff, 0.0), z,
+                                               config_.num_ring_viewpoints)) {
+            c.pose = pose;
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
+        const HelixMapView& map,
+        const HelixOccupancy* occ,
+        const Eigen::Isometry3d& robot_pose,
+        HelixPlanStats* stats) const {
+    const double z = robot_pose.translation().z();
+
+    size_t num_cells = 0;
+    bool legacy = false;
+    const std::vector<HelixCluster> clusters =
+        clusterFrontiers(map, occ, z, &num_cells, &legacy);
+    if (stats != nullptr) {
+        stats->num_frontier_cells = num_cells;
+        stats->num_frontier_clusters = clusters.size();
+        stats->legacy_frontiers_used = legacy;
+    }
+
+    std::vector<double> radii;
+    for (double factor : config_.frontier_standoff_factors) {
+        if (std::isfinite(factor) && factor >= 0.0) {
+            radii.push_back(factor * config_.utility.sensor.range);
+        }
+    }
+    if (radii.empty()) {
+        radii.push_back(0.7 * config_.utility.sensor.range);
+    }
+
+    std::vector<HelixCandidate> out;
+    int group = 0;
+    for (const auto& cluster : clusters) {
+        HelixCandidate c;
+        c.type = HelixGoalType::FRONTIER;
+        c.target = cluster.centroid;
+        c.group = group++;
+        for (double radius : radii) {
+            for (const auto& pose : ringViewpoints(cluster.centroid, radius, z,
+                                                   config_.num_ring_viewpoints)) {
+                c.pose = pose;
+                out.push_back(c);
+            }
+        }
+    }
+    return out;
+}
+
+// =============================================================================
+// Scoring and selection
+// =============================================================================
+
+bool HelixPlanner::scoreCandidate(const HelixMapView& map,
+                                  const HelixOccupancy* occ,
+                                  const Eigen::Isometry3d& robot_pose,
+                                  HelixCandidate& candidate,
+                                  HelixReject* reason) const {
+    const auto reject = [reason](HelixReject why) {
+        if (reason != nullptr) {
+            *reason = why;
+        }
+        return false;
+    };
+    candidate.terms = HelixTerms();
+    candidate.score = 0.0;
+
+    if (!poseFinite(candidate.pose)) {
+        return reject(HelixReject::NON_FINITE);
+    }
+    if (!utility_.viewpointValid(map, occ, candidate.pose.translation())) {
+        return reject(HelixReject::INVALID_VIEWPOINT);
+    }
+
+    candidate.terms = utility_.evaluate(map, candidate.pose, robot_pose, occ);
+    if (!termsFinite(candidate.terms)) {
+        return reject(HelixReject::NON_FINITE);
+    }
+    if (!(candidate.terms.risk <= config_.risk_gate)) {
+        return reject(HelixReject::RISK_GATE);
+    }
+
+    candidate.score = candidate.terms.total + typeBonus(candidate.type);
+    if (!std::isfinite(candidate.score)) {
+        return reject(HelixReject::NON_FINITE);
+    }
+    if (reason != nullptr) {
+        *reason = HelixReject::NONE;
+    }
+    return true;
+}
+
+std::vector<HelixCandidate> HelixPlanner::selectBest(
+        const HelixMapView& map,
+        const HelixOccupancy* occ,
+        const Eigen::Isometry3d& robot_pose,
+        const std::vector<HelixCandidate>& unscored,
+        HelixTierStats* tier_stats) const {
+    HelixTierStats local;
+    HelixTierStats& stats = (tier_stats != nullptr) ? *tier_stats : local;
+
+    std::map<int, std::vector<size_t>> groups;
+    for (size_t i = 0; i < unscored.size(); ++i) {
+        groups[unscored[i].group].push_back(i);
+    }
+
+    const auto evaluate = [&](HelixCandidate& c) {
+        HelixReject reason = HelixReject::NONE;
+        ++stats.generated;
+        if (scoreCandidate(map, occ, robot_pose, c, &reason)) {
+            ++stats.valid;
+            return true;
+        }
+        countReject(stats, reason);
+        return false;
+    };
+
+    std::vector<HelixCandidate> selected;
+    for (const auto& group : groups) {
+        bool found = false;
+        HelixCandidate best;
+
+        // Preferred viewpoints, in order: the first survivor wins.
+        for (size_t index : group.second) {
+            if (!unscored[index].preferred) continue;
+            HelixCandidate c = unscored[index];
+            if (evaluate(c)) {
+                best = c;
+                found = true;
+                break;
+            }
+        }
+        // Otherwise the best-scoring survivor of the rest.
+        if (!found) {
+            for (size_t index : group.second) {
+                if (unscored[index].preferred) continue;
+                HelixCandidate c = unscored[index];
+                if (evaluate(c) && (!found || c.score > best.score)) {
+                    best = c;
+                    found = true;
+                }
+            }
+        }
+        if (found) {
+            ++stats.proposed;
+            selected.push_back(best);
+        }
+    }
+    return selected;
+}
+
+std::vector<HelixCandidate> HelixPlanner::arbitrate(std::vector<HelixCandidate> scored,
+                                                    int active_lc_landmark,
+                                                    HelixPlanStats* stats) const {
+    HelixPlanStats local;
+    HelixPlanStats& st = (stats != nullptr) ? *stats : local;
+
+    // 1. Non-finite guard (a NaN score would break the sort order).
+    std::vector<HelixCandidate> ranked;
+    ranked.reserve(scored.size());
+    for (auto& c : scored) {
+        if (!std::isfinite(c.score) || !poseFinite(c.pose)) {
+            ++st.tiers[tierIndex(c.type)].rejected_nonfinite;
+            continue;
+        }
+        ranked.push_back(std::move(c));
+    }
+
+    // 2. Rank.
+    std::sort(ranked.begin(), ranked.end(), &HelixPlanner::rankedBefore);
+
+    // 3. Loop-closure preemption of slot 0.
+    for (size_t i = 0; i < ranked.size(); ++i) {
+        if (ranked[i].type != HelixGoalType::LOOP_CLOSURE) continue;
+        if (active_lc_landmark >= 0 && ranked[i].target_landmark_id != active_lc_landmark) {
+            continue;
+        }
+        std::rotate(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(i),
+                    ranked.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+        st.lc_preempted = true;
+        break;
+    }
+
+    // 4. Drop near-duplicates of better-placed candidates.
+    std::vector<HelixCandidate> goals;
+    goals.reserve(ranked.size());
+    for (const auto& c : ranked) {
+        bool duplicate = false;
+        if (config_.dedup_dist >= 0.0) {
+            const double yaw = yawOf(c.pose);
+            for (const auto& kept : goals) {
+                const double dist = (c.pose.translation() - kept.pose.translation()).norm();
+                const double dyaw = std::fabs(wrapAngle(yaw - yawOf(kept.pose)));
+                if (dist <= config_.dedup_dist && dyaw <= config_.dedup_yaw) {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if (duplicate) {
+            ++st.tiers[tierIndex(c.type)].rejected_duplicate;
+        } else {
+            goals.push_back(c);
+        }
+    }
+
+    // 5. Top-K.
+    if (config_.max_goals > 0 && goals.size() > static_cast<size_t>(config_.max_goals)) {
+        goals.resize(static_cast<size_t>(config_.max_goals));
+    }
+    for (const auto& c : goals) {
+        ++st.tiers[tierIndex(c.type)].returned;
+    }
+    return goals;
+}
+
+// =============================================================================
+// Loop-closure lifecycle
+// =============================================================================
+
+HelixLcEnd HelixPlanner::updateLoopClosure(LcState& lc,
+                                           const Eigen::Isometry3d& robot_pose,
+                                           const HelixLandmarkList& landmarks,
+                                           double now_sec) const {
+    if (!lc.active) {
+        return HelixLcEnd::NONE;
+    }
+
+    // (i) The trigger cleared: re-observed, no longer confirmed, or gone.
+    const HelixLandmark* landmark = nullptr;
+    for (const auto& lm : landmarks) {
+        if (lm.id == lc.landmark_id) {
+            landmark = &lm;
+            break;
+        }
+    }
+    if (landmark == nullptr || !landmark->confirmed ||
+        !(maxPositionVariance(*landmark) > config_.tau_lc)) {
+        lc.active = false;
+        return HelixLcEnd::CLEARED;
+    }
+
+    // (ii) The robot reached the viewpoint.
+    const double dist = (robot_pose.translation() - lc.viewpoint.translation()).norm();
+    const double dyaw = std::fabs(wrapAngle(yawOf(robot_pose) - yawOf(lc.viewpoint)));
+    if (dist <= config_.lc_reach_dist && dyaw <= config_.lc_reach_yaw) {
+        lc.active = false;
+        lc.completed_at[lc.landmark_id] = now_sec;
+        return HelixLcEnd::REACHED;
+    }
+
+    // (iii) Timeout.
+    if (now_sec - lc.activated_at >= config_.lc_timeout) {
+        lc.active = false;
+        lc.completed_at[lc.landmark_id] = now_sec;
+        return HelixLcEnd::TIMEOUT;
+    }
+    return HelixLcEnd::NONE;
+}
+
+// =============================================================================
+// Planning cycle
+// =============================================================================
+
+std::vector<HelixCandidate> HelixPlanner::plan(const HelixMapView& map,
+                                               const HelixOccupancy* occ,
+                                               const Eigen::Isometry3d& robot_pose,
+                                               const HelixLandmarkList& landmarks,
+                                               double now_sec,
+                                               HelixPlanStats* stats) {
+    return planImpl(map, occ, robot_pose, landmarks, now_sec, lc_, stats);
+}
+
+std::vector<HelixCandidate> HelixPlanner::preview(const HelixMapView& map,
+                                                  const HelixOccupancy* occ,
+                                                  const Eigen::Isometry3d& robot_pose,
+                                                  const HelixLandmarkList& landmarks,
+                                                  double now_sec,
+                                                  HelixPlanStats* stats) const {
+    LcState scratch = lc_;
+    return planImpl(map, occ, robot_pose, landmarks, now_sec, scratch, stats);
+}
+
+std::vector<HelixCandidate> HelixPlanner::planImpl(const HelixMapView& map,
+                                                   const HelixOccupancy* occ,
+                                                   const Eigen::Isometry3d& robot_pose,
+                                                   const HelixLandmarkList& landmarks,
+                                                   double now_sec,
+                                                   LcState& lc,
+                                                   HelixPlanStats* stats) const {
+    const Clock::time_point t_start = Clock::now();
+
+    HelixPlanStats local;
+    HelixPlanStats& st = (stats != nullptr) ? *stats : local;
+    st = HelixPlanStats();
+    st.total_map_vacuity = map.totalVacuity();
+    st.mean_cell_vacuity = (map.size() > 0)
+                               ? st.total_map_vacuity / static_cast<double>(map.size())
+                               : 1.0;
+    st.lc_active_landmark_id = lc.active ? static_cast<int>(lc.landmark_id) : -1;
+
+    if (!poseFinite(robot_pose) || !std::isfinite(now_sec)) {
+        st.input_valid = false;
+        st.ms_total = elapsedMs(t_start);
+        return {};
+    }
+
+    // ── loop-closure lifecycle ───────────────────────────────────────────
+    if (lc.has_time && now_sec < lc.last_time) {
+        lc = LcState();  // the clock went backwards
+    }
+    lc.has_time = true;
+    lc.last_time = now_sec;
+
+    if (!config_.enable_p1) {
+        lc.active = false;
+    } else if (lc.active) {
+        const int id = static_cast<int>(lc.landmark_id);
+        const HelixLcEnd end = updateLoopClosure(lc, robot_pose, landmarks, now_sec);
+        if (end != HelixLcEnd::NONE) {
+            st.lc_ended = end;
+            st.lc_ended_landmark_id = id;
+        }
+    }
+    for (auto it = lc.completed_at.begin(); it != lc.completed_at.end();) {
+        if (now_sec - it->second >= config_.lc_cooldown) {
+            it = lc.completed_at.erase(it);  // cooldown over
+        } else {
+            ++it;
+        }
+    }
+
+    std::vector<HelixCandidate> scored;
+    const auto append = [&scored](const std::vector<HelixCandidate>& more) {
+        scored.insert(scored.end(), more.begin(), more.end());
+    };
+
+    // ── P1: loop closure ─────────────────────────────────────────────────
+    Clock::time_point t = Clock::now();
+    std::set<uint32_t> p1_handled;
+    if (config_.enable_p1) {
+        const std::vector<HelixCandidate> best = selectBest(
+            map, occ, robot_pose,
+            loopClosureCandidatesFor(lc, robot_pose, landmarks, now_sec),
+            &st.tier(HelixGoalType::LOOP_CLOSURE));
+        for (const auto& c : best) {
+            p1_handled.insert(static_cast<uint32_t>(c.target_landmark_id));
+        }
+        append(best);
+    }
+    st.ms_p1 = elapsedMs(t);
+
+    // ── P2: object re-observation ────────────────────────────────────────
+    t = Clock::now();
+    if (config_.enable_p2) {
+        append(selectBest(map, occ, robot_pose,
+                          reobservationCandidates(robot_pose, landmarks, p1_handled),
+                          &st.tier(HelixGoalType::OBJECT_REOBSERVATION)));
+    }
+    st.ms_p2 = elapsedMs(t);
+
+    // ── P3: semantic uncertainty ─────────────────────────────────────────
+    t = Clock::now();
+    if (config_.enable_p3) {
+        append(selectBest(map, occ, robot_pose,
+                          vacuityCandidates(map, robot_pose, &st),
+                          &st.tier(HelixGoalType::SEMANTIC_UNCERTAINTY)));
+    }
+    st.ms_p3 = elapsedMs(t);
+
+    // ── P4: frontier ─────────────────────────────────────────────────────
+    t = Clock::now();
+    if (config_.enable_p4) {
+        append(selectBest(map, occ, robot_pose,
+                          frontierCandidates(map, occ, robot_pose, &st),
+                          &st.tier(HelixGoalType::FRONTIER)));
+    }
+    st.ms_p4 = elapsedMs(t);
+
+    // ── rank, preempt, de-duplicate, trim ────────────────────────────────
+    t = Clock::now();
+    std::vector<HelixCandidate> goals = arbitrate(
+        std::move(scored), lc.active ? static_cast<int>(lc.landmark_id) : -1, &st);
+
+    // The loop-closure goal returned on top is the active one.
+    if (config_.enable_p1 && !goals.empty() &&
+        goals.front().type == HelixGoalType::LOOP_CLOSURE) {
+        const HelixCandidate& top = goals.front();
+        if (!lc.active) {
+            lc.active = true;
+            lc.landmark_id = static_cast<uint32_t>(top.target_landmark_id);
+            lc.viewpoint = top.pose;
+            lc.activated_at = now_sec;
+            st.lc_activated = true;
+        } else if (static_cast<int>(lc.landmark_id) == top.target_landmark_id) {
+            lc.viewpoint = top.pose;  // may have moved to a fallback viewpoint
+        }
+    }
+    st.lc_active_landmark_id = lc.active ? static_cast<int>(lc.landmark_id) : -1;
+    st.ms_rank = elapsedMs(t);
+    st.ms_total = elapsedMs(t_start);
+    return goals;
+}
+
+}  // namespace hesfm
