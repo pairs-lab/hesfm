@@ -202,6 +202,25 @@ target_sources(hesfm_core PRIVATE
   src/hesfm_core/helix_objects.cpp
 )
 
+## HELIX object layer node (labelled cloud -> hesfm/ObjectLandmarkArray)
+add_executable(helix_object_layer_node
+  src/nodes/helix_object_layer_node.cpp
+)
+
+add_dependencies(helix_object_layer_node
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+
+target_link_libraries(helix_object_layer_node
+  hesfm_core
+  ${catkin_LIBRARIES}
+)
+
+install(TARGETS helix_object_layer_node
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
 ## Costmap Node (2D)
 add_executable(costmap_node
   src/nodes/costmap_node.cpp

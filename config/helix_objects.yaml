@@ -1,0 +1,174 @@
+# =============================================================================
+# HELIX Object Layer Configuration
+# =============================================================================
+#
+# Private parameters of `helix_object_layer_node`. All keys are flat so the
+# node can read them with `pnh.param("<name>", ...)`. Load with
+#   <rosparam command="load" file="$(find hesfm)/config/helix_objects.yaml"/>
+# inside the node tag.
+#
+# The node turns a labelled point cloud into sparse object landmarks
+# (hesfm/ObjectLandmarkArray on `object_landmarks`). The published position
+# covariance of a landmark is
+#
+#   P(t) = P_plus + D(t)
+#
+# P_plus: filtered covariance at the last sighting. D(t): odometry drift
+# accumulated since then; it is reset when the landmark is seen again. The
+# HELIX planner tests max diag P(t) against tau_obs and tau_lc
+# (config/helix_params.yaml). See include/hesfm/helix_objects.h.
+#
+# PLACEHOLDER marks a constant that is a modelling guess. It must be
+# calibrated on the real sensor or odometry before any number that depends on
+# it is reported.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Frames
+# -----------------------------------------------------------------------------
+map_frame: "map"            # frame of the landmarks; use the mapper's map frame
+robot_frame: "base_link"    # robot body frame, used by drift_mode distance
+sensor_frame: ""            # frame whose origin is the sensor; "" = the cloud's
+                            # own frame. Set it when the cloud is published in
+                            # a fixed frame (e.g. already in map_frame).
+
+# -----------------------------------------------------------------------------
+# Input cloud (sensor_msgs/PointCloud2 with fields x y z + label)
+# -----------------------------------------------------------------------------
+cloud_topic: "semantic_cloud"   # labelled cloud, any frame (TF at its stamp)
+label_field: "label"            # name of the per-point class id field
+label_type: "auto"              # how the label bytes are read: auto (the type
+                                # the cloud declares), uint8, uint32, float32
+vacuity_field: ""               # per-point vacuity in [0,1]; "" = none (0 is
+                                # used and theta_min applies). The in-tree
+                                # semantic_cloud_node publishes "uncertainty".
+point_stride: 1                 # use every n-th point of the cloud (>= 1);
+                                # scale min_points down accordingly
+tf_timeout: 0.1                 # wait for TF at the cloud stamp [s]
+
+# -----------------------------------------------------------------------------
+# Class table (ids of the MAP class space)
+# -----------------------------------------------------------------------------
+# Default: the remapped 13-class compact indoor space of config/helix_params.yaml
+#   wall=0, floor=1, cabinet=2, chair=3, table=4, door=5, window=6, desk=7,
+#   ceiling=8, tv=9, paper=10, person=11, other=12
+# For another label space (e.g. the 37-class sun37 ids) replace num_classes
+# and every list below.
+num_classes: 13                             # labels outside [0, num_classes) are ignored
+object_classes: [2, 3, 4, 5, 6, 7, 9]       # classes that may form landmarks:
+                                            # cabinet, chair, table, door, window, desk, tv
+structural_classes: [0, 1, 8]               # never objects: wall, floor, ceiling
+merge_groups: [[4, 7]]                      # classes clustered and associated as
+                                            # one object: table + desk
+cuboid_classes: [2, 3, 4, 5, 6, 7, 9]       # classes fitted with a cuboid
+cylinder_classes: []                        # classes fitted with a vertical cylinder
+                                            # (a class in neither list: automatic)
+cylinder_aspect_min: 0.8                    # automatic rule: xy aspect w/l >= this ...
+cylinder_height_ratio: 2.0                  # ... and h/l >= this -> cylinder, else ellipsoid
+
+# -----------------------------------------------------------------------------
+# Instance extraction (per cloud)
+# -----------------------------------------------------------------------------
+cluster_voxel: 0.1      # clustering voxel [m]; 26-connected voxels form one object
+min_points: 30          # smallest cluster kept [points]  (PLACEHOLDER: depends
+                        # on the cloud density and on point_stride)
+min_range: 0.3          # points closer than this to the sensor are dropped [m]
+max_range: 6.0          # points farther than this are dropped [m]
+                        # (PLACEHOLDER: set to the reliable depth range)
+min_dimension: 0.02     # floor of every shape dimension [m]
+theta_min: 0.1          # floor of a detection's vacuity m(Theta): one frame
+                        # never gives a dogmatic class opinion (PLACEHOLDER)
+
+# -----------------------------------------------------------------------------
+# Measurement noise of a detection centroid (PLACEHOLDERS, D455-like guesses)
+# -----------------------------------------------------------------------------
+#   sigma_lateral = sigma_l0 + k_l * d        [m], d = range
+#   sigma_depth   = sigma_d0 + k_d * d^2      [m]
+#   partial view  : + (kappa_p * h_ray)^2 along the viewing ray, h_ray = extent
+#                   of the cluster along the ray (front-face-only bias)
+sigma_l0: 0.01          # lateral noise at zero range [m]              (PLACEHOLDER)
+k_l: 0.005              # lateral noise growth [m / m]                 (PLACEHOLDER)
+sigma_d0: 0.01          # depth noise at zero range [m]                (PLACEHOLDER)
+k_d: 0.005              # depth noise growth [m / m^2]                 (PLACEHOLDER)
+kappa_p: 0.25           # partial-view fraction of the ray extent      (PLACEHOLDER)
+
+# -----------------------------------------------------------------------------
+# Drift growth between sightings
+# -----------------------------------------------------------------------------
+drift_mode: "distance"  # distance: TF map_frame -> robot_frame sampled by a timer
+                        # odom_covariance: covariance increments of odom_topic
+odom_topic: "odom"      # nav_msgs/Odometry, read only by drift_mode odom_covariance
+drift_rate: 20.0        # TF sampling rate of drift_mode distance [Hz]
+drift_min_step: 0.01    # a TF sample is used once the robot moved this far [m] ...
+drift_min_yaw: 0.01     # ... or turned this much [rad]; keeps pose jitter of a
+                        # standing robot out of the travelled distance
+
+# Distance model, per odometry increment (ds planar distance, dz height change,
+# dpsi yaw change, dt duration):
+#   D += diag(q_xy ds, q_xy ds, q_z (ds + |dz|)) + q_t dt I + s2psi * J J^T
+#   s2psi = q_psi_s ds + q_psi_r |dpsi| + q_psi_t dt,   J = z x (landmark - robot)
+# Calibrate on the real odometry (relative pose error variance vs distance).
+q_xy: 0.01              # planar position drift [m^2 / m]              (PLACEHOLDER)
+q_z: 0.0025             # vertical position drift [m^2 / m]            (PLACEHOLDER)
+q_psi_s: 0.0003         # yaw drift per distance [rad^2 / m]           (PLACEHOLDER)
+q_psi_r: 0.001          # yaw drift per rotation [rad^2 / rad]         (PLACEHOLDER)
+q_t: 0.0                # position drift per time [m^2 / s]            (PLACEHOLDER)
+q_psi_t: 0.0            # yaw drift per time [rad^2 / s]               (PLACEHOLDER)
+max_step_m: 1.0         # longer odometry increments are pose jumps and are rejected [m]
+
+# -----------------------------------------------------------------------------
+# Association (Hungarian assignment on the squared Mahalanobis distance)
+# -----------------------------------------------------------------------------
+chi2_gate: 11.34                # gate on d^2 (chi-square, 3 dof, 99 %)
+max_association_distance: 0.0   # extra Euclidean cap on the innovation [m]; <= 0 = off
+require_class_match: true       # detection class must equal the landmark's
+                                # dominant class or share a merge group with it
+
+# -----------------------------------------------------------------------------
+# Filter and class fusion
+# -----------------------------------------------------------------------------
+sigma_min: 0.03             # floor of the filtered position std [m]   (PLACEHOLDER)
+min_update_interval: 0.2    # a landmark is fused (or missed) at most once per
+                            # interval [s]; consecutive frames are correlated (PLACEHOLDER)
+min_observations: 2         # fused detections before a landmark is confirmed (PLACEHOLDER)
+shape_smoothing: 0.3        # weight of a new detection in the dimension / yaw average, (0,1]
+class_theta_floor: 0.01     # floor of a landmark's vacuity after Dempster fusion,
+                            # so the class belief stays revisable
+
+# -----------------------------------------------------------------------------
+# Existence and in-view misses
+# -----------------------------------------------------------------------------
+logodds_hit: 0.85           # existence log-odds added per fused detection     (PLACEHOLDER)
+logodds_miss: 0.4           # subtracted per in-view miss                      (PLACEHOLDER)
+logodds_min: -3.0           # clamp of the existence log-odds
+logodds_max: 3.5            # clamp of the existence log-odds
+stale_logodds: -1.386       # a confirmed landmark below this (existence 0.2) is
+                            # STALE and no longer published                    (PLACEHOLDER)
+tentative_max_misses: 5     # an unconfirmed landmark is removed after this many
+                            # in-view misses in a row (0 = never)              (PLACEHOLDER)
+
+# Sensor view used to decide whether an undetected landmark counts as a miss.
+view_convention: "optical"  # axes of the sensor frame: optical (+z forward),
+                            # body (+x forward), none (misses are never counted)
+view_fov_h: 1.518           # horizontal field of view, full angle [rad] (~87 deg, D455)
+view_fov_v: 1.012           # vertical field of view, full angle [rad] (~58 deg, D455)
+view_min_range: 0.5         # range band in which an object is expected to be
+view_max_range: 3.0         # detected [m]; kept inside [min_range, max_range] (PLACEHOLDER)
+view_angle_margin: 0.087    # a landmark must be this far inside the field of view [rad] ...
+view_range_margin: 0.25     # ... and the range band [m] before a miss counts
+
+# -----------------------------------------------------------------------------
+# Events and output
+# -----------------------------------------------------------------------------
+loop_closure_drift_var: 0.25    # a re-observation is logged as a loop closure when
+                                # max diag D exceeded this [m^2] (keep equal to
+                                # tau_lc in config/helix_params.yaml)
+publish_unconfirmed: false      # also publish tentative and stale landmarks
+                                # (with confirmed = false)
+republish_period: 1.0           # republish at this period when no cloud arrives,
+                                # so the covariance keeps growing [s]; 0 = off
+yaw_variance: 0.8225            # yaw variance written to the 6x6 pose covariance
+                                # [rad^2]. The yaw uncertainty is NOT estimated:
+                                # pi^2/12 is a uniform yaw over [0, pi).
+publish_markers: true           # publish object_landmark_markers
+marker_sigma_scale: 2.0         # covariance ellipsoid drawn at this many sigma
