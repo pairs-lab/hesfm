@@ -696,4 +696,495 @@ size_t HelixObjectMap::numConfirmed() const {
     return n;
 }
 
+// =============================================================================
+// Shape fitting
+// =============================================================================
+
+namespace {
+
+struct Pt2 {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+double cross2(const Pt2& o, const Pt2& a, const Pt2& b) {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+/// Convex hull (Andrew's monotone chain), counter-clockwise, starting at the
+/// lexicographically smallest point. Fewer than 3 distinct points are
+/// returned as they are.
+std::vector<Pt2> convexHull(std::vector<Pt2> pts) {
+    std::sort(pts.begin(), pts.end(), [](const Pt2& a, const Pt2& b) {
+        return a.x < b.x || (a.x == b.x && a.y < b.y);
+    });
+    pts.erase(std::unique(pts.begin(), pts.end(),
+                          [](const Pt2& a, const Pt2& b) {
+                              return a.x == b.x && a.y == b.y;
+                          }),
+              pts.end());
+    const size_t n = pts.size();
+    if (n < 3) return pts;
+
+    std::vector<Pt2> hull(2 * n);
+    size_t k = 0;
+    for (size_t i = 0; i < n; ++i) {
+        while (k >= 2 && cross2(hull[k - 2], hull[k - 1], pts[i]) <= 0.0) --k;
+        hull[k++] = pts[i];
+    }
+    const size_t lower = k + 1;
+    for (size_t i = n - 1; i > 0; --i) {
+        while (k >= lower && cross2(hull[k - 2], hull[k - 1], pts[i - 1]) <= 0.0) --k;
+        hull[k++] = pts[i - 1];
+    }
+    hull.resize(k - 1);
+    return hull;
+}
+
+/// Rectangle in xy: centre, yaw of the long side in [0, pi), side lengths.
+struct Rect2 {
+    double cx = 0.0;
+    double cy = 0.0;
+    double yaw = 0.0;
+    double length = 0.0;
+    double width = 0.0;
+};
+
+/// Bounding rectangle of pts with one side along `angle`.
+Rect2 orientedExtent(const std::vector<Pt2>& pts, double angle) {
+    const double c = std::cos(angle), s = std::sin(angle);
+    double min_e = std::numeric_limits<double>::infinity(), max_e = -min_e;
+    double min_n = min_e, max_n = -min_e;
+    for (const Pt2& p : pts) {
+        const double e = c * p.x + s * p.y;
+        const double n = -s * p.x + c * p.y;
+        min_e = std::min(min_e, e);
+        max_e = std::max(max_e, e);
+        min_n = std::min(min_n, n);
+        max_n = std::max(max_n, n);
+    }
+    const double ce = 0.5 * (min_e + max_e), cn = 0.5 * (min_n + max_n);
+    const double a = max_e - min_e, b = max_n - min_n;
+    Rect2 r;
+    r.cx = c * ce - s * cn;
+    r.cy = s * ce + c * cn;
+    if (a >= b) {
+        r.length = a;
+        r.width = b;
+        r.yaw = wrapHalfTurn(angle);
+    } else {
+        r.length = b;
+        r.width = a;
+        r.yaw = wrapHalfTurn(angle + 0.5 * kPi);
+    }
+    return r;
+}
+
+/// Minimum-area bounding rectangle of a convex hull: one side of the optimum
+/// is collinear with a hull edge, so every edge direction is tried.
+Rect2 minAreaRect(const std::vector<Pt2>& hull) {
+    Rect2 best = orientedExtent(hull, 0.0);
+    if (hull.size() < 2) return best;
+    double best_area = std::numeric_limits<double>::infinity();
+    const size_t edges = hull.size() == 2 ? 1 : hull.size();
+    for (size_t i = 0; i < edges; ++i) {
+        const Pt2& p = hull[i];
+        const Pt2& q = hull[(i + 1) % hull.size()];
+        const double dx = q.x - p.x, dy = q.y - p.y;
+        if (dx * dx + dy * dy < 1e-24) continue;
+        const Rect2 r = orientedExtent(hull, std::atan2(dy, dx));
+        const double area = r.length * r.width;
+        if (area < best_area - 1e-15) {
+            best_area = area;
+            best = r;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+HelixShapeFit fitGravityAlignedShape(const std::vector<Eigen::Vector3d>& points,
+                                     HelixShape shape, double min_dimension) {
+    HelixShapeFit fit;
+    fit.shape = shape;
+    if (points.empty()) return fit;
+
+    std::vector<Pt2> xy;
+    xy.reserve(points.size());
+    double min_z = std::numeric_limits<double>::infinity(), max_z = -min_z;
+    double mean_x = 0.0, mean_y = 0.0;
+    for (const Eigen::Vector3d& p : points) {
+        if (!p.allFinite()) return fit;
+        Pt2 q;
+        q.x = p.x();
+        q.y = p.y();
+        xy.push_back(q);
+        mean_x += p.x();
+        mean_y += p.y();
+        min_z = std::min(min_z, p.z());
+        max_z = std::max(max_z, p.z());
+    }
+    mean_x /= static_cast<double>(points.size());
+    mean_y /= static_cast<double>(points.size());
+
+    const std::vector<Pt2> hull = convexHull(xy);
+    const double floor_dim = std::max(min_dimension, 0.0);
+    const double height = max_z - min_z;
+
+    Rect2 rect;
+    if (shape == HelixShape::ELLIPSOID) {
+        // Yaw of the principal axis from the 2D covariance. Only the angle
+        // is used, so no eigenvector sign or handedness can leak out.
+        double sxx = 0.0, syy = 0.0, sxy = 0.0;
+        for (const Pt2& q : xy) {
+            const double dx = q.x - mean_x, dy = q.y - mean_y;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+        const double angle = (std::abs(sxy) < 1e-300 && std::abs(sxx - syy) < 1e-300)
+                                 ? 0.0
+                                 : 0.5 * std::atan2(2.0 * sxy, sxx - syy);
+        rect = orientedExtent(hull, angle);
+    } else {
+        rect = minAreaRect(hull);
+    }
+
+    fit.center = Eigen::Vector3d(rect.cx, rect.cy, 0.5 * (min_z + max_z));
+    if (shape == HelixShape::CYLINDER) {
+        const double diameter = 0.5 * (rect.length + rect.width);
+        fit.dimensions = Eigen::Vector3d(diameter, diameter, height);
+        fit.yaw = 0.0;
+    } else {
+        fit.dimensions = Eigen::Vector3d(rect.length, rect.width, height);
+        fit.yaw = rect.yaw;
+    }
+    fit.dimensions = fit.dimensions.cwiseMax(floor_dim);
+
+    const double c = std::cos(fit.yaw), s = std::sin(fit.yaw);
+    fit.rotation << c, -s, 0.0,
+                    s,  c, 0.0,
+                    0.0, 0.0, 1.0;
+    fit.valid = fit.center.allFinite() && fit.dimensions.allFinite();
+    return fit;
+}
+
+// =============================================================================
+// HelixObjectDetector
+// =============================================================================
+
+namespace {
+
+/// Voxel indices are packed into 21 bits each (+-104 km at 0.1 m).
+const int64_t kVoxelOffset = int64_t(1) << 20;
+
+uint64_t packVoxel(int64_t ix, int64_t iy, int64_t iz) {
+    return (static_cast<uint64_t>(ix + kVoxelOffset) << 42) |
+           (static_cast<uint64_t>(iy + kVoxelOffset) << 21) |
+           static_cast<uint64_t>(iz + kVoxelOffset);
+}
+
+void unpackVoxel(uint64_t key, int64_t& ix, int64_t& iy, int64_t& iz) {
+    const uint64_t mask = (uint64_t(1) << 21) - 1;
+    ix = static_cast<int64_t>((key >> 42) & mask) - kVoxelOffset;
+    iy = static_cast<int64_t>((key >> 21) & mask) - kVoxelOffset;
+    iz = static_cast<int64_t>(key & mask) - kVoxelOffset;
+}
+
+/// One candidate point: its class group, voxel and index in the input.
+struct VoxelItem {
+    int group = 0;
+    uint64_t key = 0;
+    uint32_t index = 0;
+};
+
+}  // namespace
+
+HelixObjectDetector::HelixObjectDetector()
+    : HelixObjectDetector(HelixObjectDetectorConfig()) {}
+
+HelixObjectDetector::HelixObjectDetector(const HelixObjectDetectorConfig& config)
+    : config_(config) {
+    if (config_.num_classes < 0) config_.num_classes = 0;
+    if (!(config_.cluster_voxel > 0.0)) config_.cluster_voxel = 0.1;
+    if (config_.min_points < 1) config_.min_points = 1;
+    config_.theta_min = std::min(std::max(config_.theta_min, 0.0), 1.0);
+
+    const int n = config_.num_classes;
+    const size_t sn = static_cast<size_t>(n);
+    auto valid = [n](int c) { return c >= 0 && c < n; };
+
+    std::vector<char> structural(sn, 0);
+    for (int c : config_.structural_classes) {
+        if (valid(c)) structural[static_cast<size_t>(c)] = 1;
+    }
+    class_group_.assign(sn, -1);
+    for (int c : config_.object_classes) {
+        if (valid(c) && !structural[static_cast<size_t>(c)]) {
+            class_group_[static_cast<size_t>(c)] = c;
+        }
+    }
+    // Union the merge groups; a group is named by its smallest class id.
+    for (const std::vector<int>& group : config_.merge_groups) {
+        std::vector<int> ids;
+        for (int c : group) {
+            if (valid(c) && class_group_[static_cast<size_t>(c)] >= 0) {
+                ids.push_back(class_group_[static_cast<size_t>(c)]);
+            }
+        }
+        if (ids.size() < 2) continue;
+        const int target = *std::min_element(ids.begin(), ids.end());
+        for (int& g : class_group_) {
+            if (g >= 0 && std::find(ids.begin(), ids.end(), g) != ids.end()) g = target;
+        }
+    }
+
+    is_cuboid_.assign(sn, 0);
+    is_cylinder_.assign(sn, 0);
+    for (int c : config_.cuboid_classes) {
+        if (valid(c)) is_cuboid_[static_cast<size_t>(c)] = 1;
+    }
+    for (int c : config_.cylinder_classes) {
+        if (valid(c)) is_cylinder_[static_cast<size_t>(c)] = 1;
+    }
+}
+
+bool HelixObjectDetector::isObjectClass(int class_id) const {
+    return class_id >= 0 && class_id < config_.num_classes &&
+           class_group_[static_cast<size_t>(class_id)] >= 0;
+}
+
+Eigen::Matrix3d HelixObjectDetector::measurementCovariance(
+    const Eigen::Vector3d& centroid, const Eigen::Vector3d& sensor_origin,
+    double h_ray) const {
+    const Eigen::Vector3d ray = centroid - sensor_origin;
+    const double d = ray.norm();
+    const bool ok = std::isfinite(d) && d > 1e-9;
+    const double range = ok ? d : 0.0;
+    const Eigen::Vector3d v = ok ? Eigen::Vector3d(ray / d) : Eigen::Vector3d::UnitX();
+
+    // Right-handed orthonormal basis U = [u1 u2 v].
+    const Eigen::Vector3d helper = std::abs(v.z()) < 0.9 ? Eigen::Vector3d::UnitZ()
+                                                         : Eigen::Vector3d::UnitX();
+    const Eigen::Vector3d u1 = helper.cross(v).normalized();
+    const Eigen::Vector3d u2 = v.cross(u1);
+    Eigen::Matrix3d U;
+    U.col(0) = u1;
+    U.col(1) = u2;
+    U.col(2) = v;
+
+    const double sigma_l = config_.sigma_l0 + config_.k_l * range;
+    const double sigma_d = config_.sigma_d0 + config_.k_d * range * range;
+    const double h = std::isfinite(h_ray) ? std::max(h_ray, 0.0) : 0.0;
+    const double partial = config_.kappa_p * h;
+
+    const Eigen::Vector3d var(sigma_l * sigma_l, sigma_l * sigma_l, sigma_d * sigma_d);
+    const Eigen::Matrix3d R = U * var.asDiagonal() * U.transpose() +
+                              partial * partial * v * v.transpose();
+    return symmetrize(R);
+}
+
+std::vector<ObjectDetection> HelixObjectDetector::detect(
+    const std::vector<Eigen::Vector3d>& points, const std::vector<int>& labels,
+    const std::vector<double>& vacuity, const Eigen::Vector3d& sensor_origin) const {
+    std::vector<ObjectDetection> out;
+    const size_t n = points.size();
+    if (labels.size() != n || (!vacuity.empty() && vacuity.size() != n)) return out;
+    if (!sensor_origin.allFinite()) return out;
+
+    // ---- candidate points: object classes inside the range band ------------------
+    const double inv = 1.0 / config_.cluster_voxel;
+    const double limit = static_cast<double>(kVoxelOffset - 2);
+    std::vector<VoxelItem> items;
+    for (size_t i = 0; i < n; ++i) {
+        const int label = labels[i];
+        if (label < 0 || label >= config_.num_classes) continue;
+        const int group = class_group_[static_cast<size_t>(label)];
+        if (group < 0) continue;
+        const Eigen::Vector3d& p = points[i];
+        if (!p.allFinite()) continue;
+        const double range = (p - sensor_origin).norm();
+        if (range < config_.min_range || range > config_.max_range) continue;
+        const double fx = std::floor(p.x() * inv);
+        const double fy = std::floor(p.y() * inv);
+        const double fz = std::floor(p.z() * inv);
+        if (std::abs(fx) > limit || std::abs(fy) > limit || std::abs(fz) > limit) continue;
+        VoxelItem item;
+        item.group = group;
+        item.key = packVoxel(static_cast<int64_t>(fx), static_cast<int64_t>(fy),
+                             static_cast<int64_t>(fz));
+        item.index = static_cast<uint32_t>(i);
+        items.push_back(item);
+    }
+    // Sorting fixes the order of everything below: groups, voxels, points.
+    std::sort(items.begin(), items.end(), [](const VoxelItem& a, const VoxelItem& b) {
+        if (a.group != b.group) return a.group < b.group;
+        if (a.key != b.key) return a.key < b.key;
+        return a.index < b.index;
+    });
+
+    const size_t num_classes = static_cast<size_t>(config_.num_classes);
+    std::vector<Eigen::Vector3d> cluster_points;
+    std::vector<double> evidence(num_classes);
+    std::vector<int> count(num_classes);
+
+    size_t group_begin = 0;
+    while (group_begin < items.size()) {
+        size_t group_end = group_begin;
+        while (group_end < items.size() && items[group_end].group == items[group_begin].group) {
+            ++group_end;
+        }
+
+        // ---- occupied voxels of this group (ascending key) -----------------------
+        std::vector<size_t> voxel_begin;  // first item of each voxel, plus the end
+        for (size_t k = group_begin; k < group_end; ++k) {
+            if (k == group_begin || items[k].key != items[k - 1].key) voxel_begin.push_back(k);
+        }
+        const size_t num_voxels = voxel_begin.size();
+        voxel_begin.push_back(group_end);
+
+        // The hash map is used for look-ups only; it is never iterated.
+        std::unordered_map<uint64_t, int> voxel_of_key;
+        voxel_of_key.reserve(num_voxels * 2);
+        for (size_t v = 0; v < num_voxels; ++v) {
+            voxel_of_key.emplace(items[voxel_begin[v]].key, static_cast<int>(v));
+        }
+
+        // ---- 26-connected components ---------------------------------------------
+        std::vector<int> component(num_voxels, -1);
+        std::vector<int> stack;
+        std::vector<int> members;
+        for (size_t seed = 0; seed < num_voxels; ++seed) {
+            if (component[seed] >= 0) continue;
+            members.clear();
+            stack.clear();
+            stack.push_back(static_cast<int>(seed));
+            component[seed] = static_cast<int>(seed);
+            while (!stack.empty()) {
+                const int v = stack.back();
+                stack.pop_back();
+                members.push_back(v);
+                int64_t ix = 0, iy = 0, iz = 0;
+                unpackVoxel(items[voxel_begin[static_cast<size_t>(v)]].key, ix, iy, iz);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue;
+                            const auto it = voxel_of_key.find(packVoxel(ix + dx, iy + dy, iz + dz));
+                            if (it == voxel_of_key.end()) continue;
+                            const size_t w = static_cast<size_t>(it->second);
+                            if (component[w] >= 0) continue;
+                            component[w] = static_cast<int>(seed);
+                            stack.push_back(it->second);
+                        }
+                    }
+                }
+            }
+            std::sort(members.begin(), members.end());
+
+            size_t num_points = 0;
+            for (int v : members) {
+                const size_t sv = static_cast<size_t>(v);
+                num_points += voxel_begin[sv + 1] - voxel_begin[sv];
+            }
+            if (num_points < static_cast<size_t>(config_.min_points)) continue;
+
+            // ---- one detection ---------------------------------------------------
+            cluster_points.clear();
+            std::fill(evidence.begin(), evidence.end(), 0.0);
+            std::fill(count.begin(), count.end(), 0);
+            double vacuity_sum = 0.0;
+            Eigen::Vector3d centroid_sum = Eigen::Vector3d::Zero();
+            for (int v : members) {
+                const size_t sv = static_cast<size_t>(v);
+                for (size_t k = voxel_begin[sv]; k < voxel_begin[sv + 1]; ++k) {
+                    const size_t idx = items[k].index;
+                    const Eigen::Vector3d& p = points[idx];
+                    cluster_points.push_back(p);
+                    centroid_sum += p;
+                    double u = 0.0;
+                    if (!vacuity.empty()) {
+                        u = std::isfinite(vacuity[idx])
+                                ? std::min(std::max(vacuity[idx], 0.0), 1.0)
+                                : 1.0;
+                    }
+                    const size_t label = static_cast<size_t>(labels[idx]);
+                    evidence[label] += 1.0 - u;
+                    ++count[label];
+                    vacuity_sum += u;
+                }
+            }
+
+            ObjectDetection det;
+            det.num_points = static_cast<int>(num_points);
+            det.centroid = centroid_sum / static_cast<double>(num_points);
+
+            // Class opinion: Theta = mean point vacuity (floored), the rest
+            // split by each class's share of the evidence.
+            const double theta = std::min(
+                std::max(vacuity_sum / static_cast<double>(num_points), config_.theta_min), 1.0);
+            double total_evidence = 0.0;
+            for (double e : evidence) total_evidence += e;
+            det.opinion = HelixClassOpinion::vacuous(config_.num_classes);
+            if (total_evidence > 1e-12 && theta < 1.0) {
+                for (size_t c = 0; c < num_classes; ++c) {
+                    det.opinion.masses[c] = (1.0 - theta) * evidence[c] / total_evidence;
+                }
+                det.opinion.vacuity = theta;
+                det.opinion.normalize();
+            }
+            det.class_id = det.opinion.dominantClass();
+            if (det.class_id < 0) {
+                // Vacuous opinion: fall back to the majority label.
+                int best = 0;
+                for (size_t c = 0; c < num_classes; ++c) {
+                    if (count[c] > best) {
+                        best = count[c];
+                        det.class_id = static_cast<int>(c);
+                    }
+                }
+            }
+
+            // Shape.
+            const size_t cls = static_cast<size_t>(std::max(det.class_id, 0));
+            HelixShapeFit fit = fitGravityAlignedShape(cluster_points, HelixShape::CUBOID,
+                                                       config_.min_dimension);
+            if (is_cylinder_[cls]) {
+                fit = fitGravityAlignedShape(cluster_points, HelixShape::CYLINDER,
+                                             config_.min_dimension);
+            } else if (!is_cuboid_[cls]) {
+                const double l = fit.dimensions.x(), w = fit.dimensions.y(), h = fit.dimensions.z();
+                const bool is_round = l > 0.0 && w / l >= config_.cylinder_aspect_min;
+                const bool is_tall = l > 0.0 && h / l >= config_.cylinder_height_ratio;
+                fit = fitGravityAlignedShape(
+                    cluster_points, is_round && is_tall ? HelixShape::CYLINDER : HelixShape::ELLIPSOID,
+                    config_.min_dimension);
+            }
+            det.shape = fit.shape;
+            det.dimensions = fit.dimensions;
+            det.yaw = fit.yaw;
+
+            // Measurement covariance, with the extent along the viewing ray.
+            const Eigen::Vector3d ray = det.centroid - sensor_origin;
+            const double d = ray.norm();
+            double h_ray = 0.0;
+            if (d > 1e-9) {
+                const Eigen::Vector3d v = ray / d;
+                double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+                for (const Eigen::Vector3d& p : cluster_points) {
+                    const double proj = p.dot(v);
+                    lo = std::min(lo, proj);
+                    hi = std::max(hi, proj);
+                }
+                h_ray = hi - lo;
+            }
+            det.R = measurementCovariance(det.centroid, sensor_origin, h_ray);
+            out.push_back(det);
+        }
+        group_begin = group_end;
+    }
+    return out;
+}
+
 }  // namespace hesfm

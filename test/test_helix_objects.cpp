@@ -1208,6 +1208,623 @@ TEST(HelixObjectMapTest, Deterministic) {
     EXPECT_TRUE(differs);
 }
 
+// =============================================================================
+// Shape fitting
+// =============================================================================
+
+namespace {
+
+Eigen::Matrix3d rotZ(double yaw) {
+    Eigen::Matrix3d R;
+    R << std::cos(yaw), -std::sin(yaw), 0.0,
+         std::sin(yaw),  std::cos(yaw), 0.0,
+         0.0, 0.0, 1.0;
+    return R;
+}
+
+/// Regular grid of points filling a box (faces included), rotated by yaw
+/// about its centre.
+void addBox(std::vector<Eigen::Vector3d>& pts, std::vector<int>& labels,
+            const Eigen::Vector3d& center, const Eigen::Vector3d& size, double yaw,
+            int label, double spacing = 0.04) {
+    const Eigen::Matrix3d R = rotZ(yaw);
+    const int nx = static_cast<int>(std::lround(size.x() / spacing));
+    const int ny = static_cast<int>(std::lround(size.y() / spacing));
+    const int nz = static_cast<int>(std::lround(size.z() / spacing));
+    for (int i = 0; i <= nx; ++i) {
+        for (int j = 0; j <= ny; ++j) {
+            for (int k = 0; k <= nz; ++k) {
+                const Eigen::Vector3d local(-0.5 * size.x() + size.x() * i / std::max(nx, 1),
+                                            -0.5 * size.y() + size.y() * j / std::max(ny, 1),
+                                            -0.5 * size.z() + size.z() * k / std::max(nz, 1));
+                pts.push_back(center + R * local);
+                labels.push_back(label);
+            }
+        }
+    }
+}
+
+/// `per_voxel` points near the centre of every 0.1 m voxel of an index box.
+void addVoxelBlock(std::vector<Eigen::Vector3d>& pts, std::vector<int>& labels,
+                   const Eigen::Vector3i& lo, const Eigen::Vector3i& hi, int label,
+                   int per_voxel = 2) {
+    for (int x = lo.x(); x <= hi.x(); ++x) {
+        for (int y = lo.y(); y <= hi.y(); ++y) {
+            for (int z = lo.z(); z <= hi.z(); ++z) {
+                for (int k = 0; k < per_voxel; ++k) {
+                    pts.emplace_back((x + 0.5) * 0.1 + 0.01 * k, (y + 0.5) * 0.1, (z + 0.5) * 0.1);
+                    labels.push_back(label);
+                }
+            }
+        }
+    }
+}
+
+const Eigen::Vector3d kSensor(0.0, 0.0, 0.5);
+
+}  // namespace
+
+// The legacy OBB used raw PCA eigenvectors as the rotation and returned a
+// reflection (det = -1) in 140 of 200 fits.
+TEST(HelixShapeFitTest, RotationsAreProperOver200RandomFits) {
+    std::mt19937 rng(4242);
+    int fits = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        const HelixShape shape = static_cast<HelixShape>(trial % 3);
+        const int n = 1 + static_cast<int>(rng() % 200);
+        const double yaw = uniform(rng, -kPi, kPi);
+        const Eigen::Vector3d scale(uniform(rng, 0.0, 2.0), uniform(rng, 0.0, 2.0), uniform(rng, 0.0, 2.0));
+        const Eigen::Vector3d center(uniform(rng, -5.0, 5.0), uniform(rng, -5.0, 5.0), uniform(rng, -1.0, 2.0));
+        const int kind = trial % 5;  // 3: collinear in xy, 4: duplicated points
+        std::vector<Eigen::Vector3d> pts;
+        for (int i = 0; i < n; ++i) {
+            Eigen::Vector3d local(scale.x() * gaussian(rng), scale.y() * gaussian(rng), scale.z() * gaussian(rng));
+            if (kind == 3) local.y() = 0.0;
+            if (kind == 4 && i > 0) local = pts[0] - center;
+            pts.push_back(center + (kind == 4 && i > 0 ? local : Eigen::Vector3d(rotZ(yaw) * local)));
+        }
+
+        const HelixShapeFit fit = fitGravityAlignedShape(pts, shape);
+        ASSERT_TRUE(fit.valid) << "trial " << trial;
+        ++fits;
+        EXPECT_EQ(fit.shape, shape);
+        EXPECT_NEAR(fit.rotation.determinant(), 1.0, 1e-12) << "trial " << trial;
+        EXPECT_TRUE((fit.rotation.transpose() * fit.rotation).isApprox(Eigen::Matrix3d::Identity(), 1e-12));
+        EXPECT_TRUE(fit.rotation.isApprox(rotZ(fit.yaw), 1e-12));
+        EXPECT_TRUE(fit.rotation.col(2).isApprox(Eigen::Vector3d::UnitZ(), 1e-15));  // gravity aligned
+        EXPECT_GE(fit.yaw, 0.0);
+        EXPECT_LT(fit.yaw, kPi);
+        EXPECT_TRUE(fit.center.allFinite());
+        EXPECT_TRUE(fit.dimensions.allFinite());
+        EXPECT_GE(fit.dimensions.minCoeff(), 0.02);
+        EXPECT_GE(fit.dimensions.x(), fit.dimensions.y() - 1e-12);  // l >= w
+
+        // The primitive encloses every point (rectangle footprint).
+        if (shape != HelixShape::CYLINDER) {
+            for (const Eigen::Vector3d& p : pts) {
+                const Eigen::Vector3d local = fit.rotation.transpose() * (p - fit.center);
+                EXPECT_LE(std::abs(local.x()), 0.5 * fit.dimensions.x() + 1e-9);
+                EXPECT_LE(std::abs(local.y()), 0.5 * fit.dimensions.y() + 1e-9);
+                EXPECT_LE(std::abs(local.z()), 0.5 * fit.dimensions.z() + 1e-9);
+            }
+        }
+    }
+    EXPECT_EQ(fits, 200);
+}
+
+TEST(HelixShapeFitTest, CuboidRecoversYawAndDimensions) {
+    const Eigen::Vector3d size(1.0, 0.4, 0.8);
+    const Eigen::Vector3d center(2.0, -1.0, 0.4);
+    for (double yaw_deg : {0.0, 30.0, 90.0, 100.0, 179.0, 200.0, -45.0}) {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addBox(pts, labels, center, size, yaw_deg * kPi / 180.0, 3);
+        const HelixShapeFit fit = fitGravityAlignedShape(pts, HelixShape::CUBOID);
+        ASSERT_TRUE(fit.valid);
+        // Yaw is pi-periodic and reported in [0, pi).
+        double expected = std::fmod(yaw_deg, 180.0);
+        if (expected < 0.0) expected += 180.0;
+        double err = std::abs(fit.yaw * 180.0 / kPi - expected);
+        err = std::min(err, 180.0 - err);
+        EXPECT_LT(err, 1e-6) << "yaw " << yaw_deg;
+        EXPECT_TRUE(fit.dimensions.isApprox(size, 1e-9)) << "yaw " << yaw_deg;
+        EXPECT_TRUE(fit.center.isApprox(center, 1e-9));
+    }
+}
+
+TEST(HelixShapeFitTest, CylinderAndEllipsoidDimensions) {
+    // Vertical cylinder surface, r = 0.15 m, h = 1.0 m.
+    std::vector<Eigen::Vector3d> cyl;
+    for (int i = 0; i < 72; ++i) {
+        const double a = 2.0 * kPi * i / 72.0;
+        for (int k = 0; k <= 10; ++k) {
+            cyl.emplace_back(1.0 + 0.15 * std::cos(a), 2.0 + 0.15 * std::sin(a), 0.1 * k);
+        }
+    }
+    const HelixShapeFit c = fitGravityAlignedShape(cyl, HelixShape::CYLINDER);
+    ASSERT_TRUE(c.valid);
+    EXPECT_NEAR(c.dimensions.x(), 0.30, 0.002);  // (2r, 2r, h)
+    EXPECT_DOUBLE_EQ(c.dimensions.x(), c.dimensions.y());
+    EXPECT_NEAR(c.dimensions.z(), 1.0, 1e-12);
+    EXPECT_DOUBLE_EQ(c.yaw, 0.0);
+    EXPECT_TRUE(c.center.isApprox(Eigen::Vector3d(1.0, 2.0, 0.5), 1e-3));
+
+    // Ellipsoid: yaw from the 2D PCA, full extents along the PCA axes.
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addBox(pts, labels, Eigen::Vector3d(0.0, 0.0, 1.0), Eigen::Vector3d(1.2, 0.5, 0.3), 0.6, 12);
+    const HelixShapeFit e = fitGravityAlignedShape(pts, HelixShape::ELLIPSOID);
+    ASSERT_TRUE(e.valid);
+    EXPECT_NEAR(e.yaw, 0.6, 1e-9);
+    EXPECT_TRUE(e.dimensions.isApprox(Eigen::Vector3d(1.2, 0.5, 0.3), 1e-9));
+
+    // The long axis is always first, also when the PCA angle is the short one.
+    std::vector<Eigen::Vector3d> cross = {
+        {-1.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, -0.2, 0.0}, {0.0, 0.2, 0.0}};
+    const HelixShapeFit x = fitGravityAlignedShape(cross, HelixShape::ELLIPSOID);
+    EXPECT_NEAR(x.dimensions.x(), 2.0, 1e-12);
+    EXPECT_NEAR(x.dimensions.y(), 0.4, 1e-12);
+    EXPECT_NEAR(x.yaw, 0.0, 1e-12);
+}
+
+TEST(HelixShapeFitTest, DegenerateInputsNeverGiveNaN) {
+    EXPECT_FALSE(fitGravityAlignedShape({}, HelixShape::CUBOID).valid);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(fitGravityAlignedShape({Eigen::Vector3d(nan, 0.0, 0.0)}, HelixShape::CUBOID).valid);
+
+    for (int s = 0; s < 3; ++s) {
+        const HelixShape shape = static_cast<HelixShape>(s);
+        // One point.
+        const HelixShapeFit one = fitGravityAlignedShape({Eigen::Vector3d(1.0, 2.0, 3.0)}, shape, 0.05);
+        ASSERT_TRUE(one.valid);
+        EXPECT_TRUE(one.center.isApprox(Eigen::Vector3d(1.0, 2.0, 3.0), 1e-12));
+        EXPECT_TRUE(one.dimensions.isApprox(Eigen::Vector3d(0.05, 0.05, 0.05), 1e-12));
+        // A vertical line and a horizontal line.
+        const HelixShapeFit vertical = fitGravityAlignedShape(
+            {Eigen::Vector3d(1.0, 2.0, 0.0), Eigen::Vector3d(1.0, 2.0, 1.0)}, shape);
+        ASSERT_TRUE(vertical.valid);
+        EXPECT_NEAR(vertical.dimensions.z(), 1.0, 1e-12);
+        const HelixShapeFit line = fitGravityAlignedShape(
+            {Eigen::Vector3d(0.0, 0.0, 0.0), Eigen::Vector3d(1.0, 1.0, 0.0), Eigen::Vector3d(2.0, 2.0, 0.0)}, shape);
+        ASSERT_TRUE(line.valid);
+        EXPECT_TRUE(line.dimensions.allFinite());
+        if (shape != HelixShape::CYLINDER) {
+            EXPECT_NEAR(line.dimensions.x(), 2.0 * std::sqrt(2.0), 1e-9);
+            EXPECT_NEAR(line.yaw, kPi / 4.0, 1e-9);
+        }
+        EXPECT_NEAR(line.rotation.determinant(), 1.0, 1e-12);
+    }
+}
+
+// =============================================================================
+// Detector
+// =============================================================================
+
+TEST(HelixObjectDetectorTest, TwoSeparatedBlobsGiveTwoDetections) {
+    HelixObjectDetector detector;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    const Eigen::Vector3d size(0.4, 0.4, 0.8);
+    const Eigen::Vector3d c1(2.0, -0.5, 0.4), c2(2.0, 0.6, 0.4);
+    addBox(pts, labels, c1, size, 0.0, 3);
+    const size_t n1 = pts.size();
+    addBox(pts, labels, c2, size, 0.0, 3);
+
+    const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+    ASSERT_EQ(dets.size(), 2u);
+    // Ordered by voxel index: the blob at y = -0.5 first.
+    EXPECT_LT((dets[0].centroid - c1).norm(), 1e-9);
+    EXPECT_LT((dets[1].centroid - c2).norm(), 1e-9);
+    for (const ObjectDetection& d : dets) {
+        EXPECT_EQ(d.class_id, 3);
+        EXPECT_EQ(d.num_points, static_cast<int>(n1));
+        EXPECT_EQ(d.shape, HelixShape::CUBOID);
+        EXPECT_TRUE(d.dimensions.isApprox(Eigen::Vector3d(0.4, 0.4, 0.8), 1e-9));
+        EXPECT_NEAR(d.opinion.mass(3), 0.9, 1e-12);  // theta_min = 0.1
+        EXPECT_NEAR(d.opinion.vacuity, 0.1, 1e-12);
+        EXPECT_NEAR(d.opinion.total(), 1.0, 1e-12);
+        EXPECT_EQ(d.opinion.numClasses(), 13);
+        EXPECT_GT(minEigenvalue(d.R), 0.0);
+    }
+
+    // The tracker turns them into two landmarks.
+    HelixObjectMap map;
+    map.update(dets, 0.0);
+    map.update(dets, 1.0);
+    EXPECT_EQ(map.landmarks().size(), 2u);
+}
+
+TEST(HelixObjectDetectorTest, TouchingBlobsMergeWith26Connectivity) {
+    HelixObjectDetector detector;
+
+    // Face contact: voxel columns x = 20..22 and x = 23..25.
+    {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 3);
+        addVoxelBlock(pts, labels, Eigen::Vector3i(23, 0, 2), Eigen::Vector3i(25, 2, 4), 3);
+        const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+        ASSERT_EQ(dets.size(), 1u);
+        EXPECT_EQ(dets[0].num_points, static_cast<int>(pts.size()));
+    }
+    // Corner contact only: (22,2,4) and (23,3,5) are 26-neighbours, not
+    // 6- or 18-neighbours.
+    {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 3);
+        addVoxelBlock(pts, labels, Eigen::Vector3i(23, 3, 5), Eigen::Vector3i(25, 5, 7), 3);
+        EXPECT_EQ(detector.detect(pts, labels, {}, kSensor).size(), 1u);
+    }
+    // One empty voxel in between: two objects.
+    {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 3);
+        addVoxelBlock(pts, labels, Eigen::Vector3i(24, 0, 2), Eigen::Vector3i(26, 2, 4), 3);
+        EXPECT_EQ(detector.detect(pts, labels, {}, kSensor).size(), 2u);
+    }
+    // Touching blobs of different classes stay separate ...
+    {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 3);
+        addVoxelBlock(pts, labels, Eigen::Vector3i(23, 0, 2), Eigen::Vector3i(25, 2, 4), 2);
+        const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+        ASSERT_EQ(dets.size(), 2u);
+        EXPECT_EQ(dets[0].class_id, 2);  // ordered by class group
+        EXPECT_EQ(dets[1].class_id, 3);
+    }
+    // ... unless they share a merge group (table 4 + desk 7).
+    {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 4, 3);
+        addVoxelBlock(pts, labels, Eigen::Vector3i(23, 0, 2), Eigen::Vector3i(25, 2, 4), 7, 1);
+        const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+        ASSERT_EQ(dets.size(), 1u);
+        EXPECT_EQ(dets[0].class_id, 4);
+        // 81 table points and 27 desk points share 1 - theta_min.
+        EXPECT_NEAR(dets[0].opinion.mass(4), 0.9 * 0.75, 1e-12);
+        EXPECT_NEAR(dets[0].opinion.mass(7), 0.9 * 0.25, 1e-12);
+        EXPECT_NEAR(dets[0].opinion.total(), 1.0, 1e-12);
+        // The centroid is the mean of all points of the merged cluster.
+        Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+        for (const Eigen::Vector3d& q : pts) mean += q;
+        mean /= static_cast<double>(pts.size());
+        EXPECT_TRUE(dets[0].centroid.isApprox(mean, 1e-12));
+        EXPECT_NEAR(mean.x(), (81 * 2.16 + 27 * 2.45) / 108.0, 1e-9);
+    }
+}
+
+TEST(HelixObjectDetectorTest, MinPointsFilter) {
+    HelixObjectDetector detector;
+    ASSERT_EQ(detector.config().min_points, 30);
+    for (int n : {1, 29, 30, 31}) {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        for (int i = 0; i < n; ++i) {
+            pts.emplace_back(2.0 + 0.005 * i, 0.02, 0.52);
+            labels.push_back(3);
+        }
+        const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+        EXPECT_EQ(dets.size(), n >= 30 ? 1u : 0u) << n << " points";
+    }
+    // A large and a small blob in one frame: only the large one survives.
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addBox(pts, labels, Eigen::Vector3d(2.0, 0.0, 0.4), Eigen::Vector3d(0.4, 0.4, 0.4), 0.0, 3);
+    for (int i = 0; i < 10; ++i) {
+        pts.emplace_back(2.0, 1.5, 0.5);
+        labels.push_back(3);
+    }
+    EXPECT_EQ(detector.detect(pts, labels, {}, kSensor).size(), 1u);
+}
+
+TEST(HelixObjectDetectorTest, StructuralClassesAreNeverObjects) {
+    // Even when the configuration lists them as object classes.
+    HelixObjectDetectorConfig cfg;
+    cfg.object_classes = {0, 1, 2, 3, 8};
+    HelixObjectDetector detector(cfg);
+    EXPECT_FALSE(detector.isObjectClass(0));
+    EXPECT_FALSE(detector.isObjectClass(1));
+    EXPECT_FALSE(detector.isObjectClass(8));
+    EXPECT_TRUE(detector.isObjectClass(2));
+    EXPECT_TRUE(detector.isObjectClass(3));
+    EXPECT_FALSE(detector.isObjectClass(11));  // not listed
+    EXPECT_FALSE(detector.isObjectClass(-1));
+    EXPECT_FALSE(detector.isObjectClass(13));
+
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addBox(pts, labels, Eigen::Vector3d(2.5, 0.0, 1.0), Eigen::Vector3d(0.1, 3.0, 2.0), 0.0, 0);   // wall
+    addBox(pts, labels, Eigen::Vector3d(1.5, 0.0, 0.0), Eigen::Vector3d(2.0, 2.0, 0.04), 0.0, 1);  // floor
+    addBox(pts, labels, Eigen::Vector3d(1.5, 0.0, 2.4), Eigen::Vector3d(2.0, 2.0, 0.04), 0.0, 8);  // ceiling
+    addBox(pts, labels, Eigen::Vector3d(1.5, 1.0, 0.9), Eigen::Vector3d(0.4, 0.4, 1.6), 0.0, 11);  // person
+    addBox(pts, labels, Eigen::Vector3d(1.5, -1.0, 0.9), Eigen::Vector3d(0.4, 0.4, 0.4), 0.0, 99); // bad label
+    addBox(pts, labels, Eigen::Vector3d(1.5, -1.0, 1.9), Eigen::Vector3d(0.4, 0.4, 0.4), 0.0, -3); // bad label
+    EXPECT_TRUE(detector.detect(pts, labels, {}, kSensor).empty());
+
+    // A chair standing on the floor and against the wall is still found,
+    // and no structural point leaks into it.
+    const size_t before = pts.size();
+    addBox(pts, labels, Eigen::Vector3d(2.2, 0.0, 0.42), Eigen::Vector3d(0.4, 0.4, 0.8), 0.0, 3);
+    const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    EXPECT_EQ(dets[0].class_id, 3);
+    EXPECT_EQ(dets[0].num_points, static_cast<int>(pts.size() - before));
+
+    // The default configuration has the same structural classes.
+    HelixObjectDetector def;
+    EXPECT_FALSE(def.isObjectClass(0));
+    EXPECT_FALSE(def.isObjectClass(1));
+    EXPECT_FALSE(def.isObjectClass(8));
+    EXPECT_TRUE(def.isObjectClass(3));
+}
+
+TEST(HelixObjectDetectorTest, ClassOpinionFromPointVacuity) {
+    HelixObjectDetector detector;
+
+    // Table (60 % of the points, vacuity 0.2) merged with desk (vacuity 0.5).
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addVoxelBlock(pts, labels, Eigen::Vector3i(20, 0, 2), Eigen::Vector3i(22, 2, 4), 4, 6);  // 162
+    addVoxelBlock(pts, labels, Eigen::Vector3i(23, 0, 2), Eigen::Vector3i(25, 2, 4), 7, 4);  // 108
+    std::vector<double> vac;
+    for (int l : labels) vac.push_back(l == 4 ? 0.2 : 0.5);
+    std::vector<ObjectDetection> dets = detector.detect(pts, labels, vac, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    const double theta = 0.6 * 0.2 + 0.4 * 0.5;                 // 0.32
+    const double e_table = 162 * 0.8, e_desk = 108 * 0.5;
+    EXPECT_NEAR(dets[0].opinion.vacuity, theta, 1e-12);
+    EXPECT_NEAR(dets[0].opinion.mass(4), (1.0 - theta) * e_table / (e_table + e_desk), 1e-12);
+    EXPECT_NEAR(dets[0].opinion.mass(7), (1.0 - theta) * e_desk / (e_table + e_desk), 1e-12);
+    EXPECT_NEAR(dets[0].opinion.total(), 1.0, 1e-12);
+    EXPECT_EQ(dets[0].class_id, 4);
+
+    // A very confident frame is floored at theta_min.
+    std::fill(vac.begin(), vac.end(), 0.01);
+    dets = detector.detect(pts, labels, vac, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    EXPECT_NEAR(dets[0].opinion.vacuity, detector.config().theta_min, 1e-12);
+
+    // Fully vacuous points: a vacuous opinion, class from the majority label.
+    std::fill(vac.begin(), vac.end(), 1.0);
+    vac[0] = std::numeric_limits<double>::quiet_NaN();  // treated as 1
+    vac[1] = 7.0;                                       // clamped to 1
+    dets = detector.detect(pts, labels, vac, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    EXPECT_DOUBLE_EQ(dets[0].opinion.vacuity, 1.0);
+    EXPECT_EQ(dets[0].opinion.dominantClass(), -1);
+    EXPECT_EQ(dets[0].class_id, 4);
+
+    // A vacuity vector of the wrong size is an input error.
+    vac.pop_back();
+    EXPECT_TRUE(detector.detect(pts, labels, vac, kSensor).empty());
+    labels.pop_back();
+    EXPECT_TRUE(detector.detect(pts, labels, {}, kSensor).empty());
+}
+
+TEST(HelixObjectDetectorTest, ShapeTypePerClassAndAutomaticRule) {
+    HelixObjectDetectorConfig cfg;
+    cfg.object_classes = {3, 9, 12};
+    cfg.cuboid_classes = {3};
+    cfg.cylinder_classes = {9};
+    HelixObjectDetector detector(cfg);
+
+    auto shapeOf = [&](const Eigen::Vector3d& size, int label) {
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<int> labels;
+        addBox(pts, labels, Eigen::Vector3d(2.0, 0.0, 1.0), size, 0.4, label);
+        const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+        EXPECT_EQ(dets.size(), 1u);
+        return dets.empty() ? ObjectDetection() : dets[0];
+    };
+
+    const Eigen::Vector3d pole(0.2, 0.2, 1.6), slab(1.0, 0.4, 0.4);
+    // Class lists win over the geometry.
+    EXPECT_EQ(shapeOf(pole, 3).shape, HelixShape::CUBOID);
+    EXPECT_EQ(shapeOf(slab, 9).shape, HelixShape::CYLINDER);
+    // Automatic: round and tall is a cylinder, anything else an ellipsoid.
+    const ObjectDetection auto_pole = shapeOf(pole, 12);
+    EXPECT_EQ(auto_pole.shape, HelixShape::CYLINDER);
+    EXPECT_NEAR(auto_pole.dimensions.x(), 0.2, 1e-9);
+    EXPECT_DOUBLE_EQ(auto_pole.dimensions.x(), auto_pole.dimensions.y());
+    EXPECT_NEAR(auto_pole.dimensions.z(), 1.6, 1e-9);
+    const ObjectDetection auto_slab = shapeOf(slab, 12);
+    EXPECT_EQ(auto_slab.shape, HelixShape::ELLIPSOID);
+    EXPECT_TRUE(auto_slab.dimensions.isApprox(slab, 1e-9));
+    EXPECT_NEAR(auto_slab.yaw, 0.4, 1e-9);
+    EXPECT_EQ(shapeOf(Eigen::Vector3d(0.4, 0.4, 0.4), 12).shape, HelixShape::ELLIPSOID);  // round, not tall
+}
+
+TEST(HelixObjectDetectorTest, MeasurementCovarianceFollowsTheDepthModel) {
+    HelixObjectDetector detector;
+    const HelixObjectDetectorConfig& cfg = detector.config();
+    std::mt19937 rng(99);
+    for (int trial = 0; trial < 50; ++trial) {
+        const Eigen::Vector3d origin(uniform(rng, -2.0, 2.0), uniform(rng, -2.0, 2.0), uniform(rng, 0.0, 2.0));
+        Eigen::Vector3d dir(gaussian(rng), gaussian(rng), gaussian(rng));
+        if (trial == 0) dir = Eigen::Vector3d::UnitZ();   // straight up
+        if (trial == 1) dir = -Eigen::Vector3d::UnitZ();
+        dir.normalize();
+        const double d = uniform(rng, 0.5, 6.0);
+        const double h_ray = uniform(rng, 0.0, 1.5);
+        const Eigen::Matrix3d R = detector.measurementCovariance(origin + d * dir, origin, h_ray);
+
+        const double sigma_l = cfg.sigma_l0 + cfg.k_l * d;
+        const double sigma_d = cfg.sigma_d0 + cfg.k_d * d * d;
+        const double along = sigma_d * sigma_d + std::pow(cfg.kappa_p * h_ray, 2);
+        EXPECT_TRUE(R.isApprox(R.transpose(), 1e-15));
+        EXPECT_NEAR(dir.dot(R * dir), along, 1e-12);
+        // Any direction perpendicular to the ray has the lateral variance.
+        const Eigen::Vector3d perp = dir.unitOrthogonal();
+        EXPECT_NEAR(perp.dot(R * perp), sigma_l * sigma_l, 1e-12);
+        EXPECT_NEAR(dir.dot(R * perp), 0.0, 1e-12);
+        EXPECT_NEAR(R.trace(), 2.0 * sigma_l * sigma_l + along, 1e-12);
+        EXPECT_GT(minEigenvalue(R), 0.0);
+    }
+
+    // Through detect(): a box seen along +x. The extent along the ray is its
+    // depth, 0.4 m.
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addBox(pts, labels, Eigen::Vector3d(3.0, 0.0, 0.5), Eigen::Vector3d(0.4, 0.6, 0.6), 0.0, 3);
+    const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    EXPECT_LT((dets[0].centroid - Eigen::Vector3d(3.0, 0.0, 0.5)).norm(), 1e-9);
+    const double sd = 0.01 + 0.005 * 9.0, sl = 0.01 + 0.005 * 3.0;
+    EXPECT_NEAR(dets[0].R(0, 0), sd * sd + std::pow(0.25 * 0.4, 2), 1e-9);
+    EXPECT_NEAR(dets[0].R(1, 1), sl * sl, 1e-9);
+    EXPECT_NEAR(dets[0].R(2, 2), sl * sl, 1e-9);
+
+    // The noise grows with the range.
+    const Eigen::Matrix3d near_R = detector.measurementCovariance(Eigen::Vector3d(1.0, 0.0, 0.0), Eigen::Vector3d::Zero(), 0.3);
+    const Eigen::Matrix3d far_R = detector.measurementCovariance(Eigen::Vector3d(5.0, 0.0, 0.0), Eigen::Vector3d::Zero(), 0.3);
+    EXPECT_GT(far_R(0, 0), near_R(0, 0));
+    EXPECT_GT(far_R(1, 1), near_R(1, 1));
+    // A degenerate ray gives a finite, positive-definite matrix.
+    const Eigen::Matrix3d zero_R = detector.measurementCovariance(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 0.0);
+    EXPECT_TRUE(zero_R.allFinite());
+    EXPECT_GT(minEigenvalue(zero_R), 0.0);
+}
+
+TEST(HelixObjectDetectorTest, RangeGateAndBadPoints) {
+    HelixObjectDetector detector;
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    addBox(pts, labels, Eigen::Vector3d(8.0, 0.0, 0.5), Eigen::Vector3d(0.4, 0.4, 0.4), 0.0, 3);  // too far
+    addBox(pts, labels, Eigen::Vector3d(0.1, 0.0, 0.5), Eigen::Vector3d(0.2, 0.2, 0.2), 0.0, 3);  // too close
+    EXPECT_TRUE(detector.detect(pts, labels, {}, kSensor).empty());
+
+    const size_t before = pts.size();
+    addBox(pts, labels, Eigen::Vector3d(2.0, 0.0, 0.5), Eigen::Vector3d(0.4, 0.4, 0.4), 0.0, 3);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    pts.emplace_back(nan, 0.0, 0.5);
+    labels.push_back(3);
+    pts.emplace_back(2.0, std::numeric_limits<double>::infinity(), 0.5);
+    labels.push_back(3);
+    const std::vector<ObjectDetection> dets = detector.detect(pts, labels, {}, kSensor);
+    ASSERT_EQ(dets.size(), 1u);
+    EXPECT_EQ(dets[0].num_points, static_cast<int>(pts.size() - before - 2));
+    EXPECT_TRUE(dets[0].centroid.allFinite());
+    EXPECT_TRUE(dets[0].R.allFinite());
+
+    EXPECT_TRUE(detector.detect({}, {}, {}, kSensor).empty());
+    EXPECT_TRUE(detector.detect(pts, labels, {}, Eigen::Vector3d(nan, 0.0, 0.0)).empty());
+}
+
+TEST(HelixObjectDetectorTest, Deterministic) {
+    std::mt19937 rng(5);
+    std::vector<Eigen::Vector3d> pts;
+    std::vector<int> labels;
+    std::vector<double> vac;
+    const int classes[6] = {2, 3, 4, 5, 7, 9};
+    for (int b = 0; b < 12; ++b) {
+        const Eigen::Vector3d c(uniform(rng, 1.0, 5.0), uniform(rng, -3.0, 3.0), uniform(rng, 0.2, 1.5));
+        const Eigen::Vector3d s(uniform(rng, 0.2, 0.9), uniform(rng, 0.2, 0.9), uniform(rng, 0.2, 0.9));
+        const int label = classes[rng() % 6];
+        for (int i = 0; i < 400; ++i) {
+            pts.push_back(c + Eigen::Vector3d(s.x() * uniform(rng, -0.5, 0.5), s.y() * uniform(rng, -0.5, 0.5),
+                                              s.z() * uniform(rng, -0.5, 0.5)));
+            labels.push_back(label);
+            vac.push_back(uniform(rng, 0.0, 0.6));
+        }
+    }
+    HelixObjectDetector detector;
+    const std::vector<ObjectDetection> a = detector.detect(pts, labels, vac, kSensor);
+    const std::vector<ObjectDetection> b = detector.detect(pts, labels, vac, kSensor);
+    ASSERT_GE(a.size(), 3u);
+    ASSERT_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].centroid, b[i].centroid);  // bitwise
+        EXPECT_EQ(a[i].R, b[i].R);
+        EXPECT_EQ(a[i].dimensions, b[i].dimensions);
+        EXPECT_EQ(a[i].yaw, b[i].yaw);
+        EXPECT_EQ(a[i].opinion.masses, b[i].opinion.masses);
+        EXPECT_EQ(a[i].num_points, b[i].num_points);
+    }
+
+    // The input point order only changes the summation order: the same
+    // detections come out in the same order.
+    std::vector<size_t> order(pts.size());
+    std::iota(order.begin(), order.end(), 0);
+    for (size_t i = order.size() - 1; i > 0; --i) std::swap(order[i], order[rng() % (i + 1)]);
+    std::vector<Eigen::Vector3d> pts2;
+    std::vector<int> labels2;
+    std::vector<double> vac2;
+    for (size_t i : order) {
+        pts2.push_back(pts[i]);
+        labels2.push_back(labels[i]);
+        vac2.push_back(vac[i]);
+    }
+    const std::vector<ObjectDetection> c = detector.detect(pts2, labels2, vac2, kSensor);
+    ASSERT_EQ(a.size(), c.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        EXPECT_TRUE(a[i].centroid.isApprox(c[i].centroid, 1e-12));
+        EXPECT_TRUE(a[i].R.isApprox(c[i].R, 1e-9));
+        EXPECT_TRUE(a[i].dimensions.isApprox(c[i].dimensions, 1e-12));
+        EXPECT_EQ(a[i].class_id, c[i].class_id);
+        EXPECT_EQ(a[i].num_points, c[i].num_points);
+        EXPECT_NEAR(a[i].opinion.vacuity, c[i].opinion.vacuity, 1e-12);
+    }
+}
+
+// End to end: a chair seen from 6 sensor poses around it. In every frame the
+// cloud is given in the SENSOR frame, only the half of the object that
+// faces the sensor is visible, and the caller transforms the points to the
+// map frame before detection. The partial views move the centroid by a
+// quarter of the object depth; the partial-view term of R keeps them in one
+// track.
+TEST(HelixObjectPipelineTest, HalfVisibleObjectFromSixPosesIsOneConfirmedTrack) {
+    const Eigen::Vector3d center(5.0, 2.0, 0.45);
+    std::vector<Eigen::Vector3d> object;
+    std::vector<int> object_labels;
+    addBox(object, object_labels, center, Eigen::Vector3d(0.5, 0.5, 0.9), 0.3, 3, 0.025);
+
+    HelixObjectDetector detector;
+    HelixObjectMap map;
+    double t = 0.0;
+    double max_offset = 0.0;
+    for (int k = 0; k < 6; ++k) {
+        const double yaw = 0.2 + kPi / 3.0 * k;  // the sensor looks along yaw
+        const Eigen::Vector3d p_ws(center.x() - 2.0 * std::cos(yaw), center.y() - 2.0 * std::sin(yaw), 0.6);
+        const Eigen::Matrix3d R_ws = rotZ(yaw);
+        const Eigen::Vector3d toward = (p_ws - center).normalized();
+
+        std::vector<Eigen::Vector3d> cloud_sensor;
+        std::vector<int> labels;
+        for (const Eigen::Vector3d& p : object) {
+            if ((p - center).dot(toward) < 0.0) continue;       // far half is hidden
+            cloud_sensor.push_back(R_ws.transpose() * (p - p_ws));
+            labels.push_back(3);
+        }
+        // Feeding the sensor-frame cloud directly would be the legacy bug.
+        std::vector<Eigen::Vector3d> cloud_map;
+        for (const Eigen::Vector3d& p : cloud_sensor) cloud_map.push_back(R_ws * p + p_ws);
+
+        const std::vector<ObjectDetection> dets = detector.detect(cloud_map, labels, {}, p_ws);
+        ASSERT_EQ(dets.size(), 1u);
+        max_offset = std::max(max_offset, (dets[0].centroid - center).norm());
+        const HelixObjectUpdateResult r = map.update(dets, t, HelixSensorView::fromYaw(p_ws, yaw));
+        EXPECT_EQ(r.new_ids.size(), k == 0 ? 1u : 0u) << "frame " << k;
+        t += 1.0;
+    }
+    EXPECT_GT(max_offset, 0.08);  // the views really are partial
+
+    EXPECT_EQ(map.size(), 1u);
+    const HelixLandmarkList lms = map.landmarks();
+    ASSERT_EQ(lms.size(), 1u);
+    EXPECT_TRUE(lms[0].confirmed);
+    EXPECT_EQ(lms[0].num_observations, 6u);
+    EXPECT_EQ(lms[0].class_id, 3);
+    EXPECT_EQ(lms[0].shape, HelixShape::CUBOID);
+    EXPECT_LT((lms[0].position - center).norm(), 0.1);
+    EXPECT_LT(maxDiag(lms[0].position_cov), kTauObs);
+    RecordProperty("max_partial_view_offset_m", std::to_string(max_offset));
+    RecordProperty("final_position_error_m", std::to_string((lms[0].position - center).norm()));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

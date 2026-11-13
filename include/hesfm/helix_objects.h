@@ -138,6 +138,40 @@ std::vector<int> solveAssignment(const Eigen::MatrixXd& cost,
                                  double* total_cost = nullptr);
 
 // =============================================================================
+// Shape fitting
+// =============================================================================
+
+/// Result of a gravity-aligned shape fit.
+struct HelixShapeFit {
+    bool valid = false;
+    HelixShape shape = HelixShape::ELLIPSOID;
+    /// Geometric centre of the fitted primitive (not the point centroid).
+    Eigen::Vector3d center = Eigen::Vector3d::Zero();
+    /// Full extents, see the file header.
+    Eigen::Vector3d dimensions = Eigen::Vector3d::Zero();
+    /// Yaw about +z in [0, pi). 0 for a cylinder.
+    double yaw = 0.0;
+    /// Rz(yaw): shape axes in the map frame. Always a proper rotation.
+    Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+};
+
+/**
+ * @brief Fit one gravity-aligned primitive to a point set.
+ *
+ *  - CUBOID:    minimum-area rectangle of the xy convex hull + z extent.
+ *  - CYLINDER:  vertical axis through the centre of that rectangle,
+ *               2r = mean of the two rectangle sides, h = z extent.
+ *  - ELLIPSOID: yaw from the 2D PCA of the xy coordinates, axis lengths =
+ *               extents along the PCA axes and along z.
+ *
+ * Never returns NaN. valid = false only for an empty or non-finite input.
+ * Every dimension is floored at min_dimension.
+ */
+HelixShapeFit fitGravityAlignedShape(const std::vector<Eigen::Vector3d>& points,
+                                     HelixShape shape,
+                                     double min_dimension = 0.02);
+
+// =============================================================================
 // Detection
 // =============================================================================
 
@@ -159,6 +193,115 @@ struct ObjectDetection {
     HelixShape shape = HelixShape::ELLIPSOID;
     Eigen::Vector3d dimensions = Eigen::Vector3d::Zero();
     double yaw = 0.0;
+};
+
+/// Parameters of HelixObjectDetector. Class ids are in the MAP class space
+/// (defaults: the 13-class compact indoor space of hesfm_params.yaml:
+/// wall 0, floor 1, cabinet 2, chair 3, table 4, door 5, window 6, desk 7,
+/// ceiling 8, tv 9, paper 10, person 11, other 12).
+struct HelixObjectDetectorConfig {
+    /// Size of the opinion's mass vector. Labels outside [0, num_classes)
+    /// are ignored.
+    int num_classes = 13;
+
+    /// Classes that may form object landmarks.
+    std::vector<int> object_classes = {2, 3, 4, 5, 7, 9};
+    /// Classes that are NEVER objects, even when listed above.
+    std::vector<int> structural_classes = {0, 1, 8};
+    /// Classes clustered together as one object (e.g. table + desk). The
+    /// opinion then splits its mass by each class's share of the evidence.
+    std::vector<std::vector<int>> merge_groups = {{4, 7}};
+
+    /// Shape per class. A class in neither list is fitted automatically:
+    /// cylinder when it is round and tall, ellipsoid otherwise.
+    std::vector<int> cuboid_classes = {2, 3, 4, 5, 7, 9};
+    std::vector<int> cylinder_classes = {};
+    /// Automatic cylinder rule: w/l >= cylinder_aspect_min (xy aspect near
+    /// 1) and h/l >= cylinder_height_ratio (tall).
+    double cylinder_aspect_min = 0.8;
+    double cylinder_height_ratio = 2.0;
+
+    /// Clustering voxel [m]; two points join one cluster when their voxels
+    /// are 26-connected.
+    double cluster_voxel = 0.1;
+    /// Smallest cluster kept [points].
+    int min_points = 30;
+    /// Points outside [min_range, max_range] from the sensor are dropped [m].
+    double min_range = 0.3;
+    double max_range = 6.0;
+
+    /// Floor of the detection vacuity m(Theta): one frame never gives a
+    /// dogmatic opinion.
+    double theta_min = 0.1;
+
+    /// Depth-camera noise model (placeholders, D455-like):
+    ///   sigma_l = sigma_l0 + k_l d      lateral  [m]
+    ///   sigma_d = sigma_d0 + k_d d^2    along the viewing ray [m]
+    double sigma_l0 = 0.01;
+    double k_l = 0.005;
+    double sigma_d0 = 0.01;
+    double k_d = 0.005;
+    /// Partial-view term: a front-face-only view biases the centroid along
+    /// the viewing ray. Adds (kappa_p * h_ray)^2 v v^T, with h_ray the
+    /// cluster's extent along the ray.
+    double kappa_p = 0.25;
+
+    /// Floor of every shape dimension [m].
+    double min_dimension = 0.02;
+};
+
+/**
+ * @brief Dependency-free object instance extraction from one labelled frame.
+ */
+class HelixObjectDetector {
+public:
+    HelixObjectDetector();
+    explicit HelixObjectDetector(const HelixObjectDetectorConfig& config);
+
+    const HelixObjectDetectorConfig& config() const { return config_; }
+
+    /// True when `class_id` can form an object (listed and not structural).
+    bool isObjectClass(int class_id) const;
+
+    /**
+     * @brief Extract the object instances of one frame.
+     *
+     * @param points         point positions in the MAP frame.
+     * @param labels         class id per point (same size as points).
+     * @param vacuity        optional vacuity per point in [0,1]; empty means
+     *                       0 for every point (the theta_min floor applies).
+     * @param sensor_origin  sensor position in the map frame.
+     * @return detections ordered by (smallest class id of the cluster's
+     *         group, smallest voxel index of the cluster). Empty when the
+     *         input sizes do not match.
+     *
+     * The centroid is the mean of the cluster's points.
+     */
+    std::vector<ObjectDetection> detect(
+        const std::vector<Eigen::Vector3d>& points,
+        const std::vector<int>& labels,
+        const std::vector<double>& vacuity,
+        const Eigen::Vector3d& sensor_origin) const;
+
+    /**
+     * @brief Depth-camera measurement covariance of a centroid.
+     *
+     *   R = U diag(sigma_l^2, sigma_l^2, sigma_d^2) U^T + (kappa_p h_ray)^2 v v^T
+     *
+     * with d the range, v the unit viewing ray and U an orthonormal basis
+     * whose third axis is v.
+     */
+    Eigen::Matrix3d measurementCovariance(const Eigen::Vector3d& centroid,
+                                          const Eigen::Vector3d& sensor_origin,
+                                          double h_ray) const;
+
+private:
+    HelixObjectDetectorConfig config_;
+    /// group id per class (-1 = not an object class); group id = smallest
+    /// class id of the group.
+    std::vector<int> class_group_;
+    std::vector<uint8_t> is_cuboid_;
+    std::vector<uint8_t> is_cylinder_;
 };
 
 // =============================================================================
