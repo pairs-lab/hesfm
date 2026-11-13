@@ -420,6 +420,11 @@ struct HelixObjectMapConfig {
     /// Floor of a landmark's vacuity after fusion, so that the class belief
     /// stays revisable (Dempster's rule cannot leave a dogmatic belief).
     double class_theta_floor = 0.01;
+    /// An unmatched detection whose centroid lies inside the box of an
+    /// existing class-compatible landmark, inflated by this margin [m], is a
+    /// partial view of that landmark: it creates no new landmark and the
+    /// landmark gets no miss. < 0 disables the test.
+    double birth_overlap_margin = 0.05;
 
     // ---- existence / misses ----------------------------------------------------
     double logodds_hit = 0.85;    ///< added per fused detection
@@ -478,6 +483,9 @@ struct HelixObjectUpdateResult {
     std::vector<uint32_t> removed_ids;  ///< tentative landmarks removed
     /// Matched detections skipped by min_update_interval.
     int num_rate_limited = 0;
+    /// Unmatched detections inside an existing landmark's box that created
+    /// no landmark (birth_overlap_margin); their detection_landmark is -1.
+    int num_suppressed_births = 0;
 };
 
 /**

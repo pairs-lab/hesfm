@@ -570,6 +570,35 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
         result.events.push_back(ev);
     }
 
+    // ---- partial views ---------------------------------------------------------------
+    // A clipped view of a known object (field-of-view border, occlusion) has a
+    // shifted centroid and can fail the gate of a well-localized landmark. It
+    // must not start a duplicate landmark, and the landmark was seen, so it
+    // gets no miss either.
+    std::vector<char> suppressed(static_cast<size_t>(M), 0);
+    if (config_.birth_overlap_margin >= 0.0) {
+        for (int i : unmatched) {
+            const size_t si = static_cast<size_t>(i);
+            const ObjectDetection& d = detections[static_cast<size_t>(det_index[si])];
+            for (size_t j = 0; j < num_tracks; ++j) {
+                const HelixObjectTrack& t = tracks_[j];
+                if (!classCompatible(t.opinion.dominantClass(), det_class[si])) continue;
+                const Eigen::Vector3d rel = d.centroid - t.position;
+                const double c = std::cos(t.yaw), s = std::sin(t.yaw);
+                const Eigen::Vector3d local(c * rel.x() + s * rel.y(),
+                                            -s * rel.x() + c * rel.y(), rel.z());
+                const Eigen::Vector3d half = 0.5 * t.dimensions +
+                    Eigen::Vector3d::Constant(config_.birth_overlap_margin);
+                if ((local.cwiseAbs().array() <= half.array()).all()) {
+                    suppressed[si] = 1;
+                    track_matched[j] = 1;
+                    break;
+                }
+            }
+            if (suppressed[si]) ++result.num_suppressed_births;
+        }
+    }
+
     // ---- misses ----------------------------------------------------------------------
     // Only a landmark that should have been visible loses existence. Being
     // out of view never counts, and a confirmed landmark is never deleted.
@@ -624,6 +653,7 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
     // ---- new landmarks from unmatched detections ------------------------------------
     for (int i : unmatched) {
         const size_t si = static_cast<size_t>(i);
+        if (suppressed[si]) continue;
         const size_t di = static_cast<size_t>(det_index[si]);
         const ObjectDetection& d = detections[di];
 

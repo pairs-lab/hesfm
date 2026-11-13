@@ -561,8 +561,12 @@ TEST(HelixObjectMapTest, ClassGateAndMergeGroups) {
     far.update({makeDetection(p + Eigen::Vector3d(1.0, 0.0, 0.0), 3, 0.1)}, 1.0);
     EXPECT_EQ(far.size(), 2u);
 
-    // Two detections of one frame never share a landmark.
-    HelixObjectMap two;
+    // Two detections of one frame never share a landmark. (The second one
+    // lies inside the landmark's box, so the partial-view test is switched
+    // off here to see the plain assignment.)
+    HelixObjectMapConfig no_overlap;
+    no_overlap.birth_overlap_margin = -1.0;
+    HelixObjectMap two(no_overlap);
     two.update({makeDetection(p, 3, 0.1)}, 0.0);
     const HelixObjectUpdateResult r = two.update(
         {makeDetection(p + Eigen::Vector3d(0.02, 0.0, 0.0), 3, 0.1),
@@ -570,6 +574,18 @@ TEST(HelixObjectMapTest, ClassGateAndMergeGroups) {
     EXPECT_EQ(two.size(), 2u);
     EXPECT_EQ(r.detection_landmark[0], 1);
     EXPECT_EQ(r.detection_landmark[1], 2);
+
+    // With the default partial-view test the second one is fused nowhere and
+    // starts no duplicate.
+    HelixObjectMap split;
+    split.update({makeDetection(p, 3, 0.1)}, 0.0);
+    const HelixObjectUpdateResult rs = split.update(
+        {makeDetection(p + Eigen::Vector3d(0.02, 0.0, 0.0), 3, 0.1),
+         makeDetection(p + Eigen::Vector3d(0.05, 0.0, 0.0), 3, 0.1)}, 1.0);
+    EXPECT_EQ(split.size(), 1u);
+    EXPECT_EQ(rs.detection_landmark[0], 1);
+    EXPECT_EQ(rs.detection_landmark[1], -1);
+    EXPECT_EQ(rs.num_suppressed_births, 1);
 }
 
 TEST(HelixObjectMapTest, ClassOpinionIsFusedWithDempster) {
@@ -1090,6 +1106,75 @@ TEST(HelixObjectMapTest, TentativeLandmarkIsDroppedOnlyByInViewMisses) {
     // Ids are never reused.
     map.update({makeDetection(p, 3, 0.05)}, t);
     EXPECT_EQ(map.tracks()[0].id, 2u);
+}
+
+TEST(HelixObjectMapTest, PartialViewInsideALandmarkBoxSpawnsNoDuplicate) {
+    // Landmark box: 0.5 x 0.4 x 0.9 m at yaw 0.3 (makeDetection).
+    const Eigen::Vector3d p(2.0, 0.0, 0.5);
+    const Eigen::Vector3d ax(std::cos(0.3), std::sin(0.3), 0.0);  // box x axis
+    const HelixSensorView view = HelixSensorView::fromYaw(Eigen::Vector3d::Zero(), 0.0);
+
+    auto seeded = [&](const HelixObjectMapConfig& cfg) {
+        HelixObjectMap map(cfg);
+        for (int k = 0; k < 4; ++k) map.update({makeDetection(p, 3, 0.02)}, 1.0 * k, view);
+        EXPECT_EQ(map.size(), 1u);
+        EXPECT_EQ(map.numConfirmed(), 1u);
+        return map;
+    };
+
+    // 0.2 m along the box axis: outside the gate (sigma about 0.03 m), inside
+    // the box (half length 0.25 m). No landmark is created and none is missed.
+    {
+        HelixObjectMap map = seeded(HelixObjectMapConfig());
+        const HelixObjectUpdateResult r =
+            map.update({makeDetection(p + 0.2 * ax, 3, 0.02)}, 10.0, view);
+        EXPECT_TRUE(r.events.empty());
+        EXPECT_TRUE(r.new_ids.empty());
+        EXPECT_TRUE(r.missed_ids.empty());
+        EXPECT_EQ(r.num_suppressed_births, 1);
+        ASSERT_EQ(r.detection_landmark.size(), 1u);
+        EXPECT_EQ(r.detection_landmark[0], -1);
+        EXPECT_EQ(map.size(), 1u);
+        EXPECT_EQ(map.tracks()[0].num_observations, 4u);
+        EXPECT_EQ(map.tracks()[0].num_misses, 0u);
+    }
+    // 0.4 m along the axis: outside the box plus the 0.05 m margin.
+    {
+        HelixObjectMap map = seeded(HelixObjectMapConfig());
+        const HelixObjectUpdateResult r =
+            map.update({makeDetection(p + 0.4 * ax, 3, 0.02)}, 10.0);
+        EXPECT_EQ(r.new_ids.size(), 1u);
+        EXPECT_EQ(r.num_suppressed_births, 0);
+        EXPECT_EQ(map.size(), 2u);
+    }
+    // 0.27 m across the box (half width 0.2 m): the test uses the box yaw.
+    {
+        HelixObjectMap map = seeded(HelixObjectMapConfig());
+        const Eigen::Vector3d ay(-std::sin(0.3), std::cos(0.3), 0.0);
+        const HelixObjectUpdateResult r =
+            map.update({makeDetection(p + 0.27 * ay, 3, 0.02)}, 10.0);
+        EXPECT_EQ(r.new_ids.size(), 1u);
+        EXPECT_EQ(map.size(), 2u);
+    }
+    // Another class inside the box is another object.
+    {
+        HelixObjectMap map = seeded(HelixObjectMapConfig());
+        const HelixObjectUpdateResult r =
+            map.update({makeDetection(p + 0.2 * ax, 2, 0.02)}, 10.0);
+        EXPECT_EQ(r.new_ids.size(), 1u);
+        EXPECT_EQ(r.num_suppressed_births, 0);
+    }
+    // Disabled: the partial view starts a duplicate.
+    {
+        HelixObjectMapConfig cfg;
+        cfg.birth_overlap_margin = -1.0;
+        HelixObjectMap map = seeded(cfg);
+        const HelixObjectUpdateResult r =
+            map.update({makeDetection(p + 0.2 * ax, 3, 0.02)}, 10.0);
+        EXPECT_EQ(r.new_ids.size(), 1u);
+        EXPECT_EQ(r.num_suppressed_births, 0);
+        EXPECT_EQ(map.size(), 2u);
+    }
 }
 
 // =============================================================================
