@@ -1,4 +1,1665 @@
+/**
+ * @file test_helix_planner.cpp
+ * @brief Unit tests for the HELIX four-priority goal selection (HelixPlanner)
+ *        on synthetic box rooms built from HelixMapView + HelixOccupancy.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
 #include <gtest/gtest.h>
 #include "hesfm/helix_planner.h"
-TEST(HelixPlanner, Compiles) { hesfm::HelixPlanner p; EXPECT_EQ(p.config().max_goals, 10); }
-int main(int argc, char** argv) { ::testing::InitGoogleTest(&argc, argv); return RUN_ALL_TESTS(); }
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <utility>
+#include <vector>
+
+using namespace hesfm;
+
+namespace {
+
+using Type = HelixGoalType;
+
+const double kNaN = std::numeric_limits<double>::quiet_NaN();
+const double kInf = std::numeric_limits<double>::infinity();
+
+// -----------------------------------------------------------------------------
+// Geometry helpers
+// -----------------------------------------------------------------------------
+
+HelixVoxelKey key(int x, int y, int z) {
+    HelixVoxelKey k;
+    k.x = x;
+    k.y = y;
+    k.z = z;
+    return k;
+}
+
+/// Pose at (x,y,z) with the boresight (+X axis) yawed by @p yaw about Z.
+Eigen::Isometry3d poseAt(double x, double y, double z, double yaw = 0.0) {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.translation() = Eigen::Vector3d(x, y, z);
+    T.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    return T;
+}
+
+double yawOf(const Eigen::Isometry3d& pose) {
+    const Eigen::Vector3d h = pose.linear() * Eigen::Vector3d::UnitX();
+    return std::atan2(h.y(), h.x());
+}
+
+double horizontalDistance(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+    return std::hypot(a.x() - b.x(), a.y() - b.y());
+}
+
+/// Cosine between the pose's boresight and the horizontal direction to @p target.
+double facingCosine(const Eigen::Isometry3d& pose, const Eigen::Vector3d& target) {
+    Eigen::Vector3d to_target = target - pose.translation();
+    to_target.z() = 0.0;
+    const Eigen::Vector3d heading = pose.linear() * Eigen::Vector3d::UnitX();
+    return heading.dot(to_target.normalized());
+}
+
+// -----------------------------------------------------------------------------
+// Synthetic box room
+// -----------------------------------------------------------------------------
+//
+// Interior [-2, 2] x [-2, 2] x [0, 2.4] m, carved by one depth scan from its
+// centre. At 0.1 m: interior voxels ix, iy in [-20, 19], iz in [0, 23]; wall
+// layers ix = 20 / -21, iy = 20 / -21, iz = -1 / 24. Optional door in the +X
+// wall: iy in [-5, 4], iz in [0, 19]; the scan carves a cone through it.
+
+const Eigen::Vector3d kRoomCentre(0.05, 0.05, 1.25);
+const double kRobotZ = 1.25;
+
+void carveRoom(HelixOccupancy& occ, bool with_door) {
+    const double half = 2.0, height = 2.4, skin = 1e-3, spacing = 0.05;
+    std::vector<Eigen::Vector3d> hits, no_returns;
+    const auto add = [&](const Eigen::Vector3d& p) {
+        const bool door = p.x() > half && std::fabs(p.y()) < 0.5 && p.z() < 2.0;
+        if (!(with_door && door)) {
+            hits.push_back(p);
+        }
+    };
+    for (int i = 0; i < 80; ++i) {
+        const double u = -half + (i + 0.5) * spacing;
+        for (int j = 0; j < 48; ++j) {
+            const double z = (j + 0.5) * spacing;
+            add(Eigen::Vector3d(half + skin, u, z));
+            add(Eigen::Vector3d(-half - skin, u, z));
+            add(Eigen::Vector3d(u, half + skin, z));
+            add(Eigen::Vector3d(u, -half - skin, z));
+        }
+        for (int j = 0; j < 80; ++j) {
+            const double v = -half + (j + 0.5) * spacing;
+            add(Eigen::Vector3d(u, v, -skin));
+            add(Eigen::Vector3d(u, v, height + skin));
+        }
+    }
+    if (with_door) {
+        for (int i = 0; i < 50; ++i) {
+            for (int j = 0; j < 100; ++j) {
+                no_returns.push_back(Eigen::Vector3d(half + skin, -0.5 + (i + 0.5) * 0.02,
+                                                     (j + 0.5) * 0.02) - kRoomCentre);
+            }
+        }
+    }
+    occ.integrateScan(kRoomCentre, hits, no_returns, 4.5);
+}
+
+HelixCell makeCell(int cls, float vacuity, int nav_cost) {
+    HelixCell c;
+    c.pred_class = static_cast<int8_t>(cls);
+    c.confidence = 0.9f;
+    c.vacuity = vacuity;
+    c.nav_cost = static_cast<int8_t>(nav_cost);
+    return c;
+}
+
+/// (voxel key, cell) list of the room shell as HESFM would store it:
+/// confident walls (class 0, lethal), floor (class 1, free), ceiling.
+std::vector<std::pair<HelixVoxelKey, HelixCell>> shellCells(bool with_door) {
+    std::vector<std::pair<HelixVoxelKey, HelixCell>> cells;
+    const HelixCell wall = makeCell(0, 0.05f, 100);
+    const HelixCell floor = makeCell(1, 0.05f, 0);
+    const HelixCell ceiling = makeCell(8, 0.05f, 100);
+    for (int a = -20; a <= 19; ++a) {
+        for (int iz = 0; iz <= 23; ++iz) {
+            const bool door = a >= -5 && a <= 4 && iz <= 19;
+            if (!(with_door && door)) {
+                cells.emplace_back(key(20, a, iz), wall);
+            }
+            cells.emplace_back(key(-21, a, iz), wall);
+            cells.emplace_back(key(a, 20, iz), wall);
+            cells.emplace_back(key(a, -21, iz), wall);
+        }
+        for (int b = -20; b <= 19; ++b) {
+            cells.emplace_back(key(a, b, -1), floor);
+            cells.emplace_back(key(a, b, 24), ceiling);
+        }
+    }
+    return cells;
+}
+
+/// High-vacuity patch on the west wall: 8 x 8 fine cells = 4 coarse cells
+/// (coarse keys x = -6, y in {-1, 0}, z in {2, 3} at factor 4).
+void addWestPatch(std::vector<std::pair<HelixVoxelKey, HelixCell>>& cells, float vacuity) {
+    for (auto& entry : cells) {
+        const HelixVoxelKey& k = entry.first;
+        if (k.x == -21 && k.y >= -4 && k.y <= 3 && k.z >= 8 && k.z <= 15) {
+            entry.second.vacuity = vacuity;
+        }
+    }
+}
+
+void fill(HelixMapView& view, const std::vector<std::pair<HelixVoxelKey, HelixCell>>& cells) {
+    for (const auto& entry : cells) {
+        view.upsert(view.centerOf(entry.first), entry.second);
+    }
+    view.finalize();
+}
+
+HelixLandmark makeLandmark(uint32_t id, const Eigen::Vector3d& position, double max_var,
+                           bool confirmed = true) {
+    HelixLandmark lm;
+    lm.id = id;
+    lm.position = position;
+    // The largest variance is on y: a trace or an x-only test would differ.
+    lm.position_cov = Eigen::Vector3d(0.6 * max_var, max_var, 0.6 * max_var).asDiagonal();
+    lm.confirmed = confirmed;
+    lm.num_observations = 5;
+    return lm;
+}
+
+/// One room with its map view and free-space layer.
+struct Scene {
+    HelixMapView view{0.1};
+    HelixOccupancy occ;
+    HelixLandmarkList landmarks;
+    Eigen::Isometry3d robot = poseAt(-1.05, 0.05, kRobotZ);
+
+    explicit Scene(bool with_door, bool west_patch = false) {
+        carveRoom(occ, with_door);
+        auto cells = shellCells(with_door);
+        if (west_patch) {
+            addWestPatch(cells, 0.9f);
+        }
+        fill(view, cells);
+    }
+};
+
+/// Door room exercising all four tiers at once.
+Scene fullScene() {
+    Scene s(true, true);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.55, 1.0), 0.30));   // P1
+    s.landmarks.push_back(makeLandmark(3, Eigen::Vector3d(0.55, -1.05, 1.0), 0.20));  // P2
+    return s;
+}
+
+/// Config with every goal kept: no top-K trimming, no de-duplication.
+HelixPlannerConfig openConfig() {
+    HelixPlannerConfig c;
+    c.max_goals = 0;
+    c.dedup_dist = -1.0;
+    return c;
+}
+
+// -----------------------------------------------------------------------------
+// Candidate helpers
+// -----------------------------------------------------------------------------
+
+bool sameTerms(const HelixTerms& a, const HelixTerms& b) {
+    return a.ig == b.ig && a.sn == b.sn && a.tr == b.tr && a.ur == b.ur && a.mc == b.mc &&
+           a.risk == b.risk && a.c3d == b.c3d && a.total == b.total;
+}
+
+/// Bitwise equality of everything a goal carries.
+bool sameCandidate(const HelixCandidate& a, const HelixCandidate& b) {
+    return a.pose.matrix() == b.pose.matrix() && a.type == b.type &&
+           sameTerms(a.terms, b.terms) && a.score == b.score &&
+           a.target_landmark_id == b.target_landmark_id &&
+           a.target_vacuity == b.target_vacuity && a.target == b.target;
+}
+
+bool sameList(const std::vector<HelixCandidate>& a, const std::vector<HelixCandidate>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!sameCandidate(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<HelixCandidate> ofType(const std::vector<HelixCandidate>& goals, Type type) {
+    std::vector<HelixCandidate> out;
+    for (const auto& g : goals) {
+        if (g.type == type) {
+            out.push_back(g);
+        }
+    }
+    return out;
+}
+
+size_t countType(const std::vector<HelixCandidate>& goals, Type type) {
+    return ofType(goals, type).size();
+}
+
+/// Landmark id -> goal types proposed for it.
+std::map<int, std::set<Type>> typesByLandmark(const std::vector<HelixCandidate>& goals) {
+    std::map<int, std::set<Type>> out;
+    for (const auto& g : goals) {
+        if (g.target_landmark_id >= 0) {
+            out[g.target_landmark_id].insert(g.type);
+        }
+    }
+    return out;
+}
+
+HelixCandidate handMade(double score, Type type, int landmark_id, double x, double y,
+                        double yaw) {
+    HelixCandidate c;
+    c.pose = poseAt(x, y, 1.0, yaw);
+    c.type = type;
+    c.score = score;
+    c.target_landmark_id = landmark_id;
+    return c;
+}
+
+/// Best score over the surviving ring samples around @p target.
+double bestRingScore(const HelixPlanner& planner, const Scene& s, const Eigen::Vector3d& target,
+                     double radius, Type type, int* num_valid = nullptr) {
+    double best = -kInf;
+    int valid = 0;
+    for (const auto& pose : HelixPlanner::ringViewpoints(
+             target, radius, kRobotZ, planner.config().num_ring_viewpoints)) {
+        HelixCandidate c;
+        c.pose = pose;
+        c.type = type;
+        if (planner.scoreCandidate(s.view, &s.occ, s.robot, c)) {
+            best = std::max(best, c.score);
+            ++valid;
+        }
+    }
+    if (num_valid != nullptr) {
+        *num_valid = valid;
+    }
+    return best;
+}
+
+void expectConsistentStats(const HelixPlanStats& stats, size_t num_goals) {
+    int returned = 0;
+    for (const auto& t : stats.tiers) {
+        EXPECT_EQ(t.generated,
+                  t.valid + t.rejected_invalid + t.rejected_risk + t.rejected_nonfinite);
+        EXPECT_LE(t.proposed, t.valid);
+        EXPECT_LE(t.returned + t.rejected_duplicate, t.proposed);
+        returned += t.returned;
+    }
+    EXPECT_EQ(static_cast<size_t>(returned), num_goals);
+}
+
+}  // namespace
+
+// =============================================================================
+// Building blocks
+// =============================================================================
+
+TEST(HelixPlannerBlocks, ConfigDefaults) {
+    const HelixPlannerConfig c;
+    EXPECT_EQ(c.max_goals, 10);
+    EXPECT_DOUBLE_EQ(c.risk_gate, 0.85);
+    EXPECT_TRUE(c.enable_p1 && c.enable_p2 && c.enable_p3 && c.enable_p4);
+    EXPECT_DOUBLE_EQ(c.tau_lc, 0.25);
+    EXPECT_DOUBLE_EQ(c.lc_standoff, 1.2);
+    EXPECT_DOUBLE_EQ(c.lc_cooldown, 15.0);
+    EXPECT_DOUBLE_EQ(c.lc_reach_dist, 0.3);
+    EXPECT_NEAR(c.lc_reach_yaw, 20.0 * M_PI / 180.0, 1e-12);
+    EXPECT_DOUBLE_EQ(c.lc_timeout, 30.0);
+    EXPECT_DOUBLE_EQ(c.tau_obs, 0.15);
+    EXPECT_DOUBLE_EQ(c.reobs_standoff, 1.5);
+    EXPECT_EQ(c.num_ring_viewpoints, 8);
+    EXPECT_DOUBLE_EQ(c.tau_vacuity, 0.25);
+    EXPECT_EQ(c.coarse_factor, 4);
+    EXPECT_DOUBLE_EQ(c.cluster_radius, 0.8);
+    EXPECT_EQ(c.min_cluster_size, 2);
+    EXPECT_EQ(c.max_clusters, 15);
+    EXPECT_DOUBLE_EQ(c.frontier_z_below, -0.3);
+    EXPECT_DOUBLE_EQ(c.frontier_z_above, 0.3);
+    EXPECT_DOUBLE_EQ(c.frontier_cluster_radius, 0.5);
+    EXPECT_EQ(c.min_frontier_cluster, 5);
+    ASSERT_EQ(c.frontier_standoff_factors.size(), 1u);
+    EXPECT_DOUBLE_EQ(c.frontier_standoff_factors[0], 0.7);
+    EXPECT_DOUBLE_EQ(c.dedup_dist, 0.25);
+    EXPECT_NEAR(c.dedup_yaw, 20.0 * M_PI / 180.0, 1e-12);
+
+    const HelixPlanner planner;
+    EXPECT_DOUBLE_EQ(planner.typeBonus(Type::LOOP_CLOSURE), 0.3);
+    EXPECT_DOUBLE_EQ(planner.typeBonus(Type::OBJECT_REOBSERVATION), 0.2);
+    EXPECT_DOUBLE_EQ(planner.typeBonus(Type::SEMANTIC_UNCERTAINTY), 0.1);
+    EXPECT_DOUBLE_EQ(planner.typeBonus(Type::FRONTIER), 0.0);
+
+    // Enum values match hesfm/HelixGoal.msg.
+    EXPECT_EQ(static_cast<int>(Type::LOOP_CLOSURE), 0);
+    EXPECT_EQ(static_cast<int>(Type::OBJECT_REOBSERVATION), 1);
+    EXPECT_EQ(static_cast<int>(Type::SEMANTIC_UNCERTAINTY), 2);
+    EXPECT_EQ(static_cast<int>(Type::FRONTIER), 3);
+}
+
+TEST(HelixPlannerBlocks, RingViewpoints) {
+    const Eigen::Vector3d target(0.4, -0.3, 0.7);
+    const auto ring = HelixPlanner::ringViewpoints(target, 1.5, 1.25, 8);
+    ASSERT_EQ(ring.size(), 8u);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        const Eigen::Vector3d p = ring[i].translation();
+        EXPECT_NEAR(horizontalDistance(p, target), 1.5, 1e-12);
+        EXPECT_DOUBLE_EQ(p.z(), 1.25);
+        EXPECT_NEAR(facingCosine(ring[i], target), 1.0, 1e-12);
+        EXPECT_DOUBLE_EQ(ring[i].linear()(2, 2), 1.0);  // yaw only
+        const double angle = 2.0 * M_PI * static_cast<double>(i) / 8.0;
+        EXPECT_NEAR(p.x(), target.x() + 1.5 * std::cos(angle), 1e-12);
+        EXPECT_NEAR(p.y(), target.y() + 1.5 * std::sin(angle), 1e-12);
+    }
+    // Radius 0: headings at the target itself.
+    const auto spin = HelixPlanner::ringViewpoints(target, 0.0, 1.0, 4);
+    ASSERT_EQ(spin.size(), 4u);
+    std::set<long> yaws;
+    for (const auto& pose : spin) {
+        EXPECT_DOUBLE_EQ(pose.translation().x(), target.x());
+        EXPECT_DOUBLE_EQ(pose.translation().y(), target.y());
+        yaws.insert(std::lround(yawOf(pose) * 1e6));
+    }
+    EXPECT_GE(yaws.size(), 4u);
+    // A non-positive count still gives one sample.
+    EXPECT_EQ(HelixPlanner::ringViewpoints(target, 1.0, 1.0, 0).size(), 1u);
+
+    const Eigen::Isometry3d look =
+        HelixPlanner::lookAt(Eigen::Vector3d(1, 1, 2), Eigen::Vector3d(1, 3, 0));
+    EXPECT_NEAR(yawOf(look), M_PI / 2, 1e-12);
+    EXPECT_DOUBLE_EQ(look.translation().z(), 2.0);
+}
+
+TEST(HelixPlannerBlocks, GreedyCluster) {
+    // Two groups 5 m apart and one stray point.
+    std::vector<Eigen::Vector3d> points = {
+        {0.0, 0.0, 0.0}, {5.0, 0.0, 0.0}, {0.3, 0.0, 0.0}, {5.2, 0.0, 0.0},
+        {5.0, 0.4, 0.0}, {20.0, 0.0, 0.0}, {0.6, 0.0, 0.0}};
+    auto clusters = HelixPlanner::greedyCluster(points, {}, 0.5, 2, 0);
+    // (0.6,0,0) is 0.6 from the seed (0,0,0): it seeds its own cluster, which
+    // is then dropped by min_size, like the stray point.
+    ASSERT_EQ(clusters.size(), 2u);
+    EXPECT_EQ(clusters[0].members.size(), 3u);  // largest first
+    EXPECT_EQ(clusters[1].members.size(), 2u);
+    EXPECT_TRUE(clusters[0].seed == Eigen::Vector3d(5.0, 0.0, 0.0));
+    EXPECT_NEAR(clusters[0].centroid.x(), (5.0 + 5.2 + 5.0) / 3.0, 1e-12);
+    EXPECT_NEAR(clusters[0].centroid.y(), 0.4 / 3.0, 1e-12);
+    EXPECT_NEAR(clusters[1].centroid.x(), 0.15, 1e-12);
+    EXPECT_DOUBLE_EQ(clusters[0].mean_vacuity, 0.0);
+    EXPECT_TRUE(clusters[0].weights.empty());
+
+    // min_size 1 keeps everything; max_clusters trims the smallest.
+    EXPECT_EQ(HelixPlanner::greedyCluster(points, {}, 0.5, 1, 0).size(), 4u);
+    clusters = HelixPlanner::greedyCluster(points, {}, 0.5, 1, 1);
+    ASSERT_EQ(clusters.size(), 1u);
+    EXPECT_EQ(clusters[0].members.size(), 3u);
+
+    // Equal sizes keep creation order.
+    clusters = HelixPlanner::greedyCluster({{9, 0, 0}, {1, 0, 0}, {9.1, 0, 0}, {1.1, 0, 0}},
+                                           {}, 0.5, 1, 0);
+    ASSERT_EQ(clusters.size(), 2u);
+    EXPECT_DOUBLE_EQ(clusters[0].seed.x(), 9.0);
+
+    // Weighted centroid and mean weight.
+    clusters = HelixPlanner::greedyCluster({{0, 0, 0}, {0.4, 0, 0}}, {0.9, 0.3}, 0.8, 2, 0);
+    ASSERT_EQ(clusters.size(), 1u);
+    EXPECT_NEAR(clusters[0].centroid.x(), 0.3 * 0.4 / 1.2, 1e-12);
+    EXPECT_NEAR(clusters[0].mean_vacuity, 0.6, 1e-12);
+    ASSERT_EQ(clusters[0].weights.size(), 2u);
+
+    EXPECT_TRUE(HelixPlanner::greedyCluster({}, {}, 0.5, 1, 0).empty());
+}
+
+TEST(HelixPlannerBlocks, MaxPositionVariance) {
+    HelixLandmark lm;
+    lm.position_cov << 0.1, 0.9, 0.0,
+                       0.9, 0.3, 0.0,
+                       0.0, 0.0, 0.2;
+    EXPECT_DOUBLE_EQ(HelixPlanner::maxPositionVariance(lm), 0.3);  // diagonal only
+}
+
+// =============================================================================
+// Scoring and gates
+// =============================================================================
+
+TEST(HelixPlannerScoring, ViewpointsInWallsOrUnknownAreRejected) {
+    const Scene s(false);
+    const HelixPlanner planner;
+    HelixReject reason = HelixReject::NONE;
+
+    HelixCandidate c;
+    c.type = Type::FRONTIER;
+
+    c.pose = poseAt(2.05, 0.05, kRobotZ);  // inside the wall voxel
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::INVALID_VIEWPOINT);
+
+    c.pose = poseAt(3.05, 1.85, kRobotZ);  // behind the wall: never observed
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::INVALID_VIEWPOINT);
+
+    c.pose = poseAt(1.8, 0.05, kRobotZ);  // free, but the body touches the wall
+    EXPECT_TRUE(s.occ.isFree(c.pose.translation()));
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::INVALID_VIEWPOINT);
+
+    c.pose = poseAt(0.05, 0.05, 2.65);  // above the ceiling
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::INVALID_VIEWPOINT);
+
+    c.pose = poseAt(0.05, 0.05, kRobotZ);  // room centre
+    EXPECT_TRUE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::NONE);
+
+    // A rejected candidate carries no stale score.
+    c.pose = poseAt(2.05, 0.05, kRobotZ);
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c));
+    EXPECT_DOUBLE_EQ(c.score, 0.0);
+    EXPECT_DOUBLE_EQ(c.terms.total, 0.0);
+
+    // A non-finite pose.
+    c.pose = poseAt(kNaN, 0.05, kRobotZ);
+    EXPECT_FALSE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::NON_FINITE);
+}
+
+TEST(HelixPlannerScoring, RiskGate) {
+    const Scene s(false);
+    // 0.45 m from the east wall: the body fits (0.3 m) but the wall is inside
+    // the 0.5 m clearance ball, so Risk >= 0.7.
+    HelixCandidate c;
+    c.pose = poseAt(1.55, 0.05, kRobotZ);
+    c.type = Type::FRONTIER;
+    HelixReject reason = HelixReject::NONE;
+
+    const HelixPlanner planner;  // gate 0.85
+    ASSERT_TRUE(planner.scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_GE(c.terms.risk, 0.7);
+    EXPECT_LE(c.terms.risk, 0.85);
+
+    HelixPlannerConfig strict;
+    strict.risk_gate = 0.5;
+    EXPECT_FALSE(HelixPlanner(strict).scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_EQ(reason, HelixReject::RISK_GATE);
+
+    // The room centre is risk free and passes even a zero gate.
+    HelixPlannerConfig zero;
+    zero.risk_gate = 0.0;
+    c.pose = poseAt(0.05, 0.05, kRobotZ);
+    EXPECT_TRUE(HelixPlanner(zero).scoreCandidate(s.view, &s.occ, s.robot, c, &reason));
+    EXPECT_DOUBLE_EQ(c.terms.risk, 0.0);
+}
+
+TEST(HelixPlannerScoring, ScoreIsTotalPlusBonus) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = openConfig();
+    config.bonus_frontier = 0.05;  // non-default, to see it applied
+    HelixPlanner planner(config);
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_GE(goals.size(), 4u);
+    expectConsistentStats(stats, goals.size());
+
+    const HelixWeights& w = config.utility.weights;
+    std::set<Type> seen;
+    for (const auto& g : goals) {
+        seen.insert(g.type);
+        EXPECT_DOUBLE_EQ(g.score, g.terms.total + planner.typeBonus(g.type));
+        EXPECT_NEAR(g.terms.total,
+                    w.w_ig * g.terms.ig + w.w_sn * g.terms.sn + w.w_tr * g.terms.tr +
+                        w.w_ur * g.terms.ur - w.w_mc * g.terms.mc -
+                        w.w_risk * g.terms.risk - w.w_3d * g.terms.c3d,
+                    1e-12);
+        // The terms are those of the utility at that pose.
+        const HelixTerms direct = planner.utility().evaluate(s.view, g.pose, s.robot, &s.occ);
+        EXPECT_TRUE(sameTerms(g.terms, direct));
+        // Every returned goal passed both gates and stands in known-free space.
+        EXPECT_TRUE(planner.utility().viewpointValid(s.view, &s.occ, g.pose.translation()));
+        EXPECT_TRUE(s.occ.isFree(g.pose.translation()));
+        EXPECT_LE(g.terms.risk, config.risk_gate);
+        EXPECT_DOUBLE_EQ(g.pose.translation().z(), kRobotZ);
+    }
+    EXPECT_EQ(seen.size(), 4u);
+    EXPECT_DOUBLE_EQ(planner.typeBonus(Type::FRONTIER), 0.05);
+
+    // Slot 0 is the preempting loop closure; the rest is in ranking order.
+    EXPECT_EQ(goals.front().type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_preempted);
+    for (size_t i = 2; i < goals.size(); ++i) {
+        EXPECT_FALSE(HelixPlanner::rankedBefore(goals[i], goals[i - 1]));
+        EXPECT_GE(goals[i - 1].score, goals[i].score);
+    }
+    // Ring samples outside the room were rejected, not scored.
+    EXPECT_GT(stats.tier(Type::FRONTIER).rejected_invalid, 0);
+    EXPECT_GT(stats.tier(Type::SEMANTIC_UNCERTAINTY).rejected_invalid, 0);
+}
+
+// =============================================================================
+// Arbitration: ranking, preemption, de-duplication, trimming
+// =============================================================================
+
+TEST(HelixPlannerArbitrate, RankingAndTieBreak) {
+    HelixPlannerConfig config = openConfig();
+    const HelixPlanner planner(config);
+
+    std::vector<HelixCandidate> in = {
+        handMade(0.5, Type::FRONTIER, -1, 3.0, 0.0, 0.0),              // 0
+        handMade(0.9, Type::FRONTIER, -1, 9.0, 0.0, 0.0),              // 1
+        handMade(0.5, Type::SEMANTIC_UNCERTAINTY, -1, 8.0, 0.0, 0.0),  // 2
+        handMade(0.5, Type::OBJECT_REOBSERVATION, 7, 5.0, 0.0, 0.0),   // 3
+        handMade(0.5, Type::OBJECT_REOBSERVATION, 4, 6.0, 0.0, 0.0),   // 4
+        handMade(0.5, Type::FRONTIER, -1, 2.0, 5.0, 0.0),              // 5
+        handMade(0.5, Type::FRONTIER, -1, 2.0, 4.0, 1.0),              // 6
+        handMade(0.5, Type::FRONTIER, -1, 2.0, 4.0, -1.0),             // 7
+    };
+    // score, then type, target id, x, y, yaw.
+    const std::vector<int> expected = {1, 4, 3, 2, 7, 6, 5, 0};
+    const auto out = planner.arbitrate(in);
+    ASSERT_EQ(out.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_TRUE(sameCandidate(out[i], in[static_cast<size_t>(expected[i])]))
+            << "rank " << i;
+    }
+    // The input order does not matter.
+    std::reverse(in.begin(), in.end());
+    EXPECT_TRUE(sameList(planner.arbitrate(in), out));
+}
+
+TEST(HelixPlannerArbitrate, LoopClosurePreemption) {
+    const HelixPlanner planner(openConfig());
+    const std::vector<HelixCandidate> in = {
+        handMade(0.9, Type::FRONTIER, -1, 0.0, 0.0, 0.0),
+        handMade(0.2, Type::LOOP_CLOSURE, 5, 2.0, 0.0, 0.0),
+        handMade(0.8, Type::OBJECT_REOBSERVATION, 9, 4.0, 0.0, 0.0),
+        handMade(0.1, Type::LOOP_CLOSURE, 6, 6.0, 0.0, 0.0),
+    };
+    HelixPlanStats stats;
+
+    // No active goal: the best-ranked loop closure takes slot 0.
+    auto out = planner.arbitrate(in, -1, &stats);
+    ASSERT_EQ(out.size(), 4u);
+    EXPECT_EQ(out[0].target_landmark_id, 5);
+    EXPECT_TRUE(stats.lc_preempted);
+    EXPECT_DOUBLE_EQ(out[1].score, 0.9);
+    EXPECT_DOUBLE_EQ(out[2].score, 0.8);
+    EXPECT_EQ(out[3].target_landmark_id, 6);  // the other one stays at its rank
+
+    // Landmark 6 is active: it preempts although landmark 5 ranks higher.
+    stats = HelixPlanStats();
+    out = planner.arbitrate(in, 6, &stats);
+    EXPECT_EQ(out[0].target_landmark_id, 6);
+    EXPECT_TRUE(stats.lc_preempted);
+    EXPECT_DOUBLE_EQ(out[1].score, 0.9);
+    EXPECT_EQ(out[3].target_landmark_id, 5);
+
+    // The active landmark has no candidate: nothing preempts.
+    stats = HelixPlanStats();
+    out = planner.arbitrate(in, 77, &stats);
+    EXPECT_FALSE(stats.lc_preempted);
+    EXPECT_DOUBLE_EQ(out[0].score, 0.9);
+
+    // No loop closure at all.
+    stats = HelixPlanStats();
+    out = planner.arbitrate({in[0], in[2]}, -1, &stats);
+    EXPECT_FALSE(stats.lc_preempted);
+    EXPECT_DOUBLE_EQ(out[0].score, 0.9);
+}
+
+TEST(HelixPlannerArbitrate, DeDuplication) {
+    HelixPlannerConfig config;
+    config.max_goals = 0;
+    const HelixPlanner planner(config);  // dedup 0.25 m and 20 deg
+
+    const std::vector<HelixCandidate> in = {
+        handMade(1.0, Type::FRONTIER, -1, 0.0, 0.0, 0.0),
+        handMade(0.9, Type::SEMANTIC_UNCERTAINTY, -1, 0.2, 0.0, 0.1),  // near #0: dropped
+        handMade(0.8, Type::FRONTIER, -1, 0.2, 0.0, 1.0),               // other heading: kept
+        handMade(0.7, Type::FRONTIER, -1, 0.5, 0.0, 0.0),               // 0.5 m away: kept
+        handMade(0.6, Type::FRONTIER, -1, 9.0, 9.0, 3.1),
+        handMade(0.5, Type::OBJECT_REOBSERVATION, 2, 9.0, 9.0, -3.1),  // yaw wraps: dropped
+        handMade(0.4, Type::FRONTIER, -1, 0.45, 0.0, 0.1),              // near #3: dropped
+    };
+    HelixPlanStats stats;
+    const auto out = planner.arbitrate(in, -1, &stats);
+    ASSERT_EQ(out.size(), 4u);
+    EXPECT_DOUBLE_EQ(out[0].score, 1.0);
+    EXPECT_DOUBLE_EQ(out[1].score, 0.8);
+    EXPECT_DOUBLE_EQ(out[2].score, 0.7);
+    EXPECT_DOUBLE_EQ(out[3].score, 0.6);
+    EXPECT_EQ(stats.tier(Type::SEMANTIC_UNCERTAINTY).rejected_duplicate, 1);
+    EXPECT_EQ(stats.tier(Type::OBJECT_REOBSERVATION).rejected_duplicate, 1);
+    EXPECT_EQ(stats.tier(Type::FRONTIER).rejected_duplicate, 1);
+    EXPECT_EQ(stats.tier(Type::FRONTIER).returned, 4);
+
+    // No two returned goals are within both thresholds.
+    for (size_t i = 0; i < out.size(); ++i) {
+        for (size_t j = i + 1; j < out.size(); ++j) {
+            const double d = (out[i].pose.translation() - out[j].pose.translation()).norm();
+            const double a = yawOf(out[i].pose) - yawOf(out[j].pose);
+            const double dyaw = std::fabs(std::atan2(std::sin(a), std::cos(a)));
+            EXPECT_FALSE(d <= config.dedup_dist && dyaw <= config.dedup_yaw);
+        }
+    }
+
+    // A preempting loop closure is never the one dropped.
+    std::vector<HelixCandidate> with_lc = in;
+    with_lc.push_back(handMade(-3.0, Type::LOOP_CLOSURE, 1, 0.0, 0.0, 0.0));
+    const auto lc_out = planner.arbitrate(with_lc);
+    ASSERT_FALSE(lc_out.empty());
+    EXPECT_EQ(lc_out[0].type, Type::LOOP_CLOSURE);
+    EXPECT_DOUBLE_EQ(lc_out[1].score, 0.8);  // the 1.0 and 0.9 goals duplicate slot 0
+
+    // Disabled.
+    config.dedup_dist = -1.0;
+    EXPECT_EQ(HelixPlanner(config).arbitrate(in).size(), in.size());
+}
+
+TEST(HelixPlannerArbitrate, NonFiniteGuardAndTrimming) {
+    HelixPlannerConfig config = openConfig();
+    config.max_goals = 3;
+    const HelixPlanner planner(config);
+
+    std::vector<HelixCandidate> in;
+    for (int i = 0; i < 6; ++i) {
+        in.push_back(handMade(0.1 * i, Type::FRONTIER, -1, 2.0 * i, 0.0, 0.0));
+    }
+    in.push_back(handMade(kNaN, Type::SEMANTIC_UNCERTAINTY, -1, 20.0, 0.0, 0.0));
+    in.push_back(handMade(kInf, Type::OBJECT_REOBSERVATION, 3, 22.0, 0.0, 0.0));
+    in.push_back(handMade(-kInf, Type::OBJECT_REOBSERVATION, 4, 24.0, 0.0, 0.0));
+    in.push_back(handMade(9.0, Type::LOOP_CLOSURE, 5, kNaN, 0.0, 0.0));
+
+    HelixPlanStats stats;
+    const auto out = planner.arbitrate(in, -1, &stats);
+    ASSERT_EQ(out.size(), 3u);  // top-K
+    EXPECT_DOUBLE_EQ(out[0].score, 0.5);
+    EXPECT_DOUBLE_EQ(out[1].score, 0.4);
+    EXPECT_DOUBLE_EQ(out[2].score, 0.3);
+    EXPECT_EQ(stats.tier(Type::SEMANTIC_UNCERTAINTY).rejected_nonfinite, 1);
+    EXPECT_EQ(stats.tier(Type::OBJECT_REOBSERVATION).rejected_nonfinite, 2);
+    EXPECT_EQ(stats.tier(Type::LOOP_CLOSURE).rejected_nonfinite, 1);
+    EXPECT_FALSE(stats.lc_preempted);
+    EXPECT_EQ(stats.tier(Type::FRONTIER).returned, 3);
+
+    config.max_goals = 1;
+    EXPECT_EQ(HelixPlanner(config).arbitrate(in).size(), 1u);
+    config.max_goals = 0;  // no trimming
+    EXPECT_EQ(HelixPlanner(config).arbitrate(in).size(), 6u);
+    EXPECT_TRUE(planner.arbitrate({}).empty());
+}
+
+// =============================================================================
+// P1: loop closure
+// =============================================================================
+
+TEST(HelixPlannerP1, FiresOnlyForConfirmedLandmarksAboveTauLc) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.55, 1.0), 0.30));
+    s.landmarks.push_back(makeLandmark(2, Eigen::Vector3d(1.05, -0.55, 1.0), 0.50, false));
+    s.landmarks.push_back(makeLandmark(3, Eigen::Vector3d(0.55, 1.05, 1.0), 0.25));
+    s.landmarks.push_back(makeLandmark(4, Eigen::Vector3d(-0.55, 1.05, 1.0), 0.10));
+    s.landmarks.push_back(makeLandmark(5, Eigen::Vector3d(0.55, -1.05, 1.0), 0.2501));
+    // Trace 0.39 and var(y) 0.23: a trace test would fire, the max diagonal does not.
+    HelixLandmark trace = makeLandmark(6, Eigen::Vector3d(-0.55, -1.05, 1.0), 0.23);
+    trace.position_cov = Eigen::Vector3d(0.08, 0.23, 0.08).asDiagonal();
+    s.landmarks.push_back(trace);
+
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    expectConsistentStats(stats, goals.size());
+
+    const auto types = typesByLandmark(goals);
+    const std::set<Type> lc = {Type::LOOP_CLOSURE};
+    const std::set<Type> reobs = {Type::OBJECT_REOBSERVATION};
+    ASSERT_EQ(types.count(1), 1u);
+    EXPECT_EQ(types.at(1), lc);
+    EXPECT_EQ(types.count(2), 0u);  // not confirmed
+    ASSERT_EQ(types.count(3), 1u);
+    EXPECT_EQ(types.at(3), reobs);  // 0.25 is not above tau_lc
+    EXPECT_EQ(types.count(4), 0u);  // below both thresholds
+    ASSERT_EQ(types.count(5), 1u);
+    EXPECT_EQ(types.at(5), lc);
+    ASSERT_EQ(types.count(6), 1u);
+    EXPECT_EQ(types.at(6), reobs);
+
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 2u);
+    EXPECT_EQ(stats.tier(Type::LOOP_CLOSURE).proposed, 2);
+    EXPECT_EQ(stats.tier(Type::LOOP_CLOSURE).generated, 2);  // direct viewpoints only
+    EXPECT_EQ(goals.front().type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+    EXPECT_EQ(stats.lc_active_landmark_id, goals.front().target_landmark_id);
+
+    // Closed room: no frontier, and no vacuity seed in a confident map.
+    EXPECT_EQ(countType(goals, Type::FRONTIER), 0u);
+    EXPECT_EQ(countType(goals, Type::SEMANTIC_UNCERTAINTY), 0u);
+}
+
+TEST(HelixPlannerP1, StandoffDistanceAndFacing) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.55, 1.0), 0.30));
+    s.landmarks.push_back(makeLandmark(5, Eigen::Vector3d(0.55, -1.05, 0.4), 0.40));
+
+    HelixPlanner planner(openConfig());
+    const auto goals = ofType(planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0),
+                              Type::LOOP_CLOSURE);
+    ASSERT_EQ(goals.size(), 2u);
+    for (const auto& g : goals) {
+        const HelixLandmark& lm = (g.target_landmark_id == 1) ? s.landmarks[0] : s.landmarks[1];
+        const Eigen::Vector3d p = g.pose.translation();
+        EXPECT_NEAR(horizontalDistance(p, lm.position), 1.2, 1e-9);
+        EXPECT_DOUBLE_EQ(p.z(), s.robot.translation().z());  // robot altitude
+        EXPECT_NEAR(facingCosine(g.pose, lm.position), 1.0, 1e-9);
+        EXPECT_DOUBLE_EQ(g.pose.linear()(2, 2), 1.0);  // yaw only
+        EXPECT_TRUE(g.target == lm.position);
+        // On the robot's side: the viewpoint is on the landmark -> robot ray.
+        Eigen::Vector3d to_robot = s.robot.translation() - lm.position;
+        Eigen::Vector3d to_view = p - lm.position;
+        to_robot.z() = 0.0;
+        to_view.z() = 0.0;
+        EXPECT_NEAR(to_robot.normalized().dot(to_view.normalized()), 1.0, 1e-9);
+    }
+
+    // A robot standing on the landmark: the viewpoint is along +X.
+    HelixLandmarkList one = {makeLandmark(9, Eigen::Vector3d(-1.05, 0.05, 1.0), 0.30)};
+    const auto unscored = planner.loopClosureCandidates(s.robot, one, 0.0);
+    ASSERT_EQ(unscored.size(), 9u);  // direct + 8 ring samples
+    EXPECT_TRUE(unscored[0].preferred);
+    EXPECT_FALSE(unscored[1].preferred);
+    EXPECT_NEAR(unscored[0].pose.translation().x(), -1.05 + 1.2, 1e-12);
+    EXPECT_NEAR(unscored[0].pose.translation().y(), 0.05, 1e-12);
+    EXPECT_NEAR(std::fabs(yawOf(unscored[0].pose)), M_PI, 1e-12);
+    for (const auto& c : unscored) {
+        EXPECT_EQ(c.type, Type::LOOP_CLOSURE);
+        EXPECT_EQ(c.target_landmark_id, 9);
+        EXPECT_EQ(c.group, 0);
+        EXPECT_DOUBLE_EQ(c.score, 0.0);  // unscored
+    }
+}
+
+TEST(HelixPlannerP1, LifecycleReachAndCooldown) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.05, 1.0), 0.30));
+    s.landmarks.push_back(makeLandmark(9, Eigen::Vector3d(0.05, -1.05, 1.0), 0.20));  // P2
+
+    // A loop closure can never win on score here: only preemption puts it on top.
+    HelixPlannerConfig config = openConfig();
+    config.bonus_lc = -5.0;
+    HelixPlanner planner(config);
+    HelixPlanStats stats;
+
+    // t = 0: triggered, on top, becomes active.
+    auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_GE(goals.size(), 2u);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(goals[0].target_landmark_id, 1);
+    EXPECT_GT(goals[1].score, goals[0].score);  // true preemption
+    EXPECT_TRUE(stats.lc_activated);
+    EXPECT_TRUE(stats.lc_preempted);
+    EXPECT_TRUE(planner.loopClosureActive());
+    EXPECT_EQ(planner.activeLoopClosureLandmark(), 1);
+    const Eigen::Isometry3d viewpoint = goals[0].pose;
+    EXPECT_TRUE(planner.activeLoopClosureViewpoint().matrix() == viewpoint.matrix());
+    EXPECT_NEAR(viewpoint.translation().x(), -0.15, 1e-9);
+    EXPECT_NEAR(viewpoint.translation().y(), 0.05, 1e-9);
+    // The landmark is handled by P1, so it gets no P2 goal.
+    EXPECT_EQ(typesByLandmark(goals).at(1).count(Type::OBJECT_REOBSERVATION), 0u);
+
+    // t = 2: the robot moved sideways. The same goal stays on top (a fresh
+    // direct viewpoint would now be somewhere else).
+    Eigen::Isometry3d robot = poseAt(-0.55, 0.85, kRobotZ, -0.5);
+    goals = planner.plan(s.view, &s.occ, robot, s.landmarks, 2.0, &stats);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(goals[0].pose.matrix() == viewpoint.matrix());
+    EXPECT_FALSE(stats.lc_activated);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::NONE);
+    EXPECT_EQ(stats.lc_active_landmark_id, 1);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 1u);
+
+    // t = 4: at the viewpoint but looking 90 deg away: not reached.
+    robot = poseAt(-0.15, 0.05, kRobotZ, M_PI / 2);
+    goals = planner.plan(s.view, &s.occ, robot, s.landmarks, 4.0, &stats);
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(goals[0].pose.matrix() == viewpoint.matrix());
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::NONE);
+
+    // t = 5: right heading but 0.5 m short: not reached.
+    robot = poseAt(-0.65, 0.05, kRobotZ, 0.0);
+    goals = planner.plan(s.view, &s.occ, robot, s.landmarks, 5.0, &stats);
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::NONE);
+
+    // t = 6: within 0.3 m and 20 deg: reached. The cooldown starts now and
+    // the landmark falls back to P2.
+    robot = poseAt(-0.15 + 0.2, 0.05, kRobotZ, 0.2);
+    goals = planner.plan(s.view, &s.occ, robot, s.landmarks, 6.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::REACHED);
+    EXPECT_EQ(stats.lc_ended_landmark_id, 1);
+    EXPECT_FALSE(stats.lc_activated);
+    EXPECT_FALSE(stats.lc_preempted);
+    EXPECT_EQ(stats.lc_active_landmark_id, -1);
+    EXPECT_FALSE(planner.loopClosureActive());
+    EXPECT_EQ(planner.activeLoopClosureLandmark(), -1);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 0u);
+    EXPECT_EQ(typesByLandmark(goals).at(1).count(Type::OBJECT_REOBSERVATION), 1u);
+    EXPECT_TRUE(planner.inLoopClosureCooldown(1, 6.0));
+    EXPECT_FALSE(planner.inLoopClosureCooldown(9, 6.0));
+
+    // No retrigger inside the 15 s cooldown, counted from completion (t = 6).
+    for (double t : {8.0, 15.5, 20.9}) {
+        goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, t, &stats);
+        EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 0u) << "t = " << t;
+        EXPECT_FALSE(planner.loopClosureActive());
+        EXPECT_TRUE(planner.inLoopClosureCooldown(1, t));
+    }
+
+    // Retrigger after it.
+    EXPECT_FALSE(planner.inLoopClosureCooldown(1, 21.1));
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 21.1, &stats);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(goals[0].target_landmark_id, 1);
+    EXPECT_TRUE(stats.lc_activated);
+    EXPECT_TRUE(planner.loopClosureActive());
+
+    // reset() forgets the active goal and every cooldown.
+    robot = poseAt(-0.15, 0.05, kRobotZ, 0.0);
+    planner.plan(s.view, &s.occ, robot, s.landmarks, 23.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::REACHED);
+    EXPECT_TRUE(planner.inLoopClosureCooldown(1, 24.0));
+    planner.reset();
+    EXPECT_FALSE(planner.inLoopClosureCooldown(1, 24.0));
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 24.0, &stats);
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+}
+
+TEST(HelixPlannerP1, LifecycleTimeout) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.05, 1.0), 0.30));
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+
+    auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 10.0, &stats);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+
+    // The robot never moves. The goal stays on top for 30 s.
+    for (double t : {12.0, 25.0, 39.9}) {
+        goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, t, &stats);
+        ASSERT_FALSE(goals.empty());
+        EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE) << "t = " << t;
+        EXPECT_EQ(stats.lc_ended, HelixLcEnd::NONE);
+        EXPECT_FALSE(stats.lc_activated);
+    }
+
+    // 30 s after activation: given up, cooldown from now (t = 40.1).
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 40.1, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::TIMEOUT);
+    EXPECT_EQ(stats.lc_ended_landmark_id, 1);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 0u);
+    EXPECT_EQ(countType(goals, Type::OBJECT_REOBSERVATION), 1u);
+
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 55.0, &stats);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 0u);
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 55.2, &stats);
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+}
+
+TEST(HelixPlannerP1, LifecycleTriggerClearsWithoutCooldown) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.05, 1.0), 0.30));
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+
+    auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+
+    // Re-observed: the covariance collapsed.
+    HelixLandmarkList seen = {makeLandmark(1, Eigen::Vector3d(1.05, 0.05, 1.0), 0.01)};
+    goals = planner.plan(s.view, &s.occ, s.robot, seen, 2.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::CLEARED);
+    EXPECT_TRUE(goals.empty());
+    EXPECT_FALSE(planner.loopClosureActive());
+    EXPECT_FALSE(planner.inLoopClosureCooldown(1, 2.0));
+
+    // It drifts again right away: no cooldown stands in the way.
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 4.0, &stats);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+
+    // The landmark disappears from the list: cleared as well.
+    goals = planner.plan(s.view, &s.occ, s.robot, HelixLandmarkList(), 6.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::CLEARED);
+    EXPECT_FALSE(planner.inLoopClosureCooldown(1, 6.0));
+
+    // The landmark estimate jumps while the goal is active: the stored
+    // viewpoint no longer stands off the landmark, so a new one is taken.
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 8.0, &stats);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    const Eigen::Isometry3d before = goals[0].pose;
+    HelixLandmarkList moved = {makeLandmark(1, Eigen::Vector3d(0.05, 1.05, 1.0), 0.30)};
+    goals = planner.plan(s.view, &s.occ, s.robot, moved, 10.0, &stats);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::NONE);
+    EXPECT_FALSE(stats.lc_activated);  // still the same active goal
+    EXPECT_FALSE(goals[0].pose.matrix() == before.matrix());
+    EXPECT_NEAR(horizontalDistance(goals[0].pose.translation(), moved[0].position), 1.2, 1e-9);
+    EXPECT_TRUE(planner.activeLoopClosureViewpoint().matrix() == goals[0].pose.matrix());
+}
+
+TEST(HelixPlannerP1, OnlyTheTopGoalGetsACooldown) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.55, 1.0), 0.30));
+    s.landmarks.push_back(makeLandmark(2, Eigen::Vector3d(0.55, -1.05, 1.0), 0.30));
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+
+    auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_EQ(countType(goals, Type::LOOP_CLOSURE), 2u);
+    ASSERT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    const int first = goals[0].target_landmark_id;
+    const int second = (first == 1) ? 2 : 1;
+    EXPECT_EQ(planner.activeLoopClosureLandmark(), first);
+
+    // Still two loop-closure goals; the active one stays on top.
+    goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 2.0, &stats);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 2u);
+    EXPECT_EQ(goals[0].target_landmark_id, first);
+
+    // Reach the first one. Only it cools down; the second takes over at once.
+    const Eigen::Isometry3d at_goal = goals[0].pose;
+    goals = planner.plan(s.view, &s.occ, at_goal, s.landmarks, 4.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::REACHED);
+    EXPECT_EQ(stats.lc_ended_landmark_id, first);
+    EXPECT_TRUE(planner.inLoopClosureCooldown(static_cast<uint32_t>(first), 4.0));
+    EXPECT_FALSE(planner.inLoopClosureCooldown(static_cast<uint32_t>(second), 4.0));
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(goals[0].target_landmark_id, second);
+    EXPECT_TRUE(stats.lc_activated);
+    EXPECT_EQ(countType(goals, Type::LOOP_CLOSURE), 1u);
+}
+
+TEST(HelixPlannerP1, PreviewKeepsStateAndClockReset) {
+    Scene s(false);
+    s.landmarks.push_back(makeLandmark(1, Eigen::Vector3d(1.05, 0.05, 1.0), 0.30));
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+
+    // preview() gives what plan() would, and changes nothing.
+    const auto previewed = planner.preview(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_FALSE(previewed.empty());
+    EXPECT_EQ(previewed[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+    EXPECT_FALSE(planner.loopClosureActive());
+    const auto planned = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    EXPECT_TRUE(sameList(previewed, planned));
+    EXPECT_TRUE(planner.loopClosureActive());
+
+    // A preview from the goal pose does not complete the active goal.
+    planner.preview(s.view, &s.occ, planned[0].pose, s.landmarks, 2.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::REACHED);
+    EXPECT_TRUE(planner.loopClosureActive());
+    EXPECT_FALSE(planner.inLoopClosureCooldown(1, 2.0));
+
+    // plan() does. Then the clock jumps back (a restarted bag): state is reset.
+    planner.plan(s.view, &s.occ, planned[0].pose, s.landmarks, 100.0, &stats);
+    EXPECT_EQ(stats.lc_ended, HelixLcEnd::REACHED);
+    EXPECT_TRUE(planner.inLoopClosureCooldown(1, 101.0));
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 50.0, &stats);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);
+    EXPECT_TRUE(stats.lc_activated);
+}
+
+TEST(HelixPlannerP1, InvalidDirectViewpointFallsBackToTheRing) {
+    Scene s(false);
+    // A pillar of stored cells exactly where the direct viewpoint would be.
+    for (int iz = 0; iz <= 23; ++iz) {
+        s.view.upsert(s.view.centerOf(key(2, 0, iz)), makeCell(2, 0.05f, 100));
+    }
+    s.view.finalize();
+    const HelixLandmark lm = makeLandmark(1, Eigen::Vector3d(1.45, 0.05, 1.0), 0.30);
+    s.landmarks.push_back(lm);
+
+    HelixPlanner planner(openConfig());
+    const Eigen::Vector3d direct(0.25, 0.05, kRobotZ);
+    ASSERT_FALSE(planner.utility().viewpointValid(s.view, &s.occ, direct));
+    const auto unscored = planner.loopClosureCandidates(s.robot, s.landmarks, 0.0);
+    ASSERT_EQ(unscored.size(), 9u);
+    EXPECT_NEAR((unscored[0].pose.translation() - direct).norm(), 0.0, 1e-9);
+
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_EQ(goals.size(), 1u);
+    const HelixCandidate& g = goals[0];
+    EXPECT_EQ(g.type, Type::LOOP_CLOSURE);
+    EXPECT_EQ(g.target_landmark_id, 1);
+    EXPECT_GT((g.pose.translation() - direct).norm(), 0.5);
+    EXPECT_NEAR(horizontalDistance(g.pose.translation(), lm.position), 1.2, 1e-9);
+    EXPECT_NEAR(facingCosine(g.pose, lm.position), 1.0, 1e-9);
+    EXPECT_TRUE(planner.utility().viewpointValid(s.view, &s.occ, g.pose.translation()));
+
+    // Direct + 8 ring samples were tried; the ring samples at 180 deg (the
+    // pillar) and at 0 / 45 / 315 deg (outside the room) are invalid.
+    const HelixTierStats& t = stats.tier(Type::LOOP_CLOSURE);
+    EXPECT_EQ(t.generated, 9);
+    EXPECT_EQ(t.rejected_invalid, 5);
+    EXPECT_EQ(t.valid, 4);
+    EXPECT_EQ(t.proposed, 1);
+    EXPECT_EQ(t.returned, 1);
+
+    // It is the best of the surviving ring samples.
+    int num_valid = 0;
+    const double best =
+        bestRingScore(planner, s, lm.position, 1.2, Type::LOOP_CLOSURE, &num_valid);
+    EXPECT_EQ(num_valid, 4);
+    EXPECT_DOUBLE_EQ(g.score, best);
+
+    // The fallback viewpoint is the one kept while the goal is active.
+    EXPECT_TRUE(planner.activeLoopClosureViewpoint().matrix() == g.pose.matrix());
+    const auto again = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 2.0, &stats);
+    ASSERT_EQ(again.size(), 1u);
+    EXPECT_TRUE(again[0].pose.matrix() == g.pose.matrix());
+    EXPECT_EQ(stats.tier(Type::LOOP_CLOSURE).generated, 1);  // stored viewpoint only
+}
+
+// =============================================================================
+// P2: object re-observation
+// =============================================================================
+
+TEST(HelixPlannerP2, ThresholdsAndP1Exclusion) {
+    Scene s(false);
+    const HelixLandmark reobs = makeLandmark(10, Eigen::Vector3d(0.55, 0.55, 1.0), 0.20);
+    s.landmarks.push_back(reobs);
+    s.landmarks.push_back(makeLandmark(11, Eigen::Vector3d(-0.55, 0.55, 1.0), 0.15));
+    s.landmarks.push_back(makeLandmark(12, Eigen::Vector3d(-0.55, -0.55, 1.0), 0.20, false));
+    s.landmarks.push_back(makeLandmark(13, Eigen::Vector3d(1.05, -0.55, 1.0), 0.30));
+    // Behind the east wall: every P1 viewpoint (1.2 m) is invalid, one P2
+    // viewpoint (1.5 m, back inside the room) is valid.
+    const HelixLandmark hidden = makeLandmark(14, Eigen::Vector3d(3.05, 0.05, 1.0), 0.30);
+    s.landmarks.push_back(hidden);
+
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    expectConsistentStats(stats, goals.size());
+
+    const auto types = typesByLandmark(goals);
+    const std::set<Type> lc = {Type::LOOP_CLOSURE};
+    const std::set<Type> reobs_only = {Type::OBJECT_REOBSERVATION};
+    ASSERT_EQ(types.count(10), 1u);
+    EXPECT_EQ(types.at(10), reobs_only);
+    EXPECT_EQ(types.count(11), 0u);  // 0.15 is not above tau_obs
+    EXPECT_EQ(types.count(12), 0u);  // not confirmed
+    ASSERT_EQ(types.count(13), 1u);
+    EXPECT_EQ(types.at(13), lc);     // handled by P1: no P2 goal
+    ASSERT_EQ(types.count(14), 1u);
+    EXPECT_EQ(types.at(14), reobs_only);  // P1 produced nothing: P2 takes it
+    EXPECT_EQ(goals.size(), 3u);
+
+    const HelixTierStats& p1 = stats.tier(Type::LOOP_CLOSURE);
+    EXPECT_EQ(p1.generated, 1 + 9);  // landmark 13 direct; landmark 14 direct + ring
+    EXPECT_EQ(p1.rejected_invalid, 9);
+    EXPECT_EQ(p1.proposed, 1);
+    const HelixTierStats& p2 = stats.tier(Type::OBJECT_REOBSERVATION);
+    EXPECT_EQ(p2.generated, 16);  // two landmarks x 8 ring samples
+    EXPECT_EQ(p2.proposed, 2);
+
+    for (const auto& g : ofType(goals, Type::OBJECT_REOBSERVATION)) {
+        const HelixLandmark& lm = (g.target_landmark_id == 10) ? reobs : hidden;
+        EXPECT_NEAR(horizontalDistance(g.pose.translation(), lm.position), 1.5, 1e-9);
+        EXPECT_NEAR(facingCosine(g.pose, lm.position), 1.0, 1e-9);
+        EXPECT_DOUBLE_EQ(g.pose.translation().z(), kRobotZ);
+        // The best-utility valid viewpoint of the N_v = 8 ring samples.
+        int num_valid = 0;
+        const double best = bestRingScore(planner, s, lm.position, 1.5,
+                                          Type::OBJECT_REOBSERVATION, &num_valid);
+        EXPECT_DOUBLE_EQ(g.score, best);
+        if (g.target_landmark_id == 14) {
+            EXPECT_EQ(num_valid, 1);
+            EXPECT_NEAR(g.pose.translation().x(), 1.55, 1e-9);
+        } else {
+            EXPECT_EQ(num_valid, 6);
+        }
+    }
+
+    // The unscored generator honours the exclusion list.
+    const auto unscored = planner.reobservationCandidates(s.robot, s.landmarks, {13});
+    EXPECT_EQ(unscored.size(), 16u);
+    for (const auto& c : unscored) {
+        EXPECT_TRUE(c.target_landmark_id == 10 || c.target_landmark_id == 14);
+        EXPECT_FALSE(c.preferred);
+    }
+    EXPECT_EQ(planner.reobservationCandidates(s.robot, s.landmarks, {}).size(), 24u);
+}
+
+// =============================================================================
+// P3: semantic uncertainty at the coarse level
+// =============================================================================
+
+TEST(HelixPlannerP3, CoarseLevelAggregation) {
+    HelixMapView view(0.1);
+    const auto put = [&](int x, int y, int z, float vacuity) {
+        view.upsert(view.centerOf(key(x, y, z)), makeCell(0, vacuity, 0));
+    };
+    put(0, 0, 0, 0.5f);
+    put(3, 3, 3, 0.25f);    // same coarse cell (0,0,0)
+    put(4, 0, 0, 1.0f);     // coarse (1,0,0)
+    put(-1, -1, -1, 0.75f); // coarse (-1,-1,-1)
+    put(-4, -4, -4, 0.25f); // coarse (-1,-1,-1)
+    put(-5, 0, 0, 0.125f);  // coarse (-2,0,0)
+    view.finalize();
+
+    const auto cells = HelixPlanner::coarseCells(view, 4);
+    ASSERT_EQ(cells.size(), 4u);
+    // Sorted by key.
+    EXPECT_TRUE(cells[0].key == key(-2, 0, 0));
+    EXPECT_TRUE(cells[1].key == key(-1, -1, -1));
+    EXPECT_TRUE(cells[2].key == key(0, 0, 0));
+    EXPECT_TRUE(cells[3].key == key(1, 0, 0));
+    EXPECT_DOUBLE_EQ(cells[0].vacuity, 0.125);
+    EXPECT_DOUBLE_EQ(cells[1].vacuity, 0.5);
+    EXPECT_DOUBLE_EQ(cells[2].vacuity, 0.375);  // mean of its two fine cells
+    EXPECT_DOUBLE_EQ(cells[3].vacuity, 1.0);
+    EXPECT_EQ(cells[1].num_cells, 2);
+    EXPECT_EQ(cells[3].num_cells, 1);
+    // Coarse voxel centres: 0.4 m cells with origin 0.
+    EXPECT_NEAR((cells[2].center - Eigen::Vector3d(0.2, 0.2, 0.2)).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((cells[1].center - Eigen::Vector3d(-0.2, -0.2, -0.2)).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((cells[0].center - Eigen::Vector3d(-0.6, 0.2, 0.2)).norm(), 0.0, 1e-12);
+
+    // Factor 1 is the fine level.
+    EXPECT_EQ(HelixPlanner::coarseCells(view, 1).size(), view.size());
+}
+
+TEST(HelixPlannerP3, SeedsThresholdAndMinClusterSize) {
+    HelixMapView view(0.1);
+    const auto putCoarse = [&](int cx, int cy, int cz, float vacuity) {
+        // One fine cell is enough to define the coarse cell's mean.
+        view.upsert(view.centerOf(key(4 * cx, 4 * cy, 4 * cz)), makeCell(0, vacuity, 0));
+    };
+    putCoarse(0, 0, 0, 0.9f);
+    putCoarse(1, 0, 0, 0.5f);    // 0.4 m from the first: same cluster
+    putCoarse(10, 0, 0, 0.25f);  // exactly tau: not a seed (strict)
+    putCoarse(11, 0, 0, 0.25f);
+    putCoarse(20, 0, 0, 0.8f);   // isolated seed: below min_cluster_size
+    putCoarse(30, 0, 0, 0.1f);
+    view.finalize();
+
+    const HelixPlanner planner;
+    size_t num_seeds = 0;
+    const auto clusters = planner.clusterVacuity(view, &num_seeds);
+    EXPECT_EQ(num_seeds, 3u);
+    ASSERT_EQ(clusters.size(), 1u);
+    const HelixCluster& c = clusters[0];
+    ASSERT_EQ(c.members.size(), 2u);
+    // Seeds are taken in descending vacuity: the 0.9 cell seeds the cluster.
+    EXPECT_NEAR((c.seed - Eigen::Vector3d(0.2, 0.2, 0.2)).norm(), 0.0, 1e-12);
+    // Vacuity-weighted centroid and mean vacuity.
+    const double w0 = static_cast<double>(0.9f), w1 = 0.5;
+    EXPECT_NEAR(c.centroid.x(), (w0 * 0.2 + w1 * 0.6) / (w0 + w1), 1e-9);
+    EXPECT_NEAR(c.centroid.y(), 0.2, 1e-12);
+    EXPECT_NEAR(c.mean_vacuity, (w0 + w1) / 2.0, 1e-9);
+
+    // min_cluster_size is counted in coarse cells.
+    HelixPlannerConfig config;
+    config.min_cluster_size = 1;
+    EXPECT_EQ(HelixPlanner(config).clusterVacuity(view).size(), 2u);
+    config.min_cluster_size = 3;
+    EXPECT_TRUE(HelixPlanner(config).clusterVacuity(view).empty());
+
+    // A coarse cell is judged by the MEAN of its fine cells: one hot fine
+    // cell among confident ones does not make a seed.
+    HelixMapView diluted(0.1);
+    for (int cx = 0; cx < 2; ++cx) {
+        diluted.upsert(diluted.centerOf(key(4 * cx, 0, 0)), makeCell(0, 0.9f, 0));
+        for (int i = 1; i < 4; ++i) {
+            diluted.upsert(diluted.centerOf(key(4 * cx + i, 0, 0)), makeCell(0, 0.0f, 0));
+        }
+    }
+    diluted.finalize();
+    EXPECT_TRUE(planner.clusterVacuity(diluted, &num_seeds).empty());  // mean 0.225
+    EXPECT_EQ(num_seeds, 0u);
+    config = HelixPlannerConfig();
+    config.coarse_factor = 1;  // on the fine level the hot cells are seeds
+    HelixPlanner(config).clusterVacuity(diluted, &num_seeds);
+    EXPECT_EQ(num_seeds, 2u);
+}
+
+TEST(HelixPlannerP3, GoalAtTheHighVacuityPatch) {
+    const Scene s(false, true);
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    expectConsistentStats(stats, goals.size());
+
+    EXPECT_EQ(stats.num_high_vacuity_cells, 4u);  // coarse cells
+    EXPECT_EQ(stats.num_vacuity_clusters, 1u);
+    ASSERT_EQ(goals.size(), 1u);
+    const HelixCandidate& g = goals[0];
+    EXPECT_EQ(g.type, Type::SEMANTIC_UNCERTAINTY);
+    EXPECT_EQ(g.target_landmark_id, -1);
+    EXPECT_NEAR(g.target_vacuity, 0.9, 1e-6);
+    EXPECT_NEAR((g.target - Eigen::Vector3d(-2.2, 0.0, 1.2)).norm(), 0.0, 1e-6);
+    EXPECT_NEAR(horizontalDistance(g.pose.translation(), g.target), 1.5, 1e-9);
+    EXPECT_NEAR(facingCosine(g.pose, g.target), 1.0, 1e-9);
+    EXPECT_GT(g.terms.ig, 0.0);  // it sees the uncertain cells
+    EXPECT_DOUBLE_EQ(g.score, bestRingScore(planner, s, g.target, 1.5,
+                                            Type::SEMANTIC_UNCERTAINTY));
+    EXPECT_EQ(stats.tier(Type::SEMANTIC_UNCERTAINTY).generated, 8);
+    EXPECT_GT(stats.total_map_vacuity, 0.0);
+    EXPECT_NEAR(stats.mean_cell_vacuity, stats.total_map_vacuity / s.view.size(), 1e-12);
+
+    // The same patch at vacuity 0.25 (= tau, not above): no seed, no goal.
+    Scene calm(false);
+    auto cells = shellCells(false);
+    addWestPatch(cells, 0.25f);
+    calm.view.clear();
+    fill(calm.view, cells);
+    EXPECT_TRUE(planner.plan(calm.view, &calm.occ, calm.robot, {}, 2.0, &stats).empty());
+    EXPECT_EQ(stats.num_high_vacuity_cells, 0u);
+}
+
+TEST(HelixPlannerP3, ClustersDoNotDependOnInsertionOrder) {
+    // The room shell with a seeded random vacuity on every cell.
+    auto cells = shellCells(true);
+    std::mt19937 rng(20261113u);
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    for (auto& entry : cells) {
+        // Patchy: vacuity is high in some 0.8 m blocks, low elsewhere.
+        const int block = (entry.first.x + 64) / 8 + 3 * ((entry.first.y + 64) / 8) +
+                          5 * ((entry.first.z + 64) / 8);
+        const float base = (block % 3 == 0) ? 0.55f : 0.1f;
+        entry.second.vacuity = std::min(1.0f, base + 0.4f * uniform(rng));
+    }
+    auto shuffled = cells;
+    std::shuffle(shuffled.begin(), shuffled.end(), rng);
+
+    HelixMapView a(0.1), b(0.1);
+    fill(a, cells);
+    fill(b, shuffled);
+    ASSERT_EQ(a.size(), b.size());
+
+    // The two views really iterate in different orders.
+    bool same_order = true;
+    for (auto ia = a.cells().begin(), ib = b.cells().begin(); ia != a.cells().end();
+         ++ia, ++ib) {
+        if (!(ia->first == ib->first)) {
+            same_order = false;
+            break;
+        }
+    }
+    EXPECT_FALSE(same_order) << "the shuffle did not change the hash iteration order";
+
+    const HelixPlanner planner(openConfig());
+    size_t seeds_a = 0, seeds_b = 0;
+    const auto ca = planner.clusterVacuity(a, &seeds_a);
+    const auto cb = planner.clusterVacuity(b, &seeds_b);
+    EXPECT_GT(seeds_a, 20u);
+    EXPECT_EQ(seeds_a, seeds_b);
+    ASSERT_GE(ca.size(), 3u);
+    ASSERT_EQ(ca.size(), cb.size());
+    for (size_t i = 0; i < ca.size(); ++i) {
+        EXPECT_TRUE(ca[i].seed == cb[i].seed);
+        EXPECT_TRUE(ca[i].centroid == cb[i].centroid);  // bitwise
+        EXPECT_EQ(ca[i].mean_vacuity, cb[i].mean_vacuity);
+        ASSERT_EQ(ca[i].members.size(), cb[i].members.size());
+        for (size_t j = 0; j < ca[i].members.size(); ++j) {
+            EXPECT_TRUE(ca[i].members[j] == cb[i].members[j]);
+            EXPECT_EQ(ca[i].weights[j], cb[i].weights[j]);
+        }
+    }
+
+    const auto coarse_a = HelixPlanner::coarseCells(a, 4);
+    const auto coarse_b = HelixPlanner::coarseCells(b, 4);
+    ASSERT_EQ(coarse_a.size(), coarse_b.size());
+    for (size_t i = 0; i < coarse_a.size(); ++i) {
+        EXPECT_TRUE(coarse_a[i].key == coarse_b[i].key);
+        EXPECT_EQ(coarse_a[i].vacuity, coarse_b[i].vacuity);
+    }
+
+    // And so are the goals of a whole cycle.
+    HelixOccupancy occ;
+    carveRoom(occ, true);
+    const Eigen::Isometry3d robot = poseAt(-1.05, 0.05, kRobotZ);
+    HelixPlanner pa(openConfig()), pb(openConfig());
+    const auto ga = pa.plan(a, &occ, robot, {}, 0.0);
+    const auto gb = pb.plan(b, &occ, robot, {}, 0.0);
+    EXPECT_GE(countType(ga, Type::SEMANTIC_UNCERTAINTY), 3u);
+    EXPECT_TRUE(sameList(ga, gb));
+}
+
+// =============================================================================
+// P4: frontiers
+// =============================================================================
+
+TEST(HelixPlannerP4, NoFrontierInAClosedRoom) {
+    const Scene s(false);
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    EXPECT_TRUE(goals.empty());
+    EXPECT_EQ(stats.num_frontier_cells, 0u);
+    EXPECT_EQ(stats.num_frontier_clusters, 0u);
+    EXPECT_FALSE(stats.legacy_frontiers_used);
+    EXPECT_EQ(stats.tier(Type::FRONTIER).generated, 0);
+    EXPECT_TRUE(planner.frontierCandidates(s.view, &s.occ, s.robot).empty());
+
+    // Without the free-space layer the legacy surface rule runs, and it calls
+    // every floor voxel of the closed room a frontier (40 x 40).
+    planner.plan(s.view, nullptr, s.robot, s.landmarks, 2.0, &stats);
+    EXPECT_TRUE(stats.legacy_frontiers_used);
+    EXPECT_EQ(stats.num_frontier_cells, 1600u);
+    EXPECT_GT(stats.num_frontier_clusters, 0u);
+    EXPECT_GT(stats.tier(Type::FRONTIER).generated, 0);
+}
+
+TEST(HelixPlannerP4, FrontiersOnlyAtTheRoomOpening) {
+    const Scene s(true);
+    HelixPlanner planner(openConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    expectConsistentStats(stats, goals.size());
+
+    EXPECT_FALSE(stats.legacy_frontiers_used);
+    EXPECT_GT(stats.num_frontier_cells, 0u);
+    EXPECT_GE(stats.num_frontier_clusters, 1u);
+    EXPECT_LE(stats.num_frontier_clusters, 15u);
+
+    // Every frontier voxel is beyond the door plane, inside the altitude band.
+    size_t num_cells = 0;
+    bool legacy = true;
+    const auto clusters = planner.clusterFrontiers(s.view, &s.occ, kRobotZ, &num_cells, &legacy);
+    EXPECT_FALSE(legacy);
+    EXPECT_EQ(num_cells, stats.num_frontier_cells);
+    EXPECT_EQ(clusters.size(), stats.num_frontier_clusters);
+    for (const auto& p : s.occ.frontierVoxels(kRobotZ - 0.3, kRobotZ + 0.3)) {
+        EXPECT_GT(p.x(), 2.0) << "frontier inside the room at " << p.transpose();
+        EXPECT_GE(p.z(), kRobotZ - 0.3 - 1e-9);
+        EXPECT_LE(p.z(), kRobotZ + 0.3 + 1e-9);
+    }
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        EXPECT_GE(clusters[i].members.size(), 5u);
+        EXPECT_GT(clusters[i].centroid.x(), 2.0);
+        if (i > 0) {
+            EXPECT_GE(clusters[i - 1].members.size(), clusters[i].members.size());
+        }
+        for (const auto& m : clusters[i].members) {
+            EXPECT_LE((m - clusters[i].seed).norm(), 0.5 + 1e-12);
+        }
+    }
+
+    // Frontier goals exist, look at the opening from a valid pose.
+    ASSERT_GE(goals.size(), 1u);
+    const double standoff = 0.7 * planner.config().utility.sensor.range;
+    for (const auto& g : goals) {
+        EXPECT_EQ(g.type, Type::FRONTIER);
+        EXPECT_EQ(g.target_landmark_id, -1);
+        EXPECT_GT(g.target.x(), 2.0);
+        EXPECT_NEAR(horizontalDistance(g.pose.translation(), g.target), standoff, 1e-9);
+        EXPECT_NEAR(facingCosine(g.pose, g.target), 1.0, 1e-9);
+        EXPECT_TRUE(s.occ.isFree(g.pose.translation()));
+        EXPECT_TRUE(planner.utility().viewpointValid(s.view, &s.occ, g.pose.translation()));
+    }
+    EXPECT_EQ(static_cast<size_t>(stats.tier(Type::FRONTIER).generated),
+              8 * stats.num_frontier_clusters);
+
+    // Several standoff radii: one group per cluster, 8 samples per radius.
+    HelixPlannerConfig config = openConfig();
+    config.frontier_standoff_factors = {0.2, 0.4, 0.7};
+    HelixPlanner multi(config);
+    const auto unscored = multi.frontierCandidates(s.view, &s.occ, s.robot);
+    EXPECT_EQ(unscored.size(), 24 * clusters.size());
+    const auto multi_goals = multi.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    EXPECT_LE(multi_goals.size(), clusters.size());  // still one goal per cluster
+    EXPECT_GE(multi_goals.size(), goals.size());
+    std::set<long> radii;
+    for (const auto& g : multi_goals) {
+        radii.insert(std::lround(horizontalDistance(g.pose.translation(), g.target) * 1e6));
+    }
+    for (long r : radii) {
+        EXPECT_TRUE(r == std::lround(0.9e6) || r == std::lround(1.8e6) ||
+                    r == std::lround(3.15e6));
+    }
+    // An empty list means the default 0.7.
+    config.frontier_standoff_factors.clear();
+    EXPECT_TRUE(sameList(HelixPlanner(config).plan(s.view, &s.occ, s.robot, {}, 0.0), goals));
+
+    // A robot far above or below the opening has no frontier in its band.
+    EXPECT_TRUE(planner.clusterFrontiers(s.view, &s.occ, 6.0, &num_cells).empty());
+    EXPECT_EQ(num_cells, 0u);
+}
+
+// =============================================================================
+// Whole cycle
+// =============================================================================
+
+TEST(HelixPlannerCycle, EachEnableFlagRemovesExactlyItsTier) {
+    const Scene s = fullScene();
+    HelixPlanner full(openConfig());
+    const auto all = full.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    const std::vector<Type> types = {Type::LOOP_CLOSURE, Type::OBJECT_REOBSERVATION,
+                                     Type::SEMANTIC_UNCERTAINTY, Type::FRONTIER};
+    for (Type t : types) {
+        ASSERT_GE(countType(all, t), 1u) << "tier " << static_cast<int>(t);
+    }
+    EXPECT_EQ(countType(all, Type::LOOP_CLOSURE), 1u);
+    EXPECT_EQ(countType(all, Type::OBJECT_REOBSERVATION), 1u);
+
+    for (Type off : types) {
+        SCOPED_TRACE(::testing::Message() << "disabled tier " << static_cast<int>(off));
+        HelixPlannerConfig config = openConfig();
+        config.enable_p1 = off != Type::LOOP_CLOSURE;
+        config.enable_p2 = off != Type::OBJECT_REOBSERVATION;
+        config.enable_p3 = off != Type::SEMANTIC_UNCERTAINTY;
+        config.enable_p4 = off != Type::FRONTIER;
+        HelixPlanner planner(config);
+        HelixPlanStats stats;
+        const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+
+        EXPECT_EQ(countType(goals, off), 0u);
+        EXPECT_EQ(stats.tier(off).generated, 0);
+        for (Type keep : types) {
+            if (keep == off) continue;
+            auto expected = ofType(all, keep);
+            auto got = ofType(goals, keep);
+            if (off == Type::LOOP_CLOSURE && keep == Type::OBJECT_REOBSERVATION) {
+                // Without P1 the drifted landmark is re-observed by P2 instead.
+                ASSERT_EQ(got.size(), 2u);
+                EXPECT_EQ(typesByLandmark(goals).at(1).count(Type::OBJECT_REOBSERVATION), 1u);
+                got.erase(std::remove_if(got.begin(), got.end(),
+                                         [](const HelixCandidate& c) {
+                                             return c.target_landmark_id == 1;
+                                         }),
+                          got.end());
+            }
+            EXPECT_TRUE(sameList(expected, got)) << "tier " << static_cast<int>(keep);
+        }
+        if (off == Type::LOOP_CLOSURE) {
+            EXPECT_FALSE(planner.loopClosureActive());
+            EXPECT_FALSE(stats.lc_preempted);
+        }
+    }
+
+    // Everything off: nothing.
+    HelixPlannerConfig none = openConfig();
+    none.enable_p1 = none.enable_p2 = none.enable_p3 = none.enable_p4 = false;
+    EXPECT_TRUE(HelixPlanner(none).plan(s.view, &s.occ, s.robot, s.landmarks, 0.0).empty());
+}
+
+TEST(HelixPlannerCycle, DuplicateGoalsAcrossTiersAreDropped) {
+    // A landmark sitting exactly at the centroid of a vacuity cluster: P2 and
+    // P3 ring the same point and pick the same viewpoint.
+    Scene s(false, true);
+    const auto clusters = HelixPlanner().clusterVacuity(s.view);
+    ASSERT_EQ(clusters.size(), 1u);
+    s.landmarks.push_back(makeLandmark(7, clusters[0].centroid, 0.20));
+
+    HelixPlanner loose(openConfig());  // no de-duplication
+    const auto both = loose.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_EQ(both.size(), 2u);
+    EXPECT_EQ(both[0].type, Type::OBJECT_REOBSERVATION);
+    EXPECT_EQ(both[1].type, Type::SEMANTIC_UNCERTAINTY);
+    EXPECT_TRUE(both[0].pose.matrix() == both[1].pose.matrix());  // the audited duplicate
+    EXPECT_NEAR(both[0].score - both[1].score, 0.1, 1e-12);       // bonus 0.2 vs 0.1
+
+    HelixPlannerConfig config = openConfig();
+    config.dedup_dist = 0.25;
+    HelixPlanner planner(config);
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_EQ(goals.size(), 1u);
+    EXPECT_TRUE(sameCandidate(goals[0], both[0]));  // the better-ranked one is kept
+    EXPECT_EQ(stats.tier(Type::SEMANTIC_UNCERTAINTY).rejected_duplicate, 1);
+    EXPECT_EQ(stats.tier(Type::SEMANTIC_UNCERTAINTY).returned, 0);
+    EXPECT_EQ(stats.tier(Type::OBJECT_REOBSERVATION).returned, 1);
+    expectConsistentStats(stats, goals.size());
+}
+
+TEST(HelixPlannerCycle, NonFiniteInputsGiveNoGoals) {
+    const Scene s = fullScene();
+    HelixPlanStats stats;
+
+    // A NaN weight makes every utility NaN: all candidates are discarded.
+    HelixPlannerConfig config = openConfig();
+    config.utility.weights.w_mc = kNaN;
+    HelixPlanner broken(config);
+    EXPECT_TRUE(broken.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats).empty());
+    EXPECT_TRUE(stats.input_valid);
+    int nonfinite = 0, valid = 0;
+    for (const auto& t : stats.tiers) {
+        nonfinite += t.rejected_nonfinite;
+        valid += t.valid;
+    }
+    EXPECT_GT(nonfinite, 0);
+    EXPECT_EQ(valid, 0);
+    expectConsistentStats(stats, 0);
+    EXPECT_FALSE(broken.loopClosureActive());
+
+    // A non-finite robot pose or time: nothing is planned, state untouched.
+    HelixPlanner planner(openConfig());
+    Eigen::Isometry3d bad = s.robot;
+    bad.translation().x() = kNaN;
+    EXPECT_TRUE(planner.plan(s.view, &s.occ, bad, s.landmarks, 0.0, &stats).empty());
+    EXPECT_FALSE(stats.input_valid);
+    bad = s.robot;
+    bad.linear()(0, 0) = kInf;
+    EXPECT_TRUE(planner.plan(s.view, &s.occ, bad, s.landmarks, 0.0, &stats).empty());
+    EXPECT_FALSE(stats.input_valid);
+    EXPECT_TRUE(planner.plan(s.view, &s.occ, s.robot, s.landmarks, kNaN, &stats).empty());
+    EXPECT_FALSE(stats.input_valid);
+    EXPECT_FALSE(planner.loopClosureActive());
+
+    // A landmark with a NaN position is skipped; the others are unaffected.
+    const auto clean = planner.preview(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    HelixLandmarkList with_nan = s.landmarks;
+    with_nan.push_back(makeLandmark(50, Eigen::Vector3d(kNaN, 0.0, 1.0), 0.40));
+    HelixLandmark nan_cov = makeLandmark(51, Eigen::Vector3d(0.05, 0.05, 1.0), 0.40);
+    nan_cov.position_cov.setConstant(kNaN);
+    with_nan.push_back(nan_cov);
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, with_nan, 0.0, &stats);
+    EXPECT_TRUE(stats.input_valid);
+    EXPECT_TRUE(sameList(goals, clean));
+    EXPECT_GT(stats.tier(Type::LOOP_CLOSURE).rejected_nonfinite, 0);
+    for (const auto& g : goals) {
+        EXPECT_TRUE(std::isfinite(g.score));
+        EXPECT_TRUE(g.pose.matrix().allFinite());
+    }
+
+    // An empty map and no landmarks: no goals, no crash.
+    HelixMapView empty(0.1);
+    empty.finalize();
+    EXPECT_TRUE(planner.plan(empty, nullptr, s.robot, {}, 2.0, &stats).empty());
+    EXPECT_DOUBLE_EQ(stats.mean_cell_vacuity, 1.0);
+}
+
+TEST(HelixPlannerCycle, TopKTrimming) {
+    const Scene s = fullScene();
+    HelixPlanner open(openConfig());
+    const auto all = open.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_GE(all.size(), 4u);
+
+    for (int k : {1, 2, 3}) {
+        HelixPlannerConfig config = openConfig();
+        config.max_goals = k;
+        HelixPlanner planner(config);
+        HelixPlanStats stats;
+        const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+        ASSERT_EQ(goals.size(), static_cast<size_t>(k));
+        for (size_t i = 0; i < goals.size(); ++i) {
+            EXPECT_TRUE(sameCandidate(goals[i], all[i]));  // the first K of the full list
+        }
+        EXPECT_EQ(goals[0].type, Type::LOOP_CLOSURE);  // the preempting goal survives
+        expectConsistentStats(stats, goals.size());
+    }
+
+    // The default keeps at most 10.
+    HelixPlanner standard;
+    EXPECT_LE(standard.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0).size(), 10u);
+}
+
+TEST(HelixPlannerCycle, IdenticalRunsGiveIdenticalOutput) {
+    std::vector<std::vector<HelixCandidate>> runs[2];
+    for (auto& run : runs) {
+        // Everything is rebuilt from scratch for each run.
+        const Scene s = fullScene();
+        HelixPlanner planner;  // default config: de-duplication and top-10
+        Eigen::Isometry3d robot = s.robot;
+        for (int step = 0; step < 4; ++step) {
+            const auto goals = planner.plan(s.view, &s.occ, robot, s.landmarks, 2.0 * step);
+            run.push_back(goals);
+            if (!goals.empty()) {
+                robot = goals.front().pose;  // go to the top goal
+            }
+        }
+    }
+    ASSERT_EQ(runs[0].size(), runs[1].size());
+    for (size_t i = 0; i < runs[0].size(); ++i) {
+        EXPECT_FALSE(runs[0][i].empty());
+        EXPECT_TRUE(sameList(runs[0][i], runs[1][i])) << "cycle " << i;
+    }
+
+    // The landmark order in the input does not matter either.
+    Scene s = fullScene();
+    HelixPlanner a(openConfig()), b(openConfig());
+    const auto forward = a.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    std::reverse(s.landmarks.begin(), s.landmarks.end());
+    EXPECT_TRUE(sameList(forward, b.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+
+    // setConfig() changes behaviour and keeps the loop-closure state.
+    ASSERT_TRUE(a.loopClosureActive());
+    HelixPlannerConfig config = a.config();
+    config.max_goals = 1;
+    a.setConfig(config);
+    EXPECT_TRUE(a.loopClosureActive());
+    EXPECT_EQ(a.plan(s.view, &s.occ, s.robot, s.landmarks, 2.0).size(), 1u);
+}
+
+// =============================================================================
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}
