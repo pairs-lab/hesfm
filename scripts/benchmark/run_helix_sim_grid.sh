@@ -31,9 +31,19 @@
 #   --cache-root    HELIX_SIM_CACHE_ROOT     cache written by `prepare`
 #   --bank-dir      HELIX_SIM_BANK_ROOT      <scan>.bank files (model "bank")
 #
-# --label names a variant of the grid (for example a drift level): it is part
-# of the directory and file names (through `run --tag`), so two variants that
-# differ only in the extra arguments do not collide.
+# --label names a variant of the grid (for example a drift level or one
+# configuration of a method): it is part of the directory and file names
+# (through `run --tag`) and of the result ("tag"), so two variants that differ
+# only in the extra arguments do not collide and the summarizer groups them
+# apart (four configurations of one method can share one root).
+#
+# Every call appends one record to <root>/grid_info.json (a JSON list): the
+# git hash the results will carry (HELIX_SIM_GIT_HASH if set, else the git
+# tree of the config), the SHA-256 of the binary and of the config, the
+# protocol switches as the config file sets them (budget.max_steps,
+# budget.path_length_m, episode.start_panorama_frames, episode.no_goal_stop,
+# sim.free_space.carve_max_range, sim.free_space.carve_no_return) and the extra
+# arguments, which override them.
 #
 # Example:
 #   run_helix_sim_grid.sh --root "$RUNS/random_m2" --scans "scene0019_00" \
@@ -60,7 +70,7 @@ DRY_RUN=0
 EXTRA=()
 
 usage() {
-    sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -108,6 +118,76 @@ mkdir -p "$ROOT" || fail "cannot create $ROOT"
 MANIFEST="$ROOT/grid_manifest.tsv"
 if [ ! -f "$MANIFEST" ]; then
     printf 'episode\tscan\tstart\tseed\tpolicy\tsemantic\tlabel\n' > "$MANIFEST"
+fi
+
+# ---- provenance of this call: <root>/grid_info.json ----
+json_str() {  # a JSON string (backslash, quote and control characters escaped)
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\n'/\\n}"
+    printf '"%s"' "$s"
+}
+sha256_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+yaml_value() {  # the value of a unique "key:" line of the config, comment cut
+    awk -v k="$1:" '$1 == k { sub(/#.*/, ""); print $2; exit }' "$CONFIG"
+}
+grid_info_record() {
+    local hash source dirty="false" config_dir
+    if [ -n "${HELIX_SIM_GIT_HASH:-}" ]; then
+        hash="$HELIX_SIM_GIT_HASH"
+        source="environment"
+        case "$hash" in *+dirty) hash="${hash%+dirty}"; dirty="true" ;; esac
+    else
+        config_dir="$(cd "$(dirname "$CONFIG")" && pwd)"
+        hash="$(git -C "$config_dir" rev-parse HEAD 2>/dev/null)"
+        if [ -n "$hash" ]; then
+            source="git"
+            [ -n "$(git -C "$config_dir" status --porcelain --untracked-files=no 2>/dev/null)" ] \
+                && dirty="true"
+        else
+            hash="unknown"
+            source="unknown"
+        fi
+    fi
+    local extra_json="" a
+    for a in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+        extra_json="${extra_json:+$extra_json, }$(json_str "$a")"
+    done
+    printf '{"written_utc": %s, "git_hash": %s, "git_dirty": %s, "git_hash_source": %s,\n' \
+        "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" "$(json_str "$hash")" "$dirty" \
+        "$(json_str "$source")"
+    printf '  "binary": %s, "binary_sha256": %s,\n' "$(json_str "$BINARY")" \
+        "$(json_str "$(sha256_of "$BINARY")")"
+    printf '  "config": %s, "config_sha256": %s,\n' "$(json_str "$CONFIG")" \
+        "$(json_str "$(sha256_of "$CONFIG")")"
+    printf '  "config_protocol": {"max_steps": %s, "path_length_m": %s, ' \
+        "$(json_str "$(yaml_value max_steps)")" "$(json_str "$(yaml_value path_length_m)")"
+    printf '"start_panorama_frames": %s, "no_goal_stop": %s, "carve_max_range": %s, ' \
+        "$(json_str "$(yaml_value start_panorama_frames)")" \
+        "$(json_str "$(yaml_value no_goal_stop)")" "$(json_str "$(yaml_value carve_max_range)")"
+    printf '"carve_no_return": %s},\n' "$(json_str "$(yaml_value carve_no_return)")"
+    printf '  "extra_arguments": [%s], "label": %s,\n' "$extra_json" "$(json_str "$LABEL")"
+    printf '  "scans": %s, "starts": %s, "seeds": %s, "policies": %s, "semantics": %s, ' \
+        "$(json_str "$SCANS")" "$(json_str "$STARTS")" "$(json_str "$SEEDS")" \
+        "$(json_str "$POLICIES")" "$(json_str "$SEMANTICS")"
+    printf '"jobs": %s}' "$JOBS"
+}
+append_grid_info() {
+    local info="$ROOT/grid_info.json" tmp
+    tmp="$(mktemp "$ROOT/.grid_info.XXXXXX")" || return 1
+    if [ -s "$info" ]; then
+        # A JSON list: drop the closing bracket, append the record.
+        sed '$d' "$info" > "$tmp"
+        printf ',\n%s\n]\n' "$(grid_info_record)" >> "$tmp"
+    else
+        printf '[\n%s\n]\n' "$(grid_info_record)" > "$tmp"
+    fi
+    mv "$tmp" "$info"
+}
+if [ "$DRY_RUN" -eq 0 ]; then
+    append_grid_info || fail "cannot write $ROOT/grid_info.json"
 fi
 
 # One finished episode = one result JSON in its directory.

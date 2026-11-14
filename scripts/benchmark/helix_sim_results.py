@@ -17,12 +17,15 @@ compare A B        compare two result JSONs, or two step or cycle logs
                    ``--new-keys`` an object member that only B has is not a
                    difference (B was written by a newer tool).
 table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K (over
-                   V_obs, and over its labelled voxels), Cov.Rate, EpAUC, mIoU
-                   (unobserved = wrong / observed only), ECE, cells and ms per
-                   frame by stage; then the chance level of the vacuity AUPRC
-                   (the misclassification rate), the mean cell vacuity and the
-                   share of cells above 0.25, the primitive gate, and the
-                   evidence-bank statistics of an M2 run. ``--tsv`` saves it.
+                   V_obs, and over its labelled voxels; K is a mean vacuity,
+                   lower is better), Cov.Rate, EpAUC, mIoU (unobserved = wrong /
+                   observed only), ECE, cells and ms per frame by stage; then
+                   the chance level of the vacuity AUPRC (the misclassification
+                   rate), the mean cell vacuity and the share of cells above
+                   0.25, the primitive gate, the evidence-bank statistics of an
+                   M2 run, the step-wise AP of the vacuity (ap_vac, chance =
+                   the same misclassification rate) and the C_s right after the
+                   start panorama (floor). ``--tsv`` saves it.
 
 Example
 -------
@@ -49,7 +52,9 @@ COLUMNS = ("scan", "split", "method", "model", "seed", "frames", "path_m", "full
            "ms_semantic", "ms_mapper", "ms_snapshot", "ms_metrics", "load_start",
            # appended: uncertainty of the map, the 10 % primitive gate, the evidence bank (M2)
            "chance", "cell_vac", "cell_vac_gt025", "obs_vox_vac", "drop_pct", "ms_frame",
-           "bank_miss", "bank_fallback", "angle_mean_deg", "angle_p90_deg", "range_gap_m")
+           "bank_miss", "bank_fallback", "angle_mean_deg", "angle_p90_deg", "range_gap_m",
+           # appended: the protocol amendments (step-wise AP, the start panorama)
+           "ap_vac", "floor")
 
 
 # -----------------------------------------------------------------------------
@@ -289,6 +294,8 @@ def row_of(doc: Dict[str, Any]) -> Dict[str, Any]:
         "angle_mean_deg": _get(doc, "semantic_model", "angle_gap_mean_deg"),
         "angle_p90_deg": _get(doc, "semantic_model", "angle_gap_p90_deg"),
         "range_gap_m": _get(doc, "semantic_model", "range_gap_mean_m"),
+        "ap_vac": final.get("ap_vacuity"),
+        "floor": _get(doc, "panorama", "c_s_after"),
     }
 
 
