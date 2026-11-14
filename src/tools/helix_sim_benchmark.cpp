@@ -28,7 +28,14 @@
  *
  *   run            one planned episode from a frozen start pose: a policy
  *                  proposes ranked goals, the executor moves the camera along
- *                  the oracle path, every frame is fused and measured.
+ *                  the oracle path, every frame is fused and measured. Every
+ *                  policy runs on the same shared layers (helix_sim/layers.h):
+ *                  simulated odometry drift, the free-space layer and the
+ *                  object layer. Policies: helix_full, the ablations abl_p4,
+ *                  abl_p3p4, abl_p2p3p4, abl_p1p2p3 and helix_surface
+ *                  (helix_sim/helix_policy.h), the baselines nearest_frontier,
+ *                  fuel_style (helix_sim/baselines.h) and entropy_ig, and
+ *                  random.
  *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.

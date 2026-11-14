@@ -14,6 +14,10 @@
  *
  * `helix_sim_benchmark run --policy <name>` then finds it. The human replay
  * is not a policy: it is the `replay-human` subcommand.
+ *
+ * Built in: random (here); helix_full, abl_p4, abl_p3p4, abl_p2p3p4,
+ * abl_p1p2p3, helix_surface and entropy_ig (helix_policy.h);
+ * nearest_frontier and fuel_style (baselines.h).
  */
 
 #ifndef HESFM_HELIX_SIM_POLICIES_H
