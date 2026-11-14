@@ -46,11 +46,17 @@ bool parseNumber(const std::string& text, double& value) {
            end != nullptr && *end == '\0' && std::isfinite(value);
 }
 
-/// Every value with 6 significant digits (the effective value, not rounded to mm).
+/// Every value with 3 to 6 decimals: the text of before for a value in mm
+/// (1.000), the effective value of a finer one (0.0525), never rounded to mm.
 std::string listJson(const std::vector<double>& values) {
     std::string out = "[";
     for (std::size_t i = 0; i < values.size(); ++i) {
-        out += (i ? ", " : "") + jsonNumber(values[i]);
+        std::string text = fixed(values[i], 6);
+        const std::size_t dot = text.find('.');
+        while (dot != std::string::npos && text.size() > dot + 4 && text.back() == '0') {
+            text.pop_back();
+        }
+        out += (i ? ", " : "") + text;
     }
     return out + "]";
 }

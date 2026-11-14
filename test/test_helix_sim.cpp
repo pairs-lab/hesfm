@@ -6869,12 +6869,16 @@ TEST(HelixSimBaselines, NearestFrontierRankingAndRadiiAreSettable) {
     EXPECT_EQ(parsed.find("ranking")->string,
               "distance robot to cluster centroid, nearest first");  // as before
     EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(2), 0.5);
-    // The effective radii are recorded unrounded.
+    // The effective radii are recorded unrounded; a value in mm keeps the text
+    // of before (results of the old behaviour compare equal, type included).
     const std::unique_ptr<Policy> fine = make({{"radii", "0.0525:1.25"}}, &error);
     ASSERT_NE(fine, nullptr) << error;
     ASSERT_TRUE(parseJson(fine->describeJson(), parsed, &error)) << error;
     EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(0), 0.0525);
     EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(1), 1.25);
+    EXPECT_NE(fine->describeJson().find("\"radii\": [0.0525, 1.250]"), std::string::npos);
+    EXPECT_NE(by_centroid->describeJson().find("\"radii\": [1.000, 1.500, 0.500]"),
+              std::string::npos);
 }
 
 // fuel_style keeps min_coverage, speed and yaw_rate. yaw_rate = 100 rad/s
