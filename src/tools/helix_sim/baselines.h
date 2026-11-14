@@ -1,0 +1,165 @@
+/**
+ * @file baselines.h
+ * @brief Frontier baselines of the HELIX teleport simulator.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * Both baselines read the same input as HELIX: the free-space layer and the
+ * map view. They share HELIX's tier-4 frontier clustering
+ * (hesfm::HelixPlanner::clusterFrontiers with the planner's parameters: the
+ * flight band, the cluster radius, the minimum size and the cluster cap) and
+ * its viewpoint validity (hesfm::HelixUtility::viewpointValid). A method
+ * differs only in how it picks a viewpoint per cluster and how it ranks the
+ * clusters.
+ *
+ *   nearest_frontier  Yamauchi 1997. Per cluster: ring samples around the
+ *                     centroid facing it, at the first radius of
+ *                     (1.0, 1.5, 0.5) m that has a valid sample; all samples
+ *                     of one ring are equally near the centroid, so the valid
+ *                     one nearest to the robot is taken (the lower sample
+ *                     index wins a tie). Clusters are ranked by the
+ *                     straight-line horizontal distance from the robot to the
+ *                     centroid, nearest first.
+ *
+ *   fuel_style        The planning signal of FUEL (Zhou et al. 2021),
+ *                     re-implemented, greedy instead of a tour. Per cluster:
+ *                     the valid ring samples at 1.0, 1.5 and 2.0 m; the
+ *                     coverage of a sample is the number of the cluster's
+ *                     frontier voxels inside the camera frustum, within range
+ *                     and reached by a ray through free space
+ *                     (HelixOccupancy::castRay); the sample with the largest
+ *                     coverage is kept if it covers at least min_coverage
+ *                     voxels (ties: the lower time cost, then the earlier
+ *                     sample). Clusters are ranked by the time cost
+ *                     max(distance / speed, |yaw change| / yaw_rate),
+ *                     smallest first.
+ *
+ * The third baseline, entropy_ig, is a HELIX method (helix_policy.h).
+ *
+ * Without a free-space layer (PolicyInput::extra == nullptr) both return no
+ * goal.
+ */
+
+#ifndef HESFM_HELIX_SIM_BASELINES_H
+#define HESFM_HELIX_SIM_BASELINES_H
+
+#include "helix_sim/episode.h"
+#include "helix_sim/helix_policy.h"
+#include "helix_sim/policies.h"
+
+#include "hesfm/helix_planner.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace helix_sim {
+
+/// What a frontier baseline found in one planning step.
+struct FrontierPlanInfo {
+    std::size_t frontier_cells = 0;
+    std::size_t clusters = 0;
+    int viewpoints_tested = 0;
+    int viewpoints_valid = 0;
+    int clusters_without_viewpoint = 0;
+};
+
+/// One ranked goal of a frontier baseline.
+struct FrontierGoal {
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    Eigen::Vector3d centroid = Eigen::Vector3d::Zero();  ///< of the cluster it looks at
+    int cluster = -1;       ///< index in the cluster list
+    int cluster_size = 0;   ///< frontier voxels
+    double radius = 0.0;    ///< ring radius of the viewpoint [m]
+    double distance = 0.0;  ///< robot -> centroid, horizontal [m]
+    int coverage = 0;       ///< fuel_style: visible frontier voxels of the cluster
+    double cost = 0.0;      ///< the ranking key (distance [m] or time [s])
+};
+
+// =============================================================================
+// nearest_frontier
+// =============================================================================
+
+struct NearestFrontierConfig {
+    std::vector<double> radii = {1.0, 1.5, 0.5};  ///< [m], tried in this order
+    int num_angles = 12;
+};
+
+class NearestFrontierPolicy : public Policy {
+public:
+    explicit NearestFrontierPolicy(const HelixPolicyConfig& helix,
+                                   const NearestFrontierConfig& config = NearestFrontierConfig());
+
+    std::vector<Goal> plan(const PolicyInput& input) override;
+    std::string name() const override { return "nearest_frontier"; }
+    void onCycle(const CycleFeedback& feedback) override { executed_ = feedback.executed; }
+    std::string describeJson() const override;
+    std::string cycleJson() const override;
+
+    /// The ranked goals of a planning step (what plan() turns into Goals).
+    std::vector<FrontierGoal> rank(const hesfm::HelixMapView& map,
+                                   const hesfm::HelixOccupancy& occupancy,
+                                   const RobotPose& robot, FrontierPlanInfo* info = nullptr) const;
+
+    const std::vector<FrontierGoal>& lastGoals() const { return goals_; }
+
+private:
+    HelixPolicyConfig helix_;
+    NearestFrontierConfig config_;
+    hesfm::HelixPlanner planner_;
+    std::vector<FrontierGoal> goals_;
+    FrontierPlanInfo info_;
+    int executed_ = -1;
+};
+
+// =============================================================================
+// fuel_style
+// =============================================================================
+
+struct FuelStyleConfig {
+    std::vector<double> radii = {1.0, 1.5, 2.0};  ///< [m]
+    int num_angles = 12;
+    int min_coverage = 5;   ///< frontier voxels a viewpoint must see
+    double speed = 0.5;     ///< [m/s], the executor's
+    double yaw_rate = 0.6;  ///< [rad/s], the executor's
+};
+
+class FuelStylePolicy : public Policy {
+public:
+    explicit FuelStylePolicy(const HelixPolicyConfig& helix,
+                             const FuelStyleConfig& config = FuelStyleConfig());
+
+    std::vector<Goal> plan(const PolicyInput& input) override;
+    std::string name() const override { return "fuel_style"; }
+    void onCycle(const CycleFeedback& feedback) override { executed_ = feedback.executed; }
+    std::string describeJson() const override;
+    std::string cycleJson() const override;
+
+    std::vector<FrontierGoal> rank(const hesfm::HelixMapView& map,
+                                   const hesfm::HelixOccupancy& occupancy,
+                                   const RobotPose& robot, FrontierPlanInfo* info = nullptr) const;
+
+    /// Frontier voxels of `members` seen from `viewpoint`: inside the
+    /// frustum, within range, and reached through free space.
+    int coverage(const hesfm::HelixOccupancy& occupancy, const Eigen::Isometry3d& viewpoint,
+                 const std::vector<Eigen::Vector3d>& members) const;
+
+    const std::vector<FrontierGoal>& lastGoals() const { return goals_; }
+    const FuelStyleConfig& config() const { return config_; }
+
+private:
+    HelixPolicyConfig helix_;
+    FuelStyleConfig config_;
+    hesfm::HelixPlanner planner_;
+    std::vector<FrontierGoal> goals_;
+    FrontierPlanInfo info_;
+    int executed_ = -1;
+};
+
+/// Factories used by the policy registry.
+std::unique_ptr<Policy> makeNearestFrontierPolicy(const PolicyOptions& options);
+std::unique_ptr<Policy> makeFuelStylePolicy(const PolicyOptions& options);
+
+}  // namespace helix_sim
+
+#endif  // HESFM_HELIX_SIM_BASELINES_H

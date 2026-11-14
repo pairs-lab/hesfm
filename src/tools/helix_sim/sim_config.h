@@ -20,9 +20,19 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace helix_sim {
+
+/// Ordered "key -> value" pairs; a value is YAML text ("0.05", "[1, 2]").
+using KeyValueList = std::vector<std::pair<std::string, std::string>>;
+
+/// The sun37 task-relevance table of the protocol (37 values).
+std::vector<double> protocolTaskRelevance();
+
+/// The sun37 classes that may form object landmarks (protocol).
+std::vector<int> protocolObjectClasses();
 
 struct SimConfig {
     // ---- sensor and platform ----
@@ -55,10 +65,36 @@ struct SimConfig {
     // ---- split ----
     std::vector<std::string> val_rooms;     ///< room ids, e.g. "0019"
 
+    // ---- shared layers (helix_sim/layers.h) ----
+    /// Simulated odometry drift: variance of the pose-estimate error per
+    /// metre travelled, per axis [m^2/m]. Protocol levels 0, 0.0125, 0.025.
+    double drift_q_xy = 0.0125;
+    /// Yaw drift q_psi [rad^2/m] = this ratio x drift_q_xy (3e-4 at 0.01).
+    double drift_q_psi_per_q_xy = 0.03;
+    double free_space_resolution = 0.1;     ///< [m] voxel of the free-space layer
+    bool objects_enabled = true;            ///< run the object layer
+    std::string objects_base_config = "helix_objects.yaml";  ///< next to the YAML
+    /// Flat "key -> YAML value" pairs applied after the base file, in order.
+    KeyValueList objects_overrides;
+
+    // ---- HELIX planner (helix_sim/helix_policy.h) ----
+    std::string helix_params = "helix_params.yaml";          ///< next to the YAML
+    /// Protocol-forced planner keys, applied after helix_params, in order.
+    KeyValueList helix_forced;
+    /// Command-line overrides ("--set helix.<key>=<value>"), applied last.
+    KeyValueList helix_overrides;
+
     // ---- provenance ----
     std::string path;                 ///< YAML file, empty for built-in defaults
     std::string base_config_path;     ///< resolved base config
-    std::string hash;                 ///< FNV-1a 64 of the YAML and the base config, hex
+    std::string objects_config_path;  ///< resolved objects_base_config
+    std::string helix_params_path;    ///< resolved helix_params
+    /// FNV-1a 64 of the YAML, the mapper base config and, when they can be
+    /// read, the object-layer and planner parameter files; hex.
+    std::string hash;
+
+    /// q_psi [rad^2/m] of the simulated drift.
+    double driftQPsi() const { return drift_q_psi_per_q_xy * drift_q_xy; }
 };
 
 /// Built-in protocol defaults (what config/helix_sim_scannet.yaml spells out).

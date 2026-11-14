@@ -86,3 +86,62 @@ replay:
 
 split:
   val_rooms: ["0019", "0426", "0549"]   # every other room is TEST
+
+# -----------------------------------------------------------------------------
+# Shared layers: every method (HELIX, ablations, baselines) gets the same
+# ones. They are built from the rendered frames only, never from ground truth.
+# -----------------------------------------------------------------------------
+sim:
+  # Simulated odometry. The pose estimate drifts away from the true pose as a
+  # seeded random walk per metre travelled. The dense map and the free-space
+  # layer use the TRUE pose (the protocol isolates planning); the object layer
+  # uses the ESTIMATED pose. Protocol levels of q_xy: 0, 0.0125, 0.025
+  # (command line: --drift-q-xy).
+  drift:
+    q_xy: 0.0125            # [m^2/m] variance per axis per metre travelled
+    q_psi_per_q_xy: 0.03    # yaw: q_psi [rad^2/m] = this * q_xy (3e-4 at q_xy 0.01)
+  # Free space: ray-carved occupancy, one update per rendered frame from the
+  # noisy returns and the no-return rays, out to camera.range_max.
+  free_space:
+    resolution: 0.1         # [m]
+  # Object layer: the library of the live node (config/helix_objects.yaml)
+  # with the sun37 class table. The class of a point is the arg max of the
+  # semantic model's alpha, its vacuity is C / S. The map's q_xy and q_psi_s
+  # are set to the simulated drift (floor 1e-4 and 3e-6 when the drift is 0).
+  objects:
+    enabled: true           # command line: --objects on|off
+    base_config: helix_objects.yaml
+    overrides:
+      loop_closure_mode: correct_robot   # a re-observation corrects the pose estimate
+      num_classes: 37
+      # cabinet bed chair sofa table door window bookshelf picture counter desk
+      # shelves dresser fridge tv whiteboard night_stand toilet sink bathtub
+      object_classes: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 23, 24, 29, 31, 32, 33, 35]
+      structural_classes: [0, 1, 21]     # wall, floor, ceiling
+      merge_groups: [[6, 13]]            # table + desk are one object
+      cuboid_classes: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 23, 24, 29, 31, 32, 33, 35]
+      cylinder_classes: []
+      q_z: 0.0              # the simulated drift is planar ...
+      q_psi_r: 0.0          # ... and grows with distance only
+
+# -----------------------------------------------------------------------------
+# HELIX planner (the policies helix_full, abl_*, helix_surface, entropy_ig and
+# the frontier baselines, which share its clustering and viewpoint validity).
+# Order: config/helix_params.yaml, then the forced keys below, then
+# "--set helix.<key>=<value>" from the command line. The tier switches, the
+# landmarks and the free-space layer are set by the method name.
+# -----------------------------------------------------------------------------
+helix:
+  params: helix_params.yaml
+  forced:
+    map_resolution: 0.05
+    obs_decay: 0.9                    # = map.evidential_ema_decay above
+    sensor_range: 4.5                 # = camera.range_max
+    sensor_fov_h: 1.5184364492        # 87 deg = camera.hfov_deg
+    sensor_fov_v: 1.0122909662        # 58 deg = camera.vfov_deg
+    mount_pitch_down: 0.3490658504    # 20 deg = camera.mount_pitch_deg
+    body_collision: any_cell
+    use_occupancy: true
+    # phi_c for the 37 sun37 classes (wall 0, floor 1, table 6, door 7, window 8,
+    # desk 13, ceiling 21, paper 25, person 30; every other class 0.5).
+    task_relevance: [0.2, 0.7, 0.5, 0.5, 0.5, 0.5, 0.6, 0.8, 0.4, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.2, 0.5, 0.5, 0.5, 0.3, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]

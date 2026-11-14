@@ -157,6 +157,10 @@ struct CycleRecord {
     double c_s = 0.0;            ///< after the step
     double c_m = 0.0;
     double k = 1.0;
+    /// Policy::cycleJson() and PlanningLayers::cycleJson() of this step
+    /// (JSON objects, empty = not written).
+    std::string policy_json;
+    std::string layers_json;
     // ---- volatile ----
     double ms_snapshot = 0.0;
     double ms_plan = 0.0;
@@ -218,6 +222,14 @@ public:
     /// Passed to the policy as PolicyInput::extra (the planner's extra layers).
     void setExtra(void* extra) { extra_ = extra; }
 
+    /// The simulated odometry (optional). Without one the estimated pose of
+    /// every frame is the true pose.
+    void setPoseEstimator(PoseEstimator* estimator) { estimator_ = estimator; }
+
+    /// The planner's extra layers (optional). Their beforePlan() result
+    /// replaces setExtra().
+    void setPlanningLayers(PlanningLayers* layers) { layers_ = layers; }
+
     /// Run one episode from `start` (one frame at the start pose, then
     /// planning steps until a budget, the wall-clock cap or "stuck").
     /// Episode::finish() is left to the caller.
@@ -233,6 +245,8 @@ private:
     Policy& policy_;
     SimRng rng_;
     void* extra_ = nullptr;
+    PoseEstimator* estimator_ = nullptr;
+    PlanningLayers* layers_ = nullptr;
     std::vector<CycleRecord> cycles_;
     std::ofstream cycle_log_;
 };

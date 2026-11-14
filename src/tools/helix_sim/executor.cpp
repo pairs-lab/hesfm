@@ -280,8 +280,14 @@ std::string cycleJson(const CycleRecord& r) {
       << ", \"path_length\": " << fixed(r.path_length, 4)
       << ", \"sim_time\": " << fixed(r.sim_time, 4)
       << ", \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
-      << ", \"k\": " << fixed(r.k, 6)
-      << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
+      << ", \"k\": " << fixed(r.k, 6);
+    if (!r.policy_json.empty()) {
+        o << ", \"policy\": " << r.policy_json;
+    }
+    if (!r.layers_json.empty()) {
+        o << ", \"layers\": " << r.layers_json;
+    }
+    o << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
       << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"select\": " << fixed(r.ms_select, 3)
       << ", \"frames\": " << fixed(r.ms_frames, 3) << "}}}";
     return o.str();
@@ -365,9 +371,18 @@ ExecutorStats Executor::run(const RobotPose& start) {
     // The planner view is rebuilt once per planning step, not per frame.
     episode_.setSnapshotEachStep(false);
 
+    // One frame: the odometry estimate first, then render, fuse, observe.
+    const auto observeAt = [&](const RobotPose& at, double at_path, double at_time,
+                               int64_t noise_step, int64_t noise_frame) {
+        if (estimator_ != nullptr) {
+            episode_.setNextEstimatedPose(estimator_->estimate(at, at_path));
+        }
+        episode_.observe(renderer_, makeBodyPose(at.x, at.y, at.z, at.yaw), at_path, at_time,
+                         noise_step, noise_frame);
+    };
+
     // ---- step 0: one frame at the start pose ----
-    episode_.observe(renderer_, makeBodyPose(pose.x, pose.y, pose.z, pose.yaw), path, sim_time, 0,
-                     0);
+    observeAt(pose, path, sim_time, 0, 0);
     stats.frames = 1;
     stats.stop_reason = "budget_steps";
 
@@ -402,7 +417,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
         input.step = step;
         input.remaining_steps = config_.budget_steps - step + 1;
         input.rng = &rng_;
-        input.extra = extra_;
+        input.extra = layers_ != nullptr ? layers_->beforePlan(input) : extra_;
         t0 = Clock::now();
         const std::vector<Goal> goals = policy_.plan(input);
         rec.ms_plan = msSince(t0);
@@ -436,8 +451,12 @@ ExecutorStats Executor::run(const RobotPose& start) {
         t0 = Clock::now();
         for (std::size_t i = 0; i < motion.frames.size(); ++i) {
             const MotionFrame& f = motion.frames[i];
-            episode_.observe(renderer_, makeBodyPose(f.x, f.y, config_.z_flight, f.yaw),
-                             path + f.arc, sim_time + f.time, step, static_cast<int64_t>(i));
+            RobotPose at;
+            at.x = f.x;
+            at.y = f.y;
+            at.z = config_.z_flight;
+            at.yaw = f.yaw;
+            observeAt(at, path + f.arc, sim_time + f.time, step, static_cast<int64_t>(i));
         }
         rec.ms_frames = msSince(t0);
         const MotionFrame& last = motion.frames.back();
@@ -485,12 +504,6 @@ ExecutorStats Executor::run(const RobotPose& start) {
         stats.ms_select_total += rec.ms_select;
         stats.ms_snapshot_total += rec.ms_snapshot;
 
-        cycles_.push_back(rec);
-        if (cycle_log_.is_open()) {
-            cycle_log_ << cycleJson(rec) << '\n';
-            cycle_log_.flush();
-        }
-
         CycleFeedback feedback;
         feedback.step = step;
         feedback.num_goals = rec.num_goals;
@@ -506,6 +519,16 @@ ExecutorStats Executor::run(const RobotPose& start) {
         feedback.truncated = motion.truncated;
         feedback.pose = pose;
         policy_.onCycle(feedback);
+
+        rec.policy_json = policy_.cycleJson();
+        if (layers_ != nullptr) {
+            rec.layers_json = layers_->cycleJson();
+        }
+        cycles_.push_back(rec);
+        if (cycle_log_.is_open()) {
+            cycle_log_ << cycleJson(rec) << '\n';
+            cycle_log_.flush();
+        }
 
         if (sel.index < 0 && consecutive_fallbacks >= config_.max_fallbacks) {
             stats.stop_reason = "stuck";

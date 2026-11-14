@@ -75,8 +75,97 @@ std::string hex64(uint64_t value) {
     return buf;
 }
 
+std::vector<double> protocolTaskRelevance() {
+    //      wall floor cabinet bed chair sofa table door window bookshelf
+    return {0.2, 0.7, 0.5, 0.5, 0.5, 0.5, 0.6, 0.8, 0.4, 0.5,
+            // picture counter blinds desk shelves curtain dresser pillow mirror floor_mat
+            0.5, 0.5, 0.5, 0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+            // clothes ceiling books fridge tv paper towel shower_curtain box whiteboard
+            0.5, 0.2, 0.5, 0.5, 0.5, 0.3, 0.5, 0.5, 0.5, 0.5,
+            // person night_stand toilet sink lamp bathtub bag
+            0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+}
+
+std::vector<int> protocolObjectClasses() {
+    // cabinet bed chair sofa table door window bookshelf picture counter desk
+    // shelves dresser fridge tv whiteboard night_stand toilet sink bathtub
+    return {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 23, 24, 29, 31, 32, 33, 35};
+}
+
+namespace {
+
+std::string yamlList(const std::vector<int>& values) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        out += (i ? ", " : "") + std::to_string(values[i]);
+    }
+    return out + "]";
+}
+
+std::string yamlList(const std::vector<double>& values) {
+    std::string out = "[";
+    char buf[32];
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        std::snprintf(buf, sizeof(buf), "%.10g", values[i]);
+        out += std::string(i ? ", " : "") + buf;
+    }
+    return out + "]";
+}
+
+/// A YAML value as one line of text that parses back to the same value.
+std::string yamlText(const YAML::Node& node) {
+    YAML::Emitter out;
+    out.SetSeqFormat(YAML::Flow);
+    out.SetMapFormat(YAML::Flow);
+    out << node;
+    return out.c_str();
+}
+
+/// The entries of a map node, in file order.
+bool readKeyValues(const YAML::Node& node, const std::string& section, KeyValueList& out,
+                   std::string& error) {
+    if (!node.IsMap()) {
+        error = section + " must be a map";
+        return false;
+    }
+    out.clear();
+    for (const auto& kv : node) {
+        out.emplace_back(kv.first.as<std::string>(), yamlText(kv.second));
+    }
+    return true;
+}
+
+}  // namespace
+
 SimConfig defaultSimConfig() {
     SimConfig c;
+    // Object layer in the sun37 class space. Structural: wall, floor,
+    // ceiling. table + desk are one object, as in the live defaults.
+    const std::string object_classes = yamlList(protocolObjectClasses());
+    c.objects_overrides = {
+        {"loop_closure_mode", "correct_robot"},
+        {"num_classes", std::to_string(kNumSun37)},
+        {"object_classes", object_classes},
+        {"structural_classes", "[0, 1, 21]"},
+        {"merge_groups", "[[6, 13]]"},
+        {"cuboid_classes", object_classes},
+        {"cylinder_classes", "[]"},
+        // The simulated drift is planar and grows with distance only.
+        {"q_z", "0.0"},
+        {"q_psi_r", "0.0"},
+    };
+    // Protocol-forced planner keys (the names of config/helix_params.yaml).
+    c.helix_forced = {
+        {"map_resolution", "0.05"},
+        {"obs_decay", "0.9"},
+        {"sensor_range", "4.5"},
+        {"sensor_fov_h", "1.5184364492"},      // 87 deg
+        {"sensor_fov_v", "1.0122909662"},      // 58 deg
+        {"mount_pitch_down", "0.3490658504"},  // 20 deg
+        {"body_collision", "any_cell"},
+        {"use_occupancy", "true"},
+        {"task_relevance", yamlList(protocolTaskRelevance())},
+    };
     // Evidential source only, EMA 0.9 (= HELIX gamma), functional layer on
     // with sun37 sets: floor and floor_mat traversable, every other class an
     // obstacle for a flying camera.
@@ -122,7 +211,7 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         std::string err;
         if (!checkKeys(root, "",
                        {"camera", "noise", "platform", "mapper", "semantic", "budget", "motion",
-                        "metrics", "replay", "split"},
+                        "metrics", "replay", "split", "sim", "helix"},
                        err)) {
             return fail(err);
         }
@@ -224,13 +313,56 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
             }
             read(n, "val_rooms", config.val_rooms);
         }
+        if (const YAML::Node n = root["sim"]) {
+            if (!checkKeys(n, "sim", {"drift", "free_space", "objects"}, err)) {
+                return fail(err);
+            }
+            if (const YAML::Node d = n["drift"]) {
+                if (!checkKeys(d, "sim.drift", {"q_xy", "q_psi_per_q_xy"}, err)) {
+                    return fail(err);
+                }
+                read(d, "q_xy", config.drift_q_xy);
+                read(d, "q_psi_per_q_xy", config.drift_q_psi_per_q_xy);
+            }
+            if (const YAML::Node f = n["free_space"]) {
+                if (!checkKeys(f, "sim.free_space", {"resolution"}, err)) {
+                    return fail(err);
+                }
+                read(f, "resolution", config.free_space_resolution);
+            }
+            if (const YAML::Node o = n["objects"]) {
+                if (!checkKeys(o, "sim.objects", {"enabled", "base_config", "overrides"}, err)) {
+                    return fail(err);
+                }
+                read(o, "enabled", config.objects_enabled);
+                read(o, "base_config", config.objects_base_config);
+                if (const YAML::Node v = o["overrides"]) {
+                    if (!readKeyValues(v, "sim.objects.overrides", config.objects_overrides,
+                                       err)) {
+                        return fail(err);
+                    }
+                }
+            }
+        }
+        if (const YAML::Node n = root["helix"]) {
+            if (!checkKeys(n, "helix", {"params", "forced"}, err)) {
+                return fail(err);
+            }
+            read(n, "params", config.helix_params);
+            if (const YAML::Node v = n["forced"]) {
+                if (!readKeyValues(v, "helix.forced", config.helix_forced, err)) {
+                    return fail(err);
+                }
+            }
+        }
     } catch (const YAML::Exception& e) {
         return fail(e.what());
     }
     if (config.camera.width <= 0 || config.camera.height <= 0 ||
         !(config.camera.range_max > config.camera.range_min) || !(config.budget_path_m > 0.0) ||
         !(config.bounds_margin_xy > 0.0) || !(config.bounds_z_max > config.bounds_z_min) ||
-        !(config.replay_frame_rate_hz > 0.0)) {
+        !(config.replay_frame_rate_hz > 0.0) || !(config.drift_q_xy >= 0.0) ||
+        !(config.drift_q_psi_per_q_xy >= 0.0) || !(config.free_space_resolution > 0.0)) {
         return fail("invalid value");
     }
     for (int c : config.scored_classes) {
@@ -246,7 +378,21 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
     if (!readFile(config.base_config_path, base_text)) {
         return fail("cannot read base config " + config.base_config_path);
     }
-    config.hash = hex64(fnv1a64(base_text, fnv1a64(text)));
+    uint64_t hash = fnv1a64(base_text, fnv1a64(text));
+    // The object-layer and planner files change a result too. A missing file
+    // is not an error here: only the runs that need it read it.
+    const auto resolve = [&](const std::string& name) {
+        return name.rfind('/', 0) == 0 ? name : directoryOf(path) + "/" + name;
+    };
+    config.objects_config_path = resolve(config.objects_base_config);
+    config.helix_params_path = resolve(config.helix_params);
+    for (const std::string& extra : {config.objects_config_path, config.helix_params_path}) {
+        std::string extra_text;
+        if (readFile(extra, extra_text)) {
+            hash = fnv1a64(extra_text, hash);
+        }
+    }
+    config.hash = hex64(hash);
     return true;
 }
 

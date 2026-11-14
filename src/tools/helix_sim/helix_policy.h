@@ -1,0 +1,152 @@
+/**
+ * @file helix_policy.h
+ * @brief HELIX as a simulator policy: hesfm::HelixPlanner behind the Policy
+ *        interface, its ablations, and the entropy baseline.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * Planner parameters, in this order:
+ *   1. config/helix_params.yaml (SimConfig::helix_params_path), the file of
+ *      the live node; without a file, the library defaults;
+ *   2. the protocol-forced keys (SimConfig::helix_forced, the "helix.forced"
+ *      section of the simulator YAML);
+ *   3. command-line overrides (SimConfig::helix_overrides, "--set helix.k=v");
+ *   4. the method: the tier switches, whether the planner gets the object
+ *      landmarks, whether it gets the free-space layer, and which uncertainty
+ *      signal it reads. A method-owned key in (3) is an error.
+ *
+ * Methods (the --policy names):
+ *   helix_full     P1 P2 P3 P4, landmarks, free space
+ *   abl_p4         P4 only: frontiers, scored by the full utility
+ *   abl_p3p4       P3 P4, no landmarks ("utility only, no object layer")
+ *   abl_p2p3p4     P2 P3 P4, landmarks
+ *   abl_p1p2p3     P1 P2 P3, landmarks (no frontier tier)
+ *   helix_surface  P1 P2 P3 P4, landmarks, NO free-space layer: the legacy
+ *                  surface-only semantics of the planner
+ *   entropy_ig     P3 P4, no landmarks, on a copy of the map view in which
+ *                  the vacuity of every cell is its normalised class-posterior
+ *                  entropy (the total-entropy signal on identical input). It
+ *                  differs from abl_p3p4 in the uncertainty signal only.
+ *
+ * Frames: the planner runs in the true frame (see layers.h). Its robot pose
+ * is PolicyInput::pose at the flight height, its clock is the simulated time,
+ * and the landmarks are PlannerLayers::landmarks.
+ */
+
+#ifndef HESFM_HELIX_SIM_HELIX_POLICY_H
+#define HESFM_HELIX_SIM_HELIX_POLICY_H
+
+#include "helix_sim/episode.h"
+#include "helix_sim/layers.h"
+#include "helix_sim/policies.h"
+#include "helix_sim/sim_config.h"
+
+#include "hesfm/helix_planner.h"
+
+#include <array>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace helix_sim {
+
+// =============================================================================
+// Methods and configuration
+// =============================================================================
+
+struct HelixMethod {
+    std::string name = "helix_full";
+    bool p1 = true;
+    bool p2 = true;
+    bool p3 = true;
+    bool p4 = true;
+    bool landmarks = true;        ///< the planner gets the object landmarks
+    bool free_space = true;       ///< the planner gets the free-space layer
+    bool entropy_signal = false;  ///< vacuity := normalised class entropy
+};
+
+/// The method of a --policy name; false if the name is not a HELIX method.
+bool findHelixMethod(const std::string& name, HelixMethod& method);
+
+/// Names of the HELIX methods, in the order of the file header.
+std::vector<std::string> helixMethodNames();
+
+struct HelixPolicyConfig {
+    HelixMethod method;
+    hesfm::HelixPlannerConfig planner;
+    double map_resolution = 0.05;  ///< must equal the mapper's resolution
+    bool use_occupancy = true;     ///< the "use_occupancy" key (and method.free_space)
+    /// The forced keys and the overrides that were applied, in order.
+    KeyValueList applied;
+};
+
+/// Apply one flat key of config/helix_params.yaml (`value` is YAML text).
+/// Keys that only concern the ROS node are accepted and ignored.
+bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std::string& value,
+                   std::string* error = nullptr);
+
+/// The planner configuration of a run for `method_name` (steps 1-4 above).
+/// Also used by the frontier baselines, which share the clustering and the
+/// viewpoint validity of HELIX; for those pass any HELIX method name.
+bool loadHelixPolicyConfig(const SimConfig& config, const std::string& method_name,
+                           HelixPolicyConfig& out, std::string* error = nullptr);
+
+/// Planner parameters as one JSON object.
+std::string helixPlannerConfigJson(const HelixPolicyConfig& config);
+
+/// Name of a goal type in the logs: loop_closure, object_reobservation,
+/// semantic_uncertainty, frontier.
+const char* helixGoalTypeName(hesfm::HelixGoalType type);
+
+/// A copy of `map` in which the vacuity of every cell is its entropy.
+/// Cells are inserted in sorted key order.
+hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map);
+
+// =============================================================================
+// Policy
+// =============================================================================
+
+class HelixPolicy : public Policy {
+public:
+    explicit HelixPolicy(const HelixPolicyConfig& config);
+
+    std::vector<Goal> plan(const PolicyInput& input) override;
+    std::string name() const override { return config_.method.name; }
+    void onCycle(const CycleFeedback& feedback) override;
+    std::string describeJson() const override;
+    std::string cycleJson() const override;
+
+    const HelixPolicyConfig& config() const { return config_; }
+    const hesfm::HelixPlanner& planner() const { return planner_; }
+    /// Statistics and ranked candidates of the last plan().
+    const hesfm::HelixPlanStats& lastStats() const { return stats_; }
+    const std::vector<hesfm::HelixCandidate>& lastCandidates() const { return candidates_; }
+
+private:
+    HelixPolicyConfig config_;
+    hesfm::HelixPlanner planner_;
+
+    // ---- last planning step ----
+    hesfm::HelixPlanStats stats_;
+    std::vector<hesfm::HelixCandidate> candidates_;
+    int landmarks_given_ = 0;
+    bool used_free_space_ = false;
+    int executed_ = -1;
+
+    // ---- episode totals ----
+    int cycles_ = 0;
+    int cycles_with_lc_active_ = 0;
+    int lc_activations_ = 0;
+    std::array<int, 4> lc_endings_{{0, 0, 0, 0}};  ///< indexed by HelixLcEnd
+    std::array<hesfm::HelixTierStats, hesfm::kHelixNumGoalTypes> totals_;
+    std::array<int, hesfm::kHelixNumGoalTypes> executed_by_type_{{0, 0, 0, 0}};
+    long long landmarks_given_total_ = 0;
+};
+
+/// Factory used by the policy registry for every HELIX method name.
+std::unique_ptr<Policy> makeHelixPolicy(const std::string& method_name,
+                                        const PolicyOptions& options);
+
+}  // namespace helix_sim
+
+#endif  // HESFM_HELIX_SIM_HELIX_POLICY_H

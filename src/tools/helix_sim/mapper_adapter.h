@@ -20,10 +20,9 @@
  * hesfm::HelixMapView (which uses that same rule) lines up with the ground
  * truth voxels.
  *
- * MERGE NOTE: MapSnapshot keeps the normalised Shannon entropy of each cell in
- * a side table keyed like the map view, because hesfm::HelixCell has no
- * entropy field in this branch. When HelixCell gains one, fill it in
- * MapperAdapter::snapshot() and drop the table.
+ * Entropy: MapperAdapter::snapshot() writes the normalised Shannon entropy of
+ * each cell's class posterior into hesfm::HelixCell::entropy and keeps the
+ * same value in a side table keyed like the map view (MapSnapshot::entropy).
  */
 
 #ifndef HESFM_HELIX_SIM_MAPPER_ADAPTER_H

@@ -39,7 +39,9 @@
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
 #include "helix_sim/executor.h"
+#include "helix_sim/helix_policy.h"
 #include "helix_sim/json_min.h"
+#include "helix_sim/layers.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -92,7 +94,13 @@ public:
             a = a.substr(2);
             // Values may start with '-' (negative numbers) but never with "--".
             if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
-                values_[a] = argv[++i];
+                const std::string value = argv[++i];
+                // "--set" may be given more than once: the lists are joined.
+                if (a == "set" && values_.count(a) > 0 && !values_[a].empty()) {
+                    values_[a] += ";" + value;
+                } else {
+                    values_[a] = value;
+                }
             } else {
                 values_[a] = "";
             }
@@ -1368,6 +1376,14 @@ int usageRun() {
         "                         (default: $HELIX_SIM_BANK_ROOT)\n"
         "  --mapper-set <k=v;..>  extra mapper overrides after the config's list, e.g.\n"
         "                         benchmark.drop_top_uncertain_pct=0 (a sensitivity row)\n"
+        "  --set <helix.k=v;..>   planner parameters after config/helix_params.yaml and the\n"
+        "                         forced keys of the config, e.g. helix.tau_lc=0.2 (may be\n"
+        "                         repeated; the tier switches belong to the method name).\n"
+        "                         objects.<key>=<value> overrides the object layer the same\n"
+        "                         way, e.g. objects.loop_closure_mode=move_landmark\n"
+        "  --drift-q-xy <q>       simulated odometry drift [m^2/m]: 0, 0.0125 or 0.025\n"
+        "                         (default: the config's sim.drift.q_xy)\n"
+        "  --objects <on|off>     run the object layer (default: the config's)\n"
         "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
         "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
         "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
@@ -1399,6 +1415,9 @@ int runRun(Args& args) {
     std::string semantic = args.str("semantic");
     const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
     const std::string mapper_set = args.str("mapper-set");
+    const std::string helix_set = args.str("set");
+    const std::string drift_arg = args.str("drift-q-xy");
+    const std::string objects_arg = args.str("objects");
     const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
     const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
     std::string starts_path = args.str("starts");
@@ -1443,6 +1462,57 @@ int runRun(Args& args) {
     }
     if (steps_arg >= 0) {
         config.budget_steps = static_cast<int>(steps_arg);
+    }
+    // ---- shared layers and planner overrides ----
+    if (!drift_arg.empty()) {
+        char* end = nullptr;
+        const double q = std::strtod(drift_arg.c_str(), &end);
+        if (end == nullptr || *end != '\0' || !std::isfinite(q) || q < 0.0) {
+            std::fprintf(stderr, "error: --drift-q-xy wants a number >= 0, got \"%s\"\n",
+                         drift_arg.c_str());
+            return 2;
+        }
+        config.drift_q_xy = q;
+    }
+    if (objects_arg == "on" || objects_arg == "off") {
+        config.objects_enabled = objects_arg == "on";
+    } else if (!objects_arg.empty()) {
+        std::fprintf(stderr, "error: --objects wants on or off\n");
+        return 2;
+    }
+    KeyValueList object_overrides;  // from the command line, for the result
+    {
+        std::stringstream all(helix_set);
+        std::string item;
+        while (std::getline(all, item, ';')) {
+            if (item.empty()) {
+                continue;
+            }
+            const std::size_t eq = item.find('=');
+            const std::size_t dot = item.find('.');
+            const std::string section = dot == std::string::npos ? "" : item.substr(0, dot);
+            if ((section != "helix" && section != "objects") || eq == std::string::npos ||
+                eq <= dot + 1) {
+                std::fprintf(stderr, "error: --set wants helix.<key>=<value> or "
+                                     "objects.<key>=<value>, got \"%s\"\n",
+                             item.c_str());
+                return 2;
+            }
+            const std::string key = item.substr(dot + 1, eq - dot - 1);
+            const std::string value = item.substr(eq + 1);
+            if (section == "helix") {
+                config.helix_overrides.emplace_back(key, value);
+            } else {
+                // After the config's sim.objects.overrides, in order.
+                config.objects_overrides.emplace_back(key, value);
+                object_overrides.emplace_back(key, value);
+            }
+        }
+    }
+    LayersConfig layers_config;
+    if (!layersConfigFrom(config, layers_config, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
     }
     if (semantic == "m0" || semantic == "M0") {
         semantic = "oracle";
@@ -1590,9 +1660,25 @@ int runRun(Args& args) {
                              "_st" + std::to_string(start_index) + "_s" + std::to_string(seed) +
                              (tag.empty() ? "" : "_" + tag);
 
+    // A planner reads the map at one resolution.
+    if (const HelixPolicy* helix = dynamic_cast<const HelixPolicy*>(policy.get())) {
+        if (std::fabs(helix->config().map_resolution - mapper.config.map.resolution) > 1e-9) {
+            std::fprintf(stderr, "error: helix.map_resolution %.4f differs from the map "
+                                 "resolution %.4f\n",
+                         helix->config().map_resolution, mapper.config.map.resolution);
+            return 1;
+        }
+    }
+
     Episode episode(config, mapper, scene, voxels, *model, bounds, seed);
     const uint64_t policy_seed = episodeSeed(scan, start_index, seed, "policy");
+    const uint64_t drift_seed = episodeSeed(scan, start_index, seed, "drift");
+    // The shared layers: every method gets the same ones.
+    SimLayers layers(layers_config, drift_seed, &scene);
+    episode.addObserver(&layers);
     Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
+    executor.setPoseEstimator(&layers);
+    executor.setPlanningLayers(&layers);
     if (!episode.openStepLog(stem + ".steps.jsonl", &error) ||
         !executor.openCycleLog(stem + ".cycles.jsonl", &error)) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
@@ -1633,6 +1719,24 @@ int runRun(Args& args) {
         js << ",\n";
         js << "  \"policy\": {\"name\": " << jsonString(policy->name()) << ", \"seed\": "
            << policy_seed << ", \"parameters\": " << policy->describeJson() << "},\n";
+        std::snprintf(buf, sizeof(buf),
+                      "  \"drift\": {\"q_xy\": %.6f, \"q_psi\": %.8f, \"seed\": %llu},\n",
+                      layers_config.drift.q_xy, layers_config.drift.q_psi,
+                      static_cast<unsigned long long>(drift_seed));
+        js << buf;
+        js << "  \"layers\": " << layers.resultJson() << ",\n";
+        js << "  \"overrides\": {\"helix\": [";
+        for (std::size_t i = 0; i < config.helix_overrides.size(); ++i) {
+            js << (i ? ", " : "")
+               << jsonString(config.helix_overrides[i].first + "=" +
+                             config.helix_overrides[i].second);
+        }
+        js << "], \"objects\": [";
+        for (std::size_t i = 0; i < object_overrides.size(); ++i) {
+            js << (i ? ", " : "")
+               << jsonString(object_overrides[i].first + "=" + object_overrides[i].second);
+        }
+        js << "]},\n";
         js << "  \"is_oracle\": " << (model->isOracle() ? "true" : "false")
            << ", \"semantic_model\": " << model->describeJson() << ",\n";
         js << "  \"num_classes\": " << model->numClasses() << ", \"class_names\": "
@@ -1669,6 +1773,7 @@ int runRun(Args& args) {
            << ", \"load_average_end\": " << loadAverageJson() << ", \"wall_seconds\": " << buf
            << ",\n     \"ms\": " << timingJson(result)
            << ",\n     \"executor\": " << executorTimingJson(stats)
+           << ",\n     \"layers\": " << layers.timingJson()
            << ",\n     \"paths\": {\"config\": " << jsonString(config_path)
            << ", \"starts\": " << jsonString(starts_path)
            << ", \"cache\": " << jsonString(cache_dir)
@@ -1695,6 +1800,12 @@ int runRun(Args& args) {
                 stats.frames, stats.path_length, stats.sim_time, stats.goals_executed,
                 stats.fallback_rotations, result.c_s, result.c_m, result.k, result.cov_rate,
                 result.ep_auc, result.metrics_all.miou_excl, wall_s);
+    std::printf("layers: drift q_xy %.4f ATE %.4f m final error %.4f m landmarks %d "
+                "max var %.4f m2 loop closures %d corrections %d\n",
+                layers_config.drift.q_xy, layers.stats().ate(),
+                layers.stats().final_position_error, layers.stats().landmarks_confirmed,
+                layers.stats().max_published_variance, layers.stats().loop_closure_events,
+                layers.stats().robot_corrections);
     std::printf("result: %s.json\n", stem.c_str());
     return result.snapshot_matches ? 0 : 1;
 }

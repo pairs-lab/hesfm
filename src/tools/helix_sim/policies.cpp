@@ -7,6 +7,9 @@
 
 #include "helix_sim/policies.h"
 
+#include "helix_sim/baselines.h"
+#include "helix_sim/helix_policy.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +47,20 @@ std::unique_ptr<Policy> makeRandom(const PolicyOptions& options) {
 }
 
 std::map<std::string, PolicyFactory>& registry() {
-    static std::map<std::string, PolicyFactory> policies = {{"random", makeRandom}};
+    static std::map<std::string, PolicyFactory> policies = [] {
+        std::map<std::string, PolicyFactory> built = {
+            {"random", makeRandom},
+            {"nearest_frontier", makeNearestFrontierPolicy},
+            {"fuel_style", makeFuelStylePolicy},
+        };
+        // HELIX, its ablations and the entropy baseline.
+        for (const std::string& method : helixMethodNames()) {
+            built[method] = [method](const PolicyOptions& options) {
+                return makeHelixPolicy(method, options);
+            };
+        }
+        return built;
+    }();
     return policies;
 }
 

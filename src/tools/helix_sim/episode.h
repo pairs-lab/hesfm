@@ -154,14 +154,19 @@ struct Goal {
 struct PolicyInput {
     const hesfm::HelixMapView* map = nullptr;  ///< the current map view
     const MapSnapshot* snapshot = nullptr;     ///< the view plus the entropy side table
-    RobotPose pose;                            ///< pose estimate
+    /// Robot pose in the TRUE frame, the frame of the map (the protocol
+    /// builds the dense map with the true pose). The odometry estimate is in
+    /// PlannerLayers::estimated_pose.
+    RobotPose pose;
     double sim_time = 0.0;                     ///< [s]
     double path_length = 0.0;                  ///< [m] travelled so far
     double remaining_path = 0.0;               ///< [m] left in the budget
     int step = 0;                              ///< planning step, from 1
     int remaining_steps = 0;                   ///< including this one
     SimRng* rng = nullptr;                     ///< seeded stream of the episode
-    void* extra = nullptr;                     ///< extra layers (free space, objects), opaque
+    /// Extra layers (free space, objects). Inside a `run` it points to a
+    /// helix_sim::PlannerLayers (layers.h); nullptr when there are none.
+    void* extra = nullptr;
 };
 
 /// What the executor did with the goals of one planning step.
@@ -188,6 +193,29 @@ public:
     virtual void onCycle(const CycleFeedback& /*feedback*/) {}
     /// A JSON object describing the policy's parameters and its own counters.
     virtual std::string describeJson() const { return "{}"; }
+    /// A JSON object about the last planning step, written to the cycle log
+    /// under "policy" after onCycle(). Empty: nothing is written.
+    virtual std::string cycleJson() const { return ""; }
+};
+
+/// The simulated odometry: the pose estimate of every frame.
+class PoseEstimator {
+public:
+    virtual ~PoseEstimator() = default;
+    /// Called once per frame, before it is rendered, with the true pose and
+    /// the cumulative path length. Returns the estimated body pose.
+    virtual Eigen::Isometry3d estimate(const RobotPose& true_pose, double path_length) = 0;
+};
+
+/// The extra layers a planner may read (free space, object landmarks).
+class PlanningLayers {
+public:
+    virtual ~PlanningLayers() = default;
+    /// Called before Policy::plan(); the result becomes PolicyInput::extra.
+    virtual void* beforePlan(const PolicyInput& input) = 0;
+    /// A JSON object about the layers after a planning step, written to the
+    /// cycle log under "layers". Empty: nothing is written.
+    virtual std::string cycleJson() const { return ""; }
 };
 
 // =============================================================================

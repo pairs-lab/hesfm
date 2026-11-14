@@ -530,39 +530,7 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     out.num_high_vacuity = 0;
     out.num_free = 0;
 
-    // Cells in sorted key order: no hash order reaches the view or the sums.
-    struct Item {
-        uint64_t packed;
-        std::size_t index;
-    };
-    const std::vector<hesfm::SemanticMap::CellView> views = map.getCellViews();
-    std::vector<Item> order;
-    order.reserve(views.size());
-    for (std::size_t i = 0; i < views.size(); ++i) {
-        const auto& v = views[i];
-        order.push_back({packKey(out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z))), i});
-    }
-    std::sort(order.begin(), order.end(),
-              [](const Item& a, const Item& b) { return a.packed < b.packed; });
-    out.view.clear();
-    for (const Item& item : order) {
-        const auto& v = views[item.index];
-        hesfm::HelixCell cell;
-        cell.pred_class = v.pred_class;
-        cell.confidence = v.confidence;
-        cell.vacuity = v.vacuity;
-        cell.conflict = v.conflict;
-        cell.nav_cost = v.nav_cost;
-        out.view.upsert(Eigen::Vector3d(v.x, v.y, v.z), cell);
-        out.vacuity_sum += static_cast<double>(v.vacuity);
-        out.num_high_vacuity += v.vacuity > 0.25f ? 1U : 0U;
-        out.num_lethal += v.nav_cost >= 90 ? 1U : 0U;
-        out.num_free += (v.nav_cost >= 0 && v.nav_cost <= 50) ? 1U : 0U;
-    }
-    out.view.finalize();
-    out.num_cells = out.view.size();
-
-    // Entropy side table (see the merge note in the header).
+    // Entropy of every cell: a side table, and HelixCell::entropy below.
     struct EntropyItem {
         uint64_t packed;
         MapSnapshot::Key key;
@@ -586,6 +554,42 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
         out.entropy[e.key] = e.value;
         out.entropy_sum += static_cast<double>(e.value);
     }
+
+    // Cells in sorted key order: no hash order reaches the view or the sums.
+    struct Item {
+        uint64_t packed;
+        std::size_t index;
+    };
+    const std::vector<hesfm::SemanticMap::CellView> views = map.getCellViews();
+    std::vector<Item> order;
+    order.reserve(views.size());
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        const auto& v = views[i];
+        order.push_back({packKey(out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z))), i});
+    }
+    std::sort(order.begin(), order.end(),
+              [](const Item& a, const Item& b) { return a.packed < b.packed; });
+    out.view.clear();
+    for (const Item& item : order) {
+        const auto& v = views[item.index];
+        hesfm::HelixCell cell;
+        cell.pred_class = v.pred_class;
+        cell.confidence = v.confidence;
+        cell.vacuity = v.vacuity;
+        cell.conflict = v.conflict;
+        cell.nav_cost = v.nav_cost;
+        const auto entropy = out.entropy.find(out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z)));
+        if (entropy != out.entropy.end()) {
+            cell.entropy = entropy->second;  // for the entropy baselines
+        }
+        out.view.upsert(Eigen::Vector3d(v.x, v.y, v.z), cell);
+        out.vacuity_sum += static_cast<double>(v.vacuity);
+        out.num_high_vacuity += v.vacuity > 0.25f ? 1U : 0U;
+        out.num_lethal += v.nav_cost >= 90 ? 1U : 0U;
+        out.num_free += (v.nav_cost >= 0 && v.nav_cost <= 50) ? 1U : 0U;
+    }
+    out.view.finalize();
+    out.num_cells = out.view.size();
 }
 
 }  // namespace helix_sim

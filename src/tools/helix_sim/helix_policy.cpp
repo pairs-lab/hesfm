@@ -1,0 +1,597 @@
+/**
+ * @file helix_policy.cpp
+ * @brief HELIX as a simulator policy.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include "helix_sim/helix_policy.h"
+
+#include "helix_sim/json_min.h"
+
+#include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <utility>
+
+namespace helix_sim {
+
+namespace {
+
+std::string fixed(double value, int digits) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", digits, value);
+    return buf;
+}
+
+template <typename T>
+bool parseValue(const std::string& text, T& out) {
+    try {
+        out = YAML::Load(text).as<T>();
+        return true;
+    } catch (const YAML::Exception&) {
+        return false;
+    }
+}
+
+const std::vector<HelixMethod>& methods() {
+    static const std::vector<HelixMethod> table = [] {
+        std::vector<HelixMethod> t;
+        auto add = [&t](const char* name, bool p1, bool p2, bool p3, bool p4, bool landmarks,
+                        bool free_space, bool entropy) {
+            HelixMethod m;
+            m.name = name;
+            m.p1 = p1;
+            m.p2 = p2;
+            m.p3 = p3;
+            m.p4 = p4;
+            m.landmarks = landmarks;
+            m.free_space = free_space;
+            m.entropy_signal = entropy;
+            t.push_back(m);
+        };
+        //   name             P1     P2     P3     P4     lmk    free   entropy
+        add("helix_full",     true,  true,  true,  true,  true,  true,  false);
+        add("abl_p4",         false, false, false, true,  false, true,  false);
+        add("abl_p3p4",       false, false, true,  true,  false, true,  false);
+        add("abl_p2p3p4",     false, true,  true,  true,  true,  true,  false);
+        add("abl_p1p2p3",     true,  true,  true,  false, true,  true,  false);
+        add("helix_surface",  true,  true,  true,  true,  true,  false, false);
+        add("entropy_ig",     false, false, true,  true,  false, true,  true);
+        return t;
+    }();
+    return table;
+}
+
+const char* lcEndName(hesfm::HelixLcEnd end) {
+    switch (end) {
+        case hesfm::HelixLcEnd::NONE:
+            return "none";
+        case hesfm::HelixLcEnd::CLEARED:
+            return "cleared";
+        case hesfm::HelixLcEnd::REACHED:
+            return "reached";
+        case hesfm::HelixLcEnd::TIMEOUT:
+            return "timeout";
+    }
+    return "none";
+}
+
+std::string tierJson(const hesfm::HelixTierStats& t) {
+    std::ostringstream o;
+    o << "{\"generated\": " << t.generated << ", \"valid\": " << t.valid
+      << ", \"proposed\": " << t.proposed << ", \"returned\": " << t.returned
+      << ", \"rejected\": {\"invalid_viewpoint\": " << t.rejected_invalid
+      << ", \"risk_gate\": " << t.rejected_risk << ", \"non_finite\": " << t.rejected_nonfinite
+      << ", \"duplicate\": " << t.rejected_duplicate << "}}";
+    return o.str();
+}
+
+std::string tiersJson(const std::array<hesfm::HelixTierStats, hesfm::kHelixNumGoalTypes>& tiers) {
+    std::string out = "{";
+    for (int i = 0; i < hesfm::kHelixNumGoalTypes; ++i) {
+        out += std::string(i ? ", " : "") + "\"" +
+               helixGoalTypeName(static_cast<hesfm::HelixGoalType>(i)) + "\": " +
+               tierJson(tiers[static_cast<std::size_t>(i)]);
+    }
+    return out + "}";
+}
+
+std::string termsJson(const hesfm::HelixTerms& t) {
+    return "{\"ig\": " + fixed(t.ig, 6) + ", \"sn\": " + fixed(t.sn, 6) + ", \"tr\": " +
+           fixed(t.tr, 6) + ", \"ur\": " + fixed(t.ur, 6) + ", \"mc\": " + fixed(t.mc, 6) +
+           ", \"risk\": " + fixed(t.risk, 6) + ", \"c3d\": " + fixed(t.c3d, 6) +
+           ", \"total\": " + fixed(t.total, 6) + "}";
+}
+
+std::string listJson(const std::vector<double>& values, int digits) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        out += (i ? ", " : "") + fixed(values[i], digits);
+    }
+    return out + "]";
+}
+
+double yawOf(const Eigen::Isometry3d& pose) {
+    const Eigen::Vector3d heading = pose.linear().col(0);
+    return std::atan2(heading.y(), heading.x());
+}
+
+}  // namespace
+
+// =============================================================================
+// Methods and configuration
+// =============================================================================
+
+bool findHelixMethod(const std::string& name, HelixMethod& method) {
+    for (const HelixMethod& m : methods()) {
+        if (m.name == name) {
+            method = m;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> helixMethodNames() {
+    std::vector<std::string> names;
+    for (const HelixMethod& m : methods()) {
+        names.push_back(m.name);
+    }
+    return names;
+}
+
+const char* helixGoalTypeName(hesfm::HelixGoalType type) {
+    switch (type) {
+        case hesfm::HelixGoalType::LOOP_CLOSURE:
+            return "loop_closure";
+        case hesfm::HelixGoalType::OBJECT_REOBSERVATION:
+            return "object_reobservation";
+        case hesfm::HelixGoalType::SEMANTIC_UNCERTAINTY:
+            return "semantic_uncertainty";
+        case hesfm::HelixGoalType::FRONTIER:
+            return "frontier";
+    }
+    return "frontier";
+}
+
+bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std::string& value,
+                   std::string* error) {
+    // Keys of config/helix_params.yaml that only concern the ROS node. The
+    // simulator's free-space layer is shared by every method and is
+    // configured in the simulator YAML, not here.
+    static const std::set<std::string> node_only = {
+        "planning_period", "map_frame", "robot_frame", "pose_timeout", "landmark_timeout",
+        "occupancy_resolution", "occupancy_max_range", "occupancy_min_range",
+        "occupancy_stride", "occupancy_period", "occupancy_tf_timeout",
+        "occupancy_log_odds_hit", "occupancy_log_odds_miss", "occupancy_log_odds_min",
+        "occupancy_log_odds_max", "occupancy_threshold"};
+    if (node_only.count(key) > 0) {
+        return true;
+    }
+    hesfm::HelixPlannerConfig& p = config.planner;
+    hesfm::HelixUtilityConfig& u = p.utility;
+    bool known = true;
+    bool ok = false;
+    if (key == "map_resolution") ok = parseValue(value, config.map_resolution);
+    else if (key == "use_occupancy") ok = parseValue(value, config.use_occupancy);
+    else if (key == "max_goals") ok = parseValue(value, p.max_goals);
+    else if (key == "risk_gate") ok = parseValue(value, p.risk_gate);
+    else if (key == "enable_p1") ok = parseValue(value, p.enable_p1);
+    else if (key == "enable_p2") ok = parseValue(value, p.enable_p2);
+    else if (key == "enable_p3") ok = parseValue(value, p.enable_p3);
+    else if (key == "enable_p4") ok = parseValue(value, p.enable_p4);
+    else if (key == "tau_lc") ok = parseValue(value, p.tau_lc);
+    else if (key == "lc_standoff") ok = parseValue(value, p.lc_standoff);
+    else if (key == "lc_cooldown") ok = parseValue(value, p.lc_cooldown);
+    else if (key == "lc_reach_dist") ok = parseValue(value, p.lc_reach_dist);
+    else if (key == "lc_reach_yaw") ok = parseValue(value, p.lc_reach_yaw);
+    else if (key == "lc_timeout") ok = parseValue(value, p.lc_timeout);
+    else if (key == "tau_obs") ok = parseValue(value, p.tau_obs);
+    else if (key == "reobs_standoff") ok = parseValue(value, p.reobs_standoff);
+    else if (key == "num_ring_viewpoints") ok = parseValue(value, p.num_ring_viewpoints);
+    else if (key == "tau_vacuity") ok = parseValue(value, p.tau_vacuity);
+    else if (key == "coarse_factor") ok = parseValue(value, p.coarse_factor);
+    else if (key == "cluster_radius") ok = parseValue(value, p.cluster_radius);
+    else if (key == "min_cluster_size") ok = parseValue(value, p.min_cluster_size);
+    else if (key == "max_clusters") ok = parseValue(value, p.max_clusters);
+    else if (key == "frontier_z_below") ok = parseValue(value, p.frontier_z_below);
+    else if (key == "frontier_z_above") ok = parseValue(value, p.frontier_z_above);
+    else if (key == "frontier_cluster_radius") ok = parseValue(value, p.frontier_cluster_radius);
+    else if (key == "min_frontier_cluster") ok = parseValue(value, p.min_frontier_cluster);
+    else if (key == "frontier_standoff_factors") ok = parseValue(value, p.frontier_standoff_factors);
+    else if (key == "frontier_standoff_factor") ok = parseValue(value, p.frontier_standoff_factor);
+    else if (key == "frontier_free_cost") ok = parseValue(value, p.frontier_free_cost);
+    else if (key == "bonus_lc") ok = parseValue(value, p.bonus_lc);
+    else if (key == "bonus_reobs") ok = parseValue(value, p.bonus_reobs);
+    else if (key == "bonus_vacuity") ok = parseValue(value, p.bonus_vacuity);
+    else if (key == "bonus_frontier") ok = parseValue(value, p.bonus_frontier);
+    else if (key == "dedup_dist") ok = parseValue(value, p.dedup_dist);
+    else if (key == "dedup_yaw") ok = parseValue(value, p.dedup_yaw);
+    else if (key == "w_ig") ok = parseValue(value, u.weights.w_ig);
+    else if (key == "w_sn") ok = parseValue(value, u.weights.w_sn);
+    else if (key == "w_tr") ok = parseValue(value, u.weights.w_tr);
+    else if (key == "w_ur") ok = parseValue(value, u.weights.w_ur);
+    else if (key == "w_mc") ok = parseValue(value, u.weights.w_mc);
+    else if (key == "w_risk") ok = parseValue(value, u.weights.w_risk);
+    else if (key == "w_3d") ok = parseValue(value, u.weights.w_3d);
+    else if (key == "sensor_range") ok = parseValue(value, u.sensor.range);
+    else if (key == "sensor_fov_h") ok = parseValue(value, u.sensor.fov_h);
+    else if (key == "sensor_fov_v") ok = parseValue(value, u.sensor.fov_v);
+    else if (key == "num_rays") ok = parseValue(value, u.sensor.num_rays);
+    else if (key == "mount_pitch_down") ok = parseValue(value, u.sensor.mount_pitch_down);
+    else if (key == "mount_offset") {
+        std::vector<double> offset;
+        ok = parseValue(value, offset) && offset.size() == 3;
+        if (ok) {
+            u.sensor.mount_offset = Eigen::Vector3d(offset[0], offset[1], offset[2]);
+        }
+    }
+    else if (key == "task_relevance") ok = parseValue(value, u.task_relevance);
+    else if (key == "obs_decay") ok = parseValue(value, u.obs_decay);
+    else if (key == "vacuity_min") ok = parseValue(value, u.vacuity_min);
+    else if (key == "max_distance") ok = parseValue(value, u.max_distance);
+    else if (key == "lambda_yaw") ok = parseValue(value, u.lambda_yaw);
+    else if (key == "lambda_alt") ok = parseValue(value, u.lambda_alt);
+    else if (key == "max_altitude_change") ok = parseValue(value, u.max_altitude_change);
+    else if (key == "clearance_radius") ok = parseValue(value, u.clearance_radius);
+    else if (key == "robot_radius") ok = parseValue(value, u.robot_radius);
+    else if (key == "unknown_risk") ok = parseValue(value, u.unknown_risk);
+    else if (key == "lethal_cost") {
+        int cost = 0;
+        ok = parseValue(value, cost);
+        if (ok) {
+            u.lethal_cost = static_cast<int8_t>(std::min(std::max(cost, 0), 100));
+        }
+    }
+    else if (key == "body_collision") {
+        std::string mode;
+        ok = parseValue(value, mode);
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (ok && mode == "any_cell") {
+            u.body_collision = hesfm::HelixBodyCollision::ANY_CELL;
+        } else if (ok && mode == "lethal_only") {
+            u.body_collision = hesfm::HelixBodyCollision::LETHAL_ONLY;
+        } else {
+            ok = false;
+        }
+    }
+    else if (key == "allow_unknown_viewpoint") ok = parseValue(value, u.allow_unknown_viewpoint);
+    else {
+        known = false;
+    }
+    if (!known || !ok) {
+        if (error != nullptr) {
+            *error = known ? "bad value for planner key " + key + ": " + value
+                           : "unknown planner key " + key;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool loadHelixPolicyConfig(const SimConfig& config, const std::string& method_name,
+                           HelixPolicyConfig& out, std::string* error) {
+    auto fail = [&](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    out = HelixPolicyConfig();
+    if (!findHelixMethod(method_name, out.method)) {
+        return fail("unknown HELIX method " + method_name);
+    }
+    std::string err;
+
+    // 1. The parameter file of the live node.
+    if (!config.helix_params_path.empty()) {
+        std::ifstream in(config.helix_params_path);
+        if (!in) {
+            return fail("cannot read " + config.helix_params_path);
+        }
+        std::ostringstream text;
+        text << in.rdbuf();
+        try {
+            const YAML::Node root = YAML::Load(text.str());
+            if (!root.IsMap()) {
+                return fail(config.helix_params_path + ": not a map");
+            }
+            for (const auto& kv : root) {
+                YAML::Emitter value;
+                value.SetSeqFormat(YAML::Flow);
+                value.SetMapFormat(YAML::Flow);
+                value << kv.second;
+                if (!applyHelixKey(out, kv.first.as<std::string>(), value.c_str(), &err)) {
+                    return fail(config.helix_params_path + ": " + err);
+                }
+            }
+        } catch (const YAML::Exception& e) {
+            return fail(config.helix_params_path + ": " + e.what());
+        }
+    }
+
+    // 2. Protocol-forced keys.
+    for (const auto& kv : config.helix_forced) {
+        if (!applyHelixKey(out, kv.first, kv.second, &err)) {
+            return fail("helix.forced: " + err);
+        }
+        out.applied.emplace_back(kv.first, kv.second);
+    }
+
+    // 3. Command-line overrides. The method owns the tier switches.
+    static const std::set<std::string> method_keys = {"enable_p1", "enable_p2", "enable_p3",
+                                                      "enable_p4"};
+    for (const auto& kv : config.helix_overrides) {
+        if (method_keys.count(kv.first) > 0) {
+            return fail("helix." + kv.first + " is set by the method name (--policy)");
+        }
+        if (!applyHelixKey(out, kv.first, kv.second, &err)) {
+            return fail("--set helix: " + err);
+        }
+        out.applied.emplace_back(kv.first, kv.second);
+    }
+
+    // 4. The method.
+    out.planner.enable_p1 = out.method.p1;
+    out.planner.enable_p2 = out.method.p2;
+    out.planner.enable_p3 = out.method.p3;
+    out.planner.enable_p4 = out.method.p4;
+    if (!(out.map_resolution > 0.0)) {
+        return fail("helix.map_resolution must be positive");
+    }
+    return true;
+}
+
+std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
+    const hesfm::HelixPlannerConfig& p = config.planner;
+    const hesfm::HelixUtilityConfig& u = p.utility;
+    std::ostringstream o;
+    o << "{\"enable\": [" << (p.enable_p1 ? "true" : "false") << ", "
+      << (p.enable_p2 ? "true" : "false") << ", " << (p.enable_p3 ? "true" : "false") << ", "
+      << (p.enable_p4 ? "true" : "false") << "]"
+      << ", \"map_resolution\": " << fixed(config.map_resolution, 4)
+      << ", \"max_goals\": " << p.max_goals << ", \"risk_gate\": " << fixed(p.risk_gate, 4)
+      << ",\n      \"weights\": {\"ig\": " << fixed(u.weights.w_ig, 4)
+      << ", \"sn\": " << fixed(u.weights.w_sn, 4) << ", \"tr\": " << fixed(u.weights.w_tr, 4)
+      << ", \"ur\": " << fixed(u.weights.w_ur, 4) << ", \"mc\": " << fixed(u.weights.w_mc, 4)
+      << ", \"risk\": " << fixed(u.weights.w_risk, 4) << ", \"c3d\": " << fixed(u.weights.w_3d, 4)
+      << "}"
+      << ",\n      \"sensor\": {\"range\": " << fixed(u.sensor.range, 3)
+      << ", \"fov_h\": " << fixed(u.sensor.fov_h, 6) << ", \"fov_v\": " << fixed(u.sensor.fov_v, 6)
+      << ", \"num_rays\": " << u.sensor.num_rays
+      << ", \"mount_pitch_down\": " << fixed(u.sensor.mount_pitch_down, 6) << "}"
+      << ",\n      \"obs_decay\": " << fixed(u.obs_decay, 4)
+      << ", \"vacuity_min\": " << fixed(u.vacuity_min, 4)
+      << ", \"max_distance\": " << fixed(u.max_distance, 3)
+      << ", \"lambda_yaw\": " << fixed(u.lambda_yaw, 4)
+      << ", \"clearance_radius\": " << fixed(u.clearance_radius, 3)
+      << ", \"robot_radius\": " << fixed(u.robot_radius, 3)
+      << ", \"unknown_risk\": " << fixed(u.unknown_risk, 3)
+      << ", \"lethal_cost\": " << static_cast<int>(u.lethal_cost)
+      << ", \"body_collision\": \""
+      << (u.body_collision == hesfm::HelixBodyCollision::ANY_CELL ? "any_cell" : "lethal_only")
+      << "\", \"allow_unknown_viewpoint\": " << (u.allow_unknown_viewpoint ? "true" : "false")
+      << ",\n      \"task_relevance\": " << listJson(u.task_relevance, 3)
+      << ",\n      \"tau_lc\": " << fixed(p.tau_lc, 4)
+      << ", \"lc_standoff\": " << fixed(p.lc_standoff, 3)
+      << ", \"lc_cooldown\": " << fixed(p.lc_cooldown, 3)
+      << ", \"lc_reach_dist\": " << fixed(p.lc_reach_dist, 3)
+      << ", \"lc_reach_yaw\": " << fixed(p.lc_reach_yaw, 6)
+      << ", \"lc_timeout\": " << fixed(p.lc_timeout, 3)
+      << ", \"tau_obs\": " << fixed(p.tau_obs, 4)
+      << ", \"reobs_standoff\": " << fixed(p.reobs_standoff, 3)
+      << ", \"num_ring_viewpoints\": " << p.num_ring_viewpoints
+      << ",\n      \"tau_vacuity\": " << fixed(p.tau_vacuity, 4)
+      << ", \"coarse_factor\": " << p.coarse_factor
+      << ", \"cluster_radius\": " << fixed(p.cluster_radius, 3)
+      << ", \"min_cluster_size\": " << p.min_cluster_size
+      << ", \"max_clusters\": " << p.max_clusters
+      << ", \"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
+      << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
+      << ", \"frontier_cluster_radius\": " << fixed(p.frontier_cluster_radius, 3)
+      << ", \"min_frontier_cluster\": " << p.min_frontier_cluster
+      << ", \"frontier_standoff_factors\": " << listJson(p.frontier_standoff_factors, 4)
+      << ", \"frontier_standoff_factor\": " << fixed(p.frontier_standoff_factor, 4)
+      << ",\n      \"bonus\": {\"loop_closure\": " << fixed(p.bonus_lc, 4)
+      << ", \"object_reobservation\": " << fixed(p.bonus_reobs, 4)
+      << ", \"semantic_uncertainty\": " << fixed(p.bonus_vacuity, 4)
+      << ", \"frontier\": " << fixed(p.bonus_frontier, 4) << "}"
+      << ", \"dedup_dist\": " << fixed(p.dedup_dist, 3)
+      << ", \"dedup_yaw\": " << fixed(p.dedup_yaw, 6)
+      << ",\n      \"applied\": [";
+    for (std::size_t i = 0; i < config.applied.size(); ++i) {
+        o << (i ? ", " : "")
+          << jsonString(config.applied[i].first + "=" + config.applied[i].second);
+    }
+    o << "]}";
+    return o.str();
+}
+
+hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map) {
+    std::vector<std::pair<hesfm::HelixMapView::Key, hesfm::HelixCell>> cells(map.cells().begin(),
+                                                                             map.cells().end());
+    std::sort(cells.begin(), cells.end(),
+              [](const std::pair<hesfm::HelixMapView::Key, hesfm::HelixCell>& a,
+                 const std::pair<hesfm::HelixMapView::Key, hesfm::HelixCell>& b) {
+                  return a.first < b.first;
+              });
+    hesfm::HelixMapView out(map.resolution());
+    for (auto& entry : cells) {
+        entry.second.vacuity = entry.second.entropy;
+        out.upsert(map.centerOf(entry.first), entry.second);
+    }
+    out.finalize();
+    return out;
+}
+
+// =============================================================================
+// Policy
+// =============================================================================
+
+HelixPolicy::HelixPolicy(const HelixPolicyConfig& config)
+    : config_(config), planner_(config.planner) {}
+
+std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
+    stats_ = hesfm::HelixPlanStats();
+    candidates_.clear();
+    landmarks_given_ = 0;
+    used_free_space_ = false;
+    executed_ = -1;
+    ++cycles_;
+    std::vector<Goal> goals;
+    if (input.map == nullptr) {
+        return goals;
+    }
+
+    const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
+    const hesfm::HelixOccupancy* occupancy = nullptr;
+    if (layers != nullptr && config_.method.free_space && config_.use_occupancy) {
+        occupancy = layers->occupancy;
+    }
+    static const hesfm::HelixLandmarkList no_landmarks;
+    const hesfm::HelixLandmarkList& landmarks =
+        (layers != nullptr && config_.method.landmarks) ? layers->landmarks : no_landmarks;
+    landmarks_given_ = static_cast<int>(landmarks.size());
+    landmarks_given_total_ += landmarks_given_;
+    used_free_space_ = occupancy != nullptr;
+
+    // Robot pose at the flight height; the candidates inherit its altitude.
+    const Eigen::Isometry3d robot =
+        makeBodyPose(input.pose.x, input.pose.y, input.pose.z, input.pose.yaw);
+
+    if (config_.method.entropy_signal) {
+        const hesfm::HelixMapView view = entropySignalView(*input.map);
+        candidates_ = planner_.plan(view, occupancy, robot, landmarks, input.sim_time, &stats_);
+    } else {
+        candidates_ =
+            planner_.plan(*input.map, occupancy, robot, landmarks, input.sim_time, &stats_);
+    }
+
+    goals.reserve(candidates_.size());
+    for (const hesfm::HelixCandidate& c : candidates_) {
+        Goal g;
+        g.x = c.pose.translation().x();
+        g.y = c.pose.translation().y();
+        g.z = c.pose.translation().z();
+        g.yaw = yawOf(c.pose);
+        g.type = helixGoalTypeName(c.type);
+        g.score = c.score;
+        goals.push_back(g);
+    }
+
+    // ---- totals ----
+    for (int i = 0; i < hesfm::kHelixNumGoalTypes; ++i) {
+        const hesfm::HelixTierStats& t = stats_.tiers[static_cast<std::size_t>(i)];
+        hesfm::HelixTierStats& sum = totals_[static_cast<std::size_t>(i)];
+        sum.generated += t.generated;
+        sum.valid += t.valid;
+        sum.rejected_invalid += t.rejected_invalid;
+        sum.rejected_risk += t.rejected_risk;
+        sum.rejected_nonfinite += t.rejected_nonfinite;
+        sum.proposed += t.proposed;
+        sum.rejected_duplicate += t.rejected_duplicate;
+        sum.returned += t.returned;
+    }
+    cycles_with_lc_active_ += stats_.lc_active_landmark_id >= 0 ? 1 : 0;
+    lc_activations_ += stats_.lc_activated ? 1 : 0;
+    ++lc_endings_[static_cast<std::size_t>(stats_.lc_ended)];
+    return goals;
+}
+
+void HelixPolicy::onCycle(const CycleFeedback& feedback) {
+    executed_ = feedback.executed;
+    if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
+        ++executed_by_type_[static_cast<std::size_t>(
+            candidates_[static_cast<std::size_t>(executed_)].type)];
+    }
+}
+
+std::string HelixPolicy::cycleJson() const {
+    std::ostringstream o;
+    o << "{\"landmarks\": " << landmarks_given_
+      << ", \"free_space\": " << (used_free_space_ ? "true" : "false")
+      << ", \"lc_active\": " << (stats_.lc_active_landmark_id >= 0 ? "true" : "false")
+      << ", \"lc_active_landmark\": " << stats_.lc_active_landmark_id
+      << ", \"lc_preempted\": " << (stats_.lc_preempted ? "true" : "false")
+      << ", \"lc_activated\": " << (stats_.lc_activated ? "true" : "false")
+      << ", \"lc_ended\": \"" << lcEndName(stats_.lc_ended) << "\""
+      << ", \"frontier_cells\": " << stats_.num_frontier_cells
+      << ", \"frontier_clusters\": " << stats_.num_frontier_clusters
+      << ", \"legacy_frontiers\": " << (stats_.legacy_frontiers_used ? "true" : "false")
+      << ", \"vacuity_seeds\": " << stats_.num_high_vacuity_cells
+      << ", \"vacuity_clusters\": " << stats_.num_vacuity_clusters
+      << ", \"mean_cell_vacuity\": " << fixed(stats_.mean_cell_vacuity, 6)
+      << ", \"tiers\": " << tiersJson(stats_.tiers) << ", \"executed\": ";
+    if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
+        const hesfm::HelixCandidate& c = candidates_[static_cast<std::size_t>(executed_)];
+        o << "{\"rank\": " << executed_ << ", \"type\": \"" << helixGoalTypeName(c.type)
+          << "\", \"score\": " << fixed(c.score, 6) << ", \"terms\": " << termsJson(c.terms)
+          << ", \"target\": [" << fixed(c.target.x(), 4) << ", " << fixed(c.target.y(), 4)
+          << ", " << fixed(c.target.z(), 4) << "]"
+          << ", \"target_landmark\": " << c.target_landmark_id
+          << ", \"target_vacuity\": " << fixed(c.target_vacuity, 6) << "}";
+    } else {
+        o << "null";
+    }
+    o << "}";
+    return o.str();
+}
+
+std::string HelixPolicy::describeJson() const {
+    const HelixMethod& m = config_.method;
+    std::ostringstream o;
+    o << "{\"method\": {\"name\": " << jsonString(m.name)
+      << ", \"tiers\": [" << (m.p1 ? "true" : "false") << ", " << (m.p2 ? "true" : "false")
+      << ", " << (m.p3 ? "true" : "false") << ", " << (m.p4 ? "true" : "false") << "]"
+      << ", \"landmarks\": " << (m.landmarks ? "true" : "false")
+      << ", \"free_space\": " << ((m.free_space && config_.use_occupancy) ? "true" : "false")
+      << ", \"uncertainty_signal\": \"" << (m.entropy_signal ? "entropy" : "vacuity") << "\"}"
+      << ",\n    \"planner\": " << helixPlannerConfigJson(config_)
+      << ",\n    \"counters\": {\"cycles\": " << cycles_
+      << ", \"cycles_with_lc_active\": " << cycles_with_lc_active_
+      << ", \"lc_activations\": " << lc_activations_
+      << ", \"lc_ended\": {\"cleared\": " << lc_endings_[1] << ", \"reached\": "
+      << lc_endings_[2] << ", \"timeout\": " << lc_endings_[3] << "}"
+      << ", \"landmarks_given\": " << landmarks_given_total_
+      << ",\n      \"executed_by_tier\": {";
+    for (int i = 0; i < hesfm::kHelixNumGoalTypes; ++i) {
+        o << (i ? ", " : "") << "\"" << helixGoalTypeName(static_cast<hesfm::HelixGoalType>(i))
+          << "\": " << executed_by_type_[static_cast<std::size_t>(i)];
+    }
+    o << "},\n      \"tiers\": " << tiersJson(totals_) << "}}";
+    return o.str();
+}
+
+std::unique_ptr<Policy> makeHelixPolicy(const std::string& method_name,
+                                        const PolicyOptions& options) {
+    auto fail = [&](const std::string& message) -> std::unique_ptr<Policy> {
+        if (options.error != nullptr) {
+            *options.error = message;
+        }
+        return nullptr;
+    };
+    if (!options.params.empty()) {
+        return fail(method_name + " takes no --policy-set parameter (use --set helix.<key>=...)");
+    }
+    const SimConfig fallback = defaultSimConfig();
+    const SimConfig& sim = options.config != nullptr ? *options.config : fallback;
+    HelixPolicyConfig config;
+    std::string error;
+    if (!loadHelixPolicyConfig(sim, method_name, config, &error)) {
+        return fail(error);
+    }
+    return std::unique_ptr<Policy>(new HelixPolicy(config));
+}
+
+}  // namespace helix_sim
