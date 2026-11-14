@@ -64,7 +64,59 @@ bool parseValue(const std::string& text, T& out) {
     }
 }
 
+/// Classes a and b are one object: equal, or in one merge group.
+bool sameObjectClass(int a, int b, const std::vector<std::vector<int>>& merge_groups) {
+    if (a == b) {
+        return true;
+    }
+    for (const std::vector<int>& group : merge_groups) {
+        if (std::find(group.begin(), group.end(), a) != group.end() &&
+            std::find(group.begin(), group.end(), b) != group.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// "%g" of a length, the key of a per-length JSON object ("5", "10", "20").
+std::string lengthKey(double length) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%g", length);
+    return buf;
+}
+
 }  // namespace
+
+std::vector<int> assignLandmarks(const std::vector<Eigen::Vector3d>& landmarks,
+                                 const std::vector<Eigen::Vector3d>& instances, double gate,
+                                 const std::function<bool(int, int)>& allowed) {
+    std::vector<int> out(landmarks.size(), -1);
+    if (landmarks.empty() || instances.empty()) {
+        return out;
+    }
+    // A forbidden pair costs more than all allowed pairs of an assignment
+    // together (at most min(rows, cols) pairs of at most `gate` each): the
+    // optimum has the most allowed pairs, then the smallest summed distance.
+    const std::size_t pairs = std::min(landmarks.size(), instances.size());
+    const double forbidden = 1.0 + (static_cast<double>(pairs) + 1.0) * std::max(gate, 0.0);
+    Eigen::MatrixXd cost(static_cast<Eigen::Index>(landmarks.size()),
+                         static_cast<Eigen::Index>(instances.size()));
+    for (std::size_t i = 0; i < landmarks.size(); ++i) {
+        for (std::size_t j = 0; j < instances.size(); ++j) {
+            const double d = (landmarks[i] - instances[j]).norm();
+            const bool ok = d <= gate && allowed(static_cast<int>(i), static_cast<int>(j));
+            cost(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = ok ? d : forbidden;
+        }
+    }
+    const std::vector<int> assignment = hesfm::solveAssignment(cost);
+    for (std::size_t i = 0; i < landmarks.size() && i < assignment.size(); ++i) {
+        const int j = assignment[i];
+        if (j >= 0 && cost(static_cast<Eigen::Index>(i), j) < forbidden) {
+            out[i] = j;
+        }
+    }
+    return out;
+}
 
 // =============================================================================
 // Odometry drift
@@ -320,6 +372,8 @@ bool layersConfigFrom(const SimConfig& config, LayersConfig& out, std::string* e
     out.free_space_resolution = config.free_space_resolution;
     out.free_space_max_range = config.camera.range_max;
     out.carve_no_return = config.free_space_carve_no_return;
+    out.carve_max_range = config.free_space_carve_max_range;
+    out.drift_report_lengths = config.coverage_lengths;
     return loadObjectLayerConfig(config, out.objects, error);
 }
 
@@ -355,6 +409,8 @@ SimLayers::SimLayers(const LayersConfig& config, uint64_t drift_seed, const Scen
       object_map_(config.objects.map) {
     planner_.occupancy = &occupancy_;
     planner_.object_layer = config_.objects.enabled;
+    stats_.error_at_length.assign(config_.drift_report_lengths.size(),
+                                  std::numeric_limits<double>::quiet_NaN());
 }
 
 Eigen::Isometry3d SimLayers::estimate(const RobotPose& true_pose, double path_length) {
@@ -369,14 +425,43 @@ void SimLayers::onFrame(const FrameObservation& o) {
     for (std::size_t i = 0; i < o.returns.size(); ++i) {
         hits_[i] = o.returns[i].cast<double>();
     }
-    // A pixel without a depth return carves nothing unless asked to.
-    free_.resize(config_.carve_no_return ? o.free_directions.size() : 0);
+    // A pixel without a depth return carves nothing unless asked to: every
+    // such pixel with carve_no_return, the max-range rays (first surface
+    // beyond the camera range) with carve_max_range. A ray that leaves the
+    // mesh carves nothing in the protocol.
+    const std::vector<Eigen::Vector3f>& carve =
+        config_.carve_no_return ? o.free_directions : o.beyond_range_directions;
+    free_.resize(config_.carve_no_return || config_.carve_max_range ? carve.size() : 0);
     for (std::size_t i = 0; i < free_.size(); ++i) {
-        free_[i] = o.free_directions[i].cast<double>();
+        free_[i] = carve[i].cast<double>();
     }
     occupancy_.integrateScan(o.origin, hits_, free_, config_.free_space_max_range);
     stats_.free_space_voxels = occupancy_.size();
+    if (o.beyond_range_known) {
+        ++stats_.frames_beyond_range_known;
+        stats_.rays_beyond_range += static_cast<long long>(o.beyond_range_directions.size());
+        stats_.rays_no_hit += static_cast<long long>(o.free_directions.size() -
+                                                     o.beyond_range_directions.size());
+    }
     stats_.ms_free_space += msSince(t0);
+
+    // ---- ground-truth instances with a sensed surface (metrics only) ----
+    if (o.rendered != nullptr) {
+        const RenderedFrame& frame = *o.rendered;
+        const std::size_t n = std::min(frame.in_range.size(), frame.instance.size());
+        int32_t last = -1;
+        for (std::size_t p = 0; p < n; ++p) {
+            const int32_t id = frame.instance[p];
+            if (frame.in_range[p] == 0 || id < 0 || id == last) {
+                continue;
+            }
+            last = id;
+            const auto at = std::lower_bound(seen_instances_.begin(), seen_instances_.end(), id);
+            if (at == seen_instances_.end() || *at != id) {
+                seen_instances_.insert(at, id);
+            }
+        }
+    }
 
     // ---- object layer: estimated frame ----
     t0 = Clock::now();
@@ -471,6 +556,14 @@ void SimLayers::onFrame(const FrameObservation& o) {
     stats_.max_position_error = std::max(stats_.max_position_error, error);
     stats_.final_position_error = error;
     stats_.final_yaw_error = drift_.yawError();
+    // At matched path lengths: the first frame that reaches each length (a
+    // move cut at the budget ends exactly on it, up to rounding).
+    for (std::size_t i = 0; i < config_.drift_report_lengths.size(); ++i) {
+        if (std::isnan(stats_.error_at_length[i]) &&
+            o.path_length >= config_.drift_report_lengths[i] - 1e-6) {
+            stats_.error_at_length[i] = error;
+        }
+    }
 }
 
 hesfm::HelixLandmarkList SimLayers::landmarksInTrueFrame() const {
@@ -515,16 +608,7 @@ LandmarkScore SimLayers::scoreLandmarks(bool true_frame) const {
         return score;
     }
     const auto sameObject = [&](int a, int b) {
-        if (a == b) {
-            return true;
-        }
-        for (const std::vector<int>& group : config_.objects.map.merge_groups) {
-            if (std::find(group.begin(), group.end(), a) != group.end() &&
-                std::find(group.begin(), group.end(), b) != group.end()) {
-                return true;
-            }
-        }
-        return false;
+        return sameObjectClass(a, b, config_.objects.map.merge_groups);
     };
     double sum = 0.0;
     for (const hesfm::HelixLandmark& lm : landmarks) {
@@ -543,6 +627,53 @@ LandmarkScore SimLayers::scoreLandmarks(bool true_frame) const {
     }
     score.mean_error = score.matched > 0 ? sum / score.matched : 0.0;
     return score;
+}
+
+LandmarkAssignment SimLayers::assignLandmarksToInstances() const {
+    LandmarkAssignment out;
+    out.gate = config_.landmark_assignment_gate;
+    const hesfm::HelixLandmarkList landmarks = landmarksInTrueFrame();  // empty when off
+    out.landmarks = static_cast<int>(landmarks.size());
+    if (scene_ == nullptr) {
+        return out;
+    }
+    // The seen instances of an object class (the denominator of a recall).
+    const std::vector<int>& object_classes = config_.objects.detector.object_classes;
+    std::vector<const SceneInstance*> seen;
+    for (const SceneInstance& instance : scene_->instances) {  // sorted by object_id
+        const int cls = static_cast<int>(instance.sun37);
+        if (instance.sun37 == kIgnoreLabel ||
+            std::find(object_classes.begin(), object_classes.end(), cls) ==
+                object_classes.end() ||
+            !std::binary_search(seen_instances_.begin(), seen_instances_.end(),
+                                instance.object_id)) {
+            continue;
+        }
+        seen.push_back(&instance);
+    }
+    out.instances_seen = static_cast<int>(seen.size());
+    std::vector<Eigen::Vector3d> lm_positions, instance_positions;
+    for (const hesfm::HelixLandmark& lm : landmarks) {
+        lm_positions.push_back(lm.position);
+    }
+    for (const SceneInstance* instance : seen) {
+        instance_positions.push_back(instance->centroid.cast<double>());
+    }
+    const std::vector<int> pairs = assignLandmarks(
+        lm_positions, instance_positions, out.gate, [&](int i, int j) {
+            return sameObjectClass(landmarks[static_cast<std::size_t>(i)].class_id,
+                                   static_cast<int>(seen[static_cast<std::size_t>(j)]->sun37),
+                                   config_.objects.map.merge_groups);
+        });
+    double sum = 0.0;
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        if (pairs[i] >= 0) {
+            ++out.matched;
+            sum += (lm_positions[i] - instance_positions[static_cast<std::size_t>(pairs[i])]).norm();
+        }
+    }
+    out.mean_error = out.matched > 0 ? sum / out.matched : 0.0;
+    return out;
 }
 
 std::string SimLayers::cycleJson() const {
@@ -566,6 +697,10 @@ std::string SimLayers::resultJson() const {
     const ObjectLayerConfig& oc = config_.objects;
     const LandmarkScore in_true = scoreLandmarks(true);
     const LandmarkScore in_estimated = scoreLandmarks(false);
+    const LandmarkAssignment one_to_one = assignLandmarksToInstances();
+    // Ray counts only when every frame told the two kinds apart.
+    const bool rays_known =
+        stats_.frames > 0 && stats_.frames_beyond_range_known == stats_.frames;
     std::ostringstream o;
     o << "{\"drift\": {\"q_xy\": " << fixed(config_.drift.q_xy, 6)
       << ", \"q_psi\": " << fixed(config_.drift.q_psi, 8)
@@ -574,13 +709,23 @@ std::string SimLayers::resultJson() const {
       << ", \"max_position_error\": " << fixed(stats_.max_position_error, 6)
       << ", \"final_position_error\": " << fixed(stats_.final_position_error, 6)
       << ", \"final_yaw_error\": " << fixed(stats_.final_yaw_error, 6)
-      << ", \"frames\": " << stats_.frames << "}"
+      << ", \"frames\": " << stats_.frames << ", \"error_at_m\": {";
+    for (std::size_t i = 0; i < config_.drift_report_lengths.size(); ++i) {
+        o << (i ? ", " : "") << "\"" << lengthKey(config_.drift_report_lengths[i])
+          << "\": " << fixed(stats_.error_at_length[i], 6);  // null: never reached
+    }
+    o << "}}"
       << ",\n    \"free_space\": {\"resolution\": " << fixed(config_.free_space_resolution, 4)
       << ", \"max_range\": " << fixed(config_.free_space_max_range, 3)
       << ", \"carve_no_return\": " << (config_.carve_no_return ? "true" : "false")
       << ", \"voxels\": " << stats_.free_space_voxels
       << ", \"frontier_voxels_last_plan\": " << stats_.frontier_voxels
-      << ", \"frontier_voxels_below_last_plan\": " << stats_.frontier_voxels_below << "}"
+      << ", \"frontier_voxels_below_last_plan\": " << stats_.frontier_voxels_below
+      << ", \"carve_max_range\": " << (config_.carve_max_range ? "true" : "false")
+      << ", \"rays_beyond_range\": "
+      << (rays_known ? std::to_string(stats_.rays_beyond_range) : std::string("null"))
+      << ", \"rays_no_hit\": "
+      << (rays_known ? std::to_string(stats_.rays_no_hit) : std::string("null")) << "}"
       << ",\n    \"objects\": {\"enabled\": " << (oc.enabled ? "true" : "false")
       << ", \"loop_closure_mode\": \""
       << (oc.map.loop_closure_mode == hesfm::HelixLoopClosureMode::CORRECT_ROBOT
@@ -611,7 +756,14 @@ std::string SimLayers::resultJson() const {
       << ", \"matched\": " << in_true.matched
       << ", \"mean_error\": " << fixed(in_true.mean_error, 6)
       << ", \"matched_estimated_frame\": " << in_estimated.matched
-      << ", \"mean_error_estimated_frame\": " << fixed(in_estimated.mean_error, 6) << "}}}";
+      << ", \"mean_error_estimated_frame\": " << fixed(in_estimated.mean_error, 6) << "}"
+      << ",\n      \"landmark_assignment\": {\"gate\": " << fixed(one_to_one.gate, 3)
+      << ", \"landmarks\": " << one_to_one.landmarks
+      << ", \"instances_seen\": " << one_to_one.instances_seen
+      << ", \"matched_one_to_one\": " << one_to_one.matched
+      << ", \"mean_error_one_to_one\": "
+      << (one_to_one.matched > 0 ? fixed(one_to_one.mean_error, 6) : std::string("null"))
+      << "}}}";
     return o.str();
 }
 

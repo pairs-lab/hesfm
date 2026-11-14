@@ -21,7 +21,10 @@
  *                     one nearest to the robot is taken (the lower sample
  *                     index wins a tie). Clusters are ranked by the
  *                     straight-line horizontal distance from the robot to the
- *                     centroid, nearest first.
+ *                     centroid, nearest first (ranking=centroid, the default)
+ *                     or from the robot to the viewpoint it would fly to
+ *                     (ranking=viewpoint). --policy-set radii=r1:r2:... sets
+ *                     the radii and their order.
  *
  *   fuel_style        The planning signal of FUEL (Zhou et al. 2021),
  *                     re-implemented, greedy instead of a tour. Per cluster:
@@ -76,16 +79,32 @@ struct FrontierGoal {
     double radius = 0.0;    ///< ring radius of the viewpoint [m]
     double distance = 0.0;  ///< robot -> centroid, horizontal [m]
     int coverage = 0;       ///< fuel_style: visible frontier voxels of the cluster
-    double cost = 0.0;      ///< the ranking key (distance [m] or time [s])
+    /// The ranking key: nearest_frontier the distance robot -> centroid or
+    /// robot -> viewpoint [m] (see FrontierRanking), fuel_style a time [s].
+    double cost = 0.0;
 };
 
 // =============================================================================
 // nearest_frontier
 // =============================================================================
 
+/// How nearest_frontier ranks the clusters.
+enum class FrontierRanking {
+    CENTROID,   ///< horizontal distance robot -> cluster centroid
+    VIEWPOINT,  ///< horizontal distance robot -> the viewpoint of the cluster
+};
+
+/// "centroid" / "viewpoint"; false for anything else.
+bool parseFrontierRanking(const std::string& text, FrontierRanking& ranking);
+const char* frontierRankingName(FrontierRanking ranking);
+
+/// "r1:r2:..." -> radii (at least one, every one finite and > 0).
+bool parseRadii(const std::string& text, std::vector<double>& radii);
+
 struct NearestFrontierConfig {
     std::vector<double> radii = {1.0, 1.5, 0.5};  ///< [m], tried in this order
     int num_angles = 12;
+    FrontierRanking ranking = FrontierRanking::CENTROID;
 };
 
 class NearestFrontierPolicy : public Policy {
@@ -107,6 +126,7 @@ public:
 
     const std::vector<FrontierGoal>& lastGoals() const { return goals_; }
     const hesfm::HelixTargetMemory& targetMemory() const { return memory_; }
+    const NearestFrontierConfig& config() const { return config_; }
 
 private:
     HelixPolicyConfig helix_;

@@ -156,6 +156,15 @@ struct RenderedFrame {
     /// Pixels with status NO_RETURN (ascending). The free-space layer carves
     /// them free out to range_max only when asked to (carve_no_return).
     std::vector<int32_t> free_rays;
+    /// The NO_RETURN pixels whose first mesh hit lies beyond range_max
+    /// (ascending; a subset of free_rays). The other NO_RETURN pixels are
+    /// rays that leave the mesh. Complete only when the rays were traced
+    /// without a range limit (traced_beyond_range); empty when they were
+    /// traced to range_max.
+    std::vector<int32_t> beyond_range_rays;
+    /// The rays were traced without a range limit, so beyond_range_rays and
+    /// the rest of free_rays tell the two kinds of NO_RETURN pixel apart.
+    bool traced_beyond_range = false;
 
     // ---- counts ----
     int num_hits = 0;          ///< rays hitting any surface, at any range
@@ -173,8 +182,9 @@ struct RenderOptions {
     DepthNoiseModel noise;
     NoiseKey key;
     /// Rays are traced up to this range. The default (infinity) also reports
-    /// surfaces beyond range_max in range_true. Setting it to range_max is
-    /// faster and changes nothing inside the valid range.
+    /// surfaces beyond range_max in range_true and lists them in
+    /// RenderedFrame::beyond_range_rays. Setting it to range_max is faster and
+    /// changes nothing inside the valid range.
     double max_trace_range = std::numeric_limits<double>::infinity();
     /// Optional BVH traversal counters (profiling), accumulated over the frame.
     BvhStats* bvh_stats = nullptr;

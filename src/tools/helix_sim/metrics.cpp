@@ -335,6 +335,31 @@ double auprcFromHistogram(const std::vector<long long>& pos, const std::vector<l
     return area;
 }
 
+double averagePrecisionFromHistogram(const std::vector<long long>& pos,
+                                     const std::vector<long long>& neg) {
+    const long long P = std::accumulate(pos.begin(), pos.end(), 0LL);
+    if (P == 0) {
+        return kNaN;
+    }
+    const std::size_t bins = std::min(pos.size(), neg.size());
+    long long tp = 0;
+    long long fp = 0;
+    double prev_recall = 0.0;
+    double ap = 0.0;
+    for (std::size_t k = bins; k-- > 0;) {  // highest score first
+        if (pos[k] == 0 && neg[k] == 0) {
+            continue;
+        }
+        tp += pos[k];
+        fp += neg[k];
+        const double recall = static_cast<double>(tp) / static_cast<double>(P);
+        const double precision = static_cast<double>(tp) / static_cast<double>(tp + fp);
+        ap += (recall - prev_recall) * precision;
+        prev_recall = recall;
+    }
+    return ap;
+}
+
 EvalMetrics computeEvalMetrics(const EvalAccumulator& a, bool count_unobserved,
                                const std::set<int>& excl) {
     const int C = a.C;
@@ -342,6 +367,7 @@ EvalMetrics computeEvalMetrics(const EvalAccumulator& a, bool count_unobserved,
     m.miou = m.miou_excl = m.miou_protocol = kNaN;
     m.acc = m.ece = m.brier_1mu = m.brier_maxprob = kNaN;
     m.auprc_vacuity = m.auprc_conflict = m.misclass_rate = kNaN;
+    m.ap_vacuity = kNaN;
     m.vac_correct = m.vac_wrong = m.conf_correct = m.conf_wrong = kNaN;
     m.iou.assign(static_cast<std::size_t>(C), kNaN);
     std::vector<long long> tp(C, 0), fp(C, 0), fn(C, 0), gt_total(C, 0);
@@ -426,6 +452,7 @@ EvalMetrics computeEvalMetrics(const EvalAccumulator& a, bool count_unobserved,
     }
     m.auprc_vacuity = auprcFromHistogram(a.vac_pos, a.vac_neg);
     m.auprc_conflict = auprcFromHistogram(a.conf_pos, a.conf_neg);
+    m.ap_vacuity = averagePrecisionFromHistogram(a.vac_pos, a.vac_neg);
     if (a.n_correct > 0) {
         m.vac_correct = a.vac_correct_sum / a.n_correct;
         m.conf_correct = a.conf_correct_sum / a.n_correct;
@@ -459,6 +486,7 @@ std::string evalMetricsJson(const EvalMetrics& m) {
       << "\"brier_maxprob\": " << jsonNumber(m.brier_maxprob) << ", "
       << "\"auprc_vacuity\": " << jsonNumber(m.auprc_vacuity) << ", "
       << "\"auprc_conflict\": " << jsonNumber(m.auprc_conflict) << ", "
+      << "\"ap_vacuity\": " << jsonNumber(m.ap_vacuity) << ", "
       << "\"misclass_rate\": " << jsonNumber(m.misclass_rate) << ", "
       << "\"vacuity_correct_mean\": " << jsonNumber(m.vac_correct) << ", "
       << "\"vacuity_wrong_mean\": " << jsonNumber(m.vac_wrong) << ", "

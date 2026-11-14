@@ -26,13 +26,15 @@
  *   dump-hbf       write the frames of the same replay as .hbf files so the
  *                  stock hesfm_benchmark can map them (independent check).
  *
- *   run            one planned episode from a frozen start pose: a policy
- *                  proposes ranked goals, the executor moves the camera along
- *                  the oracle path, every frame is fused and measured. Every
- *                  policy runs on the same shared layers (helix_sim/layers.h):
- *                  simulated odometry drift, the free-space layer (built from
- *                  the depth returns only; --carve-no-return on also carves
- *                  the pixels without a return) and the object layer, and
+ *   run            one planned episode from a frozen start pose: an in-place
+ *                  360 deg scan at the start (--start-panorama), then a
+ *                  policy proposes ranked goals, the executor moves the camera
+ *                  along the oracle path, every frame is fused and measured.
+ *                  Every policy runs on the same shared layers
+ *                  (helix_sim/layers.h): simulated odometry drift, the
+ *                  free-space layer (built from the depth returns and the
+ *                  max-range rays, --carve-max-range; --carve-no-return on also
+ *                  carves the rays that leave the mesh) and the object layer, and
  *                  every policy that plans on clusters keeps the same target
  *                  memory (helix_sim/helix_policy.h). Policies: helix_full,
  *                  the ablations abl_p4, abl_p3p4, abl_p2p3p4, abl_p1p2p3 and
@@ -1208,7 +1210,8 @@ int runReplay(Args& args, bool dump_mode) {
     const EpisodeResult result = episode.finish();
 
     Provenance provenance;
-    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty);
+    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty,
+                 &provenance.git_source);
     provenance.config_hash = config.hash;
     provenance.config_file = config.path;
     provenance.base_config_file = config.base_config_path;
@@ -1401,6 +1404,16 @@ int usageRun() {
         "  --carve-no-return <on|off>  free-space layer: carve the pixels without a depth\n"
         "                         return free out to the camera range (default: the config's\n"
         "                         sim.free_space.carve_no_return, off in the protocol)\n"
+        "  --carve-max-range <on|off>  free-space layer: carve the pixels whose first surface\n"
+        "                         lies beyond the camera range free out to it, not the rays\n"
+        "                         that leave the mesh (default: the config's\n"
+        "                         sim.free_space.carve_max_range, on in the protocol)\n"
+        "  --start-panorama <n>   frames of the in-place 360 deg scan at the start, the start\n"
+        "                         frame included; 1 = the start frame only (default: the\n"
+        "                         config's episode.start_panorama_frames)\n"
+        "  --no-goal-stop <on|off>  end with \"no_goal\" (not \"stuck\") when the policy offered\n"
+        "                         no goal in each of the last fallback steps (default: the\n"
+        "                         config's episode.no_goal_stop)\n"
         "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
         "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
         "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
@@ -1409,14 +1422,27 @@ int usageRun() {
         "  --cache-root <dir>     cache written by `prepare` (default: $HELIX_SIM_CACHE_ROOT)\n"
         "  --budget-m <m>         path budget (default: the config's)\n"
         "  --max-steps <n>        planning-step budget (default: the config's)\n"
-        "  --wall-cap-s <s>       wall-clock cap, 0 = none (600)\n"
+        "  --wall-cap-s <s>       wall-clock cap, 0 = none (1800)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
         "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
-        "frame), .cycles.jsonl (one line per planning step) and .json (the result)\n",
+        "frame), .cycles.jsonl (one line per planning step) and .json (the result).\n"
+        "The behaviour before the protocol amendments A5-A8: --start-panorama 1 --max-steps 30\n"
+        "--carve-max-range off --no-goal-stop off --wall-cap-s 600.\n"
+        "$HELIX_SIM_GIT_HASH (hash, \"+dirty\" appended for a modified tree), when set, is\n"
+        "recorded as the git state instead of the git tree of the config.\n",
         names.c_str());
     return 2;
+}
+
+/// "on" / "off" -> value; empty -> unchanged. False for anything else.
+bool parseOnOff(const std::string& text, bool& value) {
+    if (text == "on" || text == "off") {
+        value = text == "on";
+        return true;
+    }
+    return text.empty();
 }
 
 int runRun(Args& args) {
@@ -1436,6 +1462,9 @@ int runRun(Args& args) {
     const std::string drift_arg = args.str("drift-q-xy");
     const std::string objects_arg = args.str("objects");
     const std::string carve_arg = args.str("carve-no-return");
+    const std::string carve_max_arg = args.str("carve-max-range");
+    const std::string panorama_arg = args.str("start-panorama");
+    const std::string no_goal_arg = args.str("no-goal-stop");
     const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
     const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
     std::string starts_path = args.str("starts");
@@ -1443,7 +1472,7 @@ int runRun(Args& args) {
     const std::string cache_root = envOr(args, "cache-root", "HELIX_SIM_CACHE_ROOT");
     const double budget_arg = args.num("budget-m", -1.0);
     const long long steps_arg = args.integer("max-steps", -1);
-    const double wall_cap = args.num("wall-cap-s", 600.0);
+    const double wall_cap = args.num("wall-cap-s", 1800.0);
     const bool no_noise = args.flag("no-noise");
     const std::string tag = args.str("tag");
     const std::string label_source = args.str("label-source", "auto");
@@ -1503,6 +1532,29 @@ int runRun(Args& args) {
     } else if (args.has("carve-no-return")) {
         std::fprintf(stderr, "error: --carve-no-return wants on or off\n");
         return 2;
+    }
+    // ---- the protocol amendments: each one can be switched back ----
+    if (!parseOnOff(carve_max_arg, config.free_space_carve_max_range) ||
+        (args.has("carve-max-range") && carve_max_arg.empty())) {
+        std::fprintf(stderr, "error: --carve-max-range wants on or off\n");
+        return 2;
+    }
+    if (!parseOnOff(no_goal_arg, config.no_goal_stop) ||
+        (args.has("no-goal-stop") && no_goal_arg.empty())) {
+        std::fprintf(stderr, "error: --no-goal-stop wants on or off\n");
+        return 2;
+    }
+    if (args.has("start-panorama")) {
+        char* end = nullptr;
+        const long frames = std::strtol(panorama_arg.c_str(), &end, 10);
+        if (panorama_arg.empty() || end == nullptr || *end != '\0' || frames < 1 ||
+            frames > 360) {
+            std::fprintf(stderr, "error: --start-panorama wants a whole number of frames in "
+                                 "[1, 360], got \"%s\"\n",
+                         panorama_arg.c_str());
+            return 2;
+        }
+        config.start_panorama_frames = static_cast<int>(frames);
     }
     KeyValueList object_overrides;  // from the command line, for the result
     {
@@ -1743,7 +1795,8 @@ int runRun(Args& args) {
     }
 
     Provenance provenance;
-    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty);
+    readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty,
+                 &provenance.git_source);
     provenance.config_hash = config.hash;
     provenance.config_file = config.path;
     provenance.base_config_file = config.base_config_path;
@@ -1755,6 +1808,22 @@ int runRun(Args& args) {
         provenance.bank_file = config.semantic.bank_path;
         provenance.bank_sha256 = bank_model->bank().sha256();
     }
+
+    // What the less obvious keys mean (one fixed block per result).
+    const std::string metric_notes =
+        "{\"k\": \"mean map vacuity over V_obs, an unobserved voxel counts 1; lower is "
+        "better (not a share of label-known voxels)\", "
+        "\"ep_auc\": \"1 - (1/B) integral of k over the path length 0..B\", "
+        "\"cov_rate\": \"(1/B) integral of c_s over the path length 0..B, last value held\", "
+        "\"auprc_vacuity\": \"hesfm_benchmark trapezoid from (recall 0, precision 1); a "
+        "constant score gets 0.5 (1 + misclass_rate)\", "
+        "\"ap_vacuity\": \"step-wise average precision of misclassification ranked by "
+        "vacuity (scikit-learn average_precision_score, ties per 1/4096 score bin); a "
+        "constant score gets misclass_rate\", "
+        "\"misclass_rate\": \"wrong / observed scored voxels: the chance level of "
+        "ap_vacuity\", "
+        "\"panorama\": \"coverage right after the start panorama, before the first planning "
+        "step: the floor every method starts from\"}";
 
     // ---- result (written to a temporary name: a .json that exists is complete) ----
     const double wall_s =
@@ -1821,7 +1890,9 @@ int runRun(Args& args) {
                       stats.stop_reason.c_str());
         js << buf;
         js << "  \"executor\": " << executorStatsJson(stats) << ",\n";
+        js << "  \"panorama\": " << panoramaJson(stats) << ",\n";
         js << "  \"final\": " << resultJson(result) << ",\n";
+        js << "  \"metric_notes\": " << metric_notes << ",\n";
         js << "  \"aggregate\": {\"frames\": " << result.frames << ", \"cells\": " << result.cells
            << ",\n     \"metrics\": " << evalMetricsJson(result.metrics_all)
            << ",\n     \"metrics_observed\": " << evalMetricsJson(result.metrics_observed)
@@ -1858,6 +1929,9 @@ int runRun(Args& args) {
                 stats.frames, stats.path_length, stats.sim_time, stats.goals_executed,
                 stats.fallback_rotations, result.c_s, result.c_m, result.k, result.cov_rate,
                 result.ep_auc, result.metrics_all.miou_excl, wall_s);
+    std::printf("start panorama: %d frame(s), C_s %.4f C_m %.4f after it, %.1f s\n",
+                stats.panorama_frames, stats.panorama_c_s, stats.panorama_c_m,
+                stats.panorama_sim_time);
     std::printf("layers: drift q_xy %.4f ATE %.4f m final error %.4f m landmarks %d "
                 "max var %.4f m2 loop closures %d corrections %d\n",
                 layers_config.drift.q_xy, layers.stats().ate(),

@@ -52,8 +52,18 @@ struct SimConfig {
 
     // ---- budgets and motion ----
     double budget_path_m = 20.0;      ///< path length budget and integration range B
-    int budget_steps = 30;            ///< planner steps (not used by the human replay)
+    /// Planner steps (not used by the human replay). 200: the path budget,
+    /// not the step count, ends a normal episode (protocol amendment A6).
+    int budget_steps = 200;
     double frame_spacing_m = 0.5;     ///< frames along a planned path
+
+    // ---- start and stop rules of planned episodes (executor.h) ----
+    /// Frames of the in-place 360 deg scan at the start pose before the first
+    /// planning step (the start frame included); 1 = the start frame only.
+    int start_panorama_frames = 4;
+    /// Stop with "no_goal" when the policy offered no goal in each of the
+    /// last max_fallbacks planning steps; false: such a stop is "stuck".
+    bool no_goal_stop = true;
 
     // ---- metrics ----
     std::vector<int> scored_classes;        ///< sun37 ids of the scored protocol classes
@@ -76,6 +86,12 @@ struct SimConfig {
     /// camera.range_max. false (the protocol): such a pixel integrates nothing,
     /// as a mapper fed by a real depth camera does with invalid depth.
     bool free_space_carve_no_return = false;
+    /// Carve free space out to camera.range_max along the pixels whose first
+    /// surface lies beyond range_max (a max-range ray, as the library and the
+    /// live node treat it); a ray that leaves the mesh still carves nothing.
+    /// The rays are then traced without a range limit. false: both kinds
+    /// carve nothing (unless carve_no_return).
+    bool free_space_carve_max_range = true;
     /// Target memory shared by every method that plans on clusters (HELIX
     /// tiers 3 and 4, nearest_frontier, fuel_style); see helix_policy.h. They
     /// become the planner keys target_memory_radius and target_max_attempts.

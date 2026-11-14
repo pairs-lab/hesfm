@@ -143,6 +143,43 @@ const hesfm::HelixOccupancy* occupancyOf(const PolicyInput& input) {
 
 }  // namespace
 
+bool parseFrontierRanking(const std::string& text, FrontierRanking& ranking) {
+    if (text == "centroid") {
+        ranking = FrontierRanking::CENTROID;
+        return true;
+    }
+    if (text == "viewpoint") {
+        ranking = FrontierRanking::VIEWPOINT;
+        return true;
+    }
+    return false;
+}
+
+const char* frontierRankingName(FrontierRanking ranking) {
+    return ranking == FrontierRanking::VIEWPOINT ? "viewpoint" : "centroid";
+}
+
+bool parseRadii(const std::string& text, std::vector<double>& radii) {
+    std::vector<double> out;
+    std::size_t begin = 0;
+    while (true) {
+        const std::size_t colon = text.find(':', begin);
+        const std::string item =
+            text.substr(begin, colon == std::string::npos ? std::string::npos : colon - begin);
+        double value = 0.0;
+        if (!parseNumber(item, value) || !(value > 0.0)) {
+            return false;
+        }
+        out.push_back(value);
+        if (colon == std::string::npos) {
+            break;
+        }
+        begin = colon + 1;
+    }
+    radii = out;
+    return true;
+}
+
 // =============================================================================
 // nearest_frontier
 // =============================================================================
@@ -205,7 +242,12 @@ std::vector<FrontierGoal> NearestFrontierPolicy::rank(const hesfm::HelixMapView&
         best.cluster = static_cast<int>(k);
         best.cluster_size = static_cast<int>(cluster.members.size());
         best.distance = horizontalDistance(cluster.centroid, position);
-        best.cost = best.distance;
+        // The centroid is about one ring radius from where the robot would
+        // fly; the viewpoint ranking uses the distance it actually flies
+        // (up to the path around obstacles).
+        best.cost = config_.ranking == FrontierRanking::VIEWPOINT
+                        ? horizontalDistance(best.pose.translation(), position)
+                        : best.distance;
         goals.push_back(best);
     }
     sortByCost(goals);
@@ -233,7 +275,11 @@ std::string NearestFrontierPolicy::describeJson() const {
     const hesfm::HelixPlannerConfig& p = helix_.planner;
     std::ostringstream o;
     o << "{\"radii\": " << listJson(config_.radii) << ", \"num_angles\": " << config_.num_angles
-      << ", \"ranking\": \"distance robot to cluster centroid, nearest first\""
+      << ", \"ranking\": "
+      << (config_.ranking == FrontierRanking::VIEWPOINT
+              ? "\"distance robot to the viewpoint of the cluster, nearest first\""
+              : "\"distance robot to cluster centroid, nearest first\"")
+      << ", \"ranking_mode\": \"" << frontierRankingName(config_.ranking) << "\""
       << ",\n    \"target_memory\": " << targetMemoryResultJson(memory_, blocked_total_)
       << ",\n    \"shared_with_helix\": {\"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
       << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
@@ -386,17 +432,24 @@ std::string FuelStylePolicy::describeJson() const {
 // =============================================================================
 
 std::unique_ptr<Policy> makeNearestFrontierPolicy(const PolicyOptions& options) {
-    if (!options.params.empty()) {
-        if (options.error != nullptr) {
-            *options.error = "nearest_frontier takes no --policy-set parameter";
+    NearestFrontierConfig config;
+    for (const auto& kv : options.params) {
+        const bool ok = (kv.first == "ranking" && parseFrontierRanking(kv.second, config.ranking)) ||
+                        (kv.first == "radii" && parseRadii(kv.second, config.radii));
+        if (!ok) {
+            if (options.error != nullptr) {
+                *options.error = "nearest_frontier: bad parameter " + kv.first + "=" + kv.second +
+                                 " (ranking=centroid|viewpoint, radii=r1:r2:... with every "
+                                 "radius > 0)";
+            }
+            return nullptr;
         }
-        return nullptr;
     }
     HelixPolicyConfig helix;
     if (!baselineHelixConfig(options, helix)) {
         return nullptr;
     }
-    return std::unique_ptr<Policy>(new NearestFrontierPolicy(helix));
+    return std::unique_ptr<Policy>(new NearestFrontierPolicy(helix, config));
 }
 
 std::unique_ptr<Policy> makeFuelStylePolicy(const PolicyOptions& options) {

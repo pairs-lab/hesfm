@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -143,6 +144,12 @@ void buildFrameObservation(const RenderedFrame& frame, const MapperFrame& mapper
     for (int32_t px : frame.free_rays) {
         out.free_directions.push_back(frame.direction[px]);
     }
+    out.beyond_range_directions.clear();
+    out.beyond_range_directions.reserve(frame.beyond_range_rays.size());
+    for (int32_t px : frame.beyond_range_rays) {
+        out.beyond_range_directions.push_back(frame.direction[px]);
+    }
+    out.beyond_range_known = frame.traced_beyond_range;
     out.true_hits.clear();
     out.true_hits.reserve(static_cast<std::size_t>(frame.num_in_range));
     for (std::size_t px = 0; px < frame.in_range.size(); ++px) {
@@ -193,7 +200,11 @@ uint64_t episodeSeed(const std::string& scan, int start_index, uint64_t seed,
 
 std::string stepJson(const StepRecord& r) {
     std::ostringstream o;
-    o << "{\"step\": " << r.step << ", \"source_frame\": " << r.source_frame
+    o << "{\"step\": " << r.step;
+    if (!r.type.empty()) {
+        o << ", \"type\": " << jsonString(r.type);
+    }
+    o << ", \"source_frame\": " << r.source_frame
       << ", \"noise_key\": [" << r.noise_step << ", " << r.noise_frame << "]"
       << ", \"pose\": {\"x\": " << fixed(r.position.x(), 4) << ", \"y\": "
       << fixed(r.position.y(), 4) << ", \"z\": " << fixed(r.position.z(), 4)
@@ -206,8 +217,12 @@ std::string stepJson(const StepRecord& r) {
       << ", \"mean_observed_vacuity\": " << fixed(r.mean_observed_vacuity, 6)
       << ", \"cells\": " << r.cells << ", \"observed_cells\": "
       << (r.has_snapshot ? std::to_string(r.observed_cells) : std::string("null"))
-      << ", \"in_range\": " << r.in_range << ", \"returns\": " << r.returns
-      << ", \"points\": " << r.points << ", \"primitives_built\": " << r.primitives_built
+      << ", \"in_range\": " << r.in_range << ", \"returns\": " << r.returns;
+    if (r.rays_no_hit >= 0 && r.rays_beyond_range >= 0) {
+        o << ", \"rays_no_hit\": " << r.rays_no_hit
+          << ", \"rays_beyond_range\": " << r.rays_beyond_range;
+    }
+    o << ", \"points\": " << r.points << ", \"primitives_built\": " << r.primitives_built
       << ", \"primitives\": " << r.primitives << ", \"new_voxels\": " << r.new_voxels
       << ", \"volatile\": {\"ms\": {\"render\": " << fixed(r.ms_render, 3)
       << ", \"semantic\": " << fixed(r.ms_semantic, 3)
@@ -249,6 +264,7 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"brier_1mu\": " << fixed(r.metrics_observed.brier_1mu, 6)
       << ", \"brier_maxprob\": " << fixed(r.metrics_observed.brier_maxprob, 6)
       << ", \"auprc_vacuity\": " << fixed(r.metrics_observed.auprc_vacuity, 6)
+      << ", \"ap_vacuity\": " << fixed(r.metrics_observed.ap_vacuity, 6)
       << ", \"misclass_rate\": " << fixed(r.metrics_observed.misclass_rate, 6)
       << ",\n    \"cells\": " << r.cells << ", \"observed_cells\": " << r.observed_cells
       << ", \"mean_cell_vacuity\": " << fixed(r.mean_cell_vacuity, 6)
@@ -327,6 +343,15 @@ void Episode::setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose)
     has_estimate_ = true;
 }
 
+bool Episode::tracesBeyondRange() const {
+    for (const FrameObserver* observer : observers_) {
+        if (observer->wantsRaysBeyondRange()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isometry3d& body_pose,
                                    double path_length, double sim_time, int64_t noise_step,
                                    int64_t noise_frame, int source_frame) {
@@ -335,6 +360,8 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     rec.source_frame = source_frame;
     rec.noise_step = noise_step;
     rec.noise_frame = noise_frame;
+    rec.type = next_type_;
+    next_type_.clear();
     rec.path_length = path_length;
     rec.sim_time = sim_time;
 
@@ -344,7 +371,11 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     options.key.seed = noise_seed_;
     options.key.step = noise_step;
     options.key.frame_index = noise_frame;
-    options.max_trace_range = renderer.camera().range_max;
+    // Up to range_max, unless an observer must tell a ray that leaves the
+    // mesh from one whose surface lies beyond range_max: then without limit
+    // (every in-range hit, and so the mapper input, is the same either way).
+    options.max_trace_range = tracesBeyondRange() ? std::numeric_limits<double>::infinity()
+                                                  : renderer.camera().range_max;
     auto t0 = Clock::now();
     renderer.render(body_pose, options, frame_);
     rec.ms_render = msSince(t0);
@@ -353,6 +384,11 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     rec.yaw = std::atan2(boresight.y(), boresight.x());
     rec.pitch_down = -std::asin(std::min(std::max(boresight.z(), -1.0), 1.0));
     rec.in_range = frame_.num_in_range;
+    if (frame_.traced_beyond_range) {
+        rec.rays_beyond_range = static_cast<int>(frame_.beyond_range_rays.size());
+        rec.rays_no_hit =
+            static_cast<int>(frame_.free_rays.size() - frame_.beyond_range_rays.size());
+    }
 
     // ---- semantic model ----
     t0 = Clock::now();
@@ -506,9 +542,34 @@ EpisodeResult Episode::finish() {
 // Provenance
 // =============================================================================
 
-void readGitState(const std::string& directory, std::string& hash, bool& dirty) {
+void parseGitHashValue(const std::string& value, std::string& hash, bool& dirty) {
+    static const std::string kDirty = "+dirty";
+    hash = value;
+    dirty = false;
+    if (hash.size() > kDirty.size() &&
+        hash.compare(hash.size() - kDirty.size(), kDirty.size(), kDirty) == 0) {
+        hash.resize(hash.size() - kDirty.size());
+        dirty = true;
+    }
+}
+
+void readGitState(const std::string& directory, std::string& hash, bool& dirty,
+                  std::string* source) {
     hash = "unknown";
     dirty = false;
+    if (source != nullptr) {
+        *source = "unknown";
+    }
+    // A frozen copy of the tool is not in a git tree: the hash it was built
+    // from comes with its environment.
+    const char* given = std::getenv(kGitHashVariable);
+    if (given != nullptr && given[0] != '\0') {
+        parseGitHashValue(given, hash, dirty);
+        if (source != nullptr) {
+            *source = "environment";
+        }
+        return;
+    }
     if (directory.empty() || directory.find('\'') != std::string::npos) {
         return;
     }
@@ -519,6 +580,9 @@ void readGitState(const std::string& directory, std::string& hash, bool& dirty) 
     }
     hash = head;
     dirty = !firstLineOf(git + "status --porcelain --untracked-files=no 2>/dev/null").empty();
+    if (source != nullptr) {
+        *source = "git";
+    }
 }
 
 int ompThreadLimit() {
@@ -541,6 +605,7 @@ std::string provenanceJson(const Provenance& p) {
     std::ostringstream o;
     o << "{\"git_hash\": " << jsonString(p.git_hash)
       << ", \"git_dirty\": " << (p.git_dirty ? "true" : "false")
+      << ", \"git_hash_source\": " << jsonString(p.git_source)
       << ", \"config_hash\": " << jsonString(p.config_hash)
       << ", \"config\": " << jsonString(baseName(p.config_file))
       << ", \"mapper_base_config\": " << jsonString(baseName(p.base_config_file))

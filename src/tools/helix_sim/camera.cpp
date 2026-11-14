@@ -158,6 +158,9 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
     frame.point_noisy.assign(n, Eigen::Vector3f::Zero());
     frame.returns.clear();
     frame.free_rays.clear();
+    frame.beyond_range_rays.clear();
+    // Only an unlimited trace finds every mesh hit beyond range_max.
+    frame.traced_beyond_range = std::isinf(options.max_trace_range) && options.max_trace_range > 0.0;
     frame.num_hits = 0;
     frame.num_in_range = 0;
     frame.num_backface = 0;
@@ -223,6 +226,7 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
         // ---- simulated measurement ----
         if (range > camera_.range_max) {
             frame.free_rays.push_back(static_cast<int32_t>(p));  // status stays NO_RETURN
+            frame.beyond_range_rays.push_back(static_cast<int32_t>(p));
             continue;
         }
         if (range < camera_.range_min) {

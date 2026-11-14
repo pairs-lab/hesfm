@@ -5,6 +5,13 @@
  * @author Anonymous Authors
  * @date 2026
  *
+ * Start of an episode: one frame at the start pose. With a start panorama of
+ * N > 1 frames, N - 1 more frames follow on the spot at the yaw offsets
+ * 360 k / N deg (k = 1 .. N-1), all at path length 0, then the robot turns
+ * back to the start yaw without a frame. The turns cost |turn| / yaw_rate of
+ * simulated time each; the panorama is not a planning step (no plan_time, no
+ * step of the budget). Its frames carry StepRecord::type "panorama".
+ *
  * One planning step
  *   1. the policy returns ranked goals from the current map view;
  *   2. the executor takes the first goal that
@@ -15,7 +22,9 @@
  *      frame_spacing with interpolated yaw and one at the goal with the goal
  *      yaw. A move that would pass the path budget is cut at the budget.
  *   4. no goal qualifies: rotate fallback_turn in place (one frame). After
- *      max_fallbacks consecutive such steps the episode ends as "stuck".
+ *      max_fallbacks consecutive such steps the episode ends: "no_goal" when
+ *      the policy offered no goal in each of them (and no_goal_stop is set),
+ *      else "stuck" (goals were offered and all were refused).
  *
  * Clock: every step costs plan_time + path / speed + |dyaw| / yaw_rate.
  *
@@ -41,6 +50,9 @@ namespace helix_sim {
 // Configuration
 // =============================================================================
 
+/// The defaults of the two start / stop rules (start_panorama_frames,
+/// no_goal_stop) are the behaviour before them; the protocol values come
+/// from the simulator configuration through executorConfigFrom().
 struct ExecutorConfig {
     double snap_radius = 0.2;        ///< [m]
     double min_move = 0.3;           ///< [m] shorter moves are stalls ...
@@ -53,8 +65,12 @@ struct ExecutorConfig {
     double plan_time = 2.0;          ///< [s] per planning step
     double budget_path = 20.0;       ///< [m]
     int budget_steps = 30;           ///< planning steps
-    double wall_clock_cap_s = 600.0; ///< real seconds, <= 0 = no cap
+    /// Real seconds, <= 0 = no cap. A safety net only: far above the wall
+    /// time of an episode of the protocol (it was 600 s).
+    double wall_clock_cap_s = 1800.0;
     double z_flight = 1.2;           ///< [m]
+    int start_panorama_frames = 1;   ///< frames of the start panorama, start frame included
+    bool no_goal_stop = false;       ///< tell "no_goal" from "stuck"
 };
 
 /// The protocol executor for a simulator configuration (budgets, frame
@@ -192,8 +208,9 @@ std::string cycleJson(const CycleRecord& record);
 
 struct ExecutorStats {
     std::string policy;
-    std::string stop_reason;     ///< budget_path, budget_steps, stuck, wall_clock
-    bool stuck = false;
+    /// budget_path, budget_steps, no_goal, stuck, wall_clock
+    std::string stop_reason;
+    bool stuck = false;          ///< stop_reason == "stuck"
     int steps = 0;               ///< planning steps taken
     int frames = 0;              ///< frames rendered, the start frame included
     double path_length = 0.0;    ///< [m]
@@ -214,6 +231,12 @@ struct ExecutorStats {
     std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};
     RobotPose start;
     RobotPose end;
+    // ---- the start panorama (the start frame alone when 1) ----
+    int panorama_frames = 1;         ///< frames, the start frame included
+    double panorama_c_s = 0.0;       ///< C_s after the panorama: the do-nothing floor
+    double panorama_c_m = 0.0;
+    double panorama_k = 1.0;
+    double panorama_sim_time = 0.0;  ///< [s] including the turn back to the start yaw
     // ---- volatile ----
     double wall_seconds = 0.0;
     double ms_plan_total = 0.0;
@@ -226,6 +249,9 @@ struct ExecutorStats {
 std::string executorStatsJson(const ExecutorStats& stats);
 /// The timing part as a JSON object (volatile).
 std::string executorTimingJson(const ExecutorStats& stats);
+/// The start panorama as a JSON object: frames, c_s_after, c_m_after,
+/// k_after and sim_time.
+std::string panoramaJson(const ExecutorStats& stats);
 
 // =============================================================================
 // Episode loop
@@ -251,9 +277,10 @@ public:
     /// replaces setExtra().
     void setPlanningLayers(PlanningLayers* layers) { layers_ = layers; }
 
-    /// Run one episode from `start` (one frame at the start pose, then
-    /// planning steps until a budget, the wall-clock cap or "stuck").
-    /// Episode::finish() is left to the caller.
+    /// Run one episode from `start` (one frame at the start pose, the rest of
+    /// the start panorama, then planning steps until a budget, the
+    /// wall-clock cap, "no_goal" or "stuck"). Episode::finish() is left to
+    /// the caller.
     ExecutorStats run(const RobotPose& start);
 
     const std::vector<CycleRecord>& cycles() const { return cycles_; }

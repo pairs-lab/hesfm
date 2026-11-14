@@ -13,7 +13,10 @@
  * voxel of the return is occupied. A pixel without a return (nothing within
  * camera.range_max, or a dropout) integrates nothing unless
  * LayersConfig::carve_no_return is set, in which case its ray is carved free
- * out to the carve range.
+ * out to the carve range. With LayersConfig::carve_max_range the pixels
+ * whose first surface lies beyond camera.range_max (max-range rays) are
+ * carved free out to the carve range, as the library and the live node do
+ * with a max-range ray; the rays that leave the mesh still carve nothing.
  *
  * Frames
  *   TRUE frame       the frame of the mesh. The dense map and the free-space
@@ -65,6 +68,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -194,10 +198,22 @@ struct LayersConfig {
     /// false: only the rays with a return are integrated (the protocol; see
     /// SimConfig::free_space_carve_no_return).
     bool carve_no_return = true;
+    /// Carve the max-range rays (first surface beyond the camera range) free
+    /// out to the carve range; the frames are then traced without a range
+    /// limit (SimConfig::free_space_carve_max_range, true in the protocol).
+    /// The struct default is the behaviour before the switch.
+    bool carve_max_range = false;
     ObjectLayerConfig objects;
     /// A landmark is matched to the nearest ground-truth instance of its
     /// class within this distance [m] (metrics only).
     double landmark_match_radius = 1.0;
+    /// One-to-one landmark metric: optimal assignment of confirmed landmarks
+    /// to seen ground-truth instances of the same class or merge group whose
+    /// centroid is within this distance [m] (metrics only).
+    double landmark_assignment_gate = 0.5;
+    /// The position error of the estimate is recorded when the executed path
+    /// first reaches these lengths [m] (metrics only).
+    std::vector<double> drift_report_lengths = {5.0, 10.0, 20.0};
     /// Half height [m] of the band in which frontier voxels are counted for
     /// the diagnostics (the default band of the planner's frontier tier).
     double frontier_band = 0.3;
@@ -213,6 +229,29 @@ struct LandmarkScore {
     double mean_error = 0.0; ///< [m] mean distance of the matched ones, 3D
 };
 
+/// One-to-one landmark accuracy (metrics only): the confirmed landmarks
+/// (true frame) are assigned to the seen ground-truth instances by the
+/// Kuhn-Munkres solver of the object library (hesfm::solveAssignment). A
+/// pair is allowed when the instance has the landmark's class or one of its
+/// merge group and its centroid is within the gate; the assignment has the
+/// most allowed pairs and, among those, the smallest summed distance.
+struct LandmarkAssignment {
+    double gate = 0.5;           ///< [m]
+    int landmarks = 0;           ///< confirmed landmarks
+    /// Ground-truth instances of an object class with at least one noise-free
+    /// in-range hit (a sensed surface voxel) in the episode.
+    int instances_seen = 0;
+    int matched = 0;             ///< allowed pairs of the assignment
+    double mean_error = 0.0;     ///< [m] mean 3D distance of the pairs, 0 if none
+};
+
+/// The assignment behind LandmarkAssignment for given positions and classes.
+/// `allowed(i, j)` says whether landmark i may be paired with instance j.
+/// Returns, for each landmark, the instance index or -1.
+std::vector<int> assignLandmarks(const std::vector<Eigen::Vector3d>& landmarks,
+                                 const std::vector<Eigen::Vector3d>& instances, double gate,
+                                 const std::function<bool(int, int)>& allowed);
+
 struct LayerStats {
     // ---- free space ----
     std::size_t free_space_voxels = 0;
@@ -226,12 +265,20 @@ struct LayerStats {
     /// below as above.
     std::size_t frontier_voxels = 0;
     std::size_t frontier_voxels_below = 0;
+    /// Max-range and no-hit rays of the frames traced without a range limit
+    /// (frames_beyond_range_known of them), summed over those frames.
+    long long rays_beyond_range = 0;
+    long long rays_no_hit = 0;
+    int frames_beyond_range_known = 0;
     // ---- drift ----
     int frames = 0;
     double ate_sum_sq = 0.0;      ///< sum over frames of the squared position error
     double max_position_error = 0.0;
     double final_position_error = 0.0;
     double final_yaw_error = 0.0;
+    /// Position error at the first frame whose path length reaches
+    /// LayersConfig::drift_report_lengths[i]; NaN while not reached.
+    std::vector<double> error_at_length;
     // ---- object layer ----
     long long object_points = 0;  ///< object-class points given to the detector
     long long detections = 0;
@@ -264,6 +311,7 @@ public:
 
     // ---- FrameObserver ----
     void onFrame(const FrameObservation& observation) override;
+    bool wantsRaysBeyondRange() const override { return config_.carve_max_range; }
 
     // ---- PlanningLayers ----
     void* beforePlan(const PolicyInput& input) override;
@@ -284,6 +332,13 @@ public:
     /// current drift; without, their estimated-frame positions are used.
     LandmarkScore scoreLandmarks(bool true_frame) const;
 
+    /// The one-to-one landmark metric, true frame (see LandmarkAssignment).
+    LandmarkAssignment assignLandmarksToInstances() const;
+
+    /// objectId of every ground-truth instance with a noise-free in-range
+    /// hit so far (sorted).
+    const std::vector<int>& seenInstances() const { return seen_instances_; }
+
     /// Configuration and final numbers as one JSON object (deterministic).
     std::string resultJson() const;
     /// Timing as one JSON object (volatile).
@@ -303,6 +358,8 @@ private:
     Eigen::Vector3d previous_position_ = Eigen::Vector3d::Zero();  ///< estimated
     double previous_yaw_ = 0.0;
     double previous_time_ = 0.0;
+
+    std::vector<int> seen_instances_;  ///< sorted objectIds
 
     // Scratch buffers, reused between frames.
     std::vector<Eigen::Vector3d> hits_;

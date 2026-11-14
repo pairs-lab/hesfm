@@ -12,7 +12,9 @@
  *   C_m   map coverage: share of V_obs voxels whose centre lies in an observed
  *         map cell.
  *   K     mean over V_obs of the map vacuity at the voxel centre, with an
- *         unobserved voxel counting 1.
+ *         unobserved voxel counting 1 (the key "k" of the logs and results).
+ *         It is a mean VACUITY: lower is better, 1 = nothing mapped. It is not
+ *         a share of voxels whose label is known.
  *   Cov.Rate = (1/B) * integral of C_s over path length 0..B  (B = 20 m).
  *   EpAUC    = 1 - (1/B) * integral of K over path length 0..B.
  *         Trapezoid rule on the per-step samples; the last value is carried
@@ -21,6 +23,14 @@
  *   mIoU  confusion matrix over the label-consistent V_obs voxels whose label
  *         is a scored class; unobserved counts as wrong (primary) or is left
  *         out (secondary). ECE, Brier and AUPRC follow hesfm_benchmark.
+ *   AP_vac  average precision of misclassification detection ranked by the
+ *         vacuity, the definition of scikit-learn's average_precision_score:
+ *         sum over the thresholds of (R_n - R_{n-1}) P_n, every voxel with the
+ *         same score at one threshold (scores quantised to 1/kScoreBins), no
+ *         (recall 0, precision 1) anchor. A constant score gets the
+ *         misclassification rate, the chance level. auprc_vacuity (the
+ *         hesfm_benchmark trapezoid from (0, 1)) is kept for comparison; it
+ *         gives a constant score 0.5 (1 + misclassification rate).
  *
  * The map is reached through a MapQuery callback, so nothing here depends on
  * the mapper. EvalAccumulator, computeEvalMetrics and evalMetricsJson are
@@ -173,6 +183,14 @@ struct EvalAccumulator {
 /// convention, see hesfm_benchmark). NaN when there are no positives.
 double auprcFromHistogram(const std::vector<long long>& pos, const std::vector<long long>& neg);
 
+/// Step-wise average precision from a score histogram (bin = threshold,
+/// highest first): sum of (R_n - R_{n-1}) P_n, no (0, 1) anchor, the voxels
+/// of one bin form one threshold. This is scikit-learn's
+/// average_precision_score of the binned scores. NaN when there are no
+/// positives.
+double averagePrecisionFromHistogram(const std::vector<long long>& pos,
+                                     const std::vector<long long>& neg);
+
 struct EvalMetrics {
     std::vector<double> iou;  ///< per class, NaN if never in GT nor predicted
     double miou = 0;          ///< mean over the classes present in the evaluated GT
@@ -189,7 +207,8 @@ struct EvalMetrics {
     double brier_maxprob = 0;
     double auprc_vacuity = 0;
     double auprc_conflict = 0;
-    double misclass_rate = 0;
+    double ap_vacuity = 0;     ///< averagePrecisionFromHistogram of the vacuity
+    double misclass_rate = 0;  ///< the chance level of auprc_vacuity and ap_vacuity
     double vac_correct = 0, vac_wrong = 0, conf_correct = 0, conf_wrong = 0;
     long long n_points = 0, n_observed = 0, n_unobserved = 0;
     std::vector<long long> confusion;

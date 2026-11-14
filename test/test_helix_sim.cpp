@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <string>
@@ -2723,6 +2724,68 @@ TEST(HelixSimEval, ConfusionMatrixAndScoresOnAHandMadeMap) {
     twice.merge(acc);
     EXPECT_EQ(twice.confusion[1 * kNumSun37 + 1], 180);
     EXPECT_NEAR(computeEvalMetrics(twice, true, excluded).miou_excl, all.miou_excl, 1e-12);
+
+    // Perfect separation: the step-wise average precision is 1 as well.
+    EXPECT_NEAR(obs.ap_vacuity, 1.0, 1e-12);
+    EXPECT_NEAR(doc.find("ap_vacuity")->number, 1.0, 1e-6);
+}
+
+// AP_vac is scikit-learn's average_precision_score: sum of (R_n - R_{n-1}) P_n
+// over the thresholds, the voxels of one score at one threshold, no (0, 1)
+// anchor. The old trapezoid (auprc_vacuity) is kept and shown for contrast.
+TEST(HelixSimEval, AveragePrecisionIsStepWiseWithTiesPerThreshold) {
+    const std::set<int> none;
+    // A constant score: one threshold, recall 0 -> 1 at precision = the
+    // misclassification rate. AP is the chance level; the trapezoid from
+    // (0, 1) credits half of (1 + chance).
+    EvalAccumulator constant(2);
+    for (int i = 0; i < 80; ++i) {
+        constant.addObserved(0, 0, 0.9, 0.3, 0.0);  // right
+    }
+    for (int i = 0; i < 20; ++i) {
+        constant.addObserved(0, 1, 0.9, 0.3, 0.0);  // wrong
+    }
+    const EvalMetrics flat = computeEvalMetrics(constant, false, none);
+    EXPECT_NEAR(flat.misclass_rate, 0.2, 1e-12);
+    EXPECT_NEAR(flat.ap_vacuity, 0.2, 1e-12);
+    EXPECT_NEAR(flat.auprc_vacuity, 0.5 * (1.0 + 0.2), 1e-12);
+
+    // No ties: wrong 0.9, right 0.8, wrong 0.7, right 0.6, wrong 0.5. By hand,
+    // P = 3: (1/3) * 1 + (1/3) * (2/3) + (1/3) * (3/5) = 34/45 (what
+    // average_precision_score([1,0,1,0,1], [.9,.8,.7,.6,.5]) gives).
+    EvalAccumulator distinct(2);
+    const double vacuity[5] = {0.9, 0.8, 0.7, 0.6, 0.5};
+    const bool wrong[5] = {true, false, true, false, true};
+    for (int i = 0; i < 5; ++i) {
+        distinct.addObserved(0, wrong[i] ? 1 : 0, 0.9, vacuity[i], 0.0);
+    }
+    const EvalMetrics stepwise = computeEvalMetrics(distinct, false, none);
+    EXPECT_NEAR(stepwise.ap_vacuity, 34.0 / 45.0, 1e-12);
+    EXPECT_NEAR(stepwise.misclass_rate, 0.6, 1e-12);
+    // The trapezoid of the same points differs.
+    EXPECT_GT(std::fabs(stepwise.auprc_vacuity - 34.0 / 45.0), 0.01);
+
+    // A tie block inside a ranking: wrong 0.9; then 0.5 for one wrong and two
+    // right. Thresholds 0.9 (R 1/2, P 1) and 0.5 (R 1, P 2/4):
+    // AP = 1/2 + 1/2 * 1/2 = 0.75.
+    EvalAccumulator tied(2);
+    tied.addObserved(0, 1, 0.9, 0.9, 0.0);
+    tied.addObserved(0, 1, 0.9, 0.5, 0.0);
+    tied.addObserved(0, 0, 0.9, 0.5, 0.0);
+    tied.addObserved(0, 0, 0.9, 0.5, 0.0);
+    EXPECT_NEAR(computeEvalMetrics(tied, false, none).ap_vacuity, 0.75, 1e-12);
+
+    // Every prediction right: no positive, no AP.
+    EvalAccumulator right(2);
+    right.addObserved(1, 1, 0.9, 0.2, 0.0);
+    EXPECT_TRUE(std::isnan(computeEvalMetrics(right, false, none).ap_vacuity));
+    EXPECT_TRUE(std::isnan(averagePrecisionFromHistogram({}, {})));
+    // The histogram function itself: the highest bin is the first threshold.
+    std::vector<long long> pos(kScoreBins, 0), neg(kScoreBins, 0);
+    pos[kScoreBins - 1] = 1;
+    neg[10] = 3;
+    pos[10] = 1;
+    EXPECT_NEAR(averagePrecisionFromHistogram(pos, neg), 0.5 * 1.0 + 0.5 * 2.0 / 5.0, 1e-12);
 }
 
 TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
@@ -2751,7 +2814,16 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     EXPECT_EQ(c.semantic.model, "oracle");
     EXPECT_DOUBLE_EQ(c.semantic.oracle_vacuity, 0.1);
     EXPECT_DOUBLE_EQ(c.budget_path_m, 20.0);
-    EXPECT_EQ(c.budget_steps, 30);
+    // The protocol amendments: a step budget that does not bind, the start
+    // panorama, the no_goal stop and the max-range rays.
+    EXPECT_EQ(c.budget_steps, 200);
+    EXPECT_EQ(c.budget_steps, d.budget_steps);
+    EXPECT_EQ(c.start_panorama_frames, 4);
+    EXPECT_EQ(c.start_panorama_frames, d.start_panorama_frames);
+    EXPECT_TRUE(c.no_goal_stop);
+    EXPECT_EQ(c.no_goal_stop, d.no_goal_stop);
+    EXPECT_TRUE(c.free_space_carve_max_range);
+    EXPECT_EQ(c.free_space_carve_max_range, d.free_space_carve_max_range);
     EXPECT_DOUBLE_EQ(c.frame_spacing_m, 0.5);
     EXPECT_EQ(c.scored_classes, protocolClasses());
     EXPECT_EQ(c.scored_classes, d.scored_classes);
@@ -2828,6 +2900,21 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     EXPECT_FALSE(loadSimConfig(tmp.path + "/typo3.yaml", again, &error));
     writeText(tmp.path + "/bad.yaml", "sim:\n  target_memory:\n    max_attempts: -1\n");
     EXPECT_FALSE(loadSimConfig(tmp.path + "/bad.yaml", again, &error));
+    // The amendment keys switch back to the behaviour before them.
+    writeText(tmp.path + "/before.yaml",
+              "budget:\n  max_steps: 30\nepisode:\n  start_panorama_frames: 1\n"
+              "  no_goal_stop: false\nsim:\n  free_space:\n    carve_max_range: false\n");
+    ASSERT_TRUE(loadSimConfig(tmp.path + "/before.yaml", again, &error)) << error;
+    EXPECT_EQ(again.budget_steps, 30);
+    EXPECT_EQ(again.start_panorama_frames, 1);
+    EXPECT_FALSE(again.no_goal_stop);
+    EXPECT_FALSE(again.free_space_carve_max_range);
+    EXPECT_EQ(executorConfigFrom(again).start_panorama_frames, 1);
+    writeText(tmp.path + "/typo4.yaml", "episode:\n  panorama_frames: 4\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/typo4.yaml", again, &error));
+    EXPECT_NE(error.find("episode.panorama_frames"), std::string::npos);
+    writeText(tmp.path + "/bad2.yaml", "episode:\n  start_panorama_frames: 0\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/bad2.yaml", again, &error));
     EXPECT_EQ(fnv1a64(""), 0xcbf29ce484222325ULL);
     EXPECT_EQ(hex64(fnv1a64("a")), "af63dc4c8601ec8c");  // FNV-1a 64 test vector
 }
@@ -3660,8 +3747,16 @@ TEST(HelixSimExecutor, WrapAngleAndClock) {
     EXPECT_DOUBLE_EQ(cfg.plan_time, 2.0);
     EXPECT_DOUBLE_EQ(cfg.budget_path, 20.0);
     EXPECT_EQ(cfg.budget_steps, 30);
-    EXPECT_DOUBLE_EQ(cfg.wall_clock_cap_s, 600.0);
+    EXPECT_DOUBLE_EQ(cfg.wall_clock_cap_s, 1800.0);  // a safety net (it was 600 s)
     EXPECT_DOUBLE_EQ(cfg.z_flight, 1.2);
+    // The struct keeps the start and stop rules as they were; the protocol
+    // values come from the simulator configuration.
+    EXPECT_EQ(cfg.start_panorama_frames, 1);
+    EXPECT_FALSE(cfg.no_goal_stop);
+    const ExecutorConfig protocol = executorConfigFrom(defaultSimConfig());
+    EXPECT_EQ(protocol.start_panorama_frames, 4);
+    EXPECT_TRUE(protocol.no_goal_stop);
+    EXPECT_EQ(protocol.budget_steps, 200);
     // 2 s + path / 0.5 m/s + turn / 0.6 rad/s.
     EXPECT_DOUBLE_EQ(stepDuration(0.0, 0.0, cfg), 2.0);
     EXPECT_DOUBLE_EQ(stepDuration(3.0, 0.0, cfg), 8.0);
@@ -3673,15 +3768,21 @@ TEST(HelixSimExecutor, WrapAngleAndClock) {
     sim.budget_steps = 9;
     sim.frame_spacing_m = 0.25;
     sim.z_flight = 1.5;
+    sim.start_panorama_frames = 6;
+    sim.no_goal_stop = false;
     const ExecutorConfig from = executorConfigFrom(sim);
     EXPECT_DOUBLE_EQ(from.budget_path, 7.0);
     EXPECT_EQ(from.budget_steps, 9);
     EXPECT_DOUBLE_EQ(from.frame_spacing, 0.25);
     EXPECT_DOUBLE_EQ(from.z_flight, 1.5);
+    EXPECT_EQ(from.start_panorama_frames, 6);
+    EXPECT_FALSE(from.no_goal_stop);
     JsonValue doc;
     std::string error;
     ASSERT_TRUE(parseJson(executorConfigJson(from), doc, &error)) << error;
     EXPECT_DOUBLE_EQ(doc.find("budget_steps")->number, 9.0);
+    EXPECT_DOUBLE_EQ(doc.find("start_panorama_frames")->number, 6.0);
+    EXPECT_FALSE(doc.find("no_goal_stop")->boolean);
 }
 
 TEST(HelixSimExecutor, GoalFilterTakesTheFirstQualifyingGoal) {
@@ -4208,6 +4309,214 @@ TEST(HelixSimExecutor, StepBudgetEndsAnEpisodeOfTurns) {
     EXPECT_EQ(policy.inputs[3].remaining_steps, 1);
 }
 
+// Amendment A5: every planned episode starts with the same in-place 360 deg
+// scan. The first frame is the usual start frame; N - 1 frames follow at the
+// yaw offsets 360 k / N, all at path length 0, the turns on the clock; the
+// robot turns back to the start yaw without a frame; then step 1 plans.
+TEST(HelixSimExecutor, StartPanoramaScansOnTheSpotBeforeTheFirstStep) {
+    const ExecutorFixture fx;
+    const double yaw0 = 0.3;
+    const RobotPose start = makeRobot(-0.2, 0.1, yaw0);
+    const double t_quarter = (kPi / 2.0) / 0.6;  // 90 deg at 0.6 rad/s
+    auto runWith = [&](int frames, CountingObserver* observer, ScriptedPolicy& policy) {
+        ExecutorConfig exec;
+        exec.wall_clock_cap_s = 0.0;
+        exec.budget_steps = 1;
+        exec.start_panorama_frames = frames;
+        policy.script = {{makeGoal(0.8, 0.1, yaw0, "east")}};  // 1.0 m, no turn
+        return runExecutor(fx, exec, policy, start, 1, 2, observer);
+    };
+    CountingObserver seen4, seen1;
+    ScriptedPolicy policy4, policy1;
+    const ExecutorRun four = runWith(4, &seen4, policy4);
+    const ExecutorRun one = runWith(1, &seen1, policy1);
+
+    // ---- the panorama: 4 frames on the spot, then 1 m in 2 frames ----
+    ASSERT_EQ(four.frames.size(), 6u);
+    EXPECT_EQ(four.stats.frames, 6);
+    EXPECT_EQ(four.stats.steps, 1);  // the panorama is not a planning step
+    for (int k = 0; k < 4; ++k) {
+        SCOPED_TRACE(k);
+        const StepRecord& f = four.frames[static_cast<std::size_t>(k)];
+        EXPECT_NEAR(wrapAngle(f.yaw - (yaw0 + k * kPi / 2.0)), 0.0, 1e-9);
+        EXPECT_NEAR(f.position.x(), -0.2, 1e-9);
+        EXPECT_NEAR(f.position.y(), 0.1, 1e-9);
+        EXPECT_DOUBLE_EQ(f.path_length, 0.0);
+        EXPECT_NEAR(f.sim_time, k * t_quarter, 1e-9);
+        EXPECT_EQ(f.noise_step, 0);
+        EXPECT_EQ(f.noise_frame, k);
+        EXPECT_EQ(f.type, "panorama");
+        EXPECT_NE(four.steps[static_cast<std::size_t>(k)].find("\"type\": \"panorama\""),
+                  std::string::npos);
+    }
+    for (std::size_t k = 4; k < 6; ++k) {
+        EXPECT_TRUE(four.frames[k].type.empty());
+        EXPECT_EQ(four.steps[k].find("\"type\""), std::string::npos);
+    }
+    EXPECT_EQ(seen4.plan_steps, (std::vector<int>{0, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(seen4.frames_in_step, (std::vector<int>{0, 1, 2, 3, 0, 1}));
+    // The turn back to the start yaw costs one more quarter, no frame.
+    EXPECT_EQ(four.stats.panorama_frames, 4);
+    EXPECT_NEAR(four.stats.panorama_sim_time, 4.0 * t_quarter, 1e-9);
+    EXPECT_DOUBLE_EQ(four.stats.panorama_c_s, four.frames[3].c_s);
+    EXPECT_DOUBLE_EQ(four.stats.panorama_c_m, four.frames[3].c_m);
+    EXPECT_DOUBLE_EQ(four.stats.panorama_k, four.frames[3].k);
+    EXPECT_GT(four.stats.panorama_c_s, four.frames[0].c_s);  // the scan sees more
+    // Step 1 plans at the start pose and yaw, after the panorama.
+    ASSERT_EQ(policy4.inputs.size(), 1u);
+    EXPECT_NEAR(policy4.inputs[0].sim_time, 4.0 * t_quarter, 1e-9);
+    EXPECT_DOUBLE_EQ(policy4.inputs[0].path_length, 0.0);
+    EXPECT_NEAR(policy4.inputs[0].pose.yaw, yaw0, 1e-12);
+    EXPECT_EQ(policy4.inputs[0].step, 1);
+    EXPECT_EQ(policy4.inputs[0].remaining_steps, 1);
+    EXPECT_NEAR(four.frames[5].sim_time, 4.0 * t_quarter + 2.0 + 1.0 / 0.5, 1e-9);
+    EXPECT_NEAR(four.stats.sim_time, 4.0 * t_quarter + 2.0 + 1.0 / 0.5, 1e-9);
+    EXPECT_NEAR(four.stats.path_length, 1.0, 1e-9);
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(panoramaJson(four.stats), doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("frames")->number, 4.0);
+    EXPECT_NEAR(doc.find("c_s_after")->number, four.frames[3].c_s, 1e-6);
+    EXPECT_NEAR(doc.find("c_m_after")->number, four.frames[3].c_m, 1e-6);
+    EXPECT_NEAR(doc.find("sim_time")->number, 4.0 * t_quarter, 1e-4);
+
+    // ---- one frame: the episode as before the amendment ----
+    ASSERT_EQ(one.frames.size(), 3u);
+    EXPECT_EQ(one.stats.panorama_frames, 1);
+    EXPECT_DOUBLE_EQ(one.stats.panorama_sim_time, 0.0);
+    EXPECT_DOUBLE_EQ(one.stats.panorama_c_s, one.frames[0].c_s);
+    for (const std::string& line : one.steps) {
+        EXPECT_EQ(line.find("\"type\""), std::string::npos);
+    }
+    EXPECT_NEAR(one.stats.sim_time, 2.0 + 1.0 / 0.5, 1e-9);
+    // The start frame is the same frame in both.
+    EXPECT_DOUBLE_EQ(one.frames[0].c_s, four.frames[0].c_s);
+    EXPECT_DOUBLE_EQ(one.frames[0].c_m, four.frames[0].c_m);
+    EXPECT_EQ(one.frames[0].returns, four.frames[0].returns);
+    // An odd count: 3 frames, 120 deg apart.
+    CountingObserver seen3;
+    ScriptedPolicy policy3;
+    const ExecutorRun three = runWith(3, &seen3, policy3);
+    ASSERT_GE(three.frames.size(), 3u);
+    EXPECT_NEAR(wrapAngle(three.frames[2].yaw - (yaw0 + 4.0 * kPi / 3.0)), 0.0, 1e-9);
+    EXPECT_NEAR(three.stats.panorama_sim_time, 2.0 * kPi / 0.6, 1e-9);
+}
+
+// Amendment A7: when the policy offered no goal in each of the last
+// max_fallbacks steps the episode ends as "no_goal" (nothing left to explore,
+// a completed episode); "stuck" stays for goals offered and all refused.
+TEST(HelixSimExecutor, NoGoalIsToldApartFromStuck) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.no_goal_stop = true;
+    const RobotPose start = makeRobot(0.0, 0.0, 0.5);
+    const std::vector<Goal> none;
+    const std::vector<Goal> refused = {makeGoal(5.0, 0.0, 0.0, "far")};  // outside the mask
+
+    ScriptedPolicy silent;  // never offers a goal
+    const ExecutorRun a = runExecutor(fx, exec, silent, start, 1, 2);
+    EXPECT_EQ(a.stats.stop_reason, "no_goal");
+    EXPECT_FALSE(a.stats.stuck);
+    EXPECT_EQ(a.stats.steps, 3);
+    EXPECT_EQ(a.stats.fallback_rotations, 3);
+    EXPECT_EQ(a.stats.empty_plans, 3);
+
+    ScriptedPolicy refusing;
+    refusing.script = {refused};
+    const ExecutorRun b = runExecutor(fx, exec, refusing, start, 1, 2);
+    EXPECT_EQ(b.stats.stop_reason, "stuck");
+    EXPECT_TRUE(b.stats.stuck);
+    EXPECT_EQ(b.stats.steps, 3);
+    EXPECT_EQ(b.stats.empty_plans, 0);
+
+    // A refused goal among the last three: stuck. Three empty plans in a row
+    // after it: no_goal.
+    ScriptedPolicy mixed;
+    mixed.script = {none, refused, none};
+    const ExecutorRun c = runExecutor(fx, exec, mixed, start, 1, 2);
+    EXPECT_EQ(c.stats.stop_reason, "stuck");
+    EXPECT_EQ(c.stats.steps, 3);
+    ScriptedPolicy late;
+    late.script = {refused, none, none, none};
+    exec.max_fallbacks = 4;
+    const ExecutorRun d = runExecutor(fx, exec, late, start, 1, 2);
+    EXPECT_EQ(d.stats.stop_reason, "stuck");  // 4 fallbacks, only 3 of them empty
+    EXPECT_EQ(d.stats.steps, 4);
+    exec.max_fallbacks = 3;
+    ScriptedPolicy later;
+    later.script = {refused, none, none, none};
+    const ExecutorRun e = runExecutor(fx, exec, later, start, 1, 2);
+    EXPECT_EQ(e.stats.stop_reason, "stuck");  // step 3 ends it: refused, empty, empty
+    EXPECT_EQ(e.stats.steps, 3);
+    ScriptedPolicy recovered;
+    recovered.script = {refused, {makeGoal(0.5, 0.0, 0.0, "a")}, none, none, none};
+    const ExecutorRun f = runExecutor(fx, exec, recovered, start, 1, 2);
+    EXPECT_EQ(f.stats.stop_reason, "no_goal");
+    EXPECT_EQ(f.stats.steps, 5);
+
+    // Switched off: every such stop is "stuck", as before.
+    exec.no_goal_stop = false;
+    ScriptedPolicy silent_again;
+    const ExecutorRun g = runExecutor(fx, exec, silent_again, start, 1, 2);
+    EXPECT_EQ(g.stats.stop_reason, "stuck");
+    EXPECT_TRUE(g.stats.stuck);
+    // The trajectory does not depend on the label.
+    EXPECT_EQ(a.steps, g.steps);
+    EXPECT_EQ(a.cycles, g.cycles);
+}
+
+// A frozen copy of the tool is not in a git tree: HELIX_SIM_GIT_HASH, when
+// set, is the git state of the result.
+TEST(HelixSimEpisode, GitStateComesFromTheEnvironmentWhenSet) {
+    std::string hash;
+    bool dirty = true;
+    parseGitHashValue("0123abc", hash, dirty);
+    EXPECT_EQ(hash, "0123abc");
+    EXPECT_FALSE(dirty);
+    parseGitHashValue("0123abc+dirty", hash, dirty);
+    EXPECT_EQ(hash, "0123abc");
+    EXPECT_TRUE(dirty);
+    parseGitHashValue("+dirty", hash, dirty);  // no hash in front: kept as given
+    EXPECT_EQ(hash, "+dirty");
+    EXPECT_FALSE(dirty);
+
+    const char* before = std::getenv(kGitHashVariable);
+    const std::string saved = before != nullptr ? before : "";
+    const bool was_set = before != nullptr;
+    ASSERT_EQ(setenv(kGitHashVariable, "feedbeef+dirty", 1), 0);
+    std::string source;
+    readGitState(sourcePath("config"), hash, dirty, &source);
+    EXPECT_EQ(hash, "feedbeef");
+    EXPECT_TRUE(dirty);
+    EXPECT_EQ(source, "environment");
+    Provenance provenance;
+    provenance.git_hash = hash;
+    provenance.git_dirty = dirty;
+    provenance.git_source = source;
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(provenanceJson(provenance), doc, &error)) << error;
+    EXPECT_EQ(doc.find("git_hash")->string, "feedbeef");
+    EXPECT_TRUE(doc.find("git_dirty")->boolean);
+    EXPECT_EQ(doc.find("git_hash_source")->string, "environment");
+
+    // Empty: the git tree of the directory decides.
+    ASSERT_EQ(setenv(kGitHashVariable, "", 1), 0);
+    TempDir tmp;
+    readGitState(tmp.path, hash, dirty, &source);
+    EXPECT_EQ(hash, "unknown");
+    EXPECT_EQ(source, "unknown");
+    readGitState(sourcePath("config"), hash, dirty, &source);
+    EXPECT_EQ(source, "git");
+    EXPECT_EQ(hash.size(), 40u);
+    if (was_set) {
+        setenv(kGitHashVariable, saved.c_str(), 1);
+    } else {
+        unsetenv(kGitHashVariable);
+    }
+}
+
 TEST(HelixSimExecutor, RandomEpisodeIsDeterministic) {
     const ExecutorFixture fx;
     ExecutorConfig exec;
@@ -4685,6 +4994,8 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
         hesfm::HelixLandmarkList in_true, in_estimated;
         PlanarTransform drift;
         LandmarkScore score;
+        LandmarkAssignment one_to_one;
+        std::vector<int> seen;
     };
     auto runWith = [&](double q_xy, uint64_t drift_seed) {
         LayerRun out;
@@ -4698,6 +5009,8 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
         out.in_estimated = layers.objectMap().landmarks();
         out.drift = layers.drift().drift();
         out.score = layers.scoreLandmarks(true);
+        out.one_to_one = layers.assignLandmarksToInstances();
+        out.seen = layers.seenInstances();
         return out;
     };
     const LayerRun ra = runWith(0.0, 21);
@@ -4759,6 +5072,27 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
     EXPECT_EQ(parsed.find("objects")->find("landmark_error")->find("matched")->number,
               static_cast<double>(ra.score.matched));
     EXPECT_EQ(parsed.find("drift")->find("ate")->number, 0.0);
+    // One to one: the box is the only object instance of the room (the walls,
+    // floor and ceiling are sensed instances too, but structural), so at most
+    // one landmark can be paired, within 0.5 m.
+    EXPECT_NE(std::find(ra.seen.begin(), ra.seen.end(), 50), ra.seen.end());
+    EXPECT_GT(ra.seen.size(), 1u);
+    EXPECT_TRUE(std::is_sorted(ra.seen.begin(), ra.seen.end()));
+    EXPECT_EQ(ra.one_to_one.instances_seen, 1);
+    EXPECT_EQ(ra.one_to_one.landmarks, static_cast<int>(lm_exact.size()));
+    EXPECT_EQ(ra.one_to_one.matched, 1);
+    EXPECT_LT(ra.one_to_one.mean_error, 0.45);
+    EXPECT_DOUBLE_EQ(ra.one_to_one.gate, 0.5);
+    const JsonValue* assignment = parsed.find("objects")->find("landmark_assignment");
+    ASSERT_NE(assignment, nullptr);
+    EXPECT_EQ(assignment->find("instances_seen")->number, 1.0);
+    EXPECT_EQ(assignment->find("matched_one_to_one")->number, 1.0);
+    EXPECT_NEAR(assignment->find("mean_error_one_to_one")->number, ra.one_to_one.mean_error,
+                1e-6);
+    // The drift at matched path lengths: zero without drift.
+    const JsonValue* at_m = parsed.find("drift")->find("error_at_m");
+    ASSERT_NE(at_m, nullptr);
+    EXPECT_EQ(at_m->find("5")->number, 0.0);
     // Without drift the two frames are one frame.
     ASSERT_EQ(lm_exact.size(), est_exact.size());
     EXPECT_EQ(lm_exact[0].position, est_exact[0].position);
@@ -4781,6 +5115,86 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
     EXPECT_EQ(b.cycles, c.cycles);
     EXPECT_EQ(json_drift, json_again);
     EXPECT_NE(json_drift, json_exact);
+}
+
+// Amendment A11: the position error of the estimate at matched path lengths
+// (the first frame that reaches 5, 10, 20 m), so that methods are compared
+// at equal distance, not over episodes of different length.
+TEST(HelixSimLayers, PositionErrorAtMatchedPathLengths) {
+    LayersConfig config = testLayersConfig(0.0125);
+    config.objects.enabled = false;
+    EXPECT_EQ(config.drift_report_lengths, (std::vector<double>{5.0, 10.0, 20.0}));
+    SimLayers layers(config, 7, nullptr);
+    // Frames without geometry along a straight line; 4.9999999 m is 5 m up to
+    // the rounding of a budget cut.
+    const std::vector<double> path = {0.0, 2.5, 4.9999999, 5.3, 7.0, 9.6, 10.0, 12.5};
+    std::vector<double> errors;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        FrameObservation obs;
+        const RobotPose truth = makeRobot(path[i], 0.0, 0.0);
+        obs.body_pose = makeBodyPose(truth.x, truth.y, truth.z, truth.yaw);
+        obs.origin = obs.body_pose.translation();
+        obs.estimated_body_pose = layers.estimate(truth, path[i]);
+        obs.path_length = path[i];
+        obs.sim_time = static_cast<double>(i);
+        layers.onFrame(obs);
+        errors.push_back(layers.drift().positionError());
+    }
+    ASSERT_EQ(layers.stats().error_at_length.size(), 3u);
+    EXPECT_GT(errors[2], 0.0);
+    EXPECT_DOUBLE_EQ(layers.stats().error_at_length[0], errors[2]);
+    EXPECT_DOUBLE_EQ(layers.stats().error_at_length[1], errors[6]);
+    EXPECT_TRUE(std::isnan(layers.stats().error_at_length[2]));  // 20 m never reached
+    EXPECT_NE(errors[2], errors[3]);  // the first frame counts, not a later one
+    JsonValue parsed;
+    std::string error;
+    ASSERT_TRUE(parseJson(layers.resultJson(), parsed, &error)) << error;
+    const JsonValue* at_m = parsed.find("drift")->find("error_at_m");
+    ASSERT_NE(at_m, nullptr);
+    EXPECT_NEAR(at_m->find("5")->number, errors[2], 1e-6);
+    EXPECT_NEAR(at_m->find("10")->number, errors[6], 1e-6);
+    ASSERT_NE(at_m->find("20"), nullptr);
+    EXPECT_TRUE(at_m->find("20")->isNull());
+    // ATE is kept as it was.
+    EXPECT_GT(parsed.find("drift")->find("ate")->number, 0.0);
+}
+
+// Amendment A11: one landmark per instance at most. The assignment has the
+// most allowed pairs (same class or merge group, within the gate) and, among
+// those, the smallest summed distance (the library's Kuhn-Munkres solver).
+TEST(HelixSimLayers, LandmarksAreAssignedOneToOne) {
+    using V = Eigen::Vector3d;
+    const auto any = [](int, int) { return true; };
+    // Two landmarks near one instance: one pair, the nearer landmark.
+    EXPECT_EQ(assignLandmarks({V(0.1, 0, 0), V(0.3, 0, 0)}, {V(0, 0, 0)}, 0.5, any),
+              (std::vector<int>{0, -1}));
+    // Nearest first would pair L1 with A and leave L2 out (B is beyond the
+    // gate for L2); the assignment pairs both.
+    EXPECT_EQ(assignLandmarks({V(0.3, 0, 0), V(0.05, 0, 0)}, {V(0, 0, 0), V(0.6, 0, 0)}, 0.5,
+                              any),
+              (std::vector<int>{1, 0}));
+    // The most pairs first: L1-A + L2-B (0.55 in all) beats L2-A alone (0.35).
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0), V(0.45, 0, 0)}, {V(0.1, 0, 0), V(0.9, 0, 0)}, 0.5,
+                              any),
+              (std::vector<int>{0, 1}));
+    // The class rule and the gate.
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0)}, {V(0.01, 0, 0)}, 0.5,
+                              [](int, int) { return false; }),
+              (std::vector<int>{-1}));
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0)}, {V(0.51, 0, 0)}, 0.5, any), (std::vector<int>{-1}));
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0)}, {V(0.49, 0, 0)}, 0.5, any), (std::vector<int>{0}));
+    // Only the allowed instance of two: the class decides, not the distance.
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0)}, {V(0.05, 0, 0), V(0.3, 0, 0)}, 0.5,
+                              [](int, int j) { return j == 1; }),
+              (std::vector<int>{1}));
+    // Empty sides; more landmarks than instances.
+    EXPECT_TRUE(assignLandmarks({}, {V(0, 0, 0)}, 0.5, any).empty());
+    EXPECT_EQ(assignLandmarks({V(0, 0, 0)}, {}, 0.5, any), (std::vector<int>{-1}));
+    const std::vector<int> three = assignLandmarks(
+        {V(0, 0, 0), V(0.1, 0, 0), V(0.2, 0, 0)}, {V(0.05, 0, 0), V(0.15, 0, 0)}, 0.5, any);
+    EXPECT_EQ(std::count(three.begin(), three.end(), -1), 1);
+    EXPECT_EQ(std::count(three.begin(), three.end(), 0), 1);
+    EXPECT_EQ(std::count(three.begin(), three.end(), 1), 1);
 }
 
 // A pixel without a depth return integrates nothing into the free-space layer
@@ -4896,6 +5310,201 @@ TEST(HelixSimLayers, PixelsWithoutAReturnCarveNothingUnlessAsked) {
     EXPECT_EQ(parsed.find("free_space")->find("voxels")->number, static_cast<double>(occ.size()));
     ASSERT_TRUE(parseJson(carving.resultJson(), parsed, &error)) << error;
     EXPECT_TRUE(parsed.find("free_space")->find("carve_no_return")->boolean);
+}
+
+// Amendment A8. A pixel without a return is either (a) a ray that leaves the
+// mesh or (b) a ray whose first surface lies beyond the camera range. Traced
+// without a range limit, the renderer tells them apart; (b) is a max-range
+// ray and carves free space out to the camera range (as the library and the
+// live node do), (a) carves nothing. The mapper input does not change.
+TEST(HelixSimLayers, MaxRangeRaysCarveToTheRangeAndRaysLeavingTheMeshCarveNothing) {
+    // A box 2 m ahead, a wall 6 m ahead on the left half, nothing else.
+    Scene open;
+    open.name = "open";
+    addBox(open, Eigen::Vector3f(2.0f, -0.4f, 0.0f), Eigen::Vector3f(2.4f, 0.4f, 1.6f), 4, 1);
+    addBox(open, Eigen::Vector3f(6.0f, 0.8f, 0.0f), Eigen::Vector3f(6.2f, 5.0f, 3.0f), 0, 2);
+    Bvh bvh;
+    bvh.build(open.vertices, open.faces);
+    SimConfig config = protocolSimConfig();
+    EXPECT_TRUE(config.free_space_carve_max_range);  // the protocol
+    EXPECT_FALSE(config.free_space_carve_no_return);
+    config.objects_enabled = false;
+    const Renderer renderer(open, bvh, config.camera);
+    const Eigen::Isometry3d pose = makeBodyPose(0.0, 0.0, 1.2, 0.0);
+    RenderOptions options;
+    options.noise = config.noise;
+    options.key.seed = 3;
+    RenderedFrame far, near;
+    options.max_trace_range = std::numeric_limits<double>::infinity();
+    renderer.render(pose, options, far);
+    options.max_trace_range = config.camera.range_max;
+    renderer.render(pose, options, near);
+
+    // ---- the renderer ----
+    EXPECT_TRUE(far.traced_beyond_range);
+    EXPECT_FALSE(near.traced_beyond_range);
+    EXPECT_TRUE(near.beyond_range_rays.empty());
+    ASSERT_GT(far.beyond_range_rays.size(), 500u);
+    // Inside the range nothing changes: returns, points, statuses, labels.
+    EXPECT_EQ(far.returns, near.returns);
+    EXPECT_EQ(far.free_rays, near.free_rays);
+    EXPECT_EQ(far.status, near.status);
+    EXPECT_EQ(far.in_range, near.in_range);
+    EXPECT_EQ(far.num_in_range, near.num_in_range);
+    for (int32_t p : far.returns) {
+        ASSERT_EQ(far.point_noisy[p], near.point_noisy[p]);
+        ASSERT_EQ(far.label[p], near.label[p]);
+        ASSERT_EQ(far.instance[p], near.instance[p]);
+    }
+    // (b) are free rays whose surface is the far wall, beyond the range; the
+    // other free rays hit nothing at all.
+    std::set<int32_t> beyond(far.beyond_range_rays.begin(), far.beyond_range_rays.end());
+    std::size_t no_hit = 0;
+    for (int32_t p : far.free_rays) {
+        EXPECT_EQ(far.status[p], PixelStatus::NO_RETURN);
+        if (beyond.count(p) > 0) {
+            ASSERT_GT(far.range_true[p], 4.5f);
+            ASSERT_TRUE(std::isfinite(far.range_true[p]));
+            ASSERT_EQ(far.instance[p], 2);
+        } else {
+            ++no_hit;
+            ASSERT_FALSE(std::isfinite(far.range_true[p]));
+            ASSERT_EQ(far.triangle[p], -1);
+        }
+        ASSERT_FALSE(std::isfinite(near.range_true[p]));  // traced to the range: no hit
+    }
+    ASSERT_GT(no_hit, 5000u);
+    EXPECT_EQ(no_hit + beyond.size(), far.free_rays.size());
+
+    // ---- the free-space layer ----
+    OracleModel model(0.1);
+    MapperFrame mapper_frame;
+    buildMapperFrame(far, model, &open, 0, 0.0, mapper_frame);
+    FrameObservation obs;
+    buildFrameObservation(far, mapper_frame, config.camera, obs);
+    EXPECT_TRUE(obs.beyond_range_known);
+    ASSERT_EQ(obs.beyond_range_directions.size(), beyond.size());
+    std::string error;
+    LayersConfig carving_config, plain_config;
+    ASSERT_TRUE(layersConfigFrom(config, carving_config, &error)) << error;
+    EXPECT_TRUE(carving_config.carve_max_range);
+    EXPECT_FALSE(LayersConfig().carve_max_range);  // the struct default: as before
+    config.free_space_carve_max_range = false;
+    ASSERT_TRUE(layersConfigFrom(config, plain_config, &error)) << error;
+    SimLayers carving(carving_config, 1, &open);
+    SimLayers plain(plain_config, 1, &open);
+    EXPECT_TRUE(carving.wantsRaysBeyondRange());
+    EXPECT_FALSE(plain.wantsRaysBeyondRange());
+    carving.onFrame(obs);
+    plain.onFrame(obs);
+    const hesfm::HelixOccupancy& carved = carving.occupancy();
+    const hesfm::HelixOccupancy& kept = plain.occupancy();
+    // Along a max-range ray: free out to the range (not beyond), unknown
+    // without the switch. Along a ray that leaves the mesh: unknown in both.
+    const Eigen::Vector3d origin = obs.origin;
+    const Eigen::Vector3d to_far = obs.beyond_range_directions[beyond.size() / 2].cast<double>();
+    EXPECT_TRUE(carved.isFree(origin + 4.0 * to_far));
+    EXPECT_TRUE(kept.isUnknown(origin + 4.0 * to_far));
+    EXPECT_TRUE(carved.isUnknown(origin + 5.0 * to_far));
+    // obs.free_directions[i] is the ray of pixel far.free_rays[i].
+    std::size_t probed = 0;
+    Eigen::Vector3d leaving = Eigen::Vector3d::Zero();
+    for (std::size_t i = 0; i < far.free_rays.size(); i += 97) {
+        if (beyond.count(far.free_rays[i]) > 0) {
+            continue;
+        }
+        const Eigen::Vector3d d = obs.free_directions[i].cast<double>();
+        const Eigen::Vector3d p = origin + 3.5 * d;
+        // Away from every max-range ray (they carve their own voxels).
+        double nearest = std::numeric_limits<double>::infinity();
+        for (const Eigen::Vector3f& b : obs.beyond_range_directions) {
+            nearest = std::min(nearest, 3.5 * (b.cast<double>() - d).norm());
+        }
+        if (nearest < 0.3 || !kept.isUnknown(p)) {
+            continue;
+        }
+        EXPECT_TRUE(carved.isUnknown(p)) << p.transpose();
+        leaving = d;
+        ++probed;
+    }
+    EXPECT_GT(probed, 20u);
+    double farthest = 0.0;
+    std::size_t carved_occupied = 0, kept_occupied = 0;
+    for (const auto& voxel : carved.voxels()) {
+        carved_occupied += carved.isOccupied(voxel.first) ? 1U : 0U;
+        if (carved.isFree(voxel.first)) {
+            farthest = std::max(farthest, (carved.centerOf(voxel.first) - origin).norm());
+        }
+    }
+    for (const auto& voxel : kept.voxels()) {
+        kept_occupied += kept.isOccupied(voxel.first) ? 1U : 0U;
+        ASSERT_EQ(carved.state(voxel.first), kept.state(voxel.first));  // removes nothing
+    }
+    EXPECT_GT(farthest, 4.3);
+    EXPECT_LE(farthest, 4.5 + 0.1 * std::sqrt(3.0));
+    EXPECT_EQ(carved_occupied, kept_occupied);
+    EXPECT_GT(carved.size(), kept.size());
+    EXPECT_EQ(carving.stats().rays_beyond_range, static_cast<long long>(beyond.size()));
+    EXPECT_EQ(carving.stats().rays_no_hit, static_cast<long long>(no_hit));
+    JsonValue parsed;
+    ASSERT_TRUE(parseJson(carving.resultJson(), parsed, &error)) << error;
+    EXPECT_TRUE(parsed.find("free_space")->find("carve_max_range")->boolean);
+    EXPECT_EQ(parsed.find("free_space")->find("rays_beyond_range")->number,
+              static_cast<double>(beyond.size()));
+    EXPECT_EQ(parsed.find("free_space")->find("rays_no_hit")->number,
+              static_cast<double>(no_hit));
+    ASSERT_TRUE(parseJson(plain.resultJson(), parsed, &error)) << error;
+    EXPECT_FALSE(parsed.find("free_space")->find("carve_max_range")->boolean);
+
+    // carve_no_return carves both kinds, with or without carve_max_range.
+    config.free_space_carve_no_return = true;
+    LayersConfig both_config;
+    ASSERT_TRUE(layersConfigFrom(config, both_config, &error)) << error;
+    both_config.carve_max_range = true;
+    SimLayers both(both_config, 1, &open);
+    both.onFrame(obs);
+    LayersConfig old_switch = both_config;
+    old_switch.carve_max_range = false;
+    SimLayers old_layer(old_switch, 1, &open);
+    old_layer.onFrame(obs);
+    EXPECT_EQ(both.occupancy().size(), old_layer.occupancy().size());
+    EXPECT_TRUE(both.occupancy().isFree(origin + 3.5 * leaving));
+    EXPECT_TRUE(both.occupancy().isFree(origin + 4.0 * to_far));
+
+    // ---- the episode traces without a range limit only when a layer asks ----
+    std::vector<SurfaceSample> samples;
+    sampleSurface(open, 0.02, 11, samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, 0.05, 0.9, voxels);
+    for (auto& v : voxels.voxels) {
+        v.flags |= kVoxelObservable;
+    }
+    const MapperSettings settings = protocolMapperSettings();
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), 12.0, -1.0, 4.0,
+                                                0.05);
+    OracleModel model_a(0.1), model_b(0.1);
+    Episode with_layer(config, settings, open, voxels, model_a, bounds, 3);
+    Episode without(config, settings, open, voxels, model_b, bounds, 3);
+    SimLayers asking(carving_config, 1, &open);
+    with_layer.addObserver(&asking);
+    EXPECT_TRUE(with_layer.tracesBeyondRange());
+    EXPECT_FALSE(without.tracesBeyondRange());
+    const StepRecord a = with_layer.observe(renderer, pose, 0.0, 0.0, 0, 0);
+    const StepRecord b = without.observe(renderer, pose, 0.0, 0.0, 0, 0);
+    EXPECT_EQ(a.rays_beyond_range, static_cast<int>(beyond.size()));
+    EXPECT_EQ(a.rays_no_hit, static_cast<int>(no_hit));
+    EXPECT_EQ(b.rays_beyond_range, -1);
+    EXPECT_NE(stepJson(a).find("\"rays_beyond_range\": " + std::to_string(beyond.size())),
+              std::string::npos);
+    EXPECT_EQ(stepJson(b).find("rays_beyond_range"), std::string::npos);
+    EXPECT_EQ(asking.stats().frames_beyond_range_known, 1);
+    // The same frame for the mapper and the metrics.
+    EXPECT_EQ(a.returns, b.returns);
+    EXPECT_EQ(a.points, b.points);
+    EXPECT_EQ(a.in_range, b.in_range);
+    EXPECT_DOUBLE_EQ(a.c_s, b.c_s);
+    EXPECT_DOUBLE_EQ(a.c_m, b.c_m);
+    EXPECT_DOUBLE_EQ(a.k, b.k);
 }
 
 // End to end through the simulator: the robot maps the box, drives 6 m with
@@ -6015,6 +6624,183 @@ TEST(HelixSimBaselines, FuelStyleTakesTheBestCoverageAndRanksByTime) {
     PolicyInput bare = input;
     bare.extra = nullptr;
     EXPECT_TRUE(policy->plan(bare).empty());
+}
+
+// Amendment A9: nearest_frontier gets the knobs of the equal tuning round:
+// ranking=centroid|viewpoint and radii=r1:r2:... (default: centroid with
+// (1.0, 1.5, 0.5), the behaviour before).
+TEST(HelixSimBaselines, NearestFrontierRankingAndRadiiAreSettable) {
+    // ---- parsing ----
+    std::vector<double> radii = {9.0};
+    EXPECT_TRUE(parseRadii("0.5:1.0:1.5", radii));
+    EXPECT_EQ(radii, (std::vector<double>{0.5, 1.0, 1.5}));
+    EXPECT_TRUE(parseRadii("2", radii));
+    EXPECT_EQ(radii, (std::vector<double>{2.0}));
+    EXPECT_TRUE(parseRadii("1.0:1.5:0.5:2.0", radii));
+    EXPECT_EQ(radii.size(), 4u);
+    for (const char* bad : {"", ":", "1.0:", ":1.0", "1.0::2.0", "0", "-1", "a", "1.0;2.0",
+                            "1.0,2.0", "nan", "inf", "1.0:-0.5"}) {
+        EXPECT_FALSE(parseRadii(bad, radii)) << bad;
+    }
+    EXPECT_EQ(radii.size(), 4u);  // a bad list leaves the radii alone
+    FrontierRanking ranking = FrontierRanking::CENTROID;
+    EXPECT_TRUE(parseFrontierRanking("viewpoint", ranking));
+    EXPECT_EQ(ranking, FrontierRanking::VIEWPOINT);
+    EXPECT_TRUE(parseFrontierRanking("centroid", ranking));
+    EXPECT_EQ(ranking, FrontierRanking::CENTROID);
+    EXPECT_FALSE(parseFrontierRanking("Viewpoint", ranking));
+    EXPECT_FALSE(parseFrontierRanking("", ranking));
+    EXPECT_STREQ(frontierRankingName(FrontierRanking::VIEWPOINT), "viewpoint");
+    EXPECT_STREQ(frontierRankingName(FrontierRanking::CENTROID), "centroid");
+
+    // ---- the factory ----
+    SimConfig sim = protocolSimConfig();
+    const auto make = [&](const std::map<std::string, std::string>& params, std::string* error) {
+        PolicyOptions options;
+        options.config = &sim;
+        options.params = params;
+        return makePolicy("nearest_frontier", options, error);
+    };
+    std::string error;
+    const std::unique_ptr<Policy> by_centroid = make({}, &error);
+    ASSERT_NE(by_centroid, nullptr) << error;
+    const std::unique_ptr<Policy> by_viewpoint = make({{"ranking", "viewpoint"}}, &error);
+    ASSERT_NE(by_viewpoint, nullptr) << error;
+    const std::unique_ptr<Policy> reordered =
+        make({{"ranking", "viewpoint"}, {"radii", "0.5:1.0:1.5"}}, &error);
+    ASSERT_NE(reordered, nullptr) << error;
+    const auto* c = dynamic_cast<const NearestFrontierPolicy*>(by_centroid.get());
+    const auto* v = dynamic_cast<const NearestFrontierPolicy*>(by_viewpoint.get());
+    const auto* r = dynamic_cast<const NearestFrontierPolicy*>(reordered.get());
+    ASSERT_TRUE(c != nullptr && v != nullptr && r != nullptr);
+    EXPECT_EQ(c->config().ranking, FrontierRanking::CENTROID);
+    EXPECT_EQ(c->config().radii, (std::vector<double>{1.0, 1.5, 0.5}));
+    EXPECT_EQ(v->config().ranking, FrontierRanking::VIEWPOINT);
+    EXPECT_EQ(v->config().radii, (std::vector<double>{1.0, 1.5, 0.5}));
+    EXPECT_EQ(r->config().radii, (std::vector<double>{0.5, 1.0, 1.5}));
+    EXPECT_EQ(make({{"ranking", "nearest"}}, &error), nullptr);
+    EXPECT_NE(error.find("ranking"), std::string::npos);
+    EXPECT_EQ(make({{"radii", "1:-2"}}, &error), nullptr);
+    EXPECT_EQ(make({{"radius", "1"}}, &error), nullptr);  // a typo must not pass
+
+    // ---- the two rankings in the box world ----
+    const BoxWorld world;
+    PolicyInput input = world.input();
+    input.pose = makeRobot(1.0, 0.8, 0.0);
+    by_centroid->plan(input);
+    by_viewpoint->plan(input);
+    const std::vector<FrontierGoal>& gc = c->lastGoals();
+    const std::vector<FrontierGoal>& gv = v->lastGoals();
+    ASSERT_GE(gc.size(), 2u);
+    ASSERT_EQ(gc.size(), gv.size());
+    std::map<int, Eigen::Vector3d> viewpoint_of;
+    for (std::size_t i = 0; i < gc.size(); ++i) {
+        const FrontierGoal& f = gc[i];
+        // Centroid ranking: the key is robot -> centroid.
+        EXPECT_NEAR(f.cost, std::hypot(f.centroid.x() - 1.0, f.centroid.y() - 0.8), 1e-12);
+        EXPECT_DOUBLE_EQ(f.cost, f.distance);
+        if (i > 0) {
+            EXPECT_GE(f.cost, gc[i - 1].cost);
+        }
+        viewpoint_of[f.cluster] = f.pose.translation();
+    }
+    for (std::size_t i = 0; i < gv.size(); ++i) {
+        const FrontierGoal& f = gv[i];
+        // Viewpoint ranking: the key is robot -> the viewpoint it flies to;
+        // the clusters and their viewpoints are the same.
+        EXPECT_NEAR(f.cost,
+                    std::hypot(f.pose.translation().x() - 1.0, f.pose.translation().y() - 0.8),
+                    1e-12);
+        EXPECT_NEAR(f.distance, std::hypot(f.centroid.x() - 1.0, f.centroid.y() - 0.8), 1e-12);
+        ASSERT_EQ(viewpoint_of.count(f.cluster), 1u);
+        EXPECT_LT((viewpoint_of[f.cluster] - f.pose.translation()).norm(), 1e-12);
+        if (i > 0) {
+            EXPECT_GE(f.cost, gv[i - 1].cost);
+        }
+    }
+
+    // ---- the radii are tried in the given order ----
+    reordered->plan(input);
+    HelixPolicyConfig helix;
+    ASSERT_TRUE(loadHelixPolicyConfig(sim, "helix_full", helix, &error)) << error;
+    const hesfm::HelixPlanner planner(helix.planner);
+    const std::vector<double> order = {0.5, 1.0, 1.5};
+    ASSERT_FALSE(r->lastGoals().empty());
+    for (const FrontierGoal& f : r->lastGoals()) {
+        const auto at = std::find(order.begin(), order.end(), f.radius);
+        ASSERT_NE(at, order.end());
+        EXPECT_NEAR(std::hypot(f.pose.translation().x() - f.centroid.x(),
+                               f.pose.translation().y() - f.centroid.y()),
+                    f.radius, 1e-9);
+        for (auto earlier = order.begin(); earlier != at; ++earlier) {
+            for (const Eigen::Isometry3d& pose :
+                 hesfm::HelixPlanner::ringViewpoints(f.centroid, *earlier, 1.2, 12)) {
+                EXPECT_FALSE(planner.utility().viewpointValid(world.map, &world.occupancy,
+                                                              pose.translation()));
+            }
+        }
+    }
+
+    // ---- the result records both ----
+    JsonValue parsed;
+    ASSERT_TRUE(parseJson(reordered->describeJson(), parsed, &error)) << error;
+    EXPECT_EQ(parsed.find("ranking_mode")->string, "viewpoint");
+    ASSERT_EQ(parsed.find("radii")->size(), 3u);
+    EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(0), 0.5);
+    ASSERT_TRUE(parseJson(by_centroid->describeJson(), parsed, &error)) << error;
+    EXPECT_EQ(parsed.find("ranking_mode")->string, "centroid");
+    EXPECT_EQ(parsed.find("ranking")->string,
+              "distance robot to cluster centroid, nearest first");  // as before
+    EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(2), 0.5);
+}
+
+// fuel_style keeps min_coverage, speed and yaw_rate. yaw_rate = 100 rad/s
+// makes the turn free: the time cost is the flight time (a turn of at most
+// pi costs 0.031 s, the flight time of 1.6 cm).
+TEST(HelixSimBaselines, FuelStyleYawRate100MakesTheTurnFree) {
+    SimConfig sim = protocolSimConfig();
+    PolicyOptions options;
+    options.config = &sim;
+    options.params = {{"yaw_rate", "100"}, {"min_coverage", "15"}};
+    std::string error;
+    const std::unique_ptr<Policy> free_turn = makePolicy("fuel_style", options, &error);
+    ASSERT_NE(free_turn, nullptr) << error;
+    const auto* fuel = dynamic_cast<const FuelStylePolicy*>(free_turn.get());
+    ASSERT_NE(fuel, nullptr);
+    EXPECT_DOUBLE_EQ(fuel->config().yaw_rate, 100.0);
+    EXPECT_EQ(fuel->config().min_coverage, 15);
+    const std::unique_ptr<Policy> charged = protocolPolicy("fuel_style");
+    const auto* fuel0 = dynamic_cast<const FuelStylePolicy*>(charged.get());
+
+    const BoxWorld world;
+    PolicyInput input = world.input();
+    input.pose = makeRobot(1.0, 0.8, kPi);  // the back to the opening: long turns
+    free_turn->plan(input);
+    charged->plan(input);
+    ASSERT_FALSE(fuel->lastGoals().empty());
+    for (std::size_t i = 0; i < fuel->lastGoals().size(); ++i) {
+        const FrontierGoal& f = fuel->lastGoals()[i];
+        const double distance =
+            std::hypot(f.pose.translation().x() - 1.0, f.pose.translation().y() - 0.8);
+        ASSERT_GT(distance, 0.5 * kPi / 100.0);
+        EXPECT_NEAR(f.cost, distance / 0.5, 1e-12);  // the flight time alone
+        EXPECT_GE(f.coverage, 15);
+        if (i > 0) {
+            EXPECT_GE(f.cost, fuel->lastGoals()[i - 1].cost);
+        }
+    }
+    // With the executor's 0.6 rad/s some goal is bound by its turn.
+    int turn_bound = 0;
+    for (const FrontierGoal& f : fuel0->lastGoals()) {
+        const double distance =
+            std::hypot(f.pose.translation().x() - 1.0, f.pose.translation().y() - 0.8);
+        turn_bound += f.cost > distance / 0.5 + 1e-9 ? 1 : 0;
+    }
+    EXPECT_GT(turn_bound, 0);
+    JsonValue parsed;
+    ASSERT_TRUE(parseJson(free_turn->describeJson(), parsed, &error)) << error;
+    EXPECT_DOUBLE_EQ(parsed.find("yaw_rate")->number, 100.0);
+    EXPECT_DOUBLE_EQ(parsed.find("min_coverage")->number, 15.0);
 }
 
 // nearest_frontier and fuel_style keep the same memory as HELIX: the same

@@ -212,8 +212,8 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         const YAML::Node root = YAML::Load(text);
         std::string err;
         if (!checkKeys(root, "",
-                       {"camera", "noise", "platform", "mapper", "semantic", "budget", "motion",
-                        "metrics", "replay", "split", "sim", "helix"},
+                       {"camera", "noise", "platform", "mapper", "semantic", "budget", "episode",
+                        "motion", "metrics", "replay", "split", "sim", "helix"},
                        err)) {
             return fail(err);
         }
@@ -290,6 +290,13 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
             read(n, "path_length_m", config.budget_path_m);
             read(n, "max_steps", config.budget_steps);
         }
+        if (const YAML::Node n = root["episode"]) {
+            if (!checkKeys(n, "episode", {"start_panorama_frames", "no_goal_stop"}, err)) {
+                return fail(err);
+            }
+            read(n, "start_panorama_frames", config.start_panorama_frames);
+            read(n, "no_goal_stop", config.no_goal_stop);
+        }
         if (const YAML::Node n = root["motion"]) {
             if (!checkKeys(n, "motion", {"frame_spacing_m"}, err)) {
                 return fail(err);
@@ -327,11 +334,13 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
                 read(d, "q_psi_per_q_xy", config.drift_q_psi_per_q_xy);
             }
             if (const YAML::Node f = n["free_space"]) {
-                if (!checkKeys(f, "sim.free_space", {"resolution", "carve_no_return"}, err)) {
+                if (!checkKeys(f, "sim.free_space",
+                               {"resolution", "carve_no_return", "carve_max_range"}, err)) {
                     return fail(err);
                 }
                 read(f, "resolution", config.free_space_resolution);
                 read(f, "carve_no_return", config.free_space_carve_no_return);
+                read(f, "carve_max_range", config.free_space_carve_max_range);
             }
             if (const YAML::Node t = n["target_memory"]) {
                 if (!checkKeys(t, "sim.target_memory", {"radius", "max_attempts"}, err)) {
@@ -373,7 +382,8 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         !(config.bounds_margin_xy > 0.0) || !(config.bounds_z_max > config.bounds_z_min) ||
         !(config.replay_frame_rate_hz > 0.0) || !(config.drift_q_xy >= 0.0) ||
         !(config.drift_q_psi_per_q_xy >= 0.0) || !(config.free_space_resolution > 0.0) ||
-        !(config.target_memory_radius >= 0.0) || config.target_memory_max_attempts < 0) {
+        !(config.target_memory_radius >= 0.0) || config.target_memory_max_attempts < 0 ||
+        config.budget_steps < 0 || config.start_panorama_frames < 1) {
         return fail("invalid value");
     }
     for (int c : config.scored_classes) {

@@ -89,6 +89,8 @@ ExecutorConfig executorConfigFrom(const SimConfig& config) {
     e.budget_steps = config.budget_steps;
     e.frame_spacing = config.frame_spacing_m;
     e.z_flight = config.z_flight;
+    e.start_panorama_frames = config.start_panorama_frames;
+    e.no_goal_stop = config.no_goal_stop;
     return e;
 }
 
@@ -106,7 +108,9 @@ std::string executorConfigJson(const ExecutorConfig& c) {
       << ", \"budget_path\": " << fixed(c.budget_path, 3)
       << ", \"budget_steps\": " << c.budget_steps
       << ", \"wall_clock_cap_s\": " << fixed(c.wall_clock_cap_s, 1)
-      << ", \"z_flight\": " << fixed(c.z_flight, 3) << "}";
+      << ", \"z_flight\": " << fixed(c.z_flight, 3)
+      << ", \"start_panorama_frames\": " << c.start_panorama_frames
+      << ", \"no_goal_stop\": " << (c.no_goal_stop ? "true" : "false") << "}";
     return o.str();
 }
 
@@ -368,6 +372,14 @@ std::string executorStatsJson(const ExecutorStats& s) {
     return o.str();
 }
 
+std::string panoramaJson(const ExecutorStats& s) {
+    return "{\"frames\": " + std::to_string(s.panorama_frames) +
+           ", \"c_s_after\": " + fixed(s.panorama_c_s, 6) +
+           ", \"c_m_after\": " + fixed(s.panorama_c_m, 6) +
+           ", \"k_after\": " + fixed(s.panorama_k, 6) +
+           ", \"sim_time\": " + fixed(s.panorama_sim_time, 4) + "}";
+}
+
 std::string executorTimingJson(const ExecutorStats& s) {
     const double steps = std::max(s.steps, 1);
     return "{\"wall_seconds\": " + fixed(s.wall_seconds, 3) +
@@ -413,6 +425,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
     double path = 0.0;
     double sim_time = 0.0;
     int consecutive_fallbacks = 0;
+    int consecutive_empty = 0;  ///< planning steps in a row without any goal
 
     // The planner view is rebuilt once per planning step, not per frame.
     episode_.setSnapshotEachStep(false);
@@ -427,9 +440,31 @@ ExecutorStats Executor::run(const RobotPose& start) {
                          noise_step, noise_frame);
     };
 
-    // ---- step 0: one frame at the start pose ----
+    // ---- step 0: one frame at the start pose, and the rest of the start
+    // panorama on the spot: yaw offsets 360 k / N, path length 0, the turns
+    // on the clock, then back to the start yaw without a frame ----
+    const int panorama = std::max(config_.start_panorama_frames, 1);
+    const double sector = 2.0 * kPi / panorama;
+    if (panorama > 1) {
+        episode_.setNextFrameType("panorama");
+    }
     observeAt(pose, path, sim_time, 0, 0);
-    stats.frames = 1;
+    for (int k = 1; k < panorama; ++k) {
+        RobotPose at = pose;
+        at.yaw = wrapAngle(stats.start.yaw + k * sector);
+        sim_time = (k * sector) / config_.yaw_rate;
+        episode_.setNextFrameType("panorama");
+        observeAt(at, path, sim_time, 0, k);
+    }
+    if (panorama > 1) {
+        sim_time = (panorama * sector) / config_.yaw_rate;  // the turn back to the start yaw
+    }
+    stats.frames = panorama;
+    stats.panorama_frames = panorama;
+    stats.panorama_c_s = episode_.steps().back().c_s;
+    stats.panorama_c_m = episode_.steps().back().c_m;
+    stats.panorama_k = episode_.steps().back().k;
+    stats.panorama_sim_time = sim_time;
     stats.stop_reason = "budget_steps";
 
     for (int step = 1; step <= config_.budget_steps; ++step) {
@@ -496,6 +531,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
             rec.type = "fallback_rotation";
             ++consecutive_fallbacks;
         }
+        consecutive_empty = goals.empty() ? consecutive_empty + 1 : 0;
         t0 = Clock::now();
         for (std::size_t i = 0; i < motion.frames.size(); ++i) {
             const MotionFrame& f = motion.frames[i];
@@ -582,8 +618,15 @@ ExecutorStats Executor::run(const RobotPose& start) {
         }
 
         if (sel.index < 0 && consecutive_fallbacks >= config_.max_fallbacks) {
-            stats.stop_reason = "stuck";
-            stats.stuck = true;
+            if (config_.no_goal_stop && consecutive_empty >= config_.max_fallbacks) {
+                // The policy has nothing left to explore (e.g. every cluster
+                // is blocked by the target memory).
+                stats.stop_reason = "no_goal";
+            } else {
+                // Goals were offered and all were refused.
+                stats.stop_reason = "stuck";
+                stats.stuck = true;
+            }
             break;
         }
         if (path >= config_.budget_path - kArcEps) {

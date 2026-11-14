@@ -89,6 +89,12 @@ struct FrameObservation {
     /// depth for them; the free-space layer ignores them unless
     /// LayersConfig::carve_no_return is set.
     std::vector<Eigen::Vector3f> free_directions;
+    /// The part of free_directions whose first surface lies beyond
+    /// range_max (a max-range ray: free space out to range_max, no depth).
+    /// The rest of free_directions leave the mesh. Complete only when
+    /// `beyond_range_known` (the frame was traced without a range limit).
+    std::vector<Eigen::Vector3f> beyond_range_directions;
+    bool beyond_range_known = false;
     std::vector<Eigen::Vector3f> true_hits;        ///< GROUND TRUTH noise-free in-range hits
 
     /// The frame behind the vectors (valid during onFrame only).
@@ -104,6 +110,10 @@ public:
     virtual ~FrameObserver() = default;
     /// Called once for every rendered frame, after the mapper has fused it.
     virtual void onFrame(const FrameObservation& observation) = 0;
+    /// True if the observer needs FrameObservation::beyond_range_directions:
+    /// the episode then traces every ray without a range limit (the mapper
+    /// input does not change; rendering takes longer).
+    virtual bool wantsRaysBeyondRange() const { return false; }
 };
 
 /// Fill `out` from a rendered frame and the mapper frame built from it.
@@ -230,6 +240,9 @@ struct StepRecord {
     int source_frame = -1;      ///< real frame index (human replay), else -1
     int64_t noise_step = 0;     ///< depth-noise key
     int64_t noise_frame = 0;    ///< depth-noise key
+    /// What the frame belongs to, e.g. "panorama" for the frames of the start
+    /// panorama (executor.h). Empty: not written.
+    std::string type;
 
     Eigen::Vector3d position = Eigen::Vector3d::Zero();  ///< sensor centre, world
     double yaw = 0.0;           ///< heading of the boresight [rad]
@@ -248,6 +261,11 @@ struct StepRecord {
 
     int in_range = 0;           ///< noise-free in-range hits of the frame
     int returns = 0;            ///< noisy depth returns
+    /// Pixels without a return because the ray leaves the mesh, and because
+    /// the first surface lies beyond range_max. -1 (not written) unless the
+    /// frame was traced without a range limit.
+    int rays_no_hit = -1;
+    int rays_beyond_range = -1;
     int points = 0;             ///< semantic points given to the mapper
     int primitives_built = 0;
     int primitives = 0;         ///< primitives that reached the map
@@ -363,6 +381,13 @@ public:
     /// Pose estimate reported with the next frame only (default: the true pose).
     void setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose);
 
+    /// StepRecord::type of the next frame only (default: empty).
+    void setNextFrameType(const std::string& type) { next_type_ = type; }
+
+    /// True if a registered observer asks for the rays beyond range_max: every
+    /// frame is then traced without a range limit.
+    bool tracesBeyondRange() const;
+
     /// Final metrics. Can be called once the last frame is in.
     EpisodeResult finish();
 
@@ -395,6 +420,7 @@ private:
     FrameObservation observation_;
     bool has_estimate_ = false;
     Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
+    std::string next_type_;
 };
 
 // =============================================================================
@@ -404,6 +430,9 @@ private:
 struct Provenance {
     std::string git_hash = "unknown";  ///< HEAD of the tree that holds the config
     bool git_dirty = false;            ///< tracked files modified
+    /// Where git_hash came from: "environment" (HELIX_SIM_GIT_HASH), "git"
+    /// (the tree of the config) or "unknown".
+    std::string git_source = "unknown";
     std::string config_hash;           ///< SimConfig::hash
     std::string config_file;           ///< base name of the simulator YAML
     std::string base_config_file;      ///< base name of the mapper YAML
@@ -415,9 +444,20 @@ struct Provenance {
     std::string bank_sha256;           ///< SHA-256 of that file
 };
 
+/// Environment variable that overrides the git detection (a frozen copy of
+/// the tool lives outside the git tree). Its value is the hash, with the
+/// suffix "+dirty" when the tree had modified tracked files.
+constexpr const char* kGitHashVariable = "HELIX_SIM_GIT_HASH";
+
+/// Split a HELIX_SIM_GIT_HASH value: "abc+dirty" -> ("abc", true).
+void parseGitHashValue(const std::string& value, std::string& hash, bool& dirty);
+
 /// HEAD hash and dirty flag of the git tree that contains `directory`
-/// ("unknown" when git or the tree is not available).
-void readGitState(const std::string& directory, std::string& hash, bool& dirty);
+/// ("unknown" when git or the tree is not available). A non-empty
+/// HELIX_SIM_GIT_HASH overrides the detection; `source` (optional) tells
+/// which one was used: "environment", "git" or "unknown".
+void readGitState(const std::string& directory, std::string& hash, bool& dirty,
+                  std::string* source = nullptr);
 
 /// OpenMP thread limit of this process (OMP_NUM_THREADS / omp_get_max_threads).
 int ompThreadLimit();
