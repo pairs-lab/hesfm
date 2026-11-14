@@ -14,8 +14,12 @@
  *                alpha = 1. A pixel whose ground truth is ignore (255) gives
  *                NO semantic point; its depth still counts for coverage. M0
  *                is a ceiling, never a headline number.
- *   M2 "bank"    real network evidence moved to the simulated view (added by
- *                a later stage behind this same interface).
+ *   M2 "bank"    real network evidence moved to the simulated view: the
+ *                output of the segmentation network on real frames, stored
+ *                per mesh vertex and looked up by nearest stored viewing
+ *                direction (helix_sim/bank.h). The headline input. It never
+ *                reads a ground-truth label; a pixel with no stored view
+ *                gets a vacuous alpha (all ones).
  *
  * A frame for the mapper (MapperFrame) holds only the pixels that have both a
  * valid noisy depth return and a semantic point. Its layout is the .hbf frame
@@ -87,13 +91,17 @@ private:
 };
 
 struct SemanticModelConfig {
-    std::string model = "oracle";
+    std::string model = "oracle";  ///< "oracle" (M0) or "bank" (M2)
     double oracle_vacuity = 0.1;
+    std::string bank_path;         ///< <scan>.bank, model "bank" only
 };
 
-/// Model factory. Returns nullptr and fills `error` for an unknown model.
+/// Model factory. Returns nullptr and fills `error` for an unknown model or
+/// a bank that cannot be used. `scene` is the rendered mesh; the "bank"
+/// model needs it (triangles, vertex count) and it must outlive the model.
 std::unique_ptr<SemanticModel> makeSemanticModel(const SemanticModelConfig& config,
-                                                 std::string* error = nullptr);
+                                                 std::string* error = nullptr,
+                                                 const Scene* scene = nullptr);
 
 // =============================================================================
 // Mapper frame (same layout as a .hbf frame)

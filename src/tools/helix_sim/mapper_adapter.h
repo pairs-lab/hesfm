@@ -123,6 +123,7 @@ struct MapSnapshot {
     std::size_t num_cells = 0;        ///< observed cells
     double vacuity_sum = 0.0;         ///< sum over the cells, in sorted key order
     double entropy_sum = 0.0;         ///< sum over the cells, in sorted key order
+    std::size_t num_high_vacuity = 0; ///< cells with vacuity > 0.25
     std::size_t num_lethal = 0;       ///< cells with nav_cost >= 90
     std::size_t num_free = 0;         ///< cells with nav_cost in [0, 50]
 };

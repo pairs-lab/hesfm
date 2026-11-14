@@ -383,6 +383,7 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/navgrid.cpp
   src/tools/helix_sim/prepare.cpp
   src/tools/helix_sim/semantic_model.cpp
+  src/tools/helix_sim/bank.cpp
   src/tools/helix_sim/metrics.cpp
   src/tools/helix_sim/mapper_adapter.cpp
   src/tools/helix_sim/sim_config.cpp

@@ -263,6 +263,7 @@ struct EpisodeResult {
     std::size_t cells = 0;
     std::size_t observed_cells = 0;
     double mean_cell_vacuity = 0.0;  ///< mean over the cells of the final map
+    double cell_vacuity_above_025 = 0.0;  ///< share of the cells with vacuity > 0.25
     double mean_cell_entropy = 0.0;  ///< mean normalised class entropy of the cells
     std::size_t lethal_cells = 0;    ///< nav_cost >= 90
     std::size_t free_cells = 0;      ///< nav_cost in [0, 50]
@@ -379,6 +380,8 @@ struct Provenance {
     uint64_t noise_seed = 0;
     long long mapper_random_seed = -1;
     int omp_threads = 1;
+    std::string bank_file;             ///< base name of the evidence bank (M2), else empty
+    std::string bank_sha256;           ///< SHA-256 of that file
 };
 
 /// HEAD hash and dirty flag of the git tree that contains `directory`

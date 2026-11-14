@@ -7,6 +7,9 @@
 
 #include "helix_sim/semantic_model.h"
 
+#include "helix_sim/bank.h"
+#include "helix_sim/json_min.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -45,7 +48,7 @@ std::string OracleModel::describeJson() const {
 }
 
 std::unique_ptr<SemanticModel> makeSemanticModel(const SemanticModelConfig& config,
-                                                 std::string* error) {
+                                                 std::string* error, const Scene* scene) {
     if (config.model == "oracle" || config.model == "M0") {
         if (!(config.oracle_vacuity > 0.0) || config.oracle_vacuity > 1.0) {
             if (error != nullptr) {
@@ -54,6 +57,44 @@ std::unique_ptr<SemanticModel> makeSemanticModel(const SemanticModelConfig& conf
             return nullptr;
         }
         return std::make_unique<OracleModel>(config.oracle_vacuity);
+    }
+    if (config.model == "bank" || config.model == "M2") {
+        if (scene == nullptr) {
+            if (error != nullptr) {
+                *error = "the bank model needs the scene";
+            }
+            return nullptr;
+        }
+        if (config.bank_path.empty()) {
+            if (error != nullptr) {
+                *error = "the bank model needs a bank file (--bank-dir)";
+            }
+            return nullptr;
+        }
+        auto bank = std::make_shared<EvidenceBank>();
+        if (!bank->load(config.bank_path, scene->numVertices(), error)) {
+            return nullptr;
+        }
+        const std::size_t slash = config.bank_path.find_last_of('/');
+        auto model = std::make_unique<BankModel>(
+            bank, *scene,
+            slash == std::string::npos ? config.bank_path : config.bank_path.substr(slash + 1));
+        JsonValue meta;
+        if (parseJsonFile(config.bank_path + ".json", meta, nullptr)) {
+            if (const JsonValue* v = meta.find("checkpoint_sha256")) {
+                model->checkpoint_sha256 = v->string;
+            }
+            if (const JsonValue* v = meta.find("frame_step")) {
+                model->frame_step = static_cast<int>(v->number);
+            }
+            if (const JsonValue* v = meta.find("frames_used")) {
+                model->frames_used = static_cast<int>(v->number);
+            }
+            if (const JsonValue* v = meta.find("bank_sha256")) {
+                model->json_check = v->string == bank->sha256() ? "match" : "mismatch";
+            }
+        }
+        return model;
     }
     if (error != nullptr) {
         *error = "unknown semantic model: " + config.model;

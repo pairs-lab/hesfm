@@ -252,6 +252,7 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"misclass_rate\": " << fixed(r.metrics_observed.misclass_rate, 6)
       << ",\n    \"cells\": " << r.cells << ", \"observed_cells\": " << r.observed_cells
       << ", \"mean_cell_vacuity\": " << fixed(r.mean_cell_vacuity, 6)
+      << ", \"cell_vacuity_above_025\": " << fixed(r.cell_vacuity_above_025, 6)
       << ", \"mean_cell_entropy\": " << fixed(r.mean_cell_entropy, 6)
       << ", \"lethal_cells\": " << r.lethal_cells << ", \"free_cells\": " << r.free_cells
       << ", \"points\": " << r.points_total
@@ -473,6 +474,8 @@ EpisodeResult Episode::finish() {
     r.observed_cells = snapshot_.num_cells;
     if (snapshot_.num_cells > 0) {
         r.mean_cell_vacuity = snapshot_.vacuity_sum / static_cast<double>(snapshot_.num_cells);
+        r.cell_vacuity_above_025 = static_cast<double>(snapshot_.num_high_vacuity) /
+                                   static_cast<double>(snapshot_.num_cells);
         r.mean_cell_entropy = snapshot_.entropy_sum / static_cast<double>(snapshot_.num_cells);
     }
     r.lethal_cells = snapshot_.num_lethal;
@@ -547,7 +550,12 @@ std::string provenanceJson(const Provenance& p) {
     }
     o << "],\n    \"seeds\": {\"depth_noise\": " << p.noise_seed
       << ", \"mapper_random_seed\": " << p.mapper_random_seed << "}"
-      << ", \"omp_threads\": " << p.omp_threads << "}";
+      << ", \"omp_threads\": " << p.omp_threads;
+    if (!p.bank_sha256.empty()) {
+        o << ",\n    \"semantic_bank\": {\"file\": " << jsonString(baseName(p.bank_file))
+          << ", \"sha256\": " << jsonString(p.bank_sha256) << "}";
+    }
+    o << "}";
     return o.str();
 }
 

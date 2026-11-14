@@ -47,6 +47,7 @@
 #include "helix_sim/prepare.h"
 #include "helix_sim/replay.h"
 #include "helix_sim/scene.h"
+#include "helix_sim/bank.h"
 #include "helix_sim/semantic_model.h"
 #include "helix_sim/sim_config.h"
 
@@ -929,7 +930,10 @@ int usageReplay(const char* name) {
         "                         trajectory (default: budget.path_length_m of the config)\n"
         "  --pose-stride <k>      use every k-th cached pose (1)\n"
         "  --max-frames <n>       stop after n frames (0 = no limit)\n"
-        "  --semantic <model>     semantic input model (default: the config's)\n"
+        "  --semantic <model>     oracle (M0, a ceiling) or bank (M2, real network evidence);\n"
+        "                         default: the config's\n"
+        "  --bank-dir <dir>       directory of <scan>.bank files, for --semantic bank\n"
+        "                         (default: $HELIX_SIM_BANK_ROOT)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n",
@@ -994,7 +998,8 @@ int runReplay(Args& args, bool dump_mode) {
     const double budget_arg = args.num("budget-m", -1.0);
     const int pose_stride = static_cast<int>(args.integer("pose-stride", 1));
     const int max_frames = static_cast<int>(args.integer("max-frames", 0));
-    const std::string semantic = args.str("semantic");
+    std::string semantic = args.str("semantic");
+    const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
     const bool no_noise = args.flag("no-noise");
     const std::string tag = args.str("tag");
     const std::string label_source = args.str("label-source", "auto");
@@ -1024,19 +1029,21 @@ int runReplay(Args& args, bool dump_mode) {
     if (no_noise) {
         config.noise.enabled = false;
     }
+    if (semantic == "m0" || semantic == "M0") {
+        semantic = "oracle";
+    } else if (semantic == "m2" || semantic == "M2") {
+        semantic = "bank";
+    }
     if (!semantic.empty()) {
         config.semantic.model = semantic;
     }
-    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error);
-    if (!model) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
-    }
-    MapperSettings mapper;
-    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
-                            model->numClasses(), mapper, &error)) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
+    if (config.semantic.model == "bank") {
+        if (bank_dir.empty()) {
+            std::fprintf(stderr, "error: --semantic bank needs --bank-dir (or "
+                                 "$HELIX_SIM_BANK_ROOT)\n");
+            return 2;
+        }
+        config.semantic.bank_path = bank_dir + "/" + scan + ".bank";
     }
     const double budget_m = budget_arg >= 0.0 ? budget_arg : config.budget_path_m;
 
@@ -1061,6 +1068,19 @@ int runReplay(Args& args, bool dump_mode) {
     }
     Bvh bvh;
     bvh.build(scene.vertices, scene.faces);
+
+    // The semantic input model (the bank needs the mesh) and the mapper.
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error, &scene);
+    if (!model) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    MapperSettings mapper;
+    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
+                            model->numClasses(), mapper, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
 
     const std::string cache_dir = cache_root + "/" + scan;
     VoxelSet voxels;
@@ -1151,6 +1171,10 @@ int runReplay(Args& args, bool dump_mode) {
     provenance.noise_seed = seed;
     provenance.mapper_random_seed = mapper.config.primitive.random_seed;
     provenance.omp_threads = ompThreadLimit();
+    if (const BankModel* bank_model = dynamic_cast<const BankModel*>(model.get())) {
+        provenance.bank_file = config.semantic.bank_path;
+        provenance.bank_sha256 = bank_model->bank().sha256();
+    }
 
     if (dump_mode) {
         // ---- index.json ----
@@ -1307,7 +1331,10 @@ int usageRun() {
         "  --policy-set <k=v,..>  parameters of the policy\n"
         "  --start-index <k>      start pose id in the frozen starts file (0)\n"
         "  --seed <n>             depth-noise seed, also seeds the policy stream (0)\n"
-        "  --semantic <model>     m0 (oracle); default: the config's\n"
+        "  --semantic <model>     oracle (M0, a ceiling) or bank (M2, real network evidence);\n"
+        "                         default: the config's\n"
+        "  --bank-dir <dir>       directory of <scan>.bank files, for --semantic bank\n"
+        "                         (default: $HELIX_SIM_BANK_ROOT)\n"
         "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
         "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
         "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
@@ -1337,6 +1364,7 @@ int runRun(Args& args) {
     const std::string policy_name = args.str("policy");
     const std::string policy_set = args.str("policy-set");
     std::string semantic = args.str("semantic");
+    const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
     const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
     const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
     std::string starts_path = args.str("starts");
@@ -1378,22 +1406,21 @@ int runRun(Args& args) {
     if (steps_arg >= 0) {
         config.budget_steps = static_cast<int>(steps_arg);
     }
-    if (semantic == "m0") {
+    if (semantic == "m0" || semantic == "M0") {
         semantic = "oracle";
+    } else if (semantic == "m2" || semantic == "M2") {
+        semantic = "bank";
     }
     if (!semantic.empty()) {
         config.semantic.model = semantic;
     }
-    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error);
-    if (!model) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
-    }
-    MapperSettings mapper;
-    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
-                            model->numClasses(), mapper, &error)) {
-        std::fprintf(stderr, "error: %s\n", error.c_str());
-        return 1;
+    if (config.semantic.model == "bank") {
+        if (bank_dir.empty()) {
+            std::fprintf(stderr, "error: --semantic bank needs --bank-dir (or "
+                                 "$HELIX_SIM_BANK_ROOT)\n");
+            return 2;
+        }
+        config.semantic.bank_path = bank_dir + "/" + scan + ".bank";
     }
 
     PolicyOptions policy_options;
@@ -1459,6 +1486,19 @@ int runRun(Args& args) {
     }
     Bvh bvh;
     bvh.build(scene.vertices, scene.faces);
+
+    // The semantic input model (the bank needs the mesh) and the mapper.
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error, &scene);
+    if (!model) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    MapperSettings mapper;
+    if (!loadMapperSettings(config.base_config_path, config.mapper_overrides,
+                            model->numClasses(), mapper, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
 
     const std::string cache_dir = cache_root + "/" + scan;
     VoxelSet voxels;
@@ -1533,6 +1573,10 @@ int runRun(Args& args) {
     provenance.noise_seed = seed;
     provenance.mapper_random_seed = mapper.config.primitive.random_seed;
     provenance.omp_threads = ompThreadLimit();
+    if (const BankModel* bank_model = dynamic_cast<const BankModel*>(model.get())) {
+        provenance.bank_file = config.semantic.bank_path;
+        provenance.bank_sha256 = bank_model->bank().sha256();
+    }
 
     // ---- result (written to a temporary name: a .json that exists is complete) ----
     const double wall_s =

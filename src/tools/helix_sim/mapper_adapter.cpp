@@ -527,6 +527,7 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     out.vacuity_sum = 0.0;
     out.entropy_sum = 0.0;
     out.num_lethal = 0;
+    out.num_high_vacuity = 0;
     out.num_free = 0;
 
     // Cells in sorted key order: no hash order reaches the view or the sums.
@@ -554,6 +555,7 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
         cell.nav_cost = v.nav_cost;
         out.view.upsert(Eigen::Vector3d(v.x, v.y, v.z), cell);
         out.vacuity_sum += static_cast<double>(v.vacuity);
+        out.num_high_vacuity += v.vacuity > 0.25f ? 1U : 0U;
         out.num_lethal += v.nav_cost >= 90 ? 1U : 0U;
         out.num_free += (v.nav_cost >= 0 && v.nav_cost <= 50) ? 1U : 0U;
     }

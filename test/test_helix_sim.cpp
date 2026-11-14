@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "helix_sim/bank.h"
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
@@ -4016,6 +4017,529 @@ TEST(HelixSimExecutor, RandomEpisodeIsDeterministic) {
     for (const StepRecord& s : a.frames) {
         EXPECT_TRUE(fx.grid.isNavigableAt(s.position.x(), s.position.y()));
     }
+}
+
+// =============================================================================
+// Evidence bank (M2)
+// =============================================================================
+
+namespace {
+
+/// One stored view of a test bank.
+struct TestView {
+    Eigen::Vector3d dir = Eigen::Vector3d::UnitX();  ///< camera -> vertex
+    double range = 1.0;                              ///< [m]
+    std::array<uint8_t, 4> cls{{0, 1, 2, 3}};
+    std::array<float, 4> alpha{{10.0f, 4.0f, 2.0f, 1.5f}};
+    float resid = 33.0f;
+};
+
+/// A bank file in the layout of scripts/benchmark/helix_sim_bank.py.
+std::string makeBankBytes(const std::vector<std::vector<TestView>>& views,
+                          uint32_t version = 1, uint32_t classes = 37, uint32_t slots = 8,
+                          uint32_t top = 4, const char* magic = "HXBK") {
+    const std::size_t n = views.size();
+    std::string s(magic, 4);
+    put<uint32_t>(s, version);
+    put<uint32_t>(s, static_cast<uint32_t>(n));
+    put<uint32_t>(s, classes);
+    put<uint32_t>(s, slots);
+    put<uint32_t>(s, top);
+    for (const auto& v : views) {
+        put<uint8_t>(s, static_cast<uint8_t>(v.size()));
+    }
+    for (const auto& v : views) {
+        for (uint32_t k = 0; k < slots; ++k) {
+            for (int a = 0; a < 3; ++a) {
+                const double value = k < v.size() ? v[k].dir.normalized()[a] * 127.0 : 0.0;
+                put<int8_t>(s, static_cast<int8_t>(std::lround(value)));
+            }
+        }
+    }
+    for (const auto& v : views) {
+        for (uint32_t k = 0; k < slots; ++k) {
+            put<uint16_t>(s, k < v.size() ? static_cast<uint16_t>(std::lround(v[k].range * 1000.0))
+                                          : static_cast<uint16_t>(0));
+        }
+    }
+    for (const auto& v : views) {
+        for (uint32_t k = 0; k < slots; ++k) {
+            for (uint32_t t = 0; t < top; ++t) {
+                put<uint8_t>(s, k < v.size() && t < 4 ? v[k].cls[t] : static_cast<uint8_t>(0));
+            }
+        }
+    }
+    for (const auto& v : views) {
+        for (uint32_t k = 0; k < slots; ++k) {
+            for (uint32_t t = 0; t < top; ++t) {
+                put<float>(s, k < v.size() && t < 4 ? v[k].alpha[t] : 0.0f);
+            }
+        }
+    }
+    for (const auto& v : views) {
+        for (uint32_t k = 0; k < slots; ++k) {
+            put<float>(s, k < v.size() ? v[k].resid : 0.0f);
+        }
+    }
+    return s;
+}
+
+TestView makeView(const Eigen::Vector3d& dir, double range, uint8_t top_class, float top_alpha,
+                  float resid = 33.0f) {
+    TestView v;
+    v.dir = dir;
+    v.range = range;
+    v.cls = {{top_class, static_cast<uint8_t>((top_class + 1) % 37),
+              static_cast<uint8_t>((top_class + 2) % 37),
+              static_cast<uint8_t>((top_class + 3) % 37)}};
+    v.alpha = {{top_alpha, 3.0f, 2.0f, 1.25f}};
+    v.resid = resid;
+    return v;
+}
+
+BankQuery makeQuery(const std::array<int32_t, 3>& vertices, const std::array<float, 3>& weights,
+                    const Eigen::Vector3d& dir, double range) {
+    BankQuery q;
+    q.vertices = vertices;
+    q.weights = weights;
+    q.view_dir = dir.normalized().cast<float>();
+    q.range = static_cast<float>(range);
+    return q;
+}
+
+int argMax(const std::vector<float>& alpha) {
+    return static_cast<int>(std::max_element(alpha.begin(), alpha.end()) - alpha.begin());
+}
+
+}  // namespace
+
+TEST(HelixSimBank, Sha256KnownVectors) {
+    EXPECT_EQ(sha256Hex(nullptr, 0),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const std::string abc = "abc";
+    EXPECT_EQ(sha256Hex(reinterpret_cast<const uint8_t*>(abc.data()), abc.size()),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // 56 bytes: the padding needs a second block.
+    const std::string two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    EXPECT_EQ(sha256Hex(reinterpret_cast<const uint8_t*>(two.data()), two.size()),
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    const std::string million(1000000, 'a');
+    EXPECT_EQ(sha256Hex(reinterpret_cast<const uint8_t*>(million.data()), million.size()),
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+TEST(HelixSimBank, LoaderValidatesTheHeader) {
+    TempDir tmp;
+    ASSERT_FALSE(tmp.path.empty());
+    const std::vector<std::vector<TestView>> views = {
+        {makeView(Eigen::Vector3d::UnitX(), 1.0, 5, 20.0f)}, {}, {}, {}};
+    const std::string good = makeBankBytes(views);
+    EXPECT_EQ(good.size(), 24u + 233u * 4u);
+    EXPECT_EQ(bankFileSize(4), good.size());
+    EXPECT_EQ(bankFileSize(136769), 31867201u);  // scene0019_00
+
+    const std::string path = tmp.path + "/a.bank";
+    std::string error;
+    EvidenceBank bank;
+
+    writeText(path, good);
+    ASSERT_TRUE(bank.load(path, 4, &error)) << error;
+    EXPECT_EQ(bank.numVertices(), 4u);
+    EXPECT_EQ(bank.numClasses(), 37);
+    EXPECT_EQ(bank.numSlots(), 8);
+    EXPECT_EQ(bank.numTop(), 4);
+    EXPECT_EQ(bank.numVerticesWithView(), 1u);
+    EXPECT_EQ(bank.fileBytes(), good.size());
+    EXPECT_EQ(bank.sha256(),
+              sha256Hex(reinterpret_cast<const uint8_t*>(good.data()), good.size()));
+    EXPECT_EQ(bank.count(0), 1);
+    EXPECT_EQ(bank.count(1), 0);
+    EXPECT_EQ(bank.count(-1), 0);
+    EXPECT_EQ(bank.count(4), 0);
+    EXPECT_TRUE(bank.load(path, 0, &error));  // 0 = do not check N
+
+    const auto expectError = [&](const std::string& bytes, std::size_t expected_vertices,
+                                 const std::string& needle) {
+        writeText(path, bytes);
+        EvidenceBank b;
+        std::string e;
+        EXPECT_FALSE(b.load(path, expected_vertices, &e)) << needle;
+        EXPECT_NE(e.find(needle), std::string::npos) << e;
+    };
+    expectError(makeBankBytes(views, 1, 37, 8, 4, "HXBX"), 4, "magic");
+    expectError(makeBankBytes(views, 2), 4, "version 2");
+    expectError(good, 5, "the mesh has 5");
+    expectError(makeBankBytes(views, 1, 36), 4, "C = 36");
+    expectError(makeBankBytes(views, 1, 37, 4), 4, "K = 4");
+    expectError(makeBankBytes(views, 1, 37, 8, 2), 4, "T = 2");
+    expectError(good.substr(0, good.size() - 1), 4, "file size");
+    expectError(good + "x", 4, "file size");
+    expectError(good.substr(0, 10), 4, "header");
+    {
+        std::string bad = good;
+        bad[24] = 9;  // count[0] > K
+        expectError(bad, 4, "more than K");
+    }
+    EvidenceBank missing;
+    EXPECT_FALSE(missing.load(tmp.path + "/none.bank", 4, &error));
+    EXPECT_NE(error.find("cannot open"), std::string::npos);
+}
+
+TEST(HelixSimBank, SlotIsTheNearestStoredDirection) {
+    TempDir tmp;
+    const Eigen::Vector3d east(1, 0, -0.3), north(0, 1, -0.3), west(-1, 0, -0.3);
+    const std::vector<std::vector<TestView>> views = {
+        {makeView(east, 1.0, 5, 20.0f), makeView(north, 2.0, 6, 20.0f),
+         makeView(west, 3.0, 7, 20.0f)}};
+    writeText(tmp.path + "/a.bank", makeBankBytes(views));
+    EvidenceBank bank;
+    std::string error;
+    ASSERT_TRUE(bank.load(tmp.path + "/a.bank", 1, &error)) << error;
+
+    std::vector<float> alpha(37);
+    const std::array<int32_t, 3> tri{{0, 0, 0}};
+    const std::array<float, 3> w{{1.0f, 0.0f, 0.0f}};
+
+    // Looking along +y: slot 1, although slot 0 has the closer range.
+    BankSample s = bank.lookup(makeQuery(tri, w, Eigen::Vector3d(0.1, 1, -0.3), 1.0), alpha.data());
+    EXPECT_TRUE(s.found);
+    EXPECT_EQ(s.slot, 1);
+    EXPECT_EQ(s.vertex_rank, 0);
+    EXPECT_EQ(argMax(alpha), 6);
+    EXPECT_NEAR(s.range_gap_m, 1.0, 1e-6);
+    const double expected_angle =
+        std::acos(bank.direction(0, 1).dot(Eigen::Vector3d(0.1, 1, -0.3).normalized())) / kDeg;
+    EXPECT_NEAR(s.angle_deg, expected_angle, 1e-5);  // the query direction is a float
+    EXPECT_LT(s.angle_deg, 7.0);
+
+    s = bank.lookup(makeQuery(tri, w, Eigen::Vector3d(-1, 0.2, -0.3), 9.0), alpha.data());
+    EXPECT_EQ(s.slot, 2);
+    EXPECT_EQ(argMax(alpha), 7);
+
+    s = bank.lookup(makeQuery(tri, w, Eigen::Vector3d(1, -0.4, 0.0), 9.0), alpha.data());
+    EXPECT_EQ(s.slot, 0);
+    EXPECT_EQ(argMax(alpha), 5);
+
+    // Exactly the stored direction: no angular gap beyond the int8 rounding.
+    s = bank.lookup(makeQuery(tri, w, bank.direction(0, 0), 1.0), alpha.data());
+    EXPECT_EQ(s.slot, 0);
+    EXPECT_NEAR(s.angle_deg, 0.0, 0.05);
+    EXPECT_NEAR(s.range_gap_m, 0.0, 1e-6);
+    // The stored direction is a unit vector within the int8 rounding of the input.
+    EXPECT_NEAR(bank.direction(0, 0).norm(), 1.0, 1e-12);
+    EXPECT_LT(std::acos(bank.direction(0, 0).dot(east.normalized())) / kDeg, 0.5);
+    EXPECT_NEAR(bank.rangeMetres(0, 2), 3.0, 1e-9);
+}
+
+TEST(HelixSimBank, EqualDirectionsFallBackToTheNearerRange) {
+    TempDir tmp;
+    const Eigen::Vector3d d(0.6, 0.8, 0.0);
+    const std::vector<std::vector<TestView>> views = {
+        {makeView(d, 1.0, 5, 20.0f), makeView(d, 3.0, 6, 20.0f), makeView(d, 2.2, 7, 20.0f)}};
+    writeText(tmp.path + "/a.bank", makeBankBytes(views));
+    EvidenceBank bank;
+    ASSERT_TRUE(bank.load(tmp.path + "/a.bank", 1));
+    std::vector<float> alpha(37);
+    const std::array<int32_t, 3> tri{{0, 0, 0}};
+    const std::array<float, 3> w{{1.0f, 0.0f, 0.0f}};
+    const Eigen::Vector3d look(0.5, 0.85, 0.1);
+
+    BankSample s = bank.lookup(makeQuery(tri, w, look, 2.9), alpha.data());
+    EXPECT_EQ(s.slot, 1);
+    EXPECT_NEAR(s.range_gap_m, 0.1, 1e-6);
+    s = bank.lookup(makeQuery(tri, w, look, 0.5), alpha.data());
+    EXPECT_EQ(s.slot, 0);
+    s = bank.lookup(makeQuery(tri, w, look, 2.3), alpha.data());
+    EXPECT_EQ(s.slot, 2);
+    EXPECT_EQ(argMax(alpha), 7);
+    // Same direction and same range gap: the lower slot.
+    writeText(tmp.path + "/b.bank",
+              makeBankBytes({{makeView(d, 1.0, 5, 20.0f), makeView(d, 3.0, 6, 20.0f)}}));
+    ASSERT_TRUE(bank.load(tmp.path + "/b.bank", 1));
+    s = bank.lookup(makeQuery(tri, w, look, 2.0), alpha.data());
+    EXPECT_EQ(s.slot, 0);
+    EXPECT_NEAR(s.range_gap_m, 1.0, 1e-9);
+}
+
+TEST(HelixSimBank, AlphaKeepsTheStrengthOfTheNetwork) {
+    TempDir tmp;
+    TestView v;
+    v.dir = Eigen::Vector3d(0, 0, -1);
+    v.range = 1.5;
+    v.cls = {{12, 0, 36, 7}};
+    v.alpha = {{40.5f, 6.25f, 2.0f, 1.25f}};
+    v.resid = 49.5f;  // 33 other classes at 1.5
+    const std::vector<std::vector<TestView>> views = {{v}};
+    writeText(tmp.path + "/a.bank", makeBankBytes(views));
+    EvidenceBank bank;
+    ASSERT_TRUE(bank.load(tmp.path + "/a.bank", 1));
+
+    std::vector<float> alpha(37, -1.0f);
+    bank.reconstruct(0, 0, alpha.data());
+    double sum = 0.0;
+    for (int c = 0; c < 37; ++c) {
+        const float expected = c == 12 ? 40.5f : c == 0 ? 6.25f : c == 36 ? 2.0f
+                                       : c == 7 ? 1.25f : 1.5f;
+        EXPECT_FLOAT_EQ(alpha[c], expected) << c;
+        EXPECT_GE(alpha[c], 1.0f);
+        sum += alpha[c];
+    }
+    EXPECT_DOUBLE_EQ(sum, 99.5);                  // S = top-4 + residual
+    EXPECT_DOUBLE_EQ(bank.strength(0, 0), 99.5);
+    EXPECT_NEAR(37.0 / sum, 0.371859, 1e-6);      // vacuity C / S of the stored view
+
+    // A residual that 33 does not divide: S is kept to float precision.
+    TestView w = v;
+    w.resid = 34.7f;
+    writeText(tmp.path + "/b.bank", makeBankBytes({{w}}));
+    ASSERT_TRUE(bank.load(tmp.path + "/b.bank", 1));
+    const BankSample s = bank.lookup(
+        makeQuery({{0, 0, 0}}, {{1.0f, 0.0f, 0.0f}}, Eigen::Vector3d(0, 0, -1), 1.5),
+        alpha.data());
+    EXPECT_TRUE(s.found);
+    sum = 0.0;
+    for (int c = 0; c < 37; ++c) {
+        sum += alpha[c];
+    }
+    EXPECT_NEAR(sum, bank.strength(0, 0), 1e-4);
+    EXPECT_NEAR(sum, 40.5 + 6.25 + 2.0 + 1.25 + 34.7, 1e-4);
+}
+
+TEST(HelixSimBank, FallsBackToTheOtherVerticesThenMisses) {
+    TempDir tmp;
+    const Eigen::Vector3d d(1, 0, 0);
+    // Vertices 0 and 3 have no view; 1 and 2 have one.
+    const std::vector<std::vector<TestView>> views = {
+        {}, {makeView(d, 1.0, 5, 20.0f)}, {makeView(d, 1.0, 6, 20.0f)}, {}, {}};
+    writeText(tmp.path + "/a.bank", makeBankBytes(views));
+    EvidenceBank bank;
+    ASSERT_TRUE(bank.load(tmp.path + "/a.bank", 5));
+    std::vector<float> alpha(37);
+
+    // Dominant vertex 1 has a view.
+    BankSample s = bank.lookup(makeQuery({{0, 1, 2}}, {{0.2f, 0.5f, 0.3f}}, d, 1.0), alpha.data());
+    EXPECT_TRUE(s.found);
+    EXPECT_EQ(s.vertex, 1);
+    EXPECT_EQ(s.vertex_rank, 0);
+    // Dominant vertex 0 has none: the next by weight is vertex 2.
+    s = bank.lookup(makeQuery({{0, 1, 2}}, {{0.5f, 0.2f, 0.3f}}, d, 1.0), alpha.data());
+    EXPECT_TRUE(s.found);
+    EXPECT_EQ(s.vertex, 2);
+    EXPECT_EQ(s.vertex_rank, 1);
+    EXPECT_EQ(argMax(alpha), 6);
+    // Dominant 0 and second 3 have none: the last one, vertex 1.
+    s = bank.lookup(makeQuery({{0, 3, 1}}, {{0.5f, 0.3f, 0.2f}}, d, 1.0), alpha.data());
+    EXPECT_TRUE(s.found);
+    EXPECT_EQ(s.vertex, 1);
+    EXPECT_EQ(s.vertex_rank, 2);
+    EXPECT_EQ(argMax(alpha), 5);
+    // Equal weights: the lower corner is the dominant one.
+    s = bank.lookup(makeQuery({{2, 1, 0}}, {{0.4f, 0.4f, 0.2f}}, d, 1.0), alpha.data());
+    EXPECT_EQ(s.vertex, 2);
+    EXPECT_EQ(s.vertex_rank, 0);
+
+    // No vertex of the triangle has a view: vacuous alpha, a miss.
+    std::fill(alpha.begin(), alpha.end(), -1.0f);
+    s = bank.lookup(makeQuery({{0, 3, 4}}, {{0.5f, 0.3f, 0.2f}}, d, 1.0), alpha.data());
+    EXPECT_FALSE(s.found);
+    EXPECT_EQ(s.vertex, -1);
+    for (int c = 0; c < 37; ++c) {
+        EXPECT_FLOAT_EQ(alpha[c], 1.0f);
+    }
+
+    BankStats stats;
+    BankSample hit;
+    hit.found = true;
+    hit.vertex_rank = 0;
+    hit.angle_deg = 10.0;
+    hit.range_gap_m = 0.2;
+    stats.add(hit);
+    hit.vertex_rank = 2;
+    hit.angle_deg = 30.0;
+    hit.range_gap_m = 0.4;
+    stats.add(hit);
+    stats.add(s);
+    stats.add(s);
+    EXPECT_EQ(stats.queries(), 4);
+    EXPECT_EQ(stats.misses(), 2);
+    EXPECT_EQ(stats.fallbacks(), 1);
+    EXPECT_DOUBLE_EQ(stats.missRate(), 0.5);
+    EXPECT_DOUBLE_EQ(stats.fallbackRate(), 0.25);
+    EXPECT_DOUBLE_EQ(stats.meanAngleDeg(), 20.0);
+    EXPECT_NEAR(stats.meanRangeGap(), 0.3, 1e-12);
+    EXPECT_NEAR(stats.angleQuantileDeg(0.9), 30.0, 0.1);
+    EXPECT_NEAR(stats.angleQuantileDeg(0.4), 10.0, 0.1);
+
+    // The quantile of a uniform spread of gaps.
+    BankStats uniform;
+    for (int i = 0; i < 1000; ++i) {
+        hit.angle_deg = 0.05 + 0.09 * i;  // 0.05 .. 89.96 degrees
+        uniform.add(hit);
+    }
+    EXPECT_NEAR(uniform.angleQuantileDeg(0.9), 81.0, 0.15);
+    EXPECT_NEAR(uniform.angleQuantileDeg(0.5), 45.0, 0.15);
+    EXPECT_DOUBLE_EQ(BankStats().angleQuantileDeg(0.9), 0.0);
+}
+
+TEST(HelixSimBank, ModelFeedsARenderedFrame) {
+    TempDir tmp;
+    // Floor quad; the camera looks down from 1.2 m. Vertex 2 has no view.
+    const Scene floor = makeFloor(3.0f);
+    const Eigen::Vector3d down(0.0, 0.0, -1.0);
+    const std::vector<std::vector<TestView>> views = {
+        {makeView(down, 1.2, 1, 30.0f, 36.0f)}, {makeView(down, 1.2, 4, 30.0f, 36.0f)}, {},
+        {makeView(down, 1.2, 9, 30.0f, 36.0f)}};
+    const std::string path = tmp.path + "/floor.bank";
+    const std::string bytes = makeBankBytes(views);
+    writeText(path, bytes);
+    const std::string digest =
+        sha256Hex(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    writeText(path + ".json", "{\"checkpoint_sha256\": \"c0ffee\", \"frame_step\": 10, "
+                              "\"frames_used\": 3, \"bank_sha256\": \"" + digest + "\"}");
+
+    SemanticModelConfig config;
+    config.model = "bank";
+    std::string error;
+    EXPECT_EQ(makeSemanticModel(config, &error, &floor), nullptr);  // no bank file given
+    EXPECT_NE(error.find("bank file"), std::string::npos);
+    config.bank_path = path;
+    EXPECT_EQ(makeSemanticModel(config, &error), nullptr);          // no scene
+    EXPECT_NE(error.find("scene"), std::string::npos);
+    Scene other = floor;
+    other.vertices.push_back(Eigen::Vector3f(9.f, 9.f, 9.f));
+    EXPECT_EQ(makeSemanticModel(config, &error, &other), nullptr);  // N differs from the mesh
+    EXPECT_NE(error.find("the mesh has 5"), std::string::npos);
+    config.bank_path = tmp.path + "/absent.bank";
+    EXPECT_EQ(makeSemanticModel(config, &error, &floor), nullptr);
+    config.bank_path = path;
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config, &error, &floor);
+    ASSERT_NE(model, nullptr) << error;
+    EXPECT_EQ(model->name(), "bank");
+    EXPECT_FALSE(model->isOracle());
+    EXPECT_EQ(model->numClasses(), 37);
+
+    Bvh bvh;
+    bvh.build(floor.vertices, floor.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 90.0;  // straight down
+    const Renderer renderer(floor, bvh, camera);
+    RenderedFrame frame;
+    renderer.render(makeBodyPose(0.4, -0.3, 1.2, 0.0), noiseFree(), frame);
+    ASSERT_GT(frame.returns.size(), 10000u);
+
+    MapperFrame out;
+    FrameBuildStats stats;
+    buildMapperFrame(frame, *model, &floor, 0, 0.0, out, &stats);
+    // Every return gets a semantic point: the model does not look at the labels.
+    EXPECT_EQ(stats.no_semantic, 0);
+    EXPECT_EQ(stats.semantic_points, stats.returns);
+    ASSERT_EQ(out.alpha.size(), out.gt.size() * 37u);
+
+    int from_fallback = 0;
+    for (std::size_t i = 0; i < out.gt.size(); ++i) {
+        const int32_t pixel = out.pixel[i];
+        const float* a = &out.alpha[i * 37];
+        const int best = static_cast<int>(std::max_element(a, a + 37) - a);
+        // The dominant vertex gives the class, unless it is vertex 2 (no view).
+        const int32_t vertex = frame.vertex[pixel];
+        if (vertex == 2) {
+            ++from_fallback;
+            ASSERT_TRUE(best == 1 || best == 4 || best == 9);
+        } else {
+            ASSERT_EQ(best, vertex == 0 ? 1 : vertex == 1 ? 4 : 9) << pixel;
+        }
+        double sum = 0.0;
+        for (int c = 0; c < 37; ++c) {
+            ASSERT_GE(a[c], 1.0f);
+            sum += a[c];
+        }
+        ASSERT_NEAR(sum, 30.0 + 3.0 + 2.0 + 1.25 + 36.0, 1e-3);
+    }
+    EXPECT_GT(from_fallback, 100);
+
+    const BankModel* bank_model = dynamic_cast<const BankModel*>(model.get());
+    ASSERT_NE(bank_model, nullptr);
+    EXPECT_EQ(bank_model->stats().queries(), static_cast<long long>(out.gt.size()));
+    EXPECT_EQ(bank_model->stats().misses(), 0);
+    EXPECT_EQ(bank_model->stats().fallbacks(), from_fallback);
+    EXPECT_GT(bank_model->stats().meanAngleDeg(), 1.0);   // off-nadir pixels
+    EXPECT_LT(bank_model->stats().meanAngleDeg(), 45.0);
+    EXPECT_EQ(bank_model->json_check, "match");
+    EXPECT_EQ(bank_model->checkpoint_sha256, "c0ffee");
+    EXPECT_EQ(bank_model->frame_step, 10);
+
+    const std::string json = model->describeJson();
+    JsonValue doc;
+    ASSERT_TRUE(parseJson(json, doc, &error)) << error << "\n" << json;
+    EXPECT_EQ(doc.find("model")->string, "bank");
+    EXPECT_EQ(doc.find("stage")->string, "M2");
+    EXPECT_EQ(doc.find("bank_file")->string, "floor.bank");
+    EXPECT_EQ(doc.find("bank_sha256")->string, digest);
+    EXPECT_EQ(doc.find("bank_json")->string, "match");
+    EXPECT_EQ(doc.find("points")->number, static_cast<double>(out.gt.size()));
+    EXPECT_DOUBLE_EQ(doc.find("miss_rate")->number, 0.0);
+    EXPECT_GT(doc.find("fallback_vertex_rate")->number, 0.0);
+    EXPECT_GT(doc.find("angle_gap_p90_deg")->number, doc.find("angle_gap_mean_deg")->number);
+    EXPECT_EQ(json.find(tmp.path), std::string::npos);  // no directory in the result
+
+    // A second identical frame doubles the counters; the alpha is unchanged.
+    MapperFrame again;
+    buildMapperFrame(frame, *model, &floor, 1, 0.0, again);
+    EXPECT_EQ(again.alpha, out.alpha);
+    EXPECT_EQ(bank_model->stats().queries(), 2 * static_cast<long long>(out.gt.size()));
+
+    // The bank hash is part of the provenance.
+    Provenance provenance;
+    EXPECT_EQ(provenanceJson(provenance).find("semantic_bank"), std::string::npos);
+    provenance.bank_file = path;
+    provenance.bank_sha256 = digest;
+    const std::string pj = provenanceJson(provenance);
+    ASSERT_TRUE(parseJson(pj, doc, &error)) << error;
+    ASSERT_NE(doc.find("semantic_bank"), nullptr);
+    EXPECT_EQ(doc.find("semantic_bank")->find("sha256")->string, digest);
+    EXPECT_EQ(doc.find("semantic_bank")->find("file")->string, "floor.bank");
+}
+
+TEST(HelixSimBank, MissIsVacuousAndCounted) {
+    TempDir tmp;
+    const Scene floor = makeFloor(3.0f);
+    // Triangle (0, 2, 3) has no view at all; triangle (0, 1, 2) only at vertex 1.
+    const std::vector<std::vector<TestView>> views = {
+        {}, {makeView(Eigen::Vector3d(0, 0, -1), 1.2, 4, 30.0f)}, {}, {}};
+    const std::string path = tmp.path + "/floor.bank";
+    writeText(path, makeBankBytes(views));
+    SemanticModelConfig config;
+    config.model = "bank";
+    config.bank_path = path;
+    std::string error;
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config, &error, &floor);
+    ASSERT_NE(model, nullptr) << error;
+
+    Bvh bvh;
+    bvh.build(floor.vertices, floor.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 90.0;
+    const Renderer renderer(floor, bvh, camera);
+    RenderedFrame frame;
+    renderer.render(makeBodyPose(0.0, 0.0, 1.2, 0.0), noiseFree(), frame);
+
+    MapperFrame out;
+    buildMapperFrame(frame, *model, &floor, 0, 0.0, out);
+    long long vacuous = 0;
+    for (std::size_t i = 0; i < out.gt.size(); ++i) {
+        const float* a = &out.alpha[i * 37];
+        const bool all_ones = std::all_of(a, a + 37, [](float x) { return x == 1.0f; });
+        const int32_t triangle = frame.triangle[out.pixel[i]];
+        ASSERT_EQ(all_ones, triangle == 1) << out.pixel[i];
+        vacuous += all_ones ? 1 : 0;
+    }
+    ASSERT_GT(vacuous, 1000);
+    const BankModel* bank_model = dynamic_cast<const BankModel*>(model.get());
+    ASSERT_NE(bank_model, nullptr);
+    EXPECT_EQ(bank_model->stats().misses(), vacuous);
+    EXPECT_NEAR(bank_model->stats().missRate(),
+                static_cast<double>(vacuous) / static_cast<double>(out.gt.size()), 1e-12);
+    EXPECT_EQ(bank_model->json_check, "absent");  // no <bank>.json next to the file
 }
 
 int main(int argc, char** argv) {
