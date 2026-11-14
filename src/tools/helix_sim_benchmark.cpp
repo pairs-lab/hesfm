@@ -1260,7 +1260,11 @@ int runReplay(Args& args, bool dump_mode) {
         js << "{\n";
         js << "  \"tool\": \"helix_sim_benchmark\", \"format\": 1, \"subcommand\": \"replay-human\",\n";
         js << "  \"method\": \"human_replay\", \"scan\": " << jsonString(scan)
-           << ", \"split\": " << jsonString(splitOfScan(config, scan)) << ",\n";
+           << ", \"split\": " << jsonString(splitOfScan(config, scan));
+        if (!tag.empty()) {
+            js << ", \"tag\": " << jsonString(tag);
+        }
+        js << ",\n";
         js << "  \"is_oracle\": " << (model->isOracle() ? "true" : "false")
            << ", \"semantic_model\": " << model->describeJson() << ",\n";
         js << "  \"num_classes\": " << model->numClasses() << ", \"class_names\": "
@@ -1588,7 +1592,11 @@ int runRun(Args& args) {
         js << "  \"tool\": \"helix_sim_benchmark\", \"format\": 1, \"subcommand\": \"run\",\n";
         js << "  \"method\": " << jsonString(policy->name()) << ", \"scan\": " << jsonString(scan)
            << ", \"split\": " << jsonString(splitOfScan(config, scan))
-           << ", \"start_index\": " << start_index << ", \"seed\": " << seed << ",\n";
+           << ", \"start_index\": " << start_index << ", \"seed\": " << seed;
+        if (!tag.empty()) {
+            js << ", \"tag\": " << jsonString(tag);  // the grid label: a grouping key
+        }
+        js << ",\n";
         js << "  \"policy\": {\"name\": " << jsonString(policy->name()) << ", \"seed\": "
            << policy_seed << ", \"parameters\": " << policy->describeJson() << "},\n";
         js << "  \"is_oracle\": " << (model->isOracle() ? "true" : "false")
