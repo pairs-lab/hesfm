@@ -934,6 +934,8 @@ int usageReplay(const char* name) {
         "                         default: the config's\n"
         "  --bank-dir <dir>       directory of <scan>.bank files, for --semantic bank\n"
         "                         (default: $HELIX_SIM_BANK_ROOT)\n"
+        "  --mapper-set <k=v;..>  extra mapper overrides after the config's list, e.g.\n"
+        "                         benchmark.drop_top_uncertain_pct=0 (a sensitivity row)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n",
@@ -964,6 +966,26 @@ std::string envOr(Args& args, const char* option, const char* variable) {
         }
     }
     return value;
+}
+
+/// Append "key=value;key=value" (the --mapper-set option) to the mapper
+/// overrides of the protocol. The pairs end up in provenance.mapper_overrides.
+bool appendMapperOverrides(const std::string& text, helix_sim::OverrideList& overrides,
+                           std::string& error) {
+    std::stringstream all(text);
+    std::string item;
+    while (std::getline(all, item, ';')) {
+        if (item.empty()) {
+            continue;
+        }
+        const std::size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            error = "--mapper-set wants key=value[;key=value], got \"" + item + "\"";
+            return false;
+        }
+        overrides.emplace_back(item.substr(0, eq), item.substr(eq + 1));
+    }
+    return true;
 }
 
 std::string directoryOf(const std::string& path) {
@@ -1000,6 +1022,7 @@ int runReplay(Args& args, bool dump_mode) {
     const int max_frames = static_cast<int>(args.integer("max-frames", 0));
     std::string semantic = args.str("semantic");
     const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
+    const std::string mapper_set = args.str("mapper-set");
     const bool no_noise = args.flag("no-noise");
     const std::string tag = args.str("tag");
     const std::string label_source = args.str("label-source", "auto");
@@ -1028,6 +1051,10 @@ int runReplay(Args& args, bool dump_mode) {
     }
     if (no_noise) {
         config.noise.enabled = false;
+    }
+    if (!appendMapperOverrides(mapper_set, config.mapper_overrides, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
     }
     if (semantic == "m0" || semantic == "M0") {
         semantic = "oracle";
@@ -1339,6 +1366,8 @@ int usageRun() {
         "                         default: the config's\n"
         "  --bank-dir <dir>       directory of <scan>.bank files, for --semantic bank\n"
         "                         (default: $HELIX_SIM_BANK_ROOT)\n"
+        "  --mapper-set <k=v;..>  extra mapper overrides after the config's list, e.g.\n"
+        "                         benchmark.drop_top_uncertain_pct=0 (a sensitivity row)\n"
         "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
         "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
         "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
@@ -1369,6 +1398,7 @@ int runRun(Args& args) {
     const std::string policy_set = args.str("policy-set");
     std::string semantic = args.str("semantic");
     const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
+    const std::string mapper_set = args.str("mapper-set");
     const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
     const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
     std::string starts_path = args.str("starts");
@@ -1403,6 +1433,10 @@ int runRun(Args& args) {
     }
     if (no_noise) {
         config.noise.enabled = false;
+    }
+    if (!appendMapperOverrides(mapper_set, config.mapper_overrides, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
     }
     if (budget_arg >= 0.0) {
         config.budget_path_m = budget_arg;
