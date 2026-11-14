@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Freeze the HELIX simulator for a long grid: copy everything a grid and its
+# summary need into one directory, so that a rebuild or an edit of the source
+# tree cannot change a grid that is running.
+#
+#   <dest>/bin/helix_sim_benchmark       the built binary
+#   <dest>/lib/*.so                      the workspace libraries it links
+#                                        (libhesfm_core.so)
+#   <dest>/config/                       config/ of the repository (the protocol,
+#                                        the mapper and planner files, the starts)
+#   <dest>/scripts/                      run_helix_sim_grid.sh,
+#                                        helix_sim_summarize.py,
+#                                        helix_sim_results.py, pool_folds.py and
+#                                        every other module of scripts/benchmark
+#                                        they import
+#   <dest>/env.sh                        HELIX_SIM_* paths into <dest>, the data
+#                                        roots, LD_LIBRARY_PATH=<dest>/lib,
+#                                        OMP_NUM_THREADS=1 and HELIX_SIM_GIT_HASH
+#   <dest>/FREEZE.txt                    where it came from and the SHA-256 of
+#                                        every file
+#
+# HELIX_SIM_GIT_HASH = HEAD of the repository, with "+dirty" appended when a
+# tracked file is modified; files given with --ignore-dirty (default: the two
+# files with unrelated uncommitted work, scripts/benchmark/scannet_precompute.py
+# and scripts/benchmark/tests/test_scannet_precompute.py) do not count. The
+# binary records it in every result (provenance.git_hash) instead of asking
+# git, which a frozen copy outside the tree cannot.
+#
+# The data roots come from --scannet-root / --cache-root / --bank-dir, else
+# from HELIX_SIM_SCANNET_ROOT / HELIX_SIM_CACHE_ROOT / HELIX_SIM_BANK_ROOT.
+#
+# Usage:
+#   helix_sim_freeze.sh <dest_dir> [--binary <path>] [--scannet-root <dir>]
+#       [--cache-root <dir>] [--bank-dir <dir>] [--ignore-dirty <path> ...] [--force]
+#   source <dest_dir>/env.sh
+#   "$HELIX_SIM_GRID" --root ... --scans ... --policies ...
+#   ~/.venvs/edl-train/bin/python "$HELIX_SIM_SUMMARIZE" <root>
+#
+# Exit code: 0 on success, 2 on a usage error, 1 when a copy or a check fails.
+# =============================================================================
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+WS="$(cd "$REPO/../.." && pwd)"
+BINARY="$WS/devel/lib/hesfm/helix_sim_benchmark"
+SCANNET_ROOT="${HELIX_SIM_SCANNET_ROOT:-}"
+CACHE_ROOT="${HELIX_SIM_CACHE_ROOT:-}"
+BANK_DIR="${HELIX_SIM_BANK_ROOT:-}"
+IGNORE_DIRTY=()
+FORCE=0
+DEST=""
+
+usage() {
+    sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --binary) BINARY="$2"; shift 2 ;;
+        --scannet-root) SCANNET_ROOT="$2"; shift 2 ;;
+        --cache-root) CACHE_ROOT="$2"; shift 2 ;;
+        --bank-dir) BANK_DIR="$2"; shift 2 ;;
+        --ignore-dirty) IGNORE_DIRTY+=("$2"); shift 2 ;;
+        --force) FORCE=1; shift ;;
+        -h|--help) usage ;;
+        --*) echo "error: unknown option $1" >&2; usage ;;
+        *) [ -z "$DEST" ] || { echo "error: one destination only" >&2; usage; }
+           DEST="$1"; shift ;;
+    esac
+done
+[ -n "$DEST" ] || { echo "error: the destination directory is required" >&2; usage; }
+if [ ${#IGNORE_DIRTY[@]} -eq 0 ]; then
+    IGNORE_DIRTY=(scripts/benchmark/scannet_precompute.py
+                  scripts/benchmark/tests/test_scannet_precompute.py)
+fi
+die() { echo "error: $*" >&2; exit 1; }
+[ -x "$BINARY" ] || die "$BINARY is not an executable (build it first)"
+if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ] && [ "$FORCE" -ne 1 ]; then
+    die "$DEST exists and is not empty (--force replaces it)"
+fi
+# Never inside the sources, never a home or the root directory.
+DEST_ABS="$(mkdir -p "$DEST" && cd "$DEST" && pwd)"
+case "$DEST_ABS/" in
+    "$WS"/*|/|"$HOME"/) die "refusing to freeze into $DEST_ABS" ;;
+esac
+
+# ---- the git state of the sources ----
+HASH="$(git -C "$REPO" rev-parse HEAD 2>/dev/null)" || die "$REPO is not a git tree"
+DIRTY_FILES="$(git -C "$REPO" status --porcelain --untracked-files=no | cut -c4-)"
+for path in "${IGNORE_DIRTY[@]}"; do
+    DIRTY_FILES="$(printf '%s\n' "$DIRTY_FILES" | grep -v -x -F -- "$path" || true)"
+done
+DIRTY_FILES="$(printf '%s\n' "$DIRTY_FILES" | sed '/^$/d')"
+GIT_HASH="$HASH"
+[ -z "$DIRTY_FILES" ] || GIT_HASH="$HASH+dirty"
+
+# ---- copy ----
+DEST="$DEST_ABS"
+if [ "$FORCE" -eq 1 ]; then
+    rm -rf "${DEST:?}/bin" "${DEST:?}/lib" "${DEST:?}/scripts" "${DEST:?}/config" \
+           "${DEST:?}/env.sh" "${DEST:?}/FREEZE.txt"
+fi
+mkdir -p "$DEST/bin" "$DEST/lib" "$DEST/scripts"
+cp -p "$BINARY" "$DEST/bin/helix_sim_benchmark"
+# Every shared library of the workspace the binary links (the rest is the
+# system's and ROS's).
+LIBS="$(ldd "$BINARY" | awk -v ws="$WS/" 'index($3, ws) == 1 { print $3 }')"
+[ -n "$LIBS" ] || die "no workspace library found in ldd $BINARY"
+for lib in $LIBS; do
+    cp -p "$lib" "$DEST/lib/"
+done
+cp -rp "$REPO/config" "$DEST/config"
+SCRIPTS=(run_helix_sim_grid.sh helix_sim_summarize.py helix_sim_results.py pool_folds.py)
+for s in "${SCRIPTS[@]}"; do
+    cp -p "$HERE/$s" "$DEST/scripts/$s"
+done
+# Local modules the Python scripts import, transitively.
+changed=1
+while [ "$changed" -eq 1 ]; do
+    changed=0
+    for py in "$DEST"/scripts/*.py; do
+        for mod in $(sed -n -E 's/^(from|import)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\2/p' "$py"); do
+            if [ -f "$HERE/$mod.py" ] && [ ! -f "$DEST/scripts/$mod.py" ]; then
+                cp -p "$HERE/$mod.py" "$DEST/scripts/$mod.py"
+                changed=1
+            fi
+        done
+    done
+done
+
+# ---- env.sh ----
+{
+    echo "# Frozen HELIX simulator: source this file before a grid (helix_sim_freeze.sh)."
+    echo "export HELIX_SIM_BINARY=$DEST/bin/helix_sim_benchmark"
+    echo "export HELIX_SIM_CONFIG=$DEST/config/helix_sim_scannet.yaml"
+    [ -z "$SCANNET_ROOT" ] || echo "export HELIX_SIM_SCANNET_ROOT=$SCANNET_ROOT"
+    [ -z "$CACHE_ROOT" ] || echo "export HELIX_SIM_CACHE_ROOT=$CACHE_ROOT"
+    [ -z "$BANK_DIR" ] || echo "export HELIX_SIM_BANK_ROOT=$BANK_DIR"
+    echo "export LD_LIBRARY_PATH=$DEST/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    echo "export OMP_NUM_THREADS=1"
+    echo "export HELIX_SIM_GIT_HASH=$GIT_HASH"
+    echo "export HELIX_SIM_GRID=$DEST/scripts/run_helix_sim_grid.sh"
+    echo "export HELIX_SIM_SUMMARIZE=$DEST/scripts/helix_sim_summarize.py"
+    echo "export HELIX_SIM_RESULTS=$DEST/scripts/helix_sim_results.py"
+} > "$DEST/env.sh"
+
+# ---- checks: the frozen libraries are the ones the frozen binary loads ----
+for lib in $LIBS; do
+    name="$(basename "$lib")"
+    got="$(LD_LIBRARY_PATH="$DEST/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+           ldd "$DEST/bin/helix_sim_benchmark" | awk -v n="$name" '$1 == n { print $3 }')"
+    [ "$got" = "$DEST/lib/$name" ] || die "the frozen binary loads $name from '$got'"
+done
+
+# ---- FREEZE.txt ----
+{
+    echo "frozen_utc $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "git_hash $GIT_HASH"
+    echo "repository $REPO"
+    echo "binary_source $BINARY"
+    if [ -n "$DIRTY_FILES" ]; then
+        echo "modified tracked files:"
+        printf '  %s\n' $DIRTY_FILES
+    fi
+    echo "ignored for +dirty: ${IGNORE_DIRTY[*]}"
+    echo "sha256:"
+    (cd "$DEST" && find . -type f ! -name FREEZE.txt ! -path './config/*' -print0 | sort -z |
+         xargs -0 sha256sum | sed 's/^/  /')
+    echo "config sha256 (all files): $(cd "$DEST/config" && find . -type f -print0 | sort -z |
+         xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+} > "$DEST/FREEZE.txt"
+
+echo "frozen $GIT_HASH into $DEST"
+echo "  source $DEST/env.sh"
