@@ -14,10 +14,12 @@
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
+#include "helix_sim/executor.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
+#include "helix_sim/policies.h"
 #include "helix_sim/prepare.h"
 #include "helix_sim/replay.h"
 #include "helix_sim/scene.h"
@@ -3190,6 +3192,830 @@ TEST(HelixSimEpisode, MapCsvMatchesTheCellViews) {
         ++rows;
     }
     EXPECT_EQ(rows, cells);
+}
+
+// =============================================================================
+// Policies, executor and the episode loop
+// =============================================================================
+
+namespace {
+
+/// All-navigable grid with 0.05 m cells covering [x0, x0 + nx r) x [y0, y0 + ny r).
+NavGrid makeFineGrid(int ix0, int iy0, int nx, int ny) {
+    NavGrid grid;
+    grid.resolution = 0.05;
+    grid.ix0 = ix0;
+    grid.iy0 = iy0;
+    grid.resize(nx, ny);
+    std::fill(grid.navigable.begin(), grid.navigable.end(), static_cast<uint8_t>(1));
+    return grid;
+}
+
+Goal makeGoal(double x, double y, double yaw, const std::string& type = "test", double score = 0.0) {
+    Goal g;
+    g.x = x;
+    g.y = y;
+    g.z = 1.2;
+    g.yaw = yaw;
+    g.type = type;
+    g.score = score;
+    return g;
+}
+
+RobotPose makeRobot(double x, double y, double yaw) {
+    RobotPose p;
+    p.x = x;
+    p.y = y;
+    p.z = 1.2;
+    p.yaw = yaw;
+    return p;
+}
+
+/// Returns the same list on every step and records what it was given.
+class ScriptedPolicy : public Policy {
+public:
+    std::vector<std::vector<Goal>> script;  ///< goals of step 1, 2, ... (the last one repeats)
+    std::vector<PolicyInput> inputs;
+    std::vector<std::size_t> map_cells;
+    std::vector<CycleFeedback> feedback;
+
+    std::vector<Goal> plan(const PolicyInput& input) override {
+        inputs.push_back(input);
+        map_cells.push_back(input.map != nullptr ? input.map->size() : 0);
+        if (script.empty()) {
+            return {};
+        }
+        const std::size_t i = std::min(inputs.size() - 1, script.size() - 1);
+        return script[i];
+    }
+    std::string name() const override { return "scripted"; }
+    void onCycle(const CycleFeedback& f) override { feedback.push_back(f); }
+};
+
+class CountingObserver : public FrameObserver {
+public:
+    std::vector<int> frames;
+    std::vector<int> plan_steps;
+    std::vector<int> frames_in_step;
+    std::vector<std::size_t> points;
+    std::vector<double> path;
+    bool estimate_is_truth = true;
+    void onFrame(const FrameObservation& o) override {
+        frames.push_back(o.frame);
+        plan_steps.push_back(o.plan_step);
+        frames_in_step.push_back(o.frame_in_step);
+        points.push_back(o.points.size());
+        path.push_back(o.path_length);
+        estimate_is_truth = estimate_is_truth && o.estimated_body_pose.isApprox(o.body_pose);
+    }
+};
+
+/// The closed test room with everything an episode needs.
+struct ExecutorFixture {
+    Scene room;
+    Bvh bvh;
+    VoxelSet voxels;
+    SimConfig config;
+    MapperSettings settings;
+    MapBounds bounds;
+    NavGrid grid;
+
+    ExecutorFixture() {
+        room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+        bvh.build(room.vertices, room.faces);
+        std::vector<SurfaceSample> samples;
+        sampleSurface(room, 0.02, 11, samples);
+        buildGtVoxels(samples, 0.05, 0.9, voxels);
+        for (auto& v : voxels.voxels) {
+            v.flags |= kVoxelObservable;
+        }
+        config = defaultSimConfig();
+        config.camera.width = 53;   // an eighth of the protocol camera: fast
+        config.camera.height = 30;
+        settings = protocolMapperSettings();
+        bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                    config.bounds_z_min, config.bounds_z_max, 0.05);
+        grid = makeFineGrid(-30, -20, 60, 40);  // x in [-1.5, 1.5), y in [-1, 1)
+    }
+};
+
+struct ExecutorRun {
+    ExecutorStats stats;
+    EpisodeResult result;
+    std::vector<std::string> cycles;  ///< cycle lines without "volatile"
+    std::vector<std::string> steps;   ///< frame lines without "volatile"
+    std::vector<StepRecord> frames;
+};
+
+ExecutorRun runExecutor(const ExecutorFixture& fx, const ExecutorConfig& exec, Policy& policy,
+                        const RobotPose& start, uint64_t noise_seed, uint64_t policy_seed,
+                        FrameObserver* observer = nullptr, void* extra = nullptr) {
+    ExecutorRun out;
+    OracleModel model(0.1);
+    const Renderer renderer(fx.room, fx.bvh, fx.config.camera);
+    Episode episode(fx.config, fx.settings, fx.room, fx.voxels, model, fx.bounds, noise_seed);
+    episode.addObserver(observer);
+    Executor executor(exec, fx.grid, episode, renderer, policy, SimRng(policy_seed));
+    executor.setExtra(extra);
+    out.stats = executor.run(start);
+    out.result = episode.finish();
+    for (const CycleRecord& c : executor.cycles()) {
+        out.cycles.push_back(withoutVolatile(cycleJson(c)));
+    }
+    out.frames = episode.steps();
+    for (const StepRecord& s : out.frames) {
+        out.steps.push_back(withoutVolatile(stepJson(s)));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST(HelixSimPolicy, RngIsSeededAndStreamsDiffer) {
+    SimRng a(7), b(7), c(8);
+    std::vector<double> va, vb, vc;
+    for (int i = 0; i < 1000; ++i) {
+        va.push_back(a.uniform());
+        vb.push_back(b.uniform());
+        vc.push_back(c.uniform());
+        EXPECT_GT(va.back(), 0.0);
+        EXPECT_LT(va.back(), 1.0);
+    }
+    EXPECT_EQ(va, vb);
+    EXPECT_NE(va, vc);
+    double mean = 0.0;
+    for (double v : va) {
+        mean += v / va.size();
+    }
+    EXPECT_NEAR(mean, 0.5, 0.05);
+
+    SimRng base(3);
+    SimRng f0 = base.fork(0), f1 = base.fork(1), f0_again = base.fork(0);
+    EXPECT_EQ(base.state(), 3u);  // fork does not advance
+    const uint64_t x0 = f0.next();
+    EXPECT_EQ(x0, f0_again.next());
+    EXPECT_NE(x0, f1.next());
+
+    SimRng ints(5);
+    std::set<int> seen;
+    for (int i = 0; i < 500; ++i) {
+        const int v = ints.uniformInt(4);
+        ASSERT_GE(v, 0);
+        ASSERT_LT(v, 4);
+        seen.insert(v);
+    }
+    EXPECT_EQ(seen.size(), 4u);
+    EXPECT_EQ(ints.uniformInt(0), 0);
+
+    // The episode seed depends on every part of the episode's identity.
+    const uint64_t s = episodeSeed("scene0019_00", 0, 1, "policy");
+    EXPECT_EQ(s, episodeSeed("scene0019_00", 0, 1, "policy"));
+    EXPECT_NE(s, episodeSeed("scene0019_01", 0, 1, "policy"));
+    EXPECT_NE(s, episodeSeed("scene0019_00", 1, 1, "policy"));
+    EXPECT_NE(s, episodeSeed("scene0019_00", 0, 2, "policy"));
+    EXPECT_NE(s, episodeSeed("scene0019_00", 0, 1, "drift"));
+}
+
+TEST(HelixSimPolicy, RandomGoalsAreUniformInTheDisc) {
+    RandomPolicyConfig cfg;
+    cfg.candidates = 4000;
+    RandomPolicy policy(cfg);
+    EXPECT_EQ(policy.name(), "random");
+    SimRng rng(11);
+    PolicyInput input;
+    input.pose = makeRobot(1.0, -2.0, 0.3);
+    input.rng = &rng;
+    const std::vector<Goal> goals = policy.plan(input);
+    ASSERT_EQ(goals.size(), 4000u);
+    int inner = 0;
+    int quadrant[4] = {0, 0, 0, 0};
+    double yaw_min = 10.0, yaw_max = -10.0;
+    for (const Goal& g : goals) {
+        const double dx = g.x - 1.0, dy = g.y + 2.0;
+        const double r = std::hypot(dx, dy);
+        ASSERT_LE(r, 3.0);
+        inner += r < 3.0 / std::sqrt(2.0) ? 1 : 0;  // half of the area
+        ++quadrant[(dx >= 0 ? 1 : 0) + (dy >= 0 ? 2 : 0)];
+        EXPECT_EQ(g.type, "random");
+        EXPECT_DOUBLE_EQ(g.z, 1.2);
+        yaw_min = std::min(yaw_min, g.yaw);
+        yaw_max = std::max(yaw_max, g.yaw);
+    }
+    EXPECT_NEAR(inner, 2000, 150);
+    for (int q : quadrant) {
+        EXPECT_NEAR(q, 1000, 120);
+    }
+    EXPECT_GE(yaw_min, -kPi);
+    EXPECT_LE(yaw_max, kPi);
+    EXPECT_LT(yaw_min, -3.0);
+    EXPECT_GT(yaw_max, 3.0);
+
+    // Same stream, same goals.
+    SimRng again(11);
+    input.rng = &again;
+    const std::vector<Goal> repeat = policy.plan(input);
+    ASSERT_EQ(repeat.size(), goals.size());
+    EXPECT_DOUBLE_EQ(repeat[17].x, goals[17].x);
+    EXPECT_DOUBLE_EQ(repeat[3999].yaw, goals[3999].yaw);
+    // No stream, no goal.
+    input.rng = nullptr;
+    EXPECT_TRUE(policy.plan(input).empty());
+}
+
+TEST(HelixSimPolicy, RegistryBuildsRejectsAndExtends) {
+    const std::vector<std::string> names = policyNames();
+    EXPECT_TRUE(std::find(names.begin(), names.end(), "random") != names.end());
+    EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+
+    PolicyOptions options;
+    std::string error;
+    std::unique_ptr<Policy> p = makePolicy("random", options, &error);
+    ASSERT_TRUE(p != nullptr) << error;
+    EXPECT_EQ(p->name(), "random");
+    JsonValue doc;
+    ASSERT_TRUE(parseJson(p->describeJson(), doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("radius")->number, 3.0);
+    EXPECT_DOUBLE_EQ(doc.find("candidates")->number, 64.0);
+
+    options.params["radius"] = "1.5";
+    options.params["candidates"] = "8";
+    p = makePolicy("random", options, &error);
+    ASSERT_TRUE(p != nullptr) << error;
+    EXPECT_DOUBLE_EQ(static_cast<RandomPolicy*>(p.get())->config().radius, 1.5);
+    EXPECT_EQ(static_cast<RandomPolicy*>(p.get())->config().candidates, 8);
+
+    options.params["raduis"] = "2";  // a typo must not pass
+    EXPECT_TRUE(makePolicy("random", options, &error) == nullptr);
+    EXPECT_NE(error.find("raduis"), std::string::npos);
+    options.params.clear();
+    options.params["radius"] = "-1";
+    EXPECT_TRUE(makePolicy("random", options, &error) == nullptr);
+
+    options.params.clear();
+    EXPECT_TRUE(makePolicy("no_such_policy", options, &error) == nullptr);
+    EXPECT_NE(error.find("no_such_policy"), std::string::npos);
+    EXPECT_NE(error.find("random"), std::string::npos);
+
+    // A planner is added by registering a factory.
+    registerPolicy("scripted_test", [](const PolicyOptions&) {
+        return std::unique_ptr<Policy>(new ScriptedPolicy());
+    });
+    p = makePolicy("scripted_test", options, &error);
+    ASSERT_TRUE(p != nullptr) << error;
+    EXPECT_EQ(p->name(), "scripted");
+}
+
+TEST(HelixSimExecutor, WrapAngleAndClock) {
+    EXPECT_NEAR(wrapAngle(0.0), 0.0, 1e-15);
+    EXPECT_NEAR(wrapAngle(kPi), kPi, 1e-12);
+    EXPECT_NEAR(wrapAngle(-kPi), kPi, 1e-12);       // (-pi, pi]
+    EXPECT_NEAR(wrapAngle(3.0 * kPi / 2.0), -kPi / 2.0, 1e-12);
+    EXPECT_NEAR(wrapAngle(-7.0 * kPi + 0.25), -kPi + 0.25, 1e-9);
+    EXPECT_NEAR(wrapAngle(100.0 * kPi + 0.5), 0.5, 1e-9);
+
+    const ExecutorConfig cfg;
+    // The protocol constants.
+    EXPECT_DOUBLE_EQ(cfg.snap_radius, 0.2);
+    EXPECT_DOUBLE_EQ(cfg.min_move, 0.3);
+    EXPECT_DOUBLE_EQ(cfg.min_turn_deg, 20.0);
+    EXPECT_DOUBLE_EQ(cfg.fallback_turn_deg, 90.0);
+    EXPECT_EQ(cfg.max_fallbacks, 3);
+    EXPECT_DOUBLE_EQ(cfg.frame_spacing, 0.5);
+    EXPECT_DOUBLE_EQ(cfg.speed, 0.5);
+    EXPECT_DOUBLE_EQ(cfg.yaw_rate, 0.6);
+    EXPECT_DOUBLE_EQ(cfg.plan_time, 2.0);
+    EXPECT_DOUBLE_EQ(cfg.budget_path, 20.0);
+    EXPECT_EQ(cfg.budget_steps, 30);
+    EXPECT_DOUBLE_EQ(cfg.wall_clock_cap_s, 600.0);
+    EXPECT_DOUBLE_EQ(cfg.z_flight, 1.2);
+    // 2 s + path / 0.5 m/s + turn / 0.6 rad/s.
+    EXPECT_DOUBLE_EQ(stepDuration(0.0, 0.0, cfg), 2.0);
+    EXPECT_DOUBLE_EQ(stepDuration(3.0, 0.0, cfg), 8.0);
+    EXPECT_DOUBLE_EQ(stepDuration(0.0, 1.2, cfg), 4.0);
+    EXPECT_DOUBLE_EQ(stepDuration(1.5, 0.6, cfg), 6.0);
+
+    SimConfig sim = defaultSimConfig();
+    sim.budget_path_m = 7.0;
+    sim.budget_steps = 9;
+    sim.frame_spacing_m = 0.25;
+    sim.z_flight = 1.5;
+    const ExecutorConfig from = executorConfigFrom(sim);
+    EXPECT_DOUBLE_EQ(from.budget_path, 7.0);
+    EXPECT_EQ(from.budget_steps, 9);
+    EXPECT_DOUBLE_EQ(from.frame_spacing, 0.25);
+    EXPECT_DOUBLE_EQ(from.z_flight, 1.5);
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(executorConfigJson(from), doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("budget_steps")->number, 9.0);
+}
+
+TEST(HelixSimExecutor, GoalFilterTakesTheFirstQualifyingGoal) {
+    // 4 m x 4 m, a wall two cells thick at x in [2.0, 2.1) cuts it in two.
+    NavGrid grid = makeFineGrid(0, 0, 80, 80);
+    for (int j = 0; j < 80; ++j) {
+        grid.navigable[grid.index(40, j)] = 0;
+        grid.navigable[grid.index(41, j)] = 0;
+    }
+    const ExecutorConfig cfg;
+    const RobotPose robot = makeRobot(1.0, 1.0, 0.0);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    std::vector<Goal> goals;
+    goals.push_back(makeGoal(nan, 1.0, 0.0, "a"));           // invalid
+    goals.push_back(makeGoal(-1.0, 1.0, 0.0, "b"));          // 1 m outside the mask
+    goals.push_back(makeGoal(3.0, 1.0, 0.0, "c"));           // behind the wall
+    goals.push_back(makeGoal(1.1, 1.0, 10.0 * kDeg, "d"));   // 0.1 m and 10 deg: a stall
+    goals.push_back(makeGoal(2.04, 1.512, 1.0, "e", 0.7));   // in the wall, 0.066 m from free
+    goals.push_back(makeGoal(1.5, 1.5, 0.0, "f"));           // fine, but ranked lower
+
+    const GoalSelection sel = selectGoal(grid, robot, goals, cfg);
+    ASSERT_EQ(sel.index, 4);
+    ASSERT_EQ(sel.rejected.size(), 4u);
+    EXPECT_EQ(sel.rejected[0], RejectReason::INVALID);
+    EXPECT_EQ(sel.rejected[1], RejectReason::NOT_NAVIGABLE);
+    EXPECT_EQ(sel.rejected[2], RejectReason::UNREACHABLE);
+    EXPECT_EQ(sel.rejected[3], RejectReason::STALL);
+    EXPECT_EQ(sel.rejected_by_reason[0], 1);
+    EXPECT_EQ(sel.rejected_by_reason[1], 1);
+    EXPECT_EQ(sel.rejected_by_reason[2], 1);
+    EXPECT_EQ(sel.rejected_by_reason[3], 1);
+    EXPECT_TRUE(sel.snapped);
+    EXPECT_NEAR(sel.goal.x, 1.975, 1e-9);   // centre of the free cell left of the wall
+    EXPECT_NEAR(sel.goal.y, 1.525, 1e-9);
+    EXPECT_NEAR(sel.snap_distance, std::hypot(0.065, 0.013), 1e-9);
+    EXPECT_LE(sel.snap_distance, cfg.snap_radius);
+    EXPECT_DOUBLE_EQ(sel.goal.z, cfg.z_flight);
+    EXPECT_DOUBLE_EQ(sel.goal.yaw, 1.0);
+    EXPECT_DOUBLE_EQ(sel.dyaw, 1.0);
+    EXPECT_EQ(sel.goal.type, "e");
+    EXPECT_DOUBLE_EQ(sel.goal.score, 0.7);
+    ASSERT_TRUE(sel.path.found);
+    EXPECT_NEAR(sel.path.length, std::hypot(0.975, 0.525), 1e-6);  // free line of sight
+    EXPECT_NEAR(sel.path.waypoints.front().x(), 1.0, 1e-12);
+    EXPECT_NEAR(sel.path.waypoints.back().x(), 1.975, 1e-9);
+    EXPECT_STREQ(rejectReasonName(RejectReason::INVALID), "invalid");
+    EXPECT_STREQ(rejectReasonName(RejectReason::NOT_NAVIGABLE), "not_navigable");
+    EXPECT_STREQ(rejectReasonName(RejectReason::UNREACHABLE), "unreachable");
+    EXPECT_STREQ(rejectReasonName(RejectReason::STALL), "stall");
+
+    // ---- none qualifies: every goal is examined ----
+    goals.resize(4);
+    const GoalSelection none = selectGoal(grid, robot, goals, cfg);
+    EXPECT_EQ(none.index, -1);
+    EXPECT_EQ(none.rejected.size(), 4u);
+    EXPECT_FALSE(none.path.found);
+    const GoalSelection empty = selectGoal(grid, robot, {}, cfg);
+    EXPECT_EQ(empty.index, -1);
+    EXPECT_TRUE(empty.rejected.empty());
+
+    // ---- the snap radius: 0.2 m ----
+    // Outside the grid on the left; the nearest free centre is at x = 0.025.
+    auto one = [&](const Goal& g) { return selectGoal(grid, robot, {g}, cfg); };
+    const GoalSelection near_edge = one(makeGoal(-0.17, 1.025, 0.0));  // 0.195 m
+    EXPECT_EQ(near_edge.index, 0);
+    EXPECT_TRUE(near_edge.snapped);
+    EXPECT_NEAR(near_edge.snap_distance, 0.195, 1e-9);
+    const GoalSelection far_edge = one(makeGoal(-0.18, 1.025, 0.0));   // 0.205 m
+    EXPECT_EQ(far_edge.index, -1);
+    EXPECT_EQ(far_edge.rejected_by_reason[static_cast<int>(RejectReason::NOT_NAVIGABLE)], 1);
+    // A goal in a free cell is not moved.
+    const GoalSelection free_goal = one(makeGoal(1.513, 1.777, 0.0));
+    EXPECT_EQ(free_goal.index, 0);
+    EXPECT_FALSE(free_goal.snapped);
+    EXPECT_DOUBLE_EQ(free_goal.snap_distance, 0.0);
+    EXPECT_DOUBLE_EQ(free_goal.goal.x, 1.513);
+    EXPECT_DOUBLE_EQ(free_goal.goal.y, 1.777);
+
+    // ---- the stall test: move >= 0.3 m or turn >= 20 deg ----
+    EXPECT_EQ(one(makeGoal(1.29, 1.0, 0.0)).index, -1);                 // 0.29 m, no turn
+    EXPECT_EQ(one(makeGoal(1.30, 1.0, 0.0)).index, 0);                  // 0.30 m
+    EXPECT_EQ(one(makeGoal(1.0, 1.0, 19.9 * kDeg)).index, -1);          // 19.9 deg in place
+    EXPECT_EQ(one(makeGoal(1.0, 1.0, 20.0 * kDeg)).index, 0);           // 20 deg in place
+    EXPECT_EQ(one(makeGoal(1.0, 1.0, -20.0 * kDeg)).index, 0);
+    EXPECT_EQ(one(makeGoal(1.1, 1.0, 25.0 * kDeg)).index, 0);           // short move, real turn
+    EXPECT_EQ(one(makeGoal(1.0, 1.0, 0.0)).rejected_by_reason[static_cast<int>(RejectReason::STALL)], 1);
+    const GoalSelection turn = one(makeGoal(1.0, 1.0, 2.0 * kPi - 0.5));  // the short way round
+    ASSERT_EQ(turn.index, 0);
+    EXPECT_NEAR(turn.dyaw, -0.5, 1e-9);
+    EXPECT_NEAR(turn.goal.yaw, -0.5, 1e-9);
+    EXPECT_NEAR(turn.path.length, 0.0, 1e-12);
+    // The turn is measured from the robot's yaw, across the +-pi seam.
+    const RobotPose seam = makeRobot(1.0, 1.0, 170.0 * kDeg);
+    EXPECT_EQ(selectGoal(grid, seam, {makeGoal(1.0, 1.0, -175.0 * kDeg)}, cfg).index, -1);  // 15 deg
+    EXPECT_EQ(selectGoal(grid, seam, {makeGoal(1.0, 1.0, -165.0 * kDeg)}, cfg).index, 0);   // 25 deg
+
+    // ---- reachability follows the mask ----
+    grid.navigable[grid.index(40, 60)] = 1;  // a door through the wall
+    grid.navigable[grid.index(41, 60)] = 1;
+    const GoalSelection through = selectGoal(grid, robot, {makeGoal(3.0, 1.0, 0.0)}, cfg);
+    ASSERT_EQ(through.index, 0);
+    EXPECT_GT(through.path.length, 2.0 + 1e-3);  // longer than the straight line
+    for (std::size_t k = 1; k < through.path.waypoints.size(); ++k) {
+        EXPECT_TRUE(lineOfSight(grid, through.path.waypoints[k - 1], through.path.waypoints[k]));
+    }
+}
+
+TEST(HelixSimExecutor, MotionFramesEveryHalfMetreAndAtTheGoal) {
+    const ExecutorConfig cfg;
+    const RobotPose from = makeRobot(0.0, 0.0, 0.0);
+    const std::vector<Eigen::Vector2d> straight = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(1.7, 0.0)};
+
+    // ---- 1.7 m with a 90 deg turn ----
+    const MotionPlan plan = planMotion(from, straight, kPi / 2.0, 100.0, cfg);
+    ASSERT_EQ(plan.frames.size(), 4u);
+    const double arcs[4] = {0.5, 1.0, 1.5, 1.7};
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_NEAR(plan.frames[i].arc, arcs[i], 1e-12);
+        EXPECT_NEAR(plan.frames[i].x, arcs[i], 1e-12);
+        EXPECT_NEAR(plan.frames[i].y, 0.0, 1e-12);
+        // Yaw is linear in the arc length ...
+        EXPECT_NEAR(plan.frames[i].yaw, (arcs[i] / 1.7) * kPi / 2.0, 1e-12);
+        // ... and so is the clock: 2 s + s / 0.5 + turn so far / 0.6.
+        EXPECT_NEAR(plan.frames[i].time,
+                    2.0 + arcs[i] / 0.5 + (arcs[i] / 1.7) * (kPi / 2.0) / 0.6, 1e-12);
+    }
+    EXPECT_DOUBLE_EQ(plan.frames.back().yaw, kPi / 2.0);  // exactly the goal yaw
+    EXPECT_FALSE(plan.truncated);
+    EXPECT_NEAR(plan.length, 1.7, 1e-12);
+    EXPECT_NEAR(plan.turn, kPi / 2.0, 1e-12);
+    EXPECT_NEAR(plan.duration, 2.0 + 1.7 / 0.5 + (kPi / 2.0) / 0.6, 1e-12);
+    EXPECT_NEAR(plan.duration, plan.frames.back().time, 1e-12);
+    EXPECT_NEAR(plan.duration, stepDuration(plan.length, plan.turn, cfg), 1e-12);
+
+    // ---- a multiple of the spacing: no double frame at the goal ----
+    const MotionPlan one = planMotion(from, {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 1.0)}, 0.0, 100.0, cfg);
+    ASSERT_EQ(one.frames.size(), 2u);
+    EXPECT_NEAR(one.frames[0].y, 0.5, 1e-12);
+    EXPECT_NEAR(one.frames[1].y, 1.0, 1e-12);
+    EXPECT_NEAR(one.duration, 4.0, 1e-12);
+    // ---- shorter than the spacing: the goal frame only ----
+    const MotionPlan tiny = planMotion(from, {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.4, 0.0)}, 0.0, 100.0, cfg);
+    ASSERT_EQ(tiny.frames.size(), 1u);
+    EXPECT_NEAR(tiny.frames[0].x, 0.4, 1e-12);
+
+    // ---- a corner: frames follow the polyline ----
+    const std::vector<Eigen::Vector2d> corner = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(1.0, 0.0),
+                                                 Eigen::Vector2d(1.0, 0.8)};
+    const MotionPlan bent = planMotion(from, corner, -kPi / 2.0, 100.0, cfg);
+    ASSERT_EQ(bent.frames.size(), 4u);  // 0.5, 1.0, 1.5, 1.8
+    EXPECT_NEAR(bent.frames[1].x, 1.0, 1e-12);
+    EXPECT_NEAR(bent.frames[1].y, 0.0, 1e-12);
+    EXPECT_NEAR(bent.frames[2].x, 1.0, 1e-12);
+    EXPECT_NEAR(bent.frames[2].y, 0.5, 1e-12);
+    EXPECT_NEAR(bent.frames[2].yaw, -(1.5 / 1.8) * kPi / 2.0, 1e-12);
+    EXPECT_NEAR(bent.frames[3].y, 0.8, 1e-12);
+    EXPECT_NEAR(bent.length, 1.8, 1e-12);
+
+    // ---- the path budget cuts the move ----
+    const MotionPlan cut = planMotion(from, straight, kPi / 2.0, 1.2, cfg);
+    ASSERT_EQ(cut.frames.size(), 3u);  // 0.5, 1.0, 1.2
+    EXPECT_TRUE(cut.truncated);
+    EXPECT_NEAR(cut.length, 1.2, 1e-12);
+    EXPECT_NEAR(cut.frames.back().x, 1.2, 1e-12);
+    EXPECT_NEAR(cut.frames.back().yaw, (1.2 / 1.7) * kPi / 2.0, 1e-12);  // not the goal yaw
+    EXPECT_NEAR(cut.turn, (1.2 / 1.7) * kPi / 2.0, 1e-12);
+    EXPECT_NEAR(cut.duration, 2.0 + 1.2 / 0.5 + cut.turn / 0.6, 1e-12);
+    // A budget that ends exactly at the goal is not a cut.
+    EXPECT_FALSE(planMotion(from, straight, 0.0, 1.7, cfg).truncated);
+
+    // ---- the yaw turns the short way, across the seam ----
+    const RobotPose near_seam = makeRobot(0.0, 0.0, 170.0 * kDeg);
+    const MotionPlan seam = planMotion(near_seam, {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(1.0, 0.0)},
+                                       -170.0 * kDeg, 100.0, cfg);
+    ASSERT_EQ(seam.frames.size(), 2u);
+    EXPECT_NEAR(std::fabs(seam.frames[0].yaw), kPi, 1e-9);  // half way: 180 deg
+    EXPECT_NEAR(seam.turn, 20.0 * kDeg, 1e-12);
+    EXPECT_NEAR(seam.frames[1].yaw, -170.0 * kDeg, 1e-12);
+
+    // ---- a turn in place ----
+    const MotionPlan spin = planMotion(from, {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)}, 1.2, 100.0, cfg);
+    ASSERT_EQ(spin.frames.size(), 1u);
+    EXPECT_DOUBLE_EQ(spin.frames[0].yaw, 1.2);
+    EXPECT_NEAR(spin.length, 0.0, 1e-15);
+    EXPECT_NEAR(spin.duration, 2.0 + 1.2 / 0.6, 1e-12);
+
+    // ---- the fallback rotation ----
+    const MotionPlan fallback = planRotation(makeRobot(0.3, -0.2, 3.0), kPi / 2.0, cfg);
+    ASSERT_EQ(fallback.frames.size(), 1u);
+    EXPECT_DOUBLE_EQ(fallback.frames[0].x, 0.3);
+    EXPECT_DOUBLE_EQ(fallback.frames[0].y, -0.2);
+    EXPECT_NEAR(fallback.frames[0].yaw, 3.0 + kPi / 2.0 - 2.0 * kPi, 1e-12);
+    EXPECT_NEAR(fallback.length, 0.0, 1e-15);
+    EXPECT_NEAR(fallback.duration, 2.0 + (kPi / 2.0) / 0.6, 1e-12);
+}
+
+TEST(HelixSimExecutor, FrameObservationCarriesTheFrame) {
+    const ExecutorFixture fx;
+    const Renderer renderer(fx.room, fx.bvh, fx.config.camera);
+    RenderOptions options;
+    options.noise = fx.config.noise;
+    options.key.seed = 5;
+    RenderedFrame frame;
+    renderer.render(makeBodyPose(0.2, -0.1, 1.2, 0.4), options, frame);
+    OracleModel model(0.1);
+    MapperFrame mapper_frame;
+    buildMapperFrame(frame, model, &fx.room, 0, 0.0, mapper_frame);
+
+    FrameObservation obs;
+    buildFrameObservation(frame, mapper_frame, fx.config.camera, obs);
+    ASSERT_GT(obs.points.size(), 100u);
+    EXPECT_EQ(obs.points.size(), static_cast<std::size_t>(mapper_frame.numPoints()));
+    EXPECT_EQ(obs.num_classes, kNumSun37);
+    EXPECT_EQ(obs.alpha.size(), obs.points.size() * kNumSun37);
+    EXPECT_EQ(obs.label.size(), obs.points.size());
+    EXPECT_EQ(obs.gt_instance.size(), obs.points.size());
+    EXPECT_EQ(obs.returns.size(), frame.returns.size());
+    EXPECT_EQ(obs.free_directions.size(), frame.free_rays.size());
+    EXPECT_EQ(obs.true_hits.size(), static_cast<std::size_t>(frame.num_in_range));
+    EXPECT_GE(obs.returns.size(), obs.points.size());
+    EXPECT_TRUE(obs.origin.isApprox(frame.origin));
+    EXPECT_TRUE(obs.estimated_body_pose.isApprox(obs.body_pose));
+    EXPECT_DOUBLE_EQ(obs.range_min, 0.4);
+    EXPECT_DOUBLE_EQ(obs.range_max, 4.5);
+    EXPECT_TRUE(obs.rendered == &frame);
+    EXPECT_TRUE(obs.mapper_frame == &mapper_frame);
+    for (std::size_t i = 0; i < obs.points.size(); ++i) {
+        // The oracle puts the evidence on the true class.
+        ASSERT_EQ(obs.label[i], obs.gt_label[i]);
+        const int32_t px = obs.pixel[i];
+        ASSERT_GE(px, 0);
+        ASSERT_TRUE(obs.points[i].isApprox(frame.point_noisy[px]));
+        ASSERT_EQ(obs.gt_instance[i], frame.instance[px]);
+    }
+    // In the sensor frame every return is in front of the camera, in range.
+    const std::vector<Eigen::Vector3f> local = obs.sensorPoints(obs.returns);
+    ASSERT_EQ(local.size(), obs.returns.size());
+    for (const Eigen::Vector3f& p : local) {
+        ASSERT_GT(p.x(), 0.0f);
+        ASSERT_GE(p.norm(), 0.4f - 1e-3f);
+        ASSERT_LE(p.norm(), 4.5f + 1e-3f);
+    }
+    // The mount pitch: the boresight looks 20 deg down.
+    const Eigen::Vector3d boresight = obs.sensor_rotation.col(0);
+    EXPECT_NEAR(-std::asin(boresight.z()), 20.0 * kDeg, 1e-9);
+    EXPECT_TRUE((obs.body_pose.linear() * obs.mount_rotation).isApprox(obs.sensor_rotation));
+}
+
+TEST(HelixSimExecutor, NoGoalRotatesThreeTimesThenStuck) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    ScriptedPolicy policy;  // never offers a goal
+    CountingObserver observer;
+    const RobotPose start = makeRobot(0.0, 0.0, 0.5);
+    const ExecutorRun run = runExecutor(fx, exec, policy, start, 1, 2, &observer);
+
+    EXPECT_TRUE(run.stats.stuck);
+    EXPECT_EQ(run.stats.stop_reason, "stuck");
+    EXPECT_EQ(run.stats.steps, 3);
+    EXPECT_EQ(run.stats.fallback_rotations, 3);
+    EXPECT_EQ(run.stats.max_consecutive_fallbacks, 3);
+    EXPECT_EQ(run.stats.empty_plans, 3);
+    EXPECT_EQ(run.stats.goals_executed, 0);
+    EXPECT_EQ(run.stats.frames, 4);  // the start frame and one per rotation
+    EXPECT_DOUBLE_EQ(run.stats.path_length, 0.0);
+    EXPECT_DOUBLE_EQ(run.stats.mean_move_length, 0.0);
+    // Each fallback: 2 s of planning and 90 deg at 0.6 rad/s.
+    EXPECT_NEAR(run.stats.sim_time, 3.0 * (2.0 + (kPi / 2.0) / 0.6), 1e-9);
+    EXPECT_TRUE(run.stats.executed_by_type.empty());
+    ASSERT_EQ(run.frames.size(), 4u);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_NEAR(wrapAngle(run.frames[i].yaw - (0.5 + i * kPi / 2.0)), 0.0, 1e-9);
+        EXPECT_NEAR(run.frames[i].sim_time, i * (2.0 + (kPi / 2.0) / 0.6), 1e-9);
+        EXPECT_NEAR(run.frames[i].position.z(), 1.2, 1e-9);
+        EXPECT_NEAR(run.frames[i].pitch_down, 20.0 * kDeg, 1e-6);
+        EXPECT_FALSE(run.frames[i].has_snapshot);
+    }
+    EXPECT_NEAR(wrapAngle(run.stats.end.yaw - (0.5 + 3.0 * kPi / 2.0)), 0.0, 1e-9);
+    ASSERT_EQ(run.cycles.size(), 3u);
+    EXPECT_NE(run.cycles[0].find("\"type\": \"fallback_rotation\""), std::string::npos);
+    EXPECT_NE(run.cycles[0].find("\"requested\": null"), std::string::npos);
+    EXPECT_NE(run.steps[0].find("\"observed_cells\": null"), std::string::npos);
+
+    // The policy was asked three times and told three times.
+    ASSERT_EQ(policy.inputs.size(), 3u);
+    ASSERT_EQ(policy.feedback.size(), 3u);
+    EXPECT_EQ(policy.feedback[2].executed, -1);
+    EXPECT_TRUE(policy.feedback[2].examined.empty());
+    // The observer saw every frame once, in order.
+    EXPECT_EQ(observer.frames, (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(observer.plan_steps, (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(observer.frames_in_step, (std::vector<int>{0, 0, 0, 0}));
+    EXPECT_TRUE(observer.estimate_is_truth);
+    for (std::size_t n : observer.points) {
+        EXPECT_GT(n, 0u);
+    }
+    // Rotating on the spot still sees the room.
+    EXPECT_GT(run.result.c_s, run.frames[0].c_s);
+    EXPECT_EQ(run.result.frames, 4);
+}
+
+TEST(HelixSimExecutor, AFallbackBetweenGoalsDoesNotEndTheEpisode) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_steps = 6;
+    ScriptedPolicy policy;
+    // Two empty plans, a goal, two empty plans, a goal: never three in a row.
+    const std::vector<Goal> none;
+    policy.script = {none, none, {makeGoal(0.5, 0.0, 0.0, "a")}, none, none,
+                     {makeGoal(-0.5, 0.0, 0.0, "a")}};
+    const ExecutorRun run = runExecutor(fx, exec, policy, makeRobot(0.0, 0.0, 0.0), 1, 2);
+    EXPECT_FALSE(run.stats.stuck);
+    EXPECT_EQ(run.stats.stop_reason, "budget_steps");
+    EXPECT_EQ(run.stats.steps, 6);
+    EXPECT_EQ(run.stats.fallback_rotations, 4);
+    EXPECT_EQ(run.stats.max_consecutive_fallbacks, 2);
+    EXPECT_EQ(run.stats.goals_executed, 2);
+    EXPECT_NEAR(run.stats.path_length, 1.5, 1e-9);
+    EXPECT_NEAR(run.stats.mean_move_length, 0.75, 1e-9);
+}
+
+TEST(HelixSimExecutor, ScriptedEpisodeCountsClockAndBudget) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_path = 4.2;
+    ScriptedPolicy policy;
+    const Goal outside = makeGoal(5.0, 0.0, 0.0, "far");  // outside the mask
+    const Goal east = makeGoal(1.0, 0.0, kPi / 2.0, "a", 0.9);
+    const Goal west = makeGoal(-1.0, 0.0, -kPi / 2.0, "b", 0.4);
+    policy.script = {{outside, east, west}, {outside, west, east}, {outside, east, west}};
+    CountingObserver observer;
+    int layers = 42;  // stands for the planner's extra layers
+    const ExecutorRun run = runExecutor(fx, exec, policy, makeRobot(0.0, 0.0, 0.0), 1, 2, &observer, &layers);
+
+    // Moves: 1.0 m east, 2.0 m west, then 1.2 of 2.0 m east (cut by the 4.2 m budget).
+    EXPECT_EQ(run.stats.stop_reason, "budget_path");
+    EXPECT_FALSE(run.stats.stuck);
+    EXPECT_EQ(run.stats.steps, 3);
+    EXPECT_EQ(run.stats.goals_offered, 9);
+    EXPECT_EQ(run.stats.goals_examined, 6);
+    EXPECT_EQ(run.stats.goals_executed, 3);
+    EXPECT_EQ(run.stats.moves, 3);
+    EXPECT_EQ(run.stats.snaps, 0);
+    EXPECT_EQ(run.stats.fallback_rotations, 0);
+    EXPECT_EQ(run.stats.truncated_moves, 1);
+    EXPECT_EQ(run.stats.rejected[static_cast<int>(RejectReason::NOT_NAVIGABLE)], 3);
+    EXPECT_EQ(run.stats.rejected[static_cast<int>(RejectReason::UNREACHABLE)], 0);
+    EXPECT_EQ(run.stats.rejected[static_cast<int>(RejectReason::STALL)], 0);
+    ASSERT_EQ(run.stats.executed_by_type.size(), 2u);
+    EXPECT_EQ(run.stats.executed_by_type.at("a"), 2);
+    EXPECT_EQ(run.stats.executed_by_type.at("b"), 1);
+    EXPECT_NEAR(run.stats.path_length, 4.2, 1e-9);
+    EXPECT_NEAR(run.stats.mean_move_length, 1.4, 1e-9);
+    // Clock: turns of 90, 180 and 0.6 * 180 deg.
+    const double turn3 = (1.2 / 2.0) * kPi;
+    const double t1 = 2.0 + 1.0 / 0.5 + (kPi / 2.0) / 0.6;
+    const double t2 = 2.0 + 2.0 / 0.5 + kPi / 0.6;
+    const double t3 = 2.0 + 1.2 / 0.5 + turn3 / 0.6;
+    EXPECT_NEAR(run.stats.sim_time, t1 + t2 + t3, 1e-9);
+    EXPECT_NEAR(run.stats.end.x, -1.0 + 1.2, 1e-9);
+    EXPECT_NEAR(run.stats.end.y, 0.0, 1e-9);
+
+    // Frames: start; 0.5, 1.0; 0.5 .. 2.0; 0.5, 1.0, 1.2.
+    EXPECT_EQ(run.stats.frames, 10);
+    ASSERT_EQ(run.frames.size(), 10u);
+    const double want_path[10] = {0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.2};
+    const double want_x[10] = {0.0, 0.5, 1.0, 0.5, 0.0, -0.5, -1.0, -0.5, 0.0, 0.2};
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_NEAR(run.frames[i].path_length, want_path[i], 1e-9) << i;
+        // The sensor sits on the body origin: its xy is the robot's.
+        EXPECT_NEAR(run.frames[i].position.x(), want_x[i], 1e-6) << i;
+        EXPECT_NEAR(run.frames[i].position.y(), 0.0, 1e-6) << i;
+        if (i > 0) {
+            EXPECT_GT(run.frames[i].sim_time, run.frames[i - 1].sim_time);
+            EXPECT_GE(run.frames[i].c_s, run.frames[i - 1].c_s);
+        }
+    }
+    EXPECT_NEAR(run.frames[2].yaw, kPi / 2.0, 1e-9);       // the goal yaw at the goal
+    EXPECT_NEAR(run.frames[1].yaw, kPi / 4.0, 1e-9);       // half way there
+    EXPECT_NEAR(run.frames[2].sim_time, t1, 1e-9);
+    EXPECT_NEAR(run.frames[3].sim_time, t1 + 2.0 + 0.5 / 0.5 + (kPi / 4.0) / 0.6, 1e-9);
+    EXPECT_NEAR(run.frames[6].sim_time, t1 + t2, 1e-9);
+    EXPECT_NEAR(run.frames[9].sim_time, t1 + t2 + t3, 1e-9);
+    // Noise keys: (planning step, frame in the step).
+    EXPECT_EQ(observer.plan_steps, (std::vector<int>{0, 1, 1, 2, 2, 2, 2, 3, 3, 3}));
+    EXPECT_EQ(observer.frames_in_step, (std::vector<int>{0, 0, 1, 0, 1, 2, 3, 0, 1, 2}));
+    EXPECT_EQ(run.frames[5].noise_step, 2);
+    EXPECT_EQ(run.frames[5].noise_frame, 2);
+    EXPECT_NEAR(observer.path[9], 4.2, 1e-9);
+
+    // ---- what the policy saw ----
+    ASSERT_EQ(policy.inputs.size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        const PolicyInput& in = policy.inputs[i];
+        EXPECT_EQ(in.step, i + 1);
+        EXPECT_EQ(in.remaining_steps, 30 - i);
+        EXPECT_TRUE(in.map != nullptr);
+        EXPECT_TRUE(in.snapshot != nullptr);
+        EXPECT_TRUE(in.rng != nullptr);
+        EXPECT_TRUE(in.extra == &layers);
+        EXPECT_GT(policy.map_cells[i], 0u);  // the view is rebuilt before every plan
+        EXPECT_DOUBLE_EQ(in.pose.z, 1.2);
+    }
+    EXPECT_GT(policy.map_cells[1], policy.map_cells[0]);
+    EXPECT_NEAR(policy.inputs[1].pose.x, 1.0, 1e-9);
+    EXPECT_NEAR(policy.inputs[1].pose.yaw, kPi / 2.0, 1e-9);
+    EXPECT_NEAR(policy.inputs[1].sim_time, t1, 1e-9);
+    EXPECT_NEAR(policy.inputs[1].path_length, 1.0, 1e-9);
+    EXPECT_NEAR(policy.inputs[1].remaining_path, 3.2, 1e-9);
+    EXPECT_NEAR(policy.inputs[2].pose.x, -1.0, 1e-9);
+    // ---- what the policy was told ----
+    ASSERT_EQ(policy.feedback.size(), 3u);
+    EXPECT_EQ(policy.feedback[0].executed, 1);
+    EXPECT_EQ(policy.feedback[0].num_goals, 3);
+    EXPECT_EQ(policy.feedback[0].examined, (std::vector<std::string>{"not_navigable", ""}));
+    EXPECT_EQ(policy.feedback[0].executed_goal.type, "a");
+    EXPECT_NEAR(policy.feedback[0].path_length, 1.0, 1e-9);
+    EXPECT_FALSE(policy.feedback[0].truncated);
+    EXPECT_TRUE(policy.feedback[2].truncated);
+    EXPECT_NEAR(policy.feedback[2].pose.x, 0.2, 1e-9);
+
+    // ---- records ----
+    ASSERT_EQ(run.cycles.size(), 3u);
+    JsonValue cycle;
+    std::string error;
+    ASSERT_TRUE(parseJson(run.cycles[2], cycle, &error)) << error;
+    EXPECT_DOUBLE_EQ(cycle.find("step")->number, 3.0);
+    EXPECT_DOUBLE_EQ(cycle.find("executed")->number, 1.0);
+    EXPECT_NEAR(cycle.find("planned_length")->number, 2.0, 1e-4);
+    EXPECT_NEAR(cycle.find("move_length")->number, 1.2, 1e-4);
+    EXPECT_NEAR(cycle.find("path_length")->number, 4.2, 1e-4);
+    EXPECT_DOUBLE_EQ(cycle.find("frames")->number, 3.0);
+    EXPECT_DOUBLE_EQ(cycle.find("rejected")->find("not_navigable")->number, 1.0);
+    EXPECT_NEAR(cycle.find("c_s")->number, run.result.c_s, 1e-6);
+    JsonValue doc;
+    ASSERT_TRUE(parseJson(executorStatsJson(run.stats), doc, &error)) << error;
+    EXPECT_EQ(doc.find("stop_reason")->string, "budget_path");
+    EXPECT_DOUBLE_EQ(doc.find("steps")->number, 3.0);
+    EXPECT_DOUBLE_EQ(doc.find("executed_by_type")->find("a")->number, 2.0);
+    EXPECT_DOUBLE_EQ(doc.find("rejected_by_reason")->find("not_navigable")->number, 3.0);
+    EXPECT_NEAR(doc.find("mean_move_length")->number, 1.4, 1e-4);
+    ASSERT_TRUE(parseJson(executorTimingJson(run.stats), doc, &error)) << error;
+    // The episode result agrees with the executor.
+    EXPECT_EQ(run.result.frames, 10);
+    EXPECT_NEAR(run.result.path_length, 4.2, 1e-9);
+    EXPECT_NEAR(run.result.sim_time, run.stats.sim_time, 1e-9);
+    EXPECT_TRUE(run.result.snapshot_matches);
+}
+
+TEST(HelixSimExecutor, StepBudgetEndsAnEpisodeOfTurns) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_steps = 4;
+    ScriptedPolicy policy;
+    // Turn 30 deg in place, alternately left and back.
+    policy.script = {{makeGoal(0.0, 0.0, 30.0 * kDeg, "turn")}, {makeGoal(0.0, 0.0, 0.0, "turn")},
+                     {makeGoal(0.0, 0.0, 30.0 * kDeg, "turn")}, {makeGoal(0.0, 0.0, 0.0, "turn")}};
+    const ExecutorRun run = runExecutor(fx, exec, policy, makeRobot(0.0, 0.0, 0.0), 1, 2);
+    EXPECT_EQ(run.stats.stop_reason, "budget_steps");
+    EXPECT_EQ(run.stats.steps, 4);
+    EXPECT_EQ(run.stats.goals_executed, 4);
+    EXPECT_EQ(run.stats.moves, 0);
+    EXPECT_EQ(run.stats.frames, 5);
+    EXPECT_DOUBLE_EQ(run.stats.path_length, 0.0);
+    EXPECT_NEAR(run.stats.sim_time, 4.0 * (2.0 + (30.0 * kDeg) / 0.6), 1e-9);
+    EXPECT_EQ(run.stats.executed_by_type.at("turn"), 4);
+    ASSERT_EQ(policy.inputs.size(), 4u);
+    EXPECT_EQ(policy.inputs[3].remaining_steps, 1);
+}
+
+TEST(HelixSimExecutor, RandomEpisodeIsDeterministic) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_path = 3.0;
+    const RobotPose start = makeRobot(0.3, -0.2, 1.0);
+    RandomPolicy pa, pb, pc, pd;
+    const ExecutorRun a = runExecutor(fx, exec, pa, start, 1, 77);
+    const ExecutorRun b = runExecutor(fx, exec, pb, start, 1, 77);
+    const ExecutorRun c = runExecutor(fx, exec, pc, start, 1, 78);  // another policy stream
+    const ExecutorRun d = runExecutor(fx, exec, pd, start, 2, 77);  // another depth noise
+
+    EXPECT_EQ(a.stats.stop_reason, "budget_path");
+    EXPECT_NEAR(a.stats.path_length, 3.0, 1e-9);
+    EXPECT_GT(a.stats.goals_executed, 0);
+    EXPECT_EQ(a.stats.executed_by_type.at("random"), a.stats.goals_executed);
+    EXPECT_EQ(a.stats.goals_offered, 64 * a.stats.steps);
+    // Same seeds: the same bytes.
+    EXPECT_EQ(a.cycles, b.cycles);
+    EXPECT_EQ(a.steps, b.steps);
+    EXPECT_EQ(executorStatsJson(a.stats), executorStatsJson(b.stats));
+    EXPECT_EQ(resultJson(a.result), resultJson(b.result));
+    // Another policy stream: another path.
+    EXPECT_NE(a.cycles, c.cycles);
+    // Another depth-noise seed: the same goals (the policy ignores the map), other maps.
+    ASSERT_EQ(a.frames.size(), d.frames.size());
+    EXPECT_NEAR(a.stats.end.x, d.stats.end.x, 1e-12);
+    EXPECT_NEAR(a.stats.sim_time, d.stats.sim_time, 1e-12);
+    EXPECT_NE(a.steps, d.steps);
+    // Every executed goal was within 3 m and in the mask; the robot never left it.
+    for (const StepRecord& s : a.frames) {
+        EXPECT_TRUE(fx.grid.isNavigableAt(s.position.x(), s.position.y()));
+    }
 }
 
 int main(int argc, char** argv) {
