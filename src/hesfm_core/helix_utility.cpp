@@ -52,10 +52,14 @@ inline double squaredDistanceToVoxel(const Eigen::Vector3d& point,
     return d2;
 }
 
-/// Config as stored by HelixUtility: task relevance clamped to [0,1].
+/// Config as stored by HelixUtility: task relevance clamped to [0,1], a
+/// repeat decay outside (0, 1] switched off.
 HelixUtilityConfig sanitized(HelixUtilityConfig config) {
     for (double& phi : config.task_relevance) {
         phi = std::isfinite(phi) ? clamp01(phi) : 0.0;
+    }
+    if (!(config.repeat_decay > 0.0) || !(config.repeat_decay <= 1.0)) {
+        config.repeat_decay = 1.0;
     }
     return config;
 }
@@ -345,7 +349,11 @@ double HelixUtility::informationGain(const RayStats& rays) const {
 
     double vacuity_sum = 0.0;
     for (const auto& hit : rays.hits) {
-        vacuity_sum += static_cast<double>(hit.cell.vacuity);
+        vacuity_sum += static_cast<double>(hit.cell.vacuity) * repeatDiscount(hit.cell);
+    }
+    if (config_.ig_counts_unknown) {
+        // Unobserved space has vacuity 1 by definition.
+        vacuity_sum += static_cast<double>(rays.num_unknown);
     }
 
     return vacuity_sum / static_cast<double>(rays.num_rays);
@@ -359,11 +367,9 @@ double HelixUtility::semanticNovelty(const RayStats& rays, const HelixMapView& m
     double novelty_sum = static_cast<double>(rays.num_unknown);
     for (const auto& hit : rays.hits) {
         const int cls = static_cast<int>(hit.cell.pred_class);
-        if (cls < 0) {
-            novelty_sum += 1.0;  // unclassified hit: maximally novel
-        } else {
-            novelty_sum += 1.0 - map.classFrequency(cls);
-        }
+        // An unclassified hit is maximally novel.
+        const double novelty = (cls < 0) ? 1.0 : 1.0 - map.classFrequency(cls);
+        novelty_sum += repeatDiscount(hit.cell) * novelty;
     }
 
     return clamp01(novelty_sum / static_cast<double>(rays.num_rays));
@@ -378,7 +384,8 @@ double HelixUtility::taskRelevance(const RayStats& rays) const {
     for (const auto& hit : rays.hits) {
         const double residual = 0.5 * (static_cast<double>(hit.cell.vacuity) +
                                        (1.0 - static_cast<double>(hit.cell.confidence)));
-        relevance_sum += relevanceOf(static_cast<int>(hit.cell.pred_class)) * residual;
+        relevance_sum += relevanceOf(static_cast<int>(hit.cell.pred_class)) * residual *
+                         repeatDiscount(hit.cell);
     }
 
     return clamp01(relevance_sum / static_cast<double>(rays.hits.size()));

@@ -319,6 +319,7 @@ bool layersConfigFrom(const SimConfig& config, LayersConfig& out, std::string* e
     out.drift = driftConfigFrom(config);
     out.free_space_resolution = config.free_space_resolution;
     out.free_space_max_range = config.camera.range_max;
+    out.carve_no_return = config.free_space_carve_no_return;
     return loadObjectLayerConfig(config, out.objects, error);
 }
 
@@ -362,14 +363,15 @@ Eigen::Isometry3d SimLayers::estimate(const RobotPose& true_pose, double path_le
 }
 
 void SimLayers::onFrame(const FrameObservation& o) {
-    // ---- free space: true frame, noisy returns and no-return rays ----
+    // ---- free space: true frame, noisy returns (and no-return rays) ----
     auto t0 = Clock::now();
     hits_.resize(o.returns.size());
     for (std::size_t i = 0; i < o.returns.size(); ++i) {
         hits_[i] = o.returns[i].cast<double>();
     }
-    free_.resize(o.free_directions.size());
-    for (std::size_t i = 0; i < o.free_directions.size(); ++i) {
+    // A pixel without a depth return carves nothing unless asked to.
+    free_.resize(config_.carve_no_return ? o.free_directions.size() : 0);
+    for (std::size_t i = 0; i < free_.size(); ++i) {
         free_[i] = o.free_directions[i].cast<double>();
     }
     occupancy_.integrateScan(o.origin, hits_, free_, config_.free_space_max_range);
@@ -575,6 +577,7 @@ std::string SimLayers::resultJson() const {
       << ", \"frames\": " << stats_.frames << "}"
       << ",\n    \"free_space\": {\"resolution\": " << fixed(config_.free_space_resolution, 4)
       << ", \"max_range\": " << fixed(config_.free_space_max_range, 3)
+      << ", \"carve_no_return\": " << (config_.carve_no_return ? "true" : "false")
       << ", \"voxels\": " << stats_.free_space_voxels
       << ", \"frontier_voxels_last_plan\": " << stats_.frontier_voxels
       << ", \"frontier_voxels_below_last_plan\": " << stats_.frontier_voxels_below << "}"

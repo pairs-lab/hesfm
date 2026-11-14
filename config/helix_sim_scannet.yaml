@@ -101,9 +101,22 @@ sim:
     q_xy: 0.0125            # [m^2/m] variance per axis per metre travelled
     q_psi_per_q_xy: 0.03    # yaw: q_psi [rad^2/m] = this * q_xy (3e-4 at q_xy 0.01)
   # Free space: ray-carved occupancy, one update per rendered frame from the
-  # noisy returns and the no-return rays, out to camera.range_max.
+  # noisy returns. A pixel without a depth return integrates nothing: a real
+  # depth camera reports invalid depth there and a mapper does not carve it.
+  # (true carves such a pixel free out to camera.range_max, which reaches
+  # beyond the open ScanNet mesh. Command line: --carve-no-return on|off.)
   free_space:
     resolution: 0.1         # [m]
+    carve_no_return: false
+  # Target memory, the same for every method that plans on clusters (HELIX
+  # tiers 3 and 4, nearest_frontier, fuel_style). A goal that was executed, or
+  # refused as a stall, is one attempt at its target; a target is blocked after
+  # max_attempts attempts. A target whose goal was refused as not navigable is
+  # blocked at once. The cluster of a blocked target is skipped. The values
+  # become the planner keys target_memory_radius and target_max_attempts.
+  target_memory:
+    radius: 0.5             # [m] cluster centroids this close are one target
+    max_attempts: 2         # 0 switches the memory off
   # Object layer: the library of the live node (config/helix_objects.yaml)
   # with the sun37 class table. The class of a point is the arg max of the
   # semantic model's alpha, its vacuity is C / S. The map's q_xy and q_psi_s

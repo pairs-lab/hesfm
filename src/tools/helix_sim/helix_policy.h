@@ -9,7 +9,9 @@
  *   1. config/helix_params.yaml (SimConfig::helix_params_path), the file of
  *      the live node; without a file, the library defaults;
  *   2. the protocol-forced keys (SimConfig::helix_forced, the "helix.forced"
- *      section of the simulator YAML);
+ *      section of the simulator YAML), then the target memory of the
+ *      simulator (sim.target_memory: target_memory_radius and
+ *      target_max_attempts);
  *   3. command-line overrides (SimConfig::helix_overrides, "--set helix.k=v");
  *   4. the method: the tier switches, whether the planner gets the object
  *      landmarks, whether it gets the free-space layer, and which uncertainty
@@ -31,6 +33,17 @@
  * Frames: the planner runs in the true frame (see layers.h). Its robot pose
  * is PolicyInput::pose at the flight height, its clock is the simulated time,
  * and the landmarks are PlannerLayers::landmarks.
+ *
+ * Target memory (hesfm::HelixTargetMemory). Every method that plans on
+ * clusters (HELIX tiers 3 and 4, nearest_frontier, fuel_style) follows the
+ * same two rules after each planning step (targetOutcome()):
+ *   - the goal was executed, or refused as a stall (the robot stood at that
+ *     viewpoint and the target is still there): one attempt at its target;
+ *     after target_max_attempts attempts the target is blocked;
+ *   - the goal was refused as not navigable: its target is blocked at once.
+ * A blocked target's cluster is skipped. The two parameters are the planner
+ * keys target_memory_radius and target_max_attempts of the configuration that
+ * all these methods load, so no method can differ.
  */
 
 #ifndef HESFM_HELIX_SIM_HELIX_POLICY_H
@@ -98,6 +111,26 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config);
 /// semantic_uncertainty, frontier.
 const char* helixGoalTypeName(hesfm::HelixGoalType type);
 
+/// What the executor's verdict on one examined goal means for the target of
+/// that goal (the two target-memory rules of the file header).
+enum class TargetOutcome {
+    NONE,     ///< nothing to remember (invalid, unreachable)
+    ATTEMPT,  ///< executed, or refused as a stall: one attempt
+    REFUSED,  ///< refused as not navigable: blocked at once
+};
+
+/// `examined` is one entry of CycleFeedback::examined ("" = executed).
+TargetOutcome targetOutcome(const std::string& examined);
+
+/// {"targets": n, "blocked": m} for the cycle log.
+std::string targetMemoryJson(const hesfm::HelixTargetMemory& memory);
+
+/// {"radius", "max_attempts", "targets", "blocked", "blocked_clusters"} for the
+/// result: the parameters, the remembered and the blocked targets at the end
+/// of the episode, and the clusters skipped over all planning steps.
+std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
+                                   long long blocked_clusters);
+
 /// A copy of `map` in which the vacuity of every cell is its entropy.
 /// Cells are inserted in sorted key order.
 hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map);
@@ -141,6 +174,8 @@ private:
     std::array<hesfm::HelixTierStats, hesfm::kHelixNumGoalTypes> totals_;
     std::array<int, hesfm::kHelixNumGoalTypes> executed_by_type_{{0, 0, 0, 0}};
     long long landmarks_given_total_ = 0;
+    long long blocked_vacuity_total_ = 0;   ///< clusters skipped by the target memory
+    long long blocked_frontier_total_ = 0;
 };
 
 /// Factory used by the policy registry for every HELIX method name.

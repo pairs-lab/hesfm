@@ -178,6 +178,9 @@ struct CycleRecord {
     /// (JSON objects, empty = not written).
     std::string policy_json;
     std::string layers_json;
+    /// observationCountJson() of the map view the step planned on: how many
+    /// frames updated the cells (JSON object, empty = not written).
+    std::string map_json;
     // ---- volatile ----
     double ms_snapshot = 0.0;
     double ms_plan = 0.0;

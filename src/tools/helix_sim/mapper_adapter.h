@@ -23,6 +23,14 @@
  * Entropy: MapperAdapter::snapshot() writes the normalised Shannon entropy of
  * each cell's class posterior into hesfm::HelixCell::entropy and keeps the
  * same value in a side table keyed like the map view (MapSnapshot::entropy).
+ *
+ * Observation count: hesfm::HelixCell::num_obs is the number of FRAMES that
+ * updated the cell. The mapper's own CellState::observation_count cannot be
+ * used for it: SemanticMap::update() increments it once per primitive whose
+ * kernel reaches the cell, several times per frame. The adapter therefore
+ * counts frames itself: after every insert() it takes the cells the update
+ * touched (SemanticMap::popDirtyViews(), which nothing else reads) and adds
+ * one to each. The mapper is not changed.
  */
 
 #ifndef HESFM_HELIX_SIM_MAPPER_ADAPTER_H
@@ -36,6 +44,8 @@
 
 #include <Eigen/Core>
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -125,7 +135,24 @@ struct MapSnapshot {
     std::size_t num_high_vacuity = 0; ///< cells with vacuity > 0.25
     std::size_t num_lethal = 0;       ///< cells with nav_cost >= 90
     std::size_t num_free = 0;         ///< cells with nav_cost in [0, 50]
+
+    /// Histograms over the cells: bin i counts the cells with the value i,
+    /// the last bin the cells with kObsBins - 1 or more.
+    static constexpr std::size_t kObsBins = 17;
+    /// hesfm::HelixCell::num_obs: frames that updated the cell.
+    std::array<std::size_t, kObsBins> num_obs_hist{};
+    /// The mapper's CellState::observation_count: kernel updates of the cell.
+    std::array<std::size_t, kObsBins> mapper_obs_hist{};
+    long long num_obs_max = 0;
+    long long num_obs_sum = 0;
+    long long mapper_obs_max = 0;
+    long long mapper_obs_sum = 0;
 };
+
+/// The two observation-count histograms of a snapshot as one JSON object:
+/// {"cells", "num_obs": {"mean", "max", "hist"}, "mapper_observation_count":
+/// {"mean", "max", "hist"}}.
+std::string observationCountJson(const MapSnapshot& snapshot);
 
 /// Map access for the metrics through the planner view (float precision).
 MapQuery snapshotQuery(const MapSnapshot& snapshot);
@@ -154,11 +181,15 @@ class MapperAdapter {
 public:
     MapperAdapter(const MapperSettings& settings, const MapBounds& bounds);
 
-    /// Fuse one frame. A frame with no point is a no-op.
+    /// Fuse one frame. A frame with no point is a no-op. Every cell the
+    /// update touched gets one more frame in its observation count.
     InsertStats insert(const MapperFrame& frame);
 
     /// Build the planner view of the current map (cells in sorted key order).
     void snapshot(MapSnapshot& out) const;
+
+    /// Frames that updated the cell with this view key (0: never).
+    uint16_t frameCount(const MapSnapshot::Key& key) const;
 
     const hesfm::SemanticMap& map() const;
     hesfm::HESFMPipeline& pipeline() { return *pipeline_; }
@@ -183,6 +214,8 @@ private:
     std::vector<hesfm::GaussianPrimitive> last_primitives_;
     std::size_t processed_ = 0;
     int num_frames_ = 0;
+    /// Frames that updated each cell, keyed like the map view.
+    std::unordered_map<MapSnapshot::Key, uint16_t, MapSnapshot::KeyHash> frame_counts_;
 };
 
 }  // namespace helix_sim

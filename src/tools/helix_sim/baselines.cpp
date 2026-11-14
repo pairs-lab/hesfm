@@ -68,10 +68,12 @@ std::vector<Goal> toGoals(const std::vector<FrontierGoal>& ranked, const char* t
 }
 
 std::string infoJson(const FrontierPlanInfo& info, const std::vector<FrontierGoal>& goals,
-                     int executed) {
+                     int executed, const hesfm::HelixTargetMemory& memory) {
     std::ostringstream o;
     o << "{\"frontier_cells\": " << info.frontier_cells
       << ", \"frontier_clusters\": " << info.clusters
+      << ", \"blocked_clusters\": " << info.blocked_clusters
+      << ", \"target_memory\": " << targetMemoryJson(memory)
       << ", \"viewpoints_tested\": " << info.viewpoints_tested
       << ", \"viewpoints_valid\": " << info.viewpoints_valid
       << ", \"clusters_without_viewpoint\": " << info.clusters_without_viewpoint
@@ -117,6 +119,23 @@ void sortByCost(std::vector<FrontierGoal>& goals) {
     });
 }
 
+/// The two target-memory rules (helix_policy.h) for the goals of one step.
+void rememberTargets(const CycleFeedback& feedback, const std::vector<FrontierGoal>& goals,
+                     hesfm::HelixTargetMemory& memory) {
+    for (std::size_t i = 0; i < feedback.examined.size() && i < goals.size(); ++i) {
+        switch (targetOutcome(feedback.examined[i])) {
+            case TargetOutcome::ATTEMPT:
+                memory.note(goals[i].centroid);
+                break;
+            case TargetOutcome::REFUSED:
+                memory.block(goals[i].centroid);
+                break;
+            case TargetOutcome::NONE:
+                break;
+        }
+    }
+}
+
 const hesfm::HelixOccupancy* occupancyOf(const PolicyInput& input) {
     const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
     return layers != nullptr ? layers->occupancy : nullptr;
@@ -130,7 +149,15 @@ const hesfm::HelixOccupancy* occupancyOf(const PolicyInput& input) {
 
 NearestFrontierPolicy::NearestFrontierPolicy(const HelixPolicyConfig& helix,
                                              const NearestFrontierConfig& config)
-    : helix_(helix), config_(config), planner_(helix.planner) {}
+    : helix_(helix),
+      config_(config),
+      planner_(helix.planner),
+      memory_(helix.planner.target_memory_radius, helix.planner.target_max_attempts) {}
+
+void NearestFrontierPolicy::onCycle(const CycleFeedback& feedback) {
+    executed_ = feedback.executed;
+    rememberTargets(feedback, goals_, memory_);
+}
 
 std::vector<FrontierGoal> NearestFrontierPolicy::rank(const hesfm::HelixMapView& map,
                                                       const hesfm::HelixOccupancy& occupancy,
@@ -140,8 +167,8 @@ std::vector<FrontierGoal> NearestFrontierPolicy::rank(const hesfm::HelixMapView&
     FrontierPlanInfo& st = info != nullptr ? *info : local;
     st = FrontierPlanInfo();
     const Eigen::Vector3d position(robot.x, robot.y, robot.z);
-    const std::vector<hesfm::HelixCluster> clusters =
-        planner_.clusterFrontiers(map, &occupancy, robot.z, &st.frontier_cells);
+    const std::vector<hesfm::HelixCluster> clusters = planner_.clusterFrontiers(
+        map, &occupancy, robot.z, &st.frontier_cells, nullptr, &memory_, &st.blocked_clusters);
     st.clusters = clusters.size();
 
     std::vector<FrontierGoal> goals;
@@ -194,11 +221,12 @@ std::vector<Goal> NearestFrontierPolicy::plan(const PolicyInput& input) {
         return {};
     }
     goals_ = rank(*input.map, *occupancy, input.pose, &info_);
+    blocked_total_ += static_cast<long long>(info_.blocked_clusters);
     return toGoals(goals_, "frontier");
 }
 
 std::string NearestFrontierPolicy::cycleJson() const {
-    return infoJson(info_, goals_, executed_);
+    return infoJson(info_, goals_, executed_, memory_);
 }
 
 std::string NearestFrontierPolicy::describeJson() const {
@@ -206,6 +234,7 @@ std::string NearestFrontierPolicy::describeJson() const {
     std::ostringstream o;
     o << "{\"radii\": " << listJson(config_.radii) << ", \"num_angles\": " << config_.num_angles
       << ", \"ranking\": \"distance robot to cluster centroid, nearest first\""
+      << ",\n    \"target_memory\": " << targetMemoryResultJson(memory_, blocked_total_)
       << ",\n    \"shared_with_helix\": {\"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
       << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
       << ", \"frontier_cluster_radius\": " << fixed(p.frontier_cluster_radius, 3)
@@ -220,7 +249,15 @@ std::string NearestFrontierPolicy::describeJson() const {
 // =============================================================================
 
 FuelStylePolicy::FuelStylePolicy(const HelixPolicyConfig& helix, const FuelStyleConfig& config)
-    : helix_(helix), config_(config), planner_(helix.planner) {}
+    : helix_(helix),
+      config_(config),
+      planner_(helix.planner),
+      memory_(helix.planner.target_memory_radius, helix.planner.target_max_attempts) {}
+
+void FuelStylePolicy::onCycle(const CycleFeedback& feedback) {
+    executed_ = feedback.executed;
+    rememberTargets(feedback, goals_, memory_);
+}
 
 int FuelStylePolicy::coverage(const hesfm::HelixOccupancy& occupancy,
                               const Eigen::Isometry3d& viewpoint,
@@ -260,8 +297,8 @@ std::vector<FrontierGoal> FuelStylePolicy::rank(const hesfm::HelixMapView& map,
     FrontierPlanInfo& st = info != nullptr ? *info : local;
     st = FrontierPlanInfo();
     const Eigen::Vector3d position(robot.x, robot.y, robot.z);
-    const std::vector<hesfm::HelixCluster> clusters =
-        planner_.clusterFrontiers(map, &occupancy, robot.z, &st.frontier_cells);
+    const std::vector<hesfm::HelixCluster> clusters = planner_.clusterFrontiers(
+        map, &occupancy, robot.z, &st.frontier_cells, nullptr, &memory_, &st.blocked_clusters);
     st.clusters = clusters.size();
 
     std::vector<FrontierGoal> goals;
@@ -317,10 +354,13 @@ std::vector<Goal> FuelStylePolicy::plan(const PolicyInput& input) {
         return {};
     }
     goals_ = rank(*input.map, *occupancy, input.pose, &info_);
+    blocked_total_ += static_cast<long long>(info_.blocked_clusters);
     return toGoals(goals_, "frontier");
 }
 
-std::string FuelStylePolicy::cycleJson() const { return infoJson(info_, goals_, executed_); }
+std::string FuelStylePolicy::cycleJson() const {
+    return infoJson(info_, goals_, executed_, memory_);
+}
 
 std::string FuelStylePolicy::describeJson() const {
     const hesfm::HelixPlannerConfig& p = helix_.planner;
@@ -330,6 +370,7 @@ std::string FuelStylePolicy::describeJson() const {
       << ", \"speed\": " << fixed(config_.speed, 3)
       << ", \"yaw_rate\": " << fixed(config_.yaw_rate, 3)
       << ", \"ranking\": \"max(distance / speed, yaw change / yaw_rate), smallest first\""
+      << ",\n    \"target_memory\": " << targetMemoryResultJson(memory_, blocked_total_)
       << ",\n    \"shared_with_helix\": {\"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
       << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
       << ", \"frontier_cluster_radius\": " << fixed(p.frontier_cluster_radius, 3)

@@ -72,6 +72,15 @@ struct SimConfig {
     /// Yaw drift q_psi [rad^2/m] = this ratio x drift_q_xy (3e-4 at 0.01).
     double drift_q_psi_per_q_xy = 0.03;
     double free_space_resolution = 0.1;     ///< [m] voxel of the free-space layer
+    /// Carve free space along the pixels without a depth return, out to
+    /// camera.range_max. false (the protocol): such a pixel integrates nothing,
+    /// as a mapper fed by a real depth camera does with invalid depth.
+    bool free_space_carve_no_return = false;
+    /// Target memory shared by every method that plans on clusters (HELIX
+    /// tiers 3 and 4, nearest_frontier, fuel_style); see helix_policy.h. They
+    /// become the planner keys target_memory_radius and target_max_attempts.
+    double target_memory_radius = 0.5;      ///< [m] centroids this close are one target
+    int target_memory_max_attempts = 2;     ///< attempts before a target is blocked, 0 = off
     bool objects_enabled = true;            ///< run the object layer
     std::string objects_base_config = "helix_objects.yaml";  ///< next to the YAML
     /// Flat "key -> YAML value" pairs applied after the base file, in order.

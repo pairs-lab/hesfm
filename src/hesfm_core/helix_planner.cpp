@@ -89,6 +89,7 @@ void countReject(HelixTierStats& stats, HelixReject reason) {
         case HelixReject::RISK_GATE:         ++stats.rejected_risk; break;
         case HelixReject::NON_FINITE:        ++stats.rejected_nonfinite; break;
         case HelixReject::DUPLICATE:         ++stats.rejected_duplicate; break;
+        case HelixReject::AT_ROBOT:          ++stats.rejected_at_robot; break;
         case HelixReject::NONE:              break;
     }
 }
@@ -101,21 +102,132 @@ inline size_t tierIndex(HelixGoalType type) {
 }  // namespace
 
 // =============================================================================
+// Target memory
+// =============================================================================
+
+HelixTargetMemory::HelixTargetMemory(double radius, int max_attempts) {
+    configure(radius, max_attempts);
+}
+
+void HelixTargetMemory::configure(double radius, int max_attempts) {
+    radius_ = (std::isfinite(radius) && radius > 0.0) ? radius : 0.0;
+    max_attempts_ = std::max(max_attempts, 0);
+}
+
+int HelixTargetMemory::nearest(const Eigen::Vector3d& target) const {
+    int best = -1;
+    double best_sq = radius_ * radius_;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const double d_sq = (entries_[i].position - target).squaredNorm();
+        // Strict "<" after the first match: the earlier anchor wins a tie.
+        if (d_sq <= radius_ * radius_ && (best < 0 || d_sq < best_sq)) {
+            best = static_cast<int>(i);
+            best_sq = d_sq;
+        }
+    }
+    return best;
+}
+
+int HelixTargetMemory::note(const Eigen::Vector3d& target) {
+    if (!enabled() || !target.allFinite()) {
+        return 0;
+    }
+    const int index = nearest(target);
+    if (index >= 0) {
+        return ++entries_[static_cast<size_t>(index)].attempts;
+    }
+    Entry entry;
+    entry.position = target;
+    entry.attempts = 1;
+    entries_.push_back(entry);
+    return 1;
+}
+
+void HelixTargetMemory::block(const Eigen::Vector3d& target) {
+    if (!enabled() || !target.allFinite()) {
+        return;
+    }
+    const int index = nearest(target);
+    if (index >= 0) {
+        entries_[static_cast<size_t>(index)].refused = true;
+        return;
+    }
+    Entry entry;
+    entry.position = target;
+    entry.refused = true;
+    entries_.push_back(entry);
+}
+
+int HelixTargetMemory::attempts(const Eigen::Vector3d& target) const {
+    int most = 0;
+    if (!target.allFinite()) {
+        return most;
+    }
+    for (const Entry& entry : entries_) {
+        if ((entry.position - target).squaredNorm() <= radius_ * radius_) {
+            most = std::max(most, entry.attempts);
+        }
+    }
+    return most;
+}
+
+bool HelixTargetMemory::blocked(const Eigen::Vector3d& target) const {
+    if (!enabled() || !target.allFinite()) {
+        return false;
+    }
+    for (const Entry& entry : entries_) {
+        if (blocks(entry) && (entry.position - target).squaredNorm() <= radius_ * radius_) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t HelixTargetMemory::numBlocked() const {
+    if (!enabled()) {
+        return 0;
+    }
+    size_t count = 0;
+    for (const Entry& entry : entries_) {
+        count += blocks(entry) ? 1u : 0u;
+    }
+    return count;
+}
+
+// =============================================================================
 // Construction
 // =============================================================================
 
 HelixPlanner::HelixPlanner() : HelixPlanner(HelixPlannerConfig()) {}
 
 HelixPlanner::HelixPlanner(const HelixPlannerConfig& config)
-    : config_(config), utility_(config.utility) {}
+    : config_(config),
+      utility_(config.utility),
+      targets_(config.target_memory_radius, config.target_max_attempts) {}
 
 void HelixPlanner::setConfig(const HelixPlannerConfig& config) {
     config_ = config;
     utility_.setConfig(config.utility);
+    targets_.configure(config.target_memory_radius, config.target_max_attempts);
 }
 
 void HelixPlanner::reset() {
     lc_ = LcState();
+    targets_.reset();
+}
+
+void HelixPlanner::noteGoalAttempt(const HelixCandidate& candidate) {
+    if (candidate.type == HelixGoalType::SEMANTIC_UNCERTAINTY ||
+        candidate.type == HelixGoalType::FRONTIER) {
+        targets_.note(candidate.target);
+    }
+}
+
+void HelixPlanner::blockGoalTarget(const HelixCandidate& candidate) {
+    if (candidate.type == HelixGoalType::SEMANTIC_UNCERTAINTY ||
+        candidate.type == HelixGoalType::FRONTIER) {
+        targets_.block(candidate.target);
+    }
 }
 
 int HelixPlanner::activeLoopClosureLandmark() const {
@@ -277,8 +389,19 @@ std::vector<HelixCluster> HelixPlanner::greedyCluster(
 }
 
 std::vector<HelixCoarseCell> HelixPlanner::coarseCells(const HelixMapView& map,
-                                                       int coarse_factor) {
+                                                       int coarse_factor,
+                                                       double repeat_decay) {
     const int factor = std::max(coarse_factor, 1);
+
+    // rho = repeat_decay^n for the observation counts met so far.
+    std::vector<double> discounts;
+    const auto discount = [&](uint16_t num_obs) {
+        while (discounts.size() <= num_obs) {
+            discounts.push_back(helixRepeatDiscount(
+                repeat_decay, static_cast<uint16_t>(discounts.size())));
+        }
+        return discounts[num_obs];
+    };
 
     // Vacuity sums in 2^-32 fixed point: integer addition is exact, so the
     // mean does not depend on the hash iteration order of the map.
@@ -298,8 +421,8 @@ std::vector<HelixCoarseCell> HelixPlanner::coarseCells(const HelixMapView& map,
         key.y = floorDiv(entry.first.y, factor);
         key.z = floorDiv(entry.first.z, factor);
         Sum& sum = sums[key];
-        sum.vacuity += static_cast<unsigned long long>(
-            std::llround(std::clamp(vacuity, 0.0, 1.0) * kScale));
+        sum.vacuity += static_cast<unsigned long long>(std::llround(
+            std::clamp(vacuity * discount(entry.second.num_obs), 0.0, 1.0) * kScale));
         ++sum.count;
     }
 
@@ -322,10 +445,34 @@ std::vector<HelixCoarseCell> HelixPlanner::coarseCells(const HelixMapView& map,
     return cells;
 }
 
+std::vector<HelixCluster> HelixPlanner::keepUnblocked(std::vector<HelixCluster> clusters,
+                                                      const HelixTargetMemory* memory,
+                                                      int max_clusters,
+                                                      size_t* num_blocked) {
+    size_t blocked = 0;
+    if (memory != nullptr && memory->enabled()) {
+        const auto first_blocked = std::remove_if(
+            clusters.begin(), clusters.end(),
+            [memory](const HelixCluster& c) { return memory->blocked(c.centroid); });
+        blocked = static_cast<size_t>(clusters.end() - first_blocked);
+        clusters.erase(first_blocked, clusters.end());
+    }
+    if (max_clusters > 0 && clusters.size() > static_cast<size_t>(max_clusters)) {
+        clusters.resize(static_cast<size_t>(max_clusters));
+    }
+    if (num_blocked != nullptr) {
+        *num_blocked = blocked;
+    }
+    return clusters;
+}
+
 std::vector<HelixCluster> HelixPlanner::clusterVacuity(const HelixMapView& map,
-                                                       size_t* num_seeds) const {
+                                                       size_t* num_seeds,
+                                                       const HelixTargetMemory* memory,
+                                                       size_t* num_blocked) const {
     std::vector<HelixCoarseCell> seeds;
-    for (const auto& cell : coarseCells(map, config_.coarse_factor)) {
+    for (const auto& cell :
+         coarseCells(map, config_.coarse_factor, utility_.config().repeat_decay)) {
         if (cell.vacuity > config_.tau_vacuity) {
             seeds.push_back(cell);
         }
@@ -347,15 +494,19 @@ std::vector<HelixCluster> HelixPlanner::clusterVacuity(const HelixMapView& map,
         points.push_back(cell.center);
         weights.push_back(cell.vacuity);
     }
-    return greedyCluster(points, weights, config_.cluster_radius,
-                         config_.min_cluster_size, config_.max_clusters);
+    // Every cluster first: a blocked one must not use up a max_clusters slot.
+    return keepUnblocked(greedyCluster(points, weights, config_.cluster_radius,
+                                       config_.min_cluster_size, 0),
+                         memory, config_.max_clusters, num_blocked);
 }
 
 std::vector<HelixCluster> HelixPlanner::clusterFrontiers(const HelixMapView& map,
                                                          const HelixOccupancy* occ,
                                                          double robot_z,
                                                          size_t* num_frontier_cells,
-                                                         bool* legacy_used) const {
+                                                         bool* legacy_used,
+                                                         const HelixTargetMemory* memory,
+                                                         size_t* num_blocked) const {
     std::vector<Eigen::Vector3d> cells;
     if (occ != nullptr) {
         cells = occ->frontierVoxels(robot_z + config_.frontier_z_below,
@@ -370,8 +521,10 @@ std::vector<HelixCluster> HelixPlanner::clusterFrontiers(const HelixMapView& map
     if (legacy_used != nullptr) {
         *legacy_used = (occ == nullptr);
     }
-    return greedyCluster(cells, std::vector<double>(), config_.frontier_cluster_radius,
-                         config_.min_frontier_cluster, config_.max_clusters);
+    return keepUnblocked(greedyCluster(cells, std::vector<double>(),
+                                       config_.frontier_cluster_radius,
+                                       config_.min_frontier_cluster, 0),
+                         memory, config_.max_clusters, num_blocked);
 }
 
 // =============================================================================
@@ -485,10 +638,13 @@ std::vector<HelixCandidate> HelixPlanner::vacuityCandidates(
     const double z = robot_pose.translation().z();
 
     size_t num_seeds = 0;
-    const std::vector<HelixCluster> clusters = clusterVacuity(map, &num_seeds);
+    size_t num_blocked = 0;
+    const std::vector<HelixCluster> clusters =
+        clusterVacuity(map, &num_seeds, &targets_, &num_blocked);
     if (stats != nullptr) {
         stats->num_high_vacuity_cells = num_seeds;
         stats->num_vacuity_clusters = clusters.size();
+        stats->num_vacuity_clusters_blocked = num_blocked;
     }
 
     std::vector<HelixCandidate> out;
@@ -517,12 +673,14 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
     const double z = robot_pose.translation().z();
 
     size_t num_cells = 0;
+    size_t num_blocked = 0;
     bool legacy = false;
     const std::vector<HelixCluster> clusters =
-        clusterFrontiers(map, occ, z, &num_cells, &legacy);
+        clusterFrontiers(map, occ, z, &num_cells, &legacy, &targets_, &num_blocked);
     if (stats != nullptr) {
         stats->num_frontier_cells = num_cells;
         stats->num_frontier_clusters = clusters.size();
+        stats->num_frontier_clusters_blocked = num_blocked;
         stats->legacy_frontiers_used = legacy;
     }
 
@@ -566,6 +724,16 @@ bool HelixPlanner::scoreCandidate(const HelixMapView& map,
 
     if (!poseFinite(candidate.pose)) {
         return reject(HelixReject::NON_FINITE);
+    }
+    // A goal at the pose the robot already has moves the camera nowhere. A
+    // loop-closure goal is exempt: it ends through its own reach test.
+    if (config_.min_goal_dist > 0.0 && candidate.type != HelixGoalType::LOOP_CLOSURE &&
+        poseFinite(robot_pose)) {
+        const double dist = (candidate.pose.translation() - robot_pose.translation()).norm();
+        const double dyaw = std::fabs(wrapAngle(yawOf(candidate.pose) - yawOf(robot_pose)));
+        if (dist < config_.min_goal_dist && dyaw < config_.min_goal_yaw) {
+            return reject(HelixReject::AT_ROBOT);
+        }
     }
     if (!utility_.viewpointValid(map, occ, candidate.pose.translation())) {
         return reject(HelixReject::INVALID_VIEWPOINT);

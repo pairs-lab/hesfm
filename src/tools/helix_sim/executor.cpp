@@ -329,6 +329,9 @@ std::string cycleJson(const CycleRecord& r) {
     if (!r.layers_json.empty()) {
         o << ", \"layers\": " << r.layers_json;
     }
+    if (!r.map_json.empty()) {
+        o << ", \"map\": " << r.map_json;
+    }
     o << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
       << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"select\": " << fixed(r.ms_select, 3)
       << ", \"frames\": " << fixed(r.ms_frames, 3) << "}}}";
@@ -449,6 +452,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
         auto t0 = Clock::now();
         episode_.refreshSnapshot();
         rec.ms_snapshot = msSince(t0);
+        rec.map_json = observationCountJson(episode_.snapshot());
 
         PolicyInput input;
         input.snapshot = &episode_.snapshot();

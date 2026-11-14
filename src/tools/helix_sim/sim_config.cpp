@@ -316,7 +316,7 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
             read(n, "val_rooms", config.val_rooms);
         }
         if (const YAML::Node n = root["sim"]) {
-            if (!checkKeys(n, "sim", {"drift", "free_space", "objects"}, err)) {
+            if (!checkKeys(n, "sim", {"drift", "free_space", "target_memory", "objects"}, err)) {
                 return fail(err);
             }
             if (const YAML::Node d = n["drift"]) {
@@ -327,10 +327,18 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
                 read(d, "q_psi_per_q_xy", config.drift_q_psi_per_q_xy);
             }
             if (const YAML::Node f = n["free_space"]) {
-                if (!checkKeys(f, "sim.free_space", {"resolution"}, err)) {
+                if (!checkKeys(f, "sim.free_space", {"resolution", "carve_no_return"}, err)) {
                     return fail(err);
                 }
                 read(f, "resolution", config.free_space_resolution);
+                read(f, "carve_no_return", config.free_space_carve_no_return);
+            }
+            if (const YAML::Node t = n["target_memory"]) {
+                if (!checkKeys(t, "sim.target_memory", {"radius", "max_attempts"}, err)) {
+                    return fail(err);
+                }
+                read(t, "radius", config.target_memory_radius);
+                read(t, "max_attempts", config.target_memory_max_attempts);
             }
             if (const YAML::Node o = n["objects"]) {
                 if (!checkKeys(o, "sim.objects", {"enabled", "base_config", "overrides"}, err)) {
@@ -364,7 +372,8 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         !(config.camera.range_max > config.camera.range_min) || !(config.budget_path_m > 0.0) ||
         !(config.bounds_margin_xy > 0.0) || !(config.bounds_z_max > config.bounds_z_min) ||
         !(config.replay_frame_rate_hz > 0.0) || !(config.drift_q_xy >= 0.0) ||
-        !(config.drift_q_psi_per_q_xy >= 0.0) || !(config.free_space_resolution > 0.0)) {
+        !(config.drift_q_psi_per_q_xy >= 0.0) || !(config.free_space_resolution > 0.0) ||
+        !(config.target_memory_radius >= 0.0) || config.target_memory_max_attempts < 0) {
         return fail("invalid value");
     }
     for (int c : config.scored_classes) {

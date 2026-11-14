@@ -10,7 +10,9 @@
  * flight band, the cluster radius, the minimum size and the cluster cap) and
  * its viewpoint validity (hesfm::HelixUtility::viewpointValid). A method
  * differs only in how it picks a viewpoint per cluster and how it ranks the
- * clusters.
+ * clusters. Both also keep HELIX's target memory (hesfm::HelixTargetMemory
+ * with the planner's target_memory_radius and target_max_attempts, and the
+ * two rules of helix_policy.h): the cluster of a blocked target is skipped.
  *
  *   nearest_frontier  Yamauchi 1997. Per cluster: ring samples around the
  *                     centroid facing it, at the first radius of
@@ -62,6 +64,7 @@ struct FrontierPlanInfo {
     int viewpoints_tested = 0;
     int viewpoints_valid = 0;
     int clusters_without_viewpoint = 0;
+    std::size_t blocked_clusters = 0;  ///< skipped by the target memory
 };
 
 /// One ranked goal of a frontier baseline.
@@ -92,24 +95,28 @@ public:
 
     std::vector<Goal> plan(const PolicyInput& input) override;
     std::string name() const override { return "nearest_frontier"; }
-    void onCycle(const CycleFeedback& feedback) override { executed_ = feedback.executed; }
+    void onCycle(const CycleFeedback& feedback) override;
     std::string describeJson() const override;
     std::string cycleJson() const override;
 
     /// The ranked goals of a planning step (what plan() turns into Goals).
+    /// Clusters the target memory blocks are skipped.
     std::vector<FrontierGoal> rank(const hesfm::HelixMapView& map,
                                    const hesfm::HelixOccupancy& occupancy,
                                    const RobotPose& robot, FrontierPlanInfo* info = nullptr) const;
 
     const std::vector<FrontierGoal>& lastGoals() const { return goals_; }
+    const hesfm::HelixTargetMemory& targetMemory() const { return memory_; }
 
 private:
     HelixPolicyConfig helix_;
     NearestFrontierConfig config_;
     hesfm::HelixPlanner planner_;
+    hesfm::HelixTargetMemory memory_;
     std::vector<FrontierGoal> goals_;
     FrontierPlanInfo info_;
     int executed_ = -1;
+    long long blocked_total_ = 0;
 };
 
 // =============================================================================
@@ -131,10 +138,11 @@ public:
 
     std::vector<Goal> plan(const PolicyInput& input) override;
     std::string name() const override { return "fuel_style"; }
-    void onCycle(const CycleFeedback& feedback) override { executed_ = feedback.executed; }
+    void onCycle(const CycleFeedback& feedback) override;
     std::string describeJson() const override;
     std::string cycleJson() const override;
 
+    /// Clusters the target memory blocks are skipped.
     std::vector<FrontierGoal> rank(const hesfm::HelixMapView& map,
                                    const hesfm::HelixOccupancy& occupancy,
                                    const RobotPose& robot, FrontierPlanInfo* info = nullptr) const;
@@ -146,14 +154,17 @@ public:
 
     const std::vector<FrontierGoal>& lastGoals() const { return goals_; }
     const FuelStyleConfig& config() const { return config_; }
+    const hesfm::HelixTargetMemory& targetMemory() const { return memory_; }
 
 private:
     HelixPolicyConfig helix_;
     FuelStyleConfig config_;
     hesfm::HelixPlanner planner_;
+    hesfm::HelixTargetMemory memory_;
     std::vector<FrontierGoal> goals_;
     FrontierPlanInfo info_;
     int executed_ = -1;
+    long long blocked_total_ = 0;
 };
 
 /// Factories used by the policy registry.

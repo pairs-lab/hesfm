@@ -2766,6 +2766,13 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     EXPECT_DOUBLE_EQ(c.drift_q_psi_per_q_xy, d.drift_q_psi_per_q_xy);
     EXPECT_NEAR(c.driftQPsi(), 3e-4 * 0.0125 / 0.01, 1e-15);
     EXPECT_DOUBLE_EQ(c.free_space_resolution, 0.1);
+    // Pixels without a depth return carve nothing; one target memory for all.
+    EXPECT_FALSE(c.free_space_carve_no_return);
+    EXPECT_EQ(c.free_space_carve_no_return, d.free_space_carve_no_return);
+    EXPECT_DOUBLE_EQ(c.target_memory_radius, 0.5);
+    EXPECT_DOUBLE_EQ(c.target_memory_radius, d.target_memory_radius);
+    EXPECT_EQ(c.target_memory_max_attempts, 2);
+    EXPECT_EQ(c.target_memory_max_attempts, d.target_memory_max_attempts);
     EXPECT_TRUE(c.objects_enabled);
     EXPECT_EQ(c.objects_base_config, d.objects_base_config);
     EXPECT_EQ(c.objects_config_path, sourcePath("config/helix_objects.yaml"));
@@ -2806,6 +2813,21 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     ASSERT_TRUE(loadSimConfig(tmp.path + "/other.yaml", again, &error)) << error;
     EXPECT_DOUBLE_EQ(again.budget_path_m, 10.0);
     EXPECT_NE(again.hash, c.hash);
+    // The new keys are read, and a typo or a bad value in them is an error.
+    writeText(tmp.path + "/old.yaml",
+              "sim:\n  free_space:\n    carve_no_return: true\n"
+              "  target_memory:\n    radius: 0.8\n    max_attempts: 0\n");
+    ASSERT_TRUE(loadSimConfig(tmp.path + "/old.yaml", again, &error)) << error;
+    EXPECT_TRUE(again.free_space_carve_no_return);
+    EXPECT_DOUBLE_EQ(again.target_memory_radius, 0.8);
+    EXPECT_EQ(again.target_memory_max_attempts, 0);
+    writeText(tmp.path + "/typo2.yaml", "sim:\n  target_memory:\n    attempts: 2\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/typo2.yaml", again, &error));
+    EXPECT_NE(error.find("sim.target_memory.attempts"), std::string::npos);
+    writeText(tmp.path + "/typo3.yaml", "sim:\n  free_space:\n    carve: false\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/typo3.yaml", again, &error));
+    writeText(tmp.path + "/bad.yaml", "sim:\n  target_memory:\n    max_attempts: -1\n");
+    EXPECT_FALSE(loadSimConfig(tmp.path + "/bad.yaml", again, &error));
     EXPECT_EQ(fnv1a64(""), 0xcbf29ce484222325ULL);
     EXPECT_EQ(hex64(fnv1a64("a")), "af63dc4c8601ec8c");  // FNV-1a 64 test vector
 }
@@ -2916,6 +2938,119 @@ TEST(HelixSimMapper, BuildPointsFollowsTheBenchmarkConvention) {
     EXPECT_DOUBLE_EQ(points[1].evidence[7], 0.0);
     EXPECT_DOUBLE_EQ(points[1].depth, 4.0);
     EXPECT_EQ(points[1].b, 60);
+}
+
+// HelixCell::num_obs is the number of frames that updated a cell. The mapper's
+// own observation_count is incremented once per primitive whose kernel reaches
+// the cell, several times per frame, so the adapter counts the frames itself.
+TEST(HelixSimMapper, NumObsCountsFramesNotKernelUpdates) {
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    std::vector<SurfaceSample> samples;
+    sampleSurface(room, 0.02, 11, samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, 0.05, 0.9, voxels);
+    SimConfig config = defaultSimConfig();
+    config.camera.width = 106;
+    config.camera.height = 60;
+    const MapperSettings settings = protocolMapperSettings();
+    const Renderer renderer(room, bvh, config.camera);
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                                config.bounds_z_min, config.bounds_z_max, 0.05);
+    OracleModel model(0.1);
+    Episode episode(config, settings, room, voxels, model, bounds, 3);
+    const auto histogramSum = [](const std::array<std::size_t, MapSnapshot::kObsBins>& hist) {
+        std::size_t sum = 0;
+        for (std::size_t n : hist) {
+            sum += n;
+        }
+        return sum;
+    };
+    const auto print = [](const char* what, const MapSnapshot& snap) {
+        std::printf("  %s: %zu cells, num_obs hist [", what, snap.num_cells);
+        for (std::size_t n : snap.num_obs_hist) {
+            std::printf(" %zu", n);
+        }
+        std::printf(" ], mapper observation_count hist [");
+        for (std::size_t n : snap.mapper_obs_hist) {
+            std::printf(" %zu", n);
+        }
+        std::printf(" ] max %lld\n", snap.mapper_obs_max);
+    };
+
+    // ---- one frame: every cell was updated by exactly one frame ----
+    episode.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, 0.0), 0.0, 0.0, 0, 0);
+    const MapSnapshot& snap = episode.snapshot();
+    print("after 1 frame ", snap);
+    ASSERT_GT(snap.num_cells, 1000u);
+    for (const auto& kv : snap.view.cells()) {
+        ASSERT_EQ(kv.second.num_obs, 1);
+        ASSERT_EQ(episode.mapper().frameCount(kv.first), 1);
+    }
+    EXPECT_EQ(snap.num_obs_hist[1], snap.num_cells);
+    EXPECT_EQ(snap.num_obs_max, 1);
+    EXPECT_EQ(snap.num_obs_sum, static_cast<long long>(snap.num_cells));
+    EXPECT_EQ(histogramSum(snap.num_obs_hist), snap.num_cells);
+    EXPECT_EQ(histogramSum(snap.mapper_obs_hist), snap.num_cells);
+    // The mapper's counter is already above 1 in most cells: it counts the
+    // kernel updates of one frame, not the frame.
+    EXPECT_GT(snap.mapper_obs_max, 1);
+    EXPECT_EQ(snap.mapper_obs_hist[0], 0u);
+    EXPECT_GT(snap.num_cells - snap.mapper_obs_hist[1], snap.num_cells / 2);
+    EXPECT_GT(2 * snap.mapper_obs_sum, 3 * snap.num_obs_sum);
+    const std::size_t cells_one = snap.num_cells;
+    const long long mapper_sum_one = snap.mapper_obs_sum;
+
+    // ---- the same view again: the cells seen twice have 2 ----
+    episode.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, 0.0), 0.0, 2.0, 1, 0);
+    print("after 2 frames", snap);
+    EXPECT_EQ(snap.num_obs_max, 2);
+    EXPECT_EQ(snap.num_obs_hist[0], 0u);
+    EXPECT_GT(snap.num_obs_hist[2], cells_one / 2);
+    EXPECT_EQ(snap.num_obs_hist[1] + snap.num_obs_hist[2], snap.num_cells);
+    EXPECT_GT(snap.mapper_obs_sum, mapper_sum_one);
+
+    // ---- the opposite wall: new cells start at 1, the old ones keep theirs ----
+    const std::size_t twice = snap.num_obs_hist[2];
+    episode.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, kPi), 0.0, 4.0, 2, 0);
+    print("after 3 frames", snap);
+    EXPECT_GT(snap.num_cells, cells_one + 1000);
+    EXPECT_LE(snap.num_obs_max, 3);
+    EXPECT_GE(snap.num_obs_hist[2] + snap.num_obs_hist[3], twice);
+    EXPECT_EQ(histogramSum(snap.num_obs_hist), snap.num_cells);
+    for (const auto& kv : snap.view.cells()) {
+        ASSERT_GE(kv.second.num_obs, 1);
+        ASSERT_LE(kv.second.num_obs, 3);
+        ASSERT_EQ(kv.second.num_obs, episode.mapper().frameCount(kv.first));
+    }
+    EXPECT_EQ(episode.mapper().frameCount(snap.view.keyOf(Eigen::Vector3d(50.0, 50.0, 50.0))), 0);
+
+    // The log line parses and repeats the numbers.
+    JsonValue parsed;
+    std::string error;
+    ASSERT_TRUE(parseJson(observationCountJson(snap), parsed, &error)) << error;
+    EXPECT_EQ(parsed.find("cells")->number, static_cast<double>(snap.num_cells));
+    EXPECT_EQ(parsed.find("num_obs")->find("max")->number, static_cast<double>(snap.num_obs_max));
+    ASSERT_EQ(parsed.find("num_obs")->find("hist")->size(), MapSnapshot::kObsBins);
+    EXPECT_EQ(parsed.find("num_obs")->find("hist")->numberAt(1),
+              static_cast<double>(snap.num_obs_hist[1]));
+    EXPECT_EQ(parsed.find("mapper_observation_count")->find("max")->number,
+              static_cast<double>(snap.mapper_obs_max));
+
+    // Counting frames changes nothing in the map: a second episode whose
+    // snapshot is never taken gives the same cells.
+    OracleModel model_b(0.1);
+    Episode other(config, settings, room, voxels, model_b, bounds, 3);
+    other.setSnapshotEachStep(false);
+    other.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, 0.0), 0.0, 0.0, 0, 0);
+    other.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, 0.0), 0.0, 2.0, 1, 0);
+    other.observe(renderer, makeBodyPose(0.0, 0.0, 1.2, kPi), 0.0, 4.0, 2, 0);
+    other.refreshSnapshot();
+    ASSERT_EQ(other.snapshot().num_cells, snap.num_cells);
+    EXPECT_EQ(other.snapshot().vacuity_sum, snap.vacuity_sum);
+    EXPECT_EQ(other.snapshot().num_obs_hist, snap.num_obs_hist);
+    EXPECT_EQ(other.snapshot().mapper_obs_hist, snap.mapper_obs_hist);
 }
 
 TEST(HelixSimReplay, CameraFrameAndPathLength) {
@@ -4648,6 +4783,121 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
     EXPECT_NE(json_drift, json_exact);
 }
 
+// A pixel without a depth return integrates nothing into the free-space layer
+// (the protocol); with carve_no_return its ray is carved free out to the
+// camera range, beyond anything the camera measured.
+TEST(HelixSimLayers, PixelsWithoutAReturnCarveNothingUnlessAsked) {
+    // An open scene: one box 2 m in front of the camera and nothing else.
+    Scene open;
+    open.name = "open";
+    addBox(open, Eigen::Vector3f(2.0f, -0.4f, 0.0f), Eigen::Vector3f(2.4f, 0.4f, 1.6f), 4, 1);
+    Bvh bvh;
+    bvh.build(open.vertices, open.faces);
+    SimConfig config = protocolSimConfig();
+    EXPECT_FALSE(config.free_space_carve_no_return);  // the protocol
+    config.objects_enabled = false;
+    const Renderer renderer(open, bvh, config.camera);
+    RenderOptions options;
+    options.noise = config.noise;
+    options.key.seed = 3;
+    options.max_trace_range = config.camera.range_max;
+    RenderedFrame frame;
+    renderer.render(makeBodyPose(0.0, 0.0, 1.2, 0.0), options, frame);
+    ASSERT_GT(frame.returns.size(), 500u);
+    ASSERT_GT(frame.free_rays.size(), 5000u);
+    OracleModel model(0.1);
+    MapperFrame mapper_frame;
+    buildMapperFrame(frame, model, &open, 0, 0.0, mapper_frame);
+    FrameObservation obs;
+    buildFrameObservation(frame, mapper_frame, config.camera, obs);
+
+    std::string error;
+    LayersConfig protocol_config;
+    ASSERT_TRUE(layersConfigFrom(config, protocol_config, &error)) << error;
+    EXPECT_FALSE(protocol_config.carve_no_return);
+    config.free_space_carve_no_return = true;
+    LayersConfig carving_config;
+    ASSERT_TRUE(layersConfigFrom(config, carving_config, &error)) << error;
+    EXPECT_TRUE(carving_config.carve_no_return);
+    EXPECT_TRUE(LayersConfig().carve_no_return);  // the struct default is the old behaviour
+
+    SimLayers protocol(protocol_config, 1, &open);
+    SimLayers carving(carving_config, 1, &open);
+    protocol.onFrame(obs);
+    carving.onFrame(obs);
+    const hesfm::HelixOccupancy& occ = protocol.occupancy();
+    const hesfm::HelixOccupancy& carved = carving.occupancy();
+
+    // Protocol: the known voxels are exactly the voxels on the rays from the
+    // sensor to the returns. Nothing else was touched.
+    std::set<hesfm::HelixOccupancy::Key> on_return_rays;
+    double farthest = 0.0;
+    for (const Eigen::Vector3f& p : obs.returns) {
+        const Eigen::Vector3d hit = p.cast<double>();
+        farthest = std::max(farthest, (hit - obs.origin).norm());
+        hesfm::helixTraverseVoxels(obs.origin, hit, 0.1,
+                                   [&](const hesfm::HelixOccupancy::Key& key, double) {
+                                       on_return_rays.insert(key);
+                                       return true;
+                                   });
+    }
+    ASSERT_LT(farthest, 3.0);  // the box, not the camera range
+    EXPECT_EQ(occ.size(), on_return_rays.size());
+    std::size_t free_voxels = 0;
+    std::size_t occupied = 0;
+    for (const auto& voxel : occ.voxels()) {
+        ASSERT_EQ(on_return_rays.count(voxel.first), 1u);
+        const double range = (occ.centerOf(voxel.first) - obs.origin).norm();
+        if (occ.isFree(voxel.first)) {
+            ++free_voxels;
+            // No free voxel beyond the hits.
+            ASSERT_LT(range, farthest + 0.1 * std::sqrt(3.0));
+        } else {
+            ++occupied;
+        }
+    }
+    EXPECT_GT(free_voxels, 500u);
+    EXPECT_GT(occupied, 50u);
+
+    // In front of the box: free in both. The box face: occupied in both.
+    EXPECT_TRUE(occ.isFree(Eigen::Vector3d(1.05, 0.05, 1.05)));
+    EXPECT_TRUE(carved.isFree(Eigen::Vector3d(1.05, 0.05, 1.05)));
+    EXPECT_TRUE(occ.isOccupied(Eigen::Vector3d(2.05, 0.05, 1.05)));
+    EXPECT_TRUE(carved.isOccupied(Eigen::Vector3d(2.05, 0.05, 1.05)));
+    // Beside and behind the box, inside the view frustum, where no ray
+    // returned: unknown in the protocol, carved free with the switch on.
+    for (const Eigen::Vector3d& p : {Eigen::Vector3d(3.05, 1.55, 1.05),
+                                     Eigen::Vector3d(4.05, -1.05, 0.55),
+                                     Eigen::Vector3d(1.55, 1.05, 0.25)}) {
+        EXPECT_TRUE(occ.isUnknown(p)) << p.transpose();
+        EXPECT_TRUE(carved.isFree(p)) << p.transpose();
+    }
+    // Carving adds free voxels out to the camera range and removes nothing.
+    EXPECT_GT(carved.size(), 5 * occ.size());
+    double carved_farthest = 0.0;
+    std::size_t carved_occupied = 0;
+    for (const auto& voxel : carved.voxels()) {
+        carved_occupied += carved.isOccupied(voxel.first) ? 1U : 0U;
+        if (carved.isFree(voxel.first)) {
+            carved_farthest = std::max(carved_farthest,
+                                       (carved.centerOf(voxel.first) - obs.origin).norm());
+        }
+    }
+    EXPECT_GT(carved_farthest, 4.3);
+    EXPECT_EQ(carved_occupied, occupied);
+    for (const auto& voxel : occ.voxels()) {
+        ASSERT_EQ(carved.state(voxel.first), occ.state(voxel.first));
+    }
+
+    // The result records the setting.
+    JsonValue parsed;
+    ASSERT_TRUE(parseJson(protocol.resultJson(), parsed, &error)) << error;
+    EXPECT_FALSE(parsed.find("free_space")->find("carve_no_return")->boolean);
+    EXPECT_EQ(parsed.find("free_space")->find("voxels")->number, static_cast<double>(occ.size()));
+    ASSERT_TRUE(parseJson(carving.resultJson(), parsed, &error)) << error;
+    EXPECT_TRUE(parsed.find("free_space")->find("carve_no_return")->boolean);
+}
+
 // End to end through the simulator: the robot maps the box, drives 6 m with
 // its back to it under a strong drift, and comes back to the pose of the first
 // sighting. The same view gives the same detection, so the innovation is the
@@ -4959,7 +5209,14 @@ TEST(HelixSimHelix, ParametersComeFromTheFileThenTheProtocolThenTheCommandLine) 
     EXPECT_DOUBLE_EQ(u.task_relevance[7], 0.8);   // door
     EXPECT_DOUBLE_EQ(u.task_relevance[21], 0.2);  // ceiling
     EXPECT_DOUBLE_EQ(u.task_relevance[25], 0.3);  // paper
-    EXPECT_EQ(helix.applied.size(), config.helix_forced.size());
+    // ... followed by the simulator's target memory (two keys).
+    ASSERT_EQ(helix.applied.size(), config.helix_forced.size() + 2);
+    EXPECT_EQ(helix.applied[config.helix_forced.size()].first, "target_memory_radius");
+    EXPECT_EQ(helix.applied[config.helix_forced.size()].second, "0.5");
+    EXPECT_EQ(helix.applied.back().first, "target_max_attempts");
+    EXPECT_EQ(helix.applied.back().second, "2");
+    EXPECT_DOUBLE_EQ(p.target_memory_radius, config.target_memory_radius);
+    EXPECT_EQ(p.target_max_attempts, config.target_memory_max_attempts);
 
     // Everything else is config/helix_params.yaml, which spells the library
     // defaults.
@@ -4988,10 +5245,21 @@ TEST(HelixSimHelix, ParametersComeFromTheFileThenTheProtocolThenTheCommandLine) 
     EXPECT_EQ(p.max_clusters, 15);
     EXPECT_DOUBLE_EQ(p.frontier_cluster_radius, 0.5);
     EXPECT_EQ(p.min_frontier_cluster, 5);
-    EXPECT_EQ(p.frontier_standoff_factors, (std::vector<double>{0.7}));
+    EXPECT_EQ(p.frontier_standoff_factors, (std::vector<double>{0.25, 0.45, 0.7}));
+    EXPECT_EQ(p.frontier_standoff_factors, lib.frontier_standoff_factors);
     EXPECT_DOUBLE_EQ(p.bonus_lc, 0.3);
     EXPECT_DOUBLE_EQ(p.bonus_frontier, 0.0);
     EXPECT_DOUBLE_EQ(p.dedup_dist, 0.25);
+    // Repeat discount, no-op goals and target memory: the library defaults.
+    EXPECT_DOUBLE_EQ(u.repeat_decay, 0.7);
+    EXPECT_DOUBLE_EQ(u.repeat_decay, lib.utility.repeat_decay);
+    EXPECT_TRUE(u.ig_counts_unknown);
+    EXPECT_DOUBLE_EQ(p.min_goal_dist, 0.3);
+    EXPECT_DOUBLE_EQ(p.min_goal_dist, lib.min_goal_dist);
+    EXPECT_NEAR(p.min_goal_yaw, 20.0 * kDeg, 1e-7);
+    EXPECT_NEAR(p.min_goal_yaw, lib.min_goal_yaw, 1e-7);
+    EXPECT_DOUBLE_EQ(p.target_memory_radius, lib.target_memory_radius);
+    EXPECT_EQ(p.target_max_attempts, lib.target_max_attempts);
 
     // Command-line overrides come last and are recorded.
     SimConfig overridden = config;
@@ -4999,10 +5267,55 @@ TEST(HelixSimHelix, ParametersComeFromTheFileThenTheProtocolThenTheCommandLine) 
     ASSERT_TRUE(loadHelixPolicyConfig(overridden, "abl_p4", helix, &error)) << error;
     EXPECT_DOUBLE_EQ(helix.planner.tau_lc, 0.4);
     EXPECT_EQ(helix.planner.frontier_standoff_factors, (std::vector<double>{0.3, 0.5}));
-    EXPECT_EQ(helix.applied.size(), config.helix_forced.size() + 2);
+    EXPECT_EQ(helix.applied.size(), config.helix_forced.size() + 4);
     EXPECT_EQ(helix.applied.back().first, "frontier_standoff_factors");
     EXPECT_FALSE(helix.planner.enable_p1);
     EXPECT_TRUE(helix.planner.enable_p4);
+
+    // Every new key is a --set key: the old-behaviour switch.
+    overridden.helix_overrides = {{"repeat_decay", "1"},
+                                  {"ig_counts_unknown", "false"},
+                                  {"min_goal_dist", "0"},
+                                  {"min_goal_yaw", "0.1"},
+                                  {"frontier_standoff_factors", "[0.7]"},
+                                  {"target_max_attempts", "0"},
+                                  {"target_memory_radius", "0.25"}};
+    ASSERT_TRUE(loadHelixPolicyConfig(overridden, "helix_full", helix, &error)) << error;
+    EXPECT_DOUBLE_EQ(helix.planner.utility.repeat_decay, 1.0);
+    EXPECT_FALSE(helix.planner.utility.ig_counts_unknown);
+    EXPECT_DOUBLE_EQ(helix.planner.min_goal_dist, 0.0);
+    EXPECT_DOUBLE_EQ(helix.planner.min_goal_yaw, 0.1);
+    EXPECT_EQ(helix.planner.frontier_standoff_factors, (std::vector<double>{0.7}));
+    EXPECT_EQ(helix.planner.target_max_attempts, 0);  // the command line beats sim.target_memory
+    EXPECT_DOUBLE_EQ(helix.planner.target_memory_radius, 0.25);
+    // ... and the result lists them.
+    JsonValue described;
+    ASSERT_TRUE(parseJson(helixPlannerConfigJson(helix), described, &error)) << error;
+    EXPECT_DOUBLE_EQ(described.find("repeat_decay")->number, 1.0);
+    EXPECT_FALSE(described.find("ig_counts_unknown")->boolean);
+    EXPECT_DOUBLE_EQ(described.find("min_goal_dist")->number, 0.0);
+    EXPECT_NEAR(described.find("min_goal_yaw")->number, 0.1, 1e-9);
+    EXPECT_EQ(described.find("target_max_attempts")->number, 0.0);
+    EXPECT_DOUBLE_EQ(described.find("target_memory_radius")->number, 0.25);
+    ASSERT_NE(described.find("frontier_standoff_factors"), nullptr);
+    // The simulator's target memory reaches the planner of every method.
+    SimConfig other_memory = config;
+    other_memory.target_memory_radius = 0.8;
+    other_memory.target_memory_max_attempts = 1;
+    ASSERT_TRUE(loadHelixPolicyConfig(other_memory, "abl_p4", helix, &error)) << error;
+    EXPECT_DOUBLE_EQ(helix.planner.target_memory_radius, 0.8);
+    EXPECT_EQ(helix.planner.target_max_attempts, 1);
+    // Values out of range are refused.
+    for (const std::pair<const char*, const char*>& bad :
+         {std::make_pair("repeat_decay", "0"), std::make_pair("repeat_decay", "1.5"),
+          std::make_pair("repeat_decay", "-0.2"), std::make_pair("target_max_attempts", "-1"),
+          std::make_pair("target_memory_radius", "-0.5"),
+          std::make_pair("ig_counts_unknown", "maybe")}) {
+        overridden.helix_overrides = {{bad.first, bad.second}};
+        EXPECT_FALSE(loadHelixPolicyConfig(overridden, "helix_full", helix, &error))
+            << bad.first << "=" << bad.second;
+        EXPECT_NE(error.find(bad.first), std::string::npos);
+    }
 
     // The tier switches belong to the method; a typo is an error.
     overridden.helix_overrides = {{"enable_p3", "true"}};
@@ -5058,8 +5371,8 @@ TEST(HelixSimHelix, PlansValidGoalsAndIsDeterministic) {
     EXPECT_EQ(helix->lastStats().num_frontier_cells, 120u);
     EXPECT_GT(helix->lastStats().num_vacuity_clusters, 0u);
 
-    // The frontier tier alone: every goal looks at the opening from the
-    // tier-4 standoff, 0.7 x the sensor range.
+    // The frontier tier alone: every goal looks at the opening from one of
+    // the tier-4 standoffs, 0.25, 0.45 or 0.7 x the sensor range.
     const std::unique_ptr<Policy> frontier_only = protocolPolicy("abl_p4");
     const std::vector<Goal> frontier_goals = frontier_only->plan(world.input(10.0));
     ASSERT_FALSE(frontier_goals.empty());
@@ -5069,7 +5382,11 @@ TEST(HelixSimHelix, PlansValidGoalsAndIsDeterministic) {
         const hesfm::HelixCandidate& c = p4->lastCandidates()[i];
         EXPECT_EQ(g.type, "frontier");
         EXPECT_NEAR(c.target.x(), 3.95, 1e-9);
-        EXPECT_NEAR(std::hypot(g.x - c.target.x(), g.y - c.target.y()), 0.7 * 4.5, 1e-9);
+        const double standoff = std::hypot(g.x - c.target.x(), g.y - c.target.y());
+        EXPECT_TRUE(std::fabs(standoff - 0.25 * 4.5) < 1e-9 ||
+                    std::fabs(standoff - 0.45 * 4.5) < 1e-9 ||
+                    std::fabs(standoff - 0.7 * 4.5) < 1e-9)
+            << standoff;
         EXPECT_NEAR(goalYawError(g, c.target), 0.0, 1e-9);
         EXPECT_TRUE(utility.viewpointValid(world.map, &world.occupancy,
                                            Eigen::Vector3d(g.x, g.y, g.z)));
@@ -5108,7 +5425,12 @@ TEST(HelixSimHelix, PlansValidGoalsAndIsDeterministic) {
         ASSERT_NE(t, nullptr) << tier;
         EXPECT_NE(t->find("generated"), nullptr);
         EXPECT_NE(t->find("rejected")->find("invalid_viewpoint"), nullptr);
+        EXPECT_NE(t->find("rejected")->find("at_robot"), nullptr);
     }
+    ASSERT_NE(parsed.find("blocked_clusters"), nullptr);
+    EXPECT_EQ(parsed.find("blocked_clusters")->find("frontier")->number, 0.0);
+    EXPECT_EQ(parsed.find("blocked_clusters")->find("semantic_uncertainty")->number, 0.0);
+    EXPECT_EQ(parsed.find("target_memory")->find("targets")->number, 0.0);
     EXPECT_EQ(parsed.find("landmarks")->number, 0.0);
     EXPECT_FALSE(parsed.find("lc_active")->boolean);
 
@@ -5235,6 +5557,233 @@ TEST(HelixSimHelix, MethodsDifferOnlyInWhatThePlannerGets) {
         total += static_cast<double>(entry.second.entropy);
     }
     EXPECT_NEAR(view.totalVacuity(), total, 1e-6 * total);
+}
+
+namespace {
+
+/// The executor's verdicts on the first goals of a plan, as feedback.
+CycleFeedback verdicts(const std::vector<std::string>& examined) {
+    CycleFeedback feedback;
+    feedback.examined = examined;
+    feedback.executed = -1;
+    for (std::size_t i = 0; i < examined.size(); ++i) {
+        if (examined[i].empty()) {
+            feedback.executed = static_cast<int>(i);
+        }
+    }
+    return feedback;
+}
+
+/// `count` verdicts "unreachable" (which the target memory ignores) with the
+/// given ones set.
+std::vector<std::string> verdictList(int count,
+                                     const std::vector<std::pair<int, std::string>>& set) {
+    std::vector<std::string> examined(static_cast<std::size_t>(count), "unreachable");
+    for (const auto& kv : set) {
+        examined[static_cast<std::size_t>(kv.first)] = kv.second;
+    }
+    return examined;
+}
+
+/// Index of the goal whose target is `target`, -1 if there is none.
+int goalLookingAt(const std::vector<Eigen::Vector3d>& targets, const Eigen::Vector3d& target) {
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if ((targets[i] - target).norm() < 1e-9) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+/// The first three goal indices (ascending) whose targets are pairwise more
+/// than `apart` from each other. Adjacent frontier clusters can be closer
+/// than the memory radius, so the tests pick targets that are not.
+bool pickApart(const std::vector<Eigen::Vector3d>& targets, double apart, int pick[3]) {
+    const int n = static_cast<int>(targets.size());
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            for (int k = j + 1; k < n; ++k) {
+                if ((targets[i] - targets[j]).norm() > apart &&
+                    (targets[i] - targets[k]).norm() > apart &&
+                    (targets[j] - targets[k]).norm() > apart) {
+                    pick[0] = i;
+                    pick[1] = j;
+                    pick[2] = k;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// The targets of `targets` that `memory` does not block, sorted.
+std::vector<Eigen::Vector3d> sortedTargets(std::vector<Eigen::Vector3d> targets,
+                                           const hesfm::HelixTargetMemory* memory = nullptr) {
+    if (memory != nullptr) {
+        targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                     [memory](const Eigen::Vector3d& t) {
+                                         return memory->blocked(t);
+                                     }),
+                      targets.end());
+    }
+    std::sort(targets.begin(), targets.end(),
+              [](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+                  return std::lexicographical_compare(a.data(), a.data() + 3, b.data(),
+                                                      b.data() + 3);
+              });
+    return targets;
+}
+
+void expectSameTargets(const std::vector<Eigen::Vector3d>& got,
+                       const std::vector<Eigen::Vector3d>& expected) {
+    const std::vector<Eigen::Vector3d> a = sortedTargets(got);
+    const std::vector<Eigen::Vector3d> b = sortedTargets(expected);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_LT((a[i] - b[i]).norm(), 1e-9);
+    }
+}
+
+std::size_t countBlocked(const std::vector<hesfm::HelixCluster>& clusters,
+                         const hesfm::HelixTargetMemory& memory) {
+    std::size_t blocked = 0;
+    for (const hesfm::HelixCluster& c : clusters) {
+        blocked += memory.blocked(c.centroid) ? 1U : 0U;
+    }
+    return blocked;
+}
+
+std::vector<Eigen::Vector3d> targetsOf(const HelixPolicy& policy) {
+    std::vector<Eigen::Vector3d> out;
+    for (const hesfm::HelixCandidate& c : policy.lastCandidates()) {
+        out.push_back(c.target);
+    }
+    return out;
+}
+
+std::vector<Eigen::Vector3d> targetsOf(const std::vector<FrontierGoal>& goals) {
+    std::vector<Eigen::Vector3d> out;
+    for (const FrontierGoal& g : goals) {
+        out.push_back(g.centroid);
+    }
+    return out;
+}
+
+}  // namespace
+
+// The two target-memory rules: an executed goal or a stall is one attempt at
+// its target (blocked after two); a goal that is not navigable blocks its
+// target at once. Nothing else is remembered.
+TEST(HelixSimHelix, TargetMemoryFollowsTheTwoRules) {
+    EXPECT_EQ(targetOutcome(""), TargetOutcome::ATTEMPT);
+    EXPECT_EQ(targetOutcome(rejectReasonName(RejectReason::STALL)), TargetOutcome::ATTEMPT);
+    EXPECT_EQ(targetOutcome(rejectReasonName(RejectReason::NOT_NAVIGABLE)), TargetOutcome::REFUSED);
+    EXPECT_EQ(targetOutcome(rejectReasonName(RejectReason::UNREACHABLE)), TargetOutcome::NONE);
+    EXPECT_EQ(targetOutcome(rejectReasonName(RejectReason::INVALID)), TargetOutcome::NONE);
+
+    const BoxWorld world;
+    SimConfig config;
+    const std::unique_ptr<Policy> policy = protocolPolicy("abl_p4", &config);
+    HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get());
+    ASSERT_NE(helix, nullptr);
+    // The simulator's parameters are the planner's.
+    EXPECT_DOUBLE_EQ(helix->planner().targetMemory().radius(), config.target_memory_radius);
+    EXPECT_EQ(helix->planner().targetMemory().maxAttempts(), config.target_memory_max_attempts);
+    EXPECT_EQ(helix->planner().targetMemory().maxAttempts(), 2);
+
+    const std::vector<Goal> first = policy->plan(world.input(0.0));
+    const std::vector<Eigen::Vector3d> targets = targetsOf(*helix);
+    const std::vector<hesfm::HelixCluster> clusters =
+        helix->planner().clusterFrontiers(world.map, &world.occupancy, 1.2);
+    EXPECT_EQ(helix->lastStats().num_frontier_clusters, clusters.size());
+    int pick[3];
+    ASSERT_TRUE(pickApart(targets, 0.6, pick)) << first.size() << " goals";
+    const Eigen::Vector3d refused = targets[static_cast<std::size_t>(pick[0])];
+    const Eigen::Vector3d unreachable = targets[static_cast<std::size_t>(pick[1])];
+    const Eigen::Vector3d attempted = targets[static_cast<std::size_t>(pick[2])];
+
+    // Step 1: one goal not navigable, one unreachable, the last one executed.
+    policy->onCycle(verdicts(
+        verdictList(pick[2] + 1, {{pick[0], "not_navigable"}, {pick[2], ""}})));
+    const hesfm::HelixTargetMemory& memory = helix->planner().targetMemory();
+    EXPECT_TRUE(memory.blocked(refused));        // at once
+    EXPECT_EQ(memory.attempts(refused), 0);
+    EXPECT_FALSE(memory.blocked(unreachable));   // unreachable: not remembered
+    EXPECT_EQ(memory.attempts(unreachable), 0);
+    EXPECT_FALSE(memory.blocked(attempted));     // one attempt
+    EXPECT_EQ(memory.attempts(attempted), 1);
+    EXPECT_EQ(memory.size(), 2u);
+    JsonValue parsed;
+    std::string error;
+    ASSERT_TRUE(parseJson(policy->cycleJson(), parsed, &error)) << error;
+    EXPECT_EQ(parsed.find("target_memory")->find("targets")->number, 2.0);
+    EXPECT_EQ(parsed.find("target_memory")->find("blocked")->number, 1.0);
+    EXPECT_EQ(parsed.find("executed")->find("rank")->number, static_cast<double>(pick[2]));
+
+    // Step 2: the clusters the refused target blocks are gone, the others
+    // are offered again.
+    policy->plan(world.input(2.0));
+    const std::vector<Eigen::Vector3d> second = targetsOf(*helix);
+    expectSameTargets(second, sortedTargets(targets, &memory));
+    EXPECT_EQ(goalLookingAt(second, refused), -1);
+    ASSERT_GE(goalLookingAt(second, unreachable), 0);
+    const int attempted_again = goalLookingAt(second, attempted);
+    ASSERT_GE(attempted_again, 0);
+    const std::size_t blocked_2 = countBlocked(clusters, memory);
+    EXPECT_GE(blocked_2, 1u);
+    EXPECT_EQ(helix->lastStats().num_frontier_clusters_blocked, blocked_2);
+    EXPECT_EQ(helix->lastStats().num_frontier_clusters, clusters.size() - blocked_2);
+    // The robot stands at that viewpoint already (a stall): the second attempt.
+    policy->onCycle(verdicts(verdictList(attempted_again + 1, {{attempted_again, "stall"}})));
+    EXPECT_EQ(memory.attempts(attempted), 2);
+    EXPECT_TRUE(memory.blocked(attempted));
+    ASSERT_TRUE(parseJson(policy->cycleJson(), parsed, &error)) << error;
+    EXPECT_EQ(parsed.find("blocked_clusters")->find("frontier")->number,
+              static_cast<double>(blocked_2));
+    EXPECT_TRUE(parsed.find("executed")->isNull());
+
+    // Step 3: both are skipped; the unreachable one is still offered.
+    policy->plan(world.input(4.0));
+    const std::vector<Eigen::Vector3d> third = targetsOf(*helix);
+    expectSameTargets(third, sortedTargets(targets, &memory));
+    EXPECT_EQ(goalLookingAt(third, refused), -1);
+    EXPECT_EQ(goalLookingAt(third, attempted), -1);
+    EXPECT_GE(goalLookingAt(third, unreachable), 0);
+    const std::size_t blocked_3 = countBlocked(clusters, memory);
+    EXPECT_GT(blocked_3, blocked_2);
+    EXPECT_EQ(helix->lastStats().num_frontier_clusters_blocked, blocked_3);
+    policy->onCycle(verdicts({}));
+
+    // The result: parameters, targets, and the clusters skipped over all steps.
+    ASSERT_TRUE(parseJson(policy->describeJson(), parsed, &error)) << error;
+    const JsonValue* summary = parsed.find("target_memory");
+    ASSERT_NE(summary, nullptr);
+    EXPECT_DOUBLE_EQ(summary->find("radius")->number, 0.5);
+    EXPECT_EQ(summary->find("max_attempts")->number, 2.0);
+    EXPECT_EQ(summary->find("targets")->number, 2.0);
+    EXPECT_EQ(summary->find("blocked")->number, 2.0);
+    EXPECT_EQ(summary->find("blocked_clusters")->number,
+              static_cast<double>(blocked_2 + blocked_3));
+    EXPECT_EQ(parsed.find("counters")->find("blocked_clusters")->find("frontier")->number,
+              static_cast<double>(blocked_2 + blocked_3));
+    EXPECT_EQ(parsed.find("planner")->find("target_max_attempts")->number, 2.0);
+
+    // Off from the command line: the same verdicts change nothing.
+    const std::unique_ptr<Policy> off =
+        protocolPolicy("abl_p4", nullptr, {{"target_max_attempts", "0"}});
+    const std::vector<Goal> off_first = off->plan(world.input(0.0));
+    ASSERT_EQ(off_first.size(), first.size());
+    off->onCycle(verdicts({"not_navigable", "stall", ""}));
+    off->onCycle(verdicts({"not_navigable", "stall", "stall"}));
+    const std::vector<Goal> off_again = off->plan(world.input(2.0));
+    ASSERT_EQ(off_again.size(), first.size());
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        EXPECT_EQ(off_again[i].x, first[i].x);
+        EXPECT_EQ(off_again[i].y, first[i].y);
+        EXPECT_EQ(off_again[i].score, first[i].score);
+    }
+    EXPECT_EQ(dynamic_cast<HelixPolicy*>(off.get())->planner().targetMemory().size(), 0u);
 }
 
 // =============================================================================
@@ -5466,6 +6015,120 @@ TEST(HelixSimBaselines, FuelStyleTakesTheBestCoverageAndRanksByTime) {
     PolicyInput bare = input;
     bare.extra = nullptr;
     EXPECT_TRUE(policy->plan(bare).empty());
+}
+
+// nearest_frontier and fuel_style keep the same memory as HELIX: the same
+// class, the same two parameters, the same two rules.
+TEST(HelixSimBaselines, TargetMemoryIsTheOneOfHelix) {
+    const BoxWorld world;
+    for (const char* name : {"nearest_frontier", "fuel_style"}) {
+        SCOPED_TRACE(name);
+        SimConfig config;
+        const std::unique_ptr<Policy> policy = protocolPolicy(name, &config);
+        const NearestFrontierPolicy* nearest = dynamic_cast<NearestFrontierPolicy*>(policy.get());
+        const FuelStylePolicy* fuel = dynamic_cast<FuelStylePolicy*>(policy.get());
+        const auto memory = [&]() -> const hesfm::HelixTargetMemory& {
+            return nearest != nullptr ? nearest->targetMemory() : fuel->targetMemory();
+        };
+        const auto lastTargets = [&]() {
+            return targetsOf(nearest != nullptr ? nearest->lastGoals() : fuel->lastGoals());
+        };
+        EXPECT_DOUBLE_EQ(memory().radius(), config.target_memory_radius);
+        EXPECT_EQ(memory().maxAttempts(), config.target_memory_max_attempts);
+        HelixPolicyConfig helix;
+        std::string error;
+        ASSERT_TRUE(loadHelixPolicyConfig(config, "helix_full", helix, &error)) << error;
+        EXPECT_DOUBLE_EQ(memory().radius(), helix.planner.target_memory_radius);
+        EXPECT_EQ(memory().maxAttempts(), helix.planner.target_max_attempts);
+        const std::vector<hesfm::HelixCluster> clusters =
+            hesfm::HelixPlanner(helix.planner).clusterFrontiers(world.map, &world.occupancy, 1.2);
+
+        PolicyInput input = world.input();
+        input.pose = makeRobot(1.0, 0.8, 0.4);
+        const std::vector<Goal> first = policy->plan(input);
+        const std::vector<Eigen::Vector3d> targets = lastTargets();
+        int pick[3];
+        ASSERT_TRUE(pickApart(targets, 0.6, pick)) << first.size() << " goals";
+        const Eigen::Vector3d refused = targets[static_cast<std::size_t>(pick[0])];
+        const Eigen::Vector3d unreachable = targets[static_cast<std::size_t>(pick[1])];
+        const Eigen::Vector3d attempted = targets[static_cast<std::size_t>(pick[2])];
+
+        // One goal not navigable, one unreachable, the last one executed.
+        policy->onCycle(verdicts(
+            verdictList(pick[2] + 1, {{pick[0], "not_navigable"}, {pick[2], ""}})));
+        EXPECT_TRUE(memory().blocked(refused));
+        EXPECT_EQ(memory().attempts(refused), 0);
+        EXPECT_FALSE(memory().blocked(unreachable));
+        EXPECT_EQ(memory().attempts(attempted), 1);
+        EXPECT_FALSE(memory().blocked(attempted));
+        EXPECT_EQ(memory().size(), 2u);
+
+        policy->plan(input);
+        const std::vector<Eigen::Vector3d> second = lastTargets();
+        expectSameTargets(second, sortedTargets(targets, &memory()));
+        EXPECT_LT(second.size(), first.size());
+        EXPECT_EQ(goalLookingAt(second, refused), -1);
+        ASSERT_GE(goalLookingAt(second, unreachable), 0);
+        const int attempted_again = goalLookingAt(second, attempted);
+        ASSERT_GE(attempted_again, 0);
+        const std::size_t blocked_2 = countBlocked(clusters, memory());
+        EXPECT_GE(blocked_2, 1u);
+        policy->onCycle(verdicts(verdictList(attempted_again + 1, {{attempted_again, "stall"}})));
+        EXPECT_TRUE(memory().blocked(attempted));
+        JsonValue parsed;
+        ASSERT_TRUE(parseJson(policy->cycleJson(), parsed, &error)) << error;
+        EXPECT_EQ(parsed.find("blocked_clusters")->number, static_cast<double>(blocked_2));
+        EXPECT_EQ(parsed.find("target_memory")->find("blocked")->number, 2.0);
+
+        policy->plan(input);
+        const std::vector<Eigen::Vector3d> third = lastTargets();
+        expectSameTargets(third, sortedTargets(targets, &memory()));
+        EXPECT_LT(third.size(), second.size());
+        EXPECT_EQ(goalLookingAt(third, refused), -1);
+        EXPECT_EQ(goalLookingAt(third, attempted), -1);
+        EXPECT_GE(goalLookingAt(third, unreachable), 0);
+        const std::size_t blocked_3 = countBlocked(clusters, memory());
+        ASSERT_TRUE(parseJson(policy->cycleJson(), parsed, &error)) << error;
+        EXPECT_EQ(parsed.find("blocked_clusters")->number, static_cast<double>(blocked_3));
+        ASSERT_TRUE(parseJson(policy->describeJson(), parsed, &error)) << error;
+        EXPECT_DOUBLE_EQ(parsed.find("target_memory")->find("radius")->number, 0.5);
+        EXPECT_EQ(parsed.find("target_memory")->find("max_attempts")->number, 2.0);
+        EXPECT_EQ(parsed.find("target_memory")->find("blocked_clusters")->number,
+                  static_cast<double>(blocked_2 + blocked_3));
+
+        // The simulator's values reach the baseline ...
+        SimConfig sim = protocolSimConfig();
+        sim.target_memory_radius = 0.8;
+        sim.target_memory_max_attempts = 1;
+        PolicyOptions options;
+        options.config = &sim;
+        std::unique_ptr<Policy> strict = makePolicy(name, options, &error);
+        ASSERT_NE(strict, nullptr) << error;
+        const NearestFrontierPolicy* strict_nearest =
+            dynamic_cast<NearestFrontierPolicy*>(strict.get());
+        const FuelStylePolicy* strict_fuel = dynamic_cast<FuelStylePolicy*>(strict.get());
+        const hesfm::HelixTargetMemory& strict_memory =
+            strict_nearest != nullptr ? strict_nearest->targetMemory() : strict_fuel->targetMemory();
+        EXPECT_DOUBLE_EQ(strict_memory.radius(), 0.8);
+        EXPECT_EQ(strict_memory.maxAttempts(), 1);
+        strict->plan(input);
+        strict->onCycle(verdicts({""}));  // one attempt is enough now
+        EXPECT_TRUE(strict_memory.blocked(targets[0]));
+
+        // ... and so does the planner override that switches the memory off.
+        const std::unique_ptr<Policy> off =
+            protocolPolicy(name, nullptr, {{"target_max_attempts", "0"}});
+        const std::vector<Goal> off_first = off->plan(input);
+        off->onCycle(verdicts({"not_navigable", "stall", ""}));
+        off->onCycle(verdicts({"not_navigable", "stall", ""}));
+        const std::vector<Goal> off_again = off->plan(input);
+        ASSERT_EQ(off_again.size(), first.size());
+        ASSERT_EQ(off_first.size(), first.size());
+        for (std::size_t i = 0; i < first.size(); ++i) {
+            EXPECT_EQ(off_again[i].x, first[i].x);
+            EXPECT_EQ(off_again[i].yaw, first[i].yaw);
+        }
+    }
 }
 
 TEST(HelixSimBaselines, AnEpisodeWithEveryPolicyRunsAndIsDeterministic) {

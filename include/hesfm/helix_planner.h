@@ -11,15 +11,28 @@
  *   P4 FRONTIER              ring viewpoints around clusters of free-space
  *                            frontier voxels
  *
- * A candidate survives if the robot body fits at the viewpoint
- * (HelixUtility::viewpointValid), its collision risk is at most risk_gate
- * and all its numbers are finite. Each target (landmark or cluster) keeps
- * its best surviving viewpoint. Survivors are ranked by
+ * A candidate survives if it is not the pose the robot already has (P2-P4:
+ * nearer than min_goal_dist AND min_goal_yaw), the robot body fits at the
+ * viewpoint (HelixUtility::viewpointValid), its collision risk is at most
+ * risk_gate and all its numbers are finite. Each target (landmark or
+ * cluster) keeps its best surviving viewpoint. Survivors are ranked by
  * score = U(v) + type bonus, near-duplicates are dropped, a loop-closure
  * goal preempts slot 0 and the list is trimmed to max_goals.
  *
- * Loop-closure lifecycle. The planner keeps one piece of state between
- * cycles: the ACTIVE loop-closure goal and the cooldown times.
+ * Repeat discount. A map cell that n frames updated (HelixCell::num_obs)
+ * counts with the weight gamma_o^n (utility.repeat_decay) in the gain terms
+ * and in the P3 seeds: the vacuity of a coarse cell is the mean of
+ * vacuity x gamma_o^n over its fine cells.
+ *
+ * Target memory (P3 and P4). The planner remembers the cluster centroids it
+ * was told about (HelixTargetMemory). noteGoalAttempt() records that the
+ * robot stood at a viewpoint of a target; after target_max_attempts attempts
+ * the target is blocked. blockGoalTarget() blocks a target at once (its goal
+ * cannot be reached). A cluster whose centroid is blocked is skipped before
+ * the max_clusters cut, so another cluster takes its place.
+ *
+ * Loop-closure lifecycle. The planner keeps this state between cycles: the
+ * ACTIVE loop-closure goal and the cooldown times.
  *   - With no active goal, the best-ranked P1 candidate preempts slot 0.
  *     The goal returned in slot 0 becomes ACTIVE.
  *   - While active, the same landmark keeps its viewpoint and keeps
@@ -69,6 +82,13 @@ struct HelixPlannerConfig {
     // ── output ──────────────────────────────────────────────────────────────
     int max_goals = 10;        ///< top-K goals returned (<= 0: no trimming)
     double risk_gate = 0.85;   ///< candidates with Risk above this are discarded
+    /// A P2-P4 candidate nearer than min_goal_dist [m] AND min_goal_yaw [rad]
+    /// to the robot pose is discarded (HelixReject::AT_ROBOT): going there
+    /// moves the camera nowhere. min_goal_dist <= 0 disables the filter.
+    /// P1 candidates are exempt: a loop-closure goal ends through its own
+    /// reach test (lc_reach_dist, lc_reach_yaw).
+    double min_goal_dist = 0.3;
+    double min_goal_yaw = 0.3490658503988659;  ///< 20 deg
 
     // ── tier switches (ablations) ───────────────────────────────────────────
     bool enable_p1 = true;  ///< loop closure
@@ -103,11 +123,17 @@ struct HelixPlannerConfig {
     int min_frontier_cluster = 5;           ///< minimum cluster size, in frontier voxels
     /// Ring radii as fractions of the sensor range. When the list is empty
     /// (or holds no finite value >= 0) the scalar below is used instead.
-    std::vector<double> frontier_standoff_factors = {0.7};
+    std::vector<double> frontier_standoff_factors = {0.25, 0.45, 0.7};
     /// Fallback single radius factor (the scalar key older configs carry).
     double frontier_standoff_factor = 0.7;
     /// Legacy rule only (no free-space layer): nav_cost <= this is traversable.
     int frontier_free_cost = 50;
+
+    // ── target memory (P3 and P4 clusters) ──────────────────────────────────
+    /// Two cluster centroids within this distance [m] are the same target.
+    double target_memory_radius = 0.5;
+    /// A target is blocked after this many attempts (0: the memory is off).
+    int target_max_attempts = 2;
 
     // ── ranking ─────────────────────────────────────────────────────────────
     double bonus_lc = 0.3;        ///< type prior, LOOP_CLOSURE
@@ -141,6 +167,7 @@ enum class HelixReject : uint8_t {
     RISK_GATE = 2,          ///< Risk > risk_gate
     NON_FINITE = 3,         ///< NaN or Inf in the pose, a term or the score
     DUPLICATE = 4,          ///< too close to a better-ranked candidate
+    AT_ROBOT = 5,           ///< within min_goal_dist and min_goal_yaw of the robot pose
 };
 
 /// How an active loop-closure goal ended.
@@ -159,7 +186,7 @@ struct HelixCandidate {
     HelixTerms terms;                 ///< seven-term breakdown (zero until scored)
     double score = 0.0;               ///< terms.total + type bonus (zero until scored)
     int target_landmark_id = -1;      ///< P1 / P2: landmark id, else -1
-    double target_vacuity = 0.0;      ///< P3: mean vacuity of the cluster, else 0
+    double target_vacuity = 0.0;      ///< P3: mean (repeat-discounted) vacuity of the cluster, else 0
 
     /// The point this viewpoint looks at (landmark position or cluster centroid).
     Eigen::Vector3d target = Eigen::Vector3d::Zero();
@@ -180,11 +207,79 @@ struct HelixCluster {
     double mean_vacuity = 0.0;     ///< mean member weight (0 for unweighted clusters)
 };
 
+// =============================================================================
+// Target memory
+// =============================================================================
+
+/**
+ * @brief Remembers the targets (cluster centroids) a robot was sent to, so
+ *        that a target it cannot finish is given up.
+ *
+ * The memory is a list of anchor points in insertion order. A point belongs
+ * to the nearest anchor within `radius` (the earlier anchor on a tie); a
+ * point with no anchor in range starts a new one. An anchor never moves.
+ *
+ *   note(p)   one more attempt at p's anchor;
+ *   block(p)  p's anchor is blocked at once (the robot cannot get there).
+ *
+ * blocked(p) is true when any anchor within `radius` of p was blocked or has
+ * at least `max_attempts` attempts. With max_attempts <= 0 the memory is off:
+ * note() and block() do nothing and blocked() is always false.
+ *
+ * Deterministic: no hashing, no randomness. Non-finite points are ignored.
+ */
+class HelixTargetMemory {
+public:
+    struct Entry {
+        Eigen::Vector3d position = Eigen::Vector3d::Zero();  ///< the anchor
+        int attempts = 0;
+        bool refused = false;  ///< blocked at once by block()
+    };
+
+    HelixTargetMemory() = default;
+    HelixTargetMemory(double radius, int max_attempts);
+
+    /// Change the parameters; the remembered targets are kept.
+    void configure(double radius, int max_attempts);
+    double radius() const { return radius_; }
+    int maxAttempts() const { return max_attempts_; }
+    bool enabled() const { return max_attempts_ > 0; }
+
+    /// One more attempt at @p target. Returns the attempts of its anchor
+    /// (0 when the memory is off).
+    int note(const Eigen::Vector3d& target);
+    /// Block @p target now.
+    void block(const Eigen::Vector3d& target);
+
+    /// Largest attempt count among the anchors within radius of @p target.
+    int attempts(const Eigen::Vector3d& target) const;
+    bool blocked(const Eigen::Vector3d& target) const;
+
+    /// Forget every target.
+    void reset() { entries_.clear(); }
+
+    size_t size() const { return entries_.size(); }
+    /// Anchors that block their neighbourhood.
+    size_t numBlocked() const;
+    const std::vector<Entry>& entries() const { return entries_; }
+
+private:
+    /// Index of the nearest anchor within radius, or -1.
+    int nearest(const Eigen::Vector3d& target) const;
+    bool blocks(const Entry& entry) const {
+        return entry.refused || entry.attempts >= max_attempts_;
+    }
+
+    double radius_ = 0.5;
+    int max_attempts_ = 2;
+    std::vector<Entry> entries_;
+};
+
 /// One cell of the coarse map level.
 struct HelixCoarseCell {
     HelixVoxelKey key;                                 ///< key on the coarse grid (origin 0)
     Eigen::Vector3d center = Eigen::Vector3d::Zero();  ///< centre of the coarse voxel
-    double vacuity = 0.0;                              ///< mean vacuity of its observed fine cells
+    double vacuity = 0.0;                              ///< mean of vacuity x repeat discount over its fine cells
     int num_cells = 0;                                 ///< observed fine cells inside
 };
 
@@ -199,6 +294,7 @@ struct HelixTierStats {
     int rejected_invalid = 0;    ///< HelixReject::INVALID_VIEWPOINT
     int rejected_risk = 0;       ///< HelixReject::RISK_GATE
     int rejected_nonfinite = 0;  ///< HelixReject::NON_FINITE
+    int rejected_at_robot = 0;   ///< HelixReject::AT_ROBOT
     int proposed = 0;            ///< best-per-target candidates sent to ranking
     int rejected_duplicate = 0;  ///< of those, dropped as duplicates
     int returned = 0;            ///< of those, in the returned list
@@ -217,6 +313,8 @@ struct HelixPlanStats {
     size_t num_frontier_clusters = 0;   ///< frontier clusters kept
     size_t num_high_vacuity_cells = 0;  ///< coarse cells with vacuity > tau_vacuity
     size_t num_vacuity_clusters = 0;    ///< vacuity clusters kept
+    size_t num_frontier_clusters_blocked = 0;  ///< frontier clusters skipped by the target memory
+    size_t num_vacuity_clusters_blocked = 0;   ///< vacuity clusters skipped by the target memory
     double total_map_vacuity = 0.0;     ///< HelixMapView::totalVacuity()
     double mean_cell_vacuity = 1.0;     ///< total / number of cells (1 for an empty map)
 
@@ -250,15 +348,29 @@ public:
     HelixPlanner();
     explicit HelixPlanner(const HelixPlannerConfig& config);
 
-    /// Replace the configuration. Loop-closure state is kept.
+    /// Replace the configuration. The loop-closure state and the remembered
+    /// targets are kept.
     void setConfig(const HelixPlannerConfig& config);
     const HelixPlannerConfig& config() const { return config_; }
 
     /// The utility evaluator built from config().utility.
     const HelixUtility& utility() const { return utility_; }
 
-    /// Forget the loop-closure state (active goal and cooldowns).
+    /// Forget the loop-closure state (active goal and cooldowns) and the
+    /// target memory.
     void reset();
+
+    // ── target memory ───────────────────────────────────────────────────────
+
+    /// The robot stood at the viewpoint of @p candidate (it reached the
+    /// goal): one more attempt at its target. P3 and P4 goals only; a P1 or
+    /// P2 goal is ignored.
+    void noteGoalAttempt(const HelixCandidate& candidate);
+    /// The goal of @p candidate cannot be reached: its target is blocked at
+    /// once. P3 and P4 goals only.
+    void blockGoalTarget(const HelixCandidate& candidate);
+    /// The remembered P3 and P4 targets.
+    const HelixTargetMemory& targetMemory() const { return targets_; }
 
     /**
      * @brief One planning cycle: generate, score, gate, rank, de-duplicate,
@@ -331,21 +443,26 @@ public:
         const std::set<uint32_t>& exclude_ids) const;
 
     /// P3 viewpoints: one group of ring samples at reobs_standoff around the
-    /// centroid of each cluster of clusterVacuity().
+    /// centroid of each cluster of clusterVacuity() that the target memory
+    /// does not block.
     std::vector<HelixCandidate> vacuityCandidates(const HelixMapView& map,
                                                   const Eigen::Isometry3d& robot_pose,
                                                   HelixPlanStats* stats = nullptr) const;
 
-    /// P4 viewpoints: one group per cluster of clusterFrontiers(), ring
-    /// samples at every radius of frontierStandoffRadii().
+    /// P4 viewpoints: one group per cluster of clusterFrontiers() that the
+    /// target memory does not block, ring samples at every radius of
+    /// frontierStandoffRadii().
     std::vector<HelixCandidate> frontierCandidates(const HelixMapView& map,
                                                    const HelixOccupancy* occ,
                                                    const Eigen::Isometry3d& robot_pose,
                                                    HelixPlanStats* stats = nullptr) const;
 
     /**
-     * @brief Validity gate, utility, risk gate and score for one candidate.
+     * @brief No-op filter, validity gate, utility, risk gate and score for
+     *        one candidate.
      *
+     * Tests in this order: finite pose, AT_ROBOT (P2-P4 only), viewpoint
+     * validity, finite terms, risk gate, finite score.
      * Fills candidate.terms and candidate.score = terms.total + type bonus.
      * @return true if the candidate survives; else @p reason says why.
      */
@@ -396,18 +513,27 @@ public:
 
     /// The coarse map level: every coarse cell (edge coarse_factor x map
     /// resolution, origin 0) that holds at least one observed fine cell with
-    /// a finite vacuity. Sorted by key. Independent of the insertion order.
-    static std::vector<HelixCoarseCell> coarseCells(const HelixMapView& map, int coarse_factor);
+    /// a finite vacuity. Its vacuity is the mean over those fine cells of
+    /// vacuity x helixRepeatDiscount(repeat_decay, num_obs); repeat_decay = 1
+    /// gives the plain mean vacuity. Sorted by key. Independent of the
+    /// insertion order.
+    static std::vector<HelixCoarseCell> coarseCells(const HelixMapView& map, int coarse_factor,
+                                                    double repeat_decay = 1.0);
 
     /**
-     * @brief P3 clusters. Seeds are the coarse cells with vacuity >
-     *        tau_vacuity, ordered by descending vacuity then key, clustered
-     *        with greedyCluster(cluster_radius, min_cluster_size,
-     *        max_clusters), weights = vacuity.
-     * @param num_seeds  optional: number of seed cells
+     * @brief P3 clusters. Seeds are the coarse cells (repeat discount
+     *        utility.repeat_decay) with vacuity > tau_vacuity, ordered by
+     *        descending vacuity then key, clustered with
+     *        greedyCluster(cluster_radius, min_cluster_size), weights =
+     *        vacuity; then keepUnblocked(memory, max_clusters).
+     * @param num_seeds    optional: number of seed cells
+     * @param memory       optional: clusters it blocks are dropped
+     * @param num_blocked  optional: number of clusters dropped
      */
     std::vector<HelixCluster> clusterVacuity(const HelixMapView& map,
-                                             size_t* num_seeds = nullptr) const;
+                                             size_t* num_seeds = nullptr,
+                                             const HelixTargetMemory* memory = nullptr,
+                                             size_t* num_blocked = nullptr) const;
 
     /**
      * @brief P4 clusters of frontier voxels.
@@ -415,16 +541,33 @@ public:
      * With @p occ: occ->frontierVoxels(robot_z + frontier_z_below,
      * robot_z + frontier_z_above). Without: the legacy surface rule
      * map.frontierCells(frontier_free_cost) at any height. Clustered with
-     * greedyCluster(frontier_cluster_radius, min_frontier_cluster,
-     * max_clusters).
+     * greedyCluster(frontier_cluster_radius, min_frontier_cluster); then
+     * keepUnblocked(memory, max_clusters).
      * @param num_frontier_cells  optional: number of frontier voxels
      * @param legacy_used         optional: true if the legacy rule ran
+     * @param memory              optional: clusters it blocks are dropped
+     * @param num_blocked         optional: number of clusters dropped
      */
     std::vector<HelixCluster> clusterFrontiers(const HelixMapView& map,
                                                const HelixOccupancy* occ,
                                                double robot_z,
                                                size_t* num_frontier_cells = nullptr,
-                                               bool* legacy_used = nullptr) const;
+                                               bool* legacy_used = nullptr,
+                                               const HelixTargetMemory* memory = nullptr,
+                                               size_t* num_blocked = nullptr) const;
+
+    /**
+     * @brief Drop the clusters whose centroid @p memory blocks, then keep
+     *        the first @p max_clusters of the rest (<= 0: all of them).
+     *
+     * The order is kept. With no memory (nullptr, or one that is off) this
+     * is the plain max_clusters cut.
+     * @param num_blocked  optional: number of clusters dropped as blocked
+     */
+    static std::vector<HelixCluster> keepUnblocked(std::vector<HelixCluster> clusters,
+                                                   const HelixTargetMemory* memory,
+                                                   int max_clusters,
+                                                   size_t* num_blocked = nullptr);
 
     /**
      * @brief Greedy single-pass clustering in the given point order.
@@ -499,6 +642,7 @@ private:
     HelixPlannerConfig config_;
     HelixUtility utility_;
     LcState lc_;
+    HelixTargetMemory targets_;
 };
 
 }  // namespace hesfm

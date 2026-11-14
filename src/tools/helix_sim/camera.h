@@ -113,7 +113,7 @@ double hashNormal(const NoiseKey& key, uint64_t pixel);
 
 enum class PixelStatus : uint8_t {
     RETURN = 0,              ///< valid noisy depth return
-    NO_RETURN = 1,           ///< no surface within range_max: free out to range_max
+    NO_RETURN = 1,           ///< no surface within range_max: no depth for this pixel
     TOO_CLOSE = 2,           ///< surface nearer than range_min
     DROPOUT_RANDOM = 3,      ///< random dropout
     DROPOUT_INCIDENCE = 4,   ///< incidence angle above the limit
@@ -153,7 +153,8 @@ struct RenderedFrame {
 
     /// Pixels with status RETURN (ascending pixel index).
     std::vector<int32_t> returns;
-    /// Pixels with status NO_RETURN (ascending): carve free space to range_max.
+    /// Pixels with status NO_RETURN (ascending). The free-space layer carves
+    /// them free out to range_max only when asked to (carve_no_return).
     std::vector<int32_t> free_rays;
 
     // ---- counts ----

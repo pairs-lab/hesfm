@@ -8,6 +8,13 @@
  * Every method (HELIX, its ablations and the baselines) runs on the same
  * three layers. They are fed by the rendered frames only.
  *
+ * Free space. One HelixOccupancy::integrateScan per frame from the noisy
+ * depth returns: every voxel between the sensor and a return is free, the
+ * voxel of the return is occupied. A pixel without a return (nothing within
+ * camera.range_max, or a dropout) integrates nothing unless
+ * LayersConfig::carve_no_return is set, in which case its ray is carved free
+ * out to the carve range.
+ *
  * Frames
  *   TRUE frame       the frame of the mesh. The dense map and the free-space
  *                    layer are built with the true pose (the protocol isolates
@@ -183,6 +190,10 @@ struct LayersConfig {
     DriftConfig drift;
     double free_space_resolution = 0.1;  ///< [m]
     double free_space_max_range = 4.5;   ///< [m] carve range (camera.range_max)
+    /// Carve the rays without a depth return free out to the carve range.
+    /// false: only the rays with a return are integrated (the protocol; see
+    /// SimConfig::free_space_carve_no_return).
+    bool carve_no_return = true;
     ObjectLayerConfig objects;
     /// A landmark is matched to the nearest ground-truth instance of its
     /// class within this distance [m] (metrics only).

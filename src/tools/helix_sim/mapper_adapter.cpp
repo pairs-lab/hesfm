@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace helix_sim {
@@ -355,6 +357,25 @@ MapQuery semanticMapQuery(const hesfm::SemanticMap& map) {
     };
 }
 
+std::string observationCountJson(const MapSnapshot& s) {
+    const auto block = [&](const std::array<std::size_t, MapSnapshot::kObsBins>& hist,
+                           long long sum, long long max) {
+        char mean[32];
+        std::snprintf(mean, sizeof(mean), "%.4f",
+                      s.num_cells > 0 ? static_cast<double>(sum) / s.num_cells : 0.0);
+        std::string out = std::string("{\"mean\": ") + mean + ", \"max\": " +
+                          std::to_string(max) + ", \"hist\": [";
+        for (std::size_t i = 0; i < hist.size(); ++i) {
+            out += (i ? ", " : "") + std::to_string(hist[i]);
+        }
+        return out + "]}";
+    };
+    return "{\"cells\": " + std::to_string(s.num_cells) + ", \"num_obs\": " +
+           block(s.num_obs_hist, s.num_obs_sum, s.num_obs_max) +
+           ", \"mapper_observation_count\": " +
+           block(s.mapper_obs_hist, s.mapper_obs_sum, s.mapper_obs_max) + "}";
+}
+
 bool writeMapCsv(const hesfm::SemanticMap& map, const std::string& path, std::string* error) {
     std::vector<std::string> rows;
     for (const auto& v : map.getCellViews()) {
@@ -512,7 +533,24 @@ InsertStats MapperAdapter::insert(const MapperFrame& frame) {
     }
     stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                    .count();
+
+    // One more frame for every cell this update touched. The mapper's own
+    // observation_count counts kernel updates (several per frame), so the
+    // frames are counted here, from the map's dirty set.
+    const double resolution = settings_.config.map.resolution;
+    for (const hesfm::SemanticMap::CellView& v : pipeline.getMap().popDirtyViews()) {
+        uint16_t& frames = frame_counts_[hesfm::helixVoxelKeyOf(
+            Eigen::Vector3d(v.x, v.y, v.z), resolution)];
+        if (frames < std::numeric_limits<uint16_t>::max()) {
+            ++frames;
+        }
+    }
     return stats;
+}
+
+uint16_t MapperAdapter::frameCount(const MapSnapshot::Key& key) const {
+    const auto it = frame_counts_.find(key);
+    return it == frame_counts_.end() ? static_cast<uint16_t>(0) : it->second;
 }
 
 void MapperAdapter::snapshot(MapSnapshot& out) const {
@@ -529,6 +567,16 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     out.num_lethal = 0;
     out.num_high_vacuity = 0;
     out.num_free = 0;
+    out.num_obs_hist.fill(0);
+    out.mapper_obs_hist.fill(0);
+    out.num_obs_max = 0;
+    out.num_obs_sum = 0;
+    out.mapper_obs_max = 0;
+    out.mapper_obs_sum = 0;
+    const auto bin = [](long long count) {
+        return static_cast<std::size_t>(std::min<long long>(
+            std::max<long long>(count, 0), static_cast<long long>(MapSnapshot::kObsBins) - 1));
+    };
 
     // Entropy of every cell: a side table, and HelixCell::entropy below.
     struct EntropyItem {
@@ -545,6 +593,11 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
             double h = cell.state.getNormalizedEntropy();
             h = std::isfinite(h) ? std::min(std::max(h, 0.0), 1.0) : 1.0;
             entropies.push_back({packKey(key), key, static_cast<float>(h)});
+            // The mapper's own counter, for the log only.
+            const long long updates = cell.state.observation_count;
+            ++out.mapper_obs_hist[bin(updates)];
+            out.mapper_obs_max = std::max(out.mapper_obs_max, updates);
+            out.mapper_obs_sum += updates;
         }
     }
     std::sort(entropies.begin(), entropies.end(),
@@ -578,10 +631,15 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
         cell.vacuity = v.vacuity;
         cell.conflict = v.conflict;
         cell.nav_cost = v.nav_cost;
-        const auto entropy = out.entropy.find(out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z)));
+        const MapSnapshot::Key key = out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z));
+        const auto entropy = out.entropy.find(key);
         if (entropy != out.entropy.end()) {
             cell.entropy = entropy->second;  // for the entropy baselines
         }
+        cell.num_obs = frameCount(key);  // frames, not the mapper's kernel updates
+        ++out.num_obs_hist[bin(cell.num_obs)];
+        out.num_obs_max = std::max<long long>(out.num_obs_max, cell.num_obs);
+        out.num_obs_sum += cell.num_obs;
         out.view.upsert(Eigen::Vector3d(v.x, v.y, v.z), cell);
         out.vacuity_sum += static_cast<double>(v.vacuity);
         out.num_high_vacuity += v.vacuity > 0.25f ? 1U : 0U;

@@ -4,7 +4,7 @@
  *
  * Implements the HELIX multi-objective utility over candidate viewpoints v:
  *
- *   U(v) =  w_IG  * IG(v)      epistemic (vacuity) gain in explored space
+ *   U(v) =  w_IG  * IG(v)      epistemic (vacuity) gain: seen surfaces + unknown space
  *         + w_SN  * SN(v)      semantic novelty (unknown space + rare classes)
  *         + w_TR  * TR(v)      task relevance of *still-uncertain* regions
  *         + w_UR  * UR(v)      expected reduction of global map vacuity
@@ -31,6 +31,15 @@
  *  - Occupancy aware (a HelixOccupancy free-space layer is given): a ray is
  *    an unknown ray only if it enters space no depth ray ever carved; known
  *    free air has risk 0 and an occupied voxel has risk 1.
+ *
+ * Repeat discount. The map's vacuity does not fall when the same evidence is
+ * fused again, so a surface would promise the same gain however often it was
+ * seen. Each cell therefore carries the number n of frames that updated it
+ * (HelixCell::num_obs) and counts in IG, SN and TR with the weight
+ * rho = gamma_o^n (HelixUtilityConfig::repeat_decay). An unknown ray counts
+ * as vacuity 1 in IG (HelixUtilityConfig::ig_counts_unknown): unobserved
+ * space is fully ignorant. repeat_decay = 1 and ig_counts_unknown = false
+ * give the gains without both rules.
  */
 
 #ifndef HESFM_HELIX_UTILITY_H
@@ -41,6 +50,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <cmath>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -60,7 +70,18 @@ struct HelixCell {
     int8_t nav_cost   = -1;   ///< evidential nav cost: -1 unknown, 0 free .. 100 lethal
     float  entropy    = 1.0f; ///< normalised Shannon entropy of the class posterior [0,1]
                               ///< (not used by HelixUtility; for entropy baselines)
+    uint16_t num_obs  = 0;    ///< frames that updated the cell (saturating);
+                              ///< 0 = not counted: no repeat discount
 };
+
+/// Repeat discount rho = repeat_decay^num_obs of a cell seen in num_obs
+/// frames. Exactly 1 for num_obs = 0 and for a decay outside (0, 1).
+inline double helixRepeatDiscount(double repeat_decay, uint16_t num_obs) {
+    if (num_obs == 0 || !(repeat_decay > 0.0) || !(repeat_decay < 1.0)) {
+        return 1.0;
+    }
+    return std::pow(repeat_decay, static_cast<double>(num_obs));
+}
 
 /**
  * @brief Sparse voxel-hash view of the evidential map.
@@ -184,6 +205,14 @@ struct HelixUtilityConfig {
     double obs_decay   = 0.9;   ///< evidential EMA decay gamma (MapConfig::evidential_ema_decay)
     double vacuity_min = 0.05;  ///< sensor vacuity floor kappa_min
 
+    /// Repeat discount gamma_o in (0, 1]: a hit cell that num_obs frames
+    /// updated counts with the weight gamma_o^num_obs in IG, SN and TR.
+    /// 1 = off. HelixUtility stores a value outside (0, 1] as 1.
+    double repeat_decay = 0.7;
+    /// IG counts every unknown ray as vacuity 1. false: IG sums the hit
+    /// cells only.
+    bool ig_counts_unknown = true;
+
     // Motion cost
     double max_distance        = 10.0; ///< distance normalization d_max [m]
     double lambda_yaw          = 0.2;  ///< yaw-change weight inside MC
@@ -251,7 +280,8 @@ public:
     HelixUtility();
     explicit HelixUtility(const HelixUtilityConfig& config);
 
-    /// Stores the config. Task-relevance weights are clamped to [0,1].
+    /// Stores the config. Task-relevance weights are clamped to [0,1] and a
+    /// repeat_decay outside (0, 1] becomes 1.
     void setConfig(const HelixUtilityConfig& config);
     const HelixUtilityConfig& config() const { return config_; }
 
@@ -294,19 +324,28 @@ public:
                                         const Eigen::Isometry3d& viewpoint);
 
     // ── individual terms (exposed for unit tests and ablation) ────────────
+    //
+    // Below, rho_j = repeatDiscount(cell j) = repeat_decay^num_obs_j.
 
-    /// IG(v) = (1/N) sum over hits of kappa_hit — visible epistemic mass.
+    /// IG(v) = (1/N) [ sum over hits of kappa_j rho_j + #unknown rays ] —
+    /// visible epistemic mass; an unknown ray has vacuity 1. Without
+    /// ig_counts_unknown the unknown rays are left out.
     double informationGain(const RayStats& rays) const;
 
-    /// SN(v) = (1/N) [ #unknown rays + sum over hits of (1 - f_class) ]
+    /// SN(v) = (1/N) [ #unknown rays + sum over hits of rho_j (1 - f_class) ]
     /// where f_c is the map-wide frequency of class c. Clamped to [0,1].
     double semanticNovelty(const RayStats& rays, const HelixMapView& map) const;
 
-    /// TR(v) = mean over hits of phi_c * u_res, with residual uncertainty
-    /// u_res = 0.5 * (kappa + (1 - confidence)) — task-relevant regions are
-    /// only rewarded while they are still uncertain (no confirmation bias).
-    /// Clamped to [0,1].
+    /// TR(v) = mean over hits of phi_c * u_res * rho_j, with residual
+    /// uncertainty u_res = 0.5 * (kappa + (1 - confidence)) — task-relevant
+    /// regions are only rewarded while they are still uncertain (no
+    /// confirmation bias). Clamped to [0,1].
     double taskRelevance(const RayStats& rays) const;
+
+    /// rho of a cell: helixRepeatDiscount(config().repeat_decay, num_obs).
+    double repeatDiscount(const HelixCell& cell) const {
+        return helixRepeatDiscount(config_.repeat_decay, cell.num_obs);
+    }
 
     /// UR(v) = (1 - gamma) * sum over distinct hit voxels of
     /// max(kappa - kappa_min, 0) / max(total map vacuity, eps):

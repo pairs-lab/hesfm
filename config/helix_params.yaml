@@ -15,12 +15,20 @@
 #
 # Every term is normalized to [0,1] before weighting (see
 # include/hesfm/helix_utility.h).
+#
+# Three rules keep the planner from hovering (include/hesfm/helix_planner.h):
+#   - repeat discount: a map cell that n frames updated counts with the weight
+#     repeat_decay^n in IG, SN, TR and in the P3 seeds, and an unknown ray
+#     counts as vacuity 1 in IG;
+#   - no-op goals: a P2-P4 viewpoint at the robot's own pose is discarded;
+#   - target memory: a P3 or P4 target is given up after target_max_attempts
+#     visits.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
 # Utility weights (HelixWeights)
 # -----------------------------------------------------------------------------
-w_ig:   1.0     # information gain: visible epistemic (vacuity) mass
+w_ig:   1.0     # information gain: visible epistemic (vacuity) mass, unknown space included
 w_sn:   0.5     # semantic novelty: unknown space + rare classes
 w_tr:   0.5     # task relevance of still-uncertain regions
 w_ur:   0.75    # expected reduction of global map vacuity
@@ -44,6 +52,14 @@ mount_offset: [0.0, 0.0, 0.0]   # sensor position in the body frame [x, y, z] [m
 obs_decay: 0.9          # evidential EMA decay gamma (MapConfig::evidential_ema_decay)
 vacuity_min: 0.05       # sensor vacuity floor kappa_min
 
+# Repeat discount. The map vacuity does not fall when the same evidence is
+# fused again, so every hit cell is weighted by repeat_decay^n in IG, SN and TR
+# (and in the P3 seeds), n = number of frames that updated the cell. The count
+# comes with the map view (HelixCell::num_obs); a view without it (n = 0, the
+# live evidential_map cloud today) gets no discount.
+repeat_decay: 0.7       # gamma_o in (0, 1]; 1.0 = off (provisional value, not tuned)
+ig_counts_unknown: true # IG counts an unknown ray as vacuity 1; false: IG sums the hit cells only
+
 # -----------------------------------------------------------------------------
 # Motion cost
 # -----------------------------------------------------------------------------
@@ -60,6 +76,8 @@ robot_radius: 0.3       # body ball for C3D averaging and the body-fit test [m]
 unknown_risk: 0.5       # rho assigned to unobserved voxels
 lethal_cost: 90         # nav_cost >= this is lethal
 risk_gate: 0.85         # candidates with Risk above this are discarded
+min_goal_dist: 0.3      # a P2-P4 candidate nearer than this [m] ... (<= 0: keep such goals)
+min_goal_yaw: 0.34906585     # ... AND this yaw [rad] (20 deg) to the robot pose is discarded: a no-op goal
 body_collision: "any_cell"      # map cells that block the body: "any_cell" (every stored voxel is a surface) or "lethal_only"
 allow_unknown_viewpoint: false  # false: a viewpoint must be in known-free space; true: unknown space is accepted too
 
@@ -119,9 +137,17 @@ frontier_z_below: -0.3          # frontier band, lower edge relative to the robo
 frontier_z_above: 0.3           # frontier band, upper edge relative to the robot altitude [m]
 frontier_cluster_radius: 0.5    # frontier voxel clustering radius [m]
 min_frontier_cluster: 5         # min frontier voxels per cluster
-frontier_standoff_factors: [0.7]  # ring radii around a frontier cluster, as fractions of sensor_range
+frontier_standoff_factors: [0.25, 0.45, 0.7]  # ring radii around a frontier cluster, as fractions of sensor_range
+                                # (1.1, 2.0 and 3.2 m at 4.5 m; one group per cluster, the best viewpoint wins)
 frontier_standoff_factor: 0.7   # single radius used only when the list above is empty
 frontier_free_cost: 50          # legacy rule only (no free-space layer): nav_cost <= this is traversable
+
+# Target memory (P3 and P4 clusters). Each time the robot reaches the goal of a
+# cluster, that is one attempt at the cluster's centroid; a target with
+# target_max_attempts attempts is blocked and its cluster is skipped. P1 and P2
+# targets are not remembered.
+target_memory_radius: 0.5       # two cluster centroids within this distance [m] are the same target
+target_max_attempts: 2          # attempts before a target is blocked (0: memory off)
 
 # -----------------------------------------------------------------------------
 # Ranking: score = U(v) + type bonus

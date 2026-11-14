@@ -72,7 +72,7 @@ struct FrameObservation {
     Eigen::Matrix3d sensor_rotation = Eigen::Matrix3d::Identity(); ///< true sensor -> world
     Eigen::Matrix3d mount_rotation = Eigen::Matrix3d::Identity();  ///< sensor -> body
     double range_min = 0.0;    ///< [m] valid range of a return
-    double range_max = 0.0;    ///< [m] a no-return ray is free out to here
+    double range_max = 0.0;    ///< [m] a return is never farther than this
 
     // ---- semantic points: the noisy returns the semantic model accepted ----
     int num_classes = 0;
@@ -85,7 +85,10 @@ struct FrameObservation {
 
     // ---- geometry ----
     std::vector<Eigen::Vector3f> returns;          ///< every noisy depth return, world
-    std::vector<Eigen::Vector3f> free_directions;  ///< unit rays with no return, world
+    /// Unit rays with no return, world. A real depth camera reports invalid
+    /// depth for them; the free-space layer ignores them unless
+    /// LayersConfig::carve_no_return is set.
+    std::vector<Eigen::Vector3f> free_directions;
     std::vector<Eigen::Vector3f> true_hits;        ///< GROUND TRUTH noise-free in-range hits
 
     /// The frame behind the vectors (valid during onFrame only).

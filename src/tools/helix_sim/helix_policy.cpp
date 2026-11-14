@@ -7,6 +7,7 @@
 
 #include "helix_sim/helix_policy.h"
 
+#include "helix_sim/executor.h"
 #include "helix_sim/json_min.h"
 
 #include <yaml-cpp/yaml.h>
@@ -92,7 +93,8 @@ std::string tierJson(const hesfm::HelixTierStats& t) {
       << ", \"proposed\": " << t.proposed << ", \"returned\": " << t.returned
       << ", \"rejected\": {\"invalid_viewpoint\": " << t.rejected_invalid
       << ", \"risk_gate\": " << t.rejected_risk << ", \"non_finite\": " << t.rejected_nonfinite
-      << ", \"duplicate\": " << t.rejected_duplicate << "}}";
+      << ", \"duplicate\": " << t.rejected_duplicate
+      << ", \"at_robot\": " << t.rejected_at_robot << "}}";
     return o.str();
 }
 
@@ -186,6 +188,14 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "use_occupancy") ok = parseValue(value, config.use_occupancy);
     else if (key == "max_goals") ok = parseValue(value, p.max_goals);
     else if (key == "risk_gate") ok = parseValue(value, p.risk_gate);
+    else if (key == "min_goal_dist") ok = parseValue(value, p.min_goal_dist);
+    else if (key == "min_goal_yaw") ok = parseValue(value, p.min_goal_yaw);
+    else if (key == "target_memory_radius") {
+        ok = parseValue(value, p.target_memory_radius) && p.target_memory_radius >= 0.0;
+    }
+    else if (key == "target_max_attempts") {
+        ok = parseValue(value, p.target_max_attempts) && p.target_max_attempts >= 0;
+    }
     else if (key == "enable_p1") ok = parseValue(value, p.enable_p1);
     else if (key == "enable_p2") ok = parseValue(value, p.enable_p2);
     else if (key == "enable_p3") ok = parseValue(value, p.enable_p3);
@@ -238,6 +248,11 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     }
     else if (key == "task_relevance") ok = parseValue(value, u.task_relevance);
     else if (key == "obs_decay") ok = parseValue(value, u.obs_decay);
+    else if (key == "repeat_decay") {
+        // gamma_o in (0, 1]; 1 switches the discount off.
+        ok = parseValue(value, u.repeat_decay) && u.repeat_decay > 0.0 && u.repeat_decay <= 1.0;
+    }
+    else if (key == "ig_counts_unknown") ok = parseValue(value, u.ig_counts_unknown);
     else if (key == "vacuity_min") ok = parseValue(value, u.vacuity_min);
     else if (key == "max_distance") ok = parseValue(value, u.max_distance);
     else if (key == "lambda_yaw") ok = parseValue(value, u.lambda_yaw);
@@ -321,8 +336,14 @@ bool loadHelixPolicyConfig(const SimConfig& config, const std::string& method_na
         }
     }
 
-    // 2. Protocol-forced keys.
-    for (const auto& kv : config.helix_forced) {
+    // 2. Protocol-forced keys, then the target memory of the simulator: one
+    //    pair of values for every method that plans on frontier clusters.
+    KeyValueList forced = config.helix_forced;
+    char radius[32];
+    std::snprintf(radius, sizeof(radius), "%.10g", config.target_memory_radius);
+    forced.emplace_back("target_memory_radius", radius);
+    forced.emplace_back("target_max_attempts", std::to_string(config.target_memory_max_attempts));
+    for (const auto& kv : forced) {
         if (!applyHelixKey(out, kv.first, kv.second, &err)) {
             return fail("helix.forced: " + err);
         }
@@ -362,6 +383,8 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << (p.enable_p4 ? "true" : "false") << "]"
       << ", \"map_resolution\": " << fixed(config.map_resolution, 4)
       << ", \"max_goals\": " << p.max_goals << ", \"risk_gate\": " << fixed(p.risk_gate, 4)
+      << ", \"min_goal_dist\": " << fixed(p.min_goal_dist, 3)
+      << ", \"min_goal_yaw\": " << fixed(p.min_goal_yaw, 6)
       << ",\n      \"weights\": {\"ig\": " << fixed(u.weights.w_ig, 4)
       << ", \"sn\": " << fixed(u.weights.w_sn, 4) << ", \"tr\": " << fixed(u.weights.w_tr, 4)
       << ", \"ur\": " << fixed(u.weights.w_ur, 4) << ", \"mc\": " << fixed(u.weights.w_mc, 4)
@@ -373,6 +396,8 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"mount_pitch_down\": " << fixed(u.sensor.mount_pitch_down, 6) << "}"
       << ",\n      \"obs_decay\": " << fixed(u.obs_decay, 4)
       << ", \"vacuity_min\": " << fixed(u.vacuity_min, 4)
+      << ", \"repeat_decay\": " << fixed(u.repeat_decay, 6)
+      << ", \"ig_counts_unknown\": " << (u.ig_counts_unknown ? "true" : "false")
       << ", \"max_distance\": " << fixed(u.max_distance, 3)
       << ", \"lambda_yaw\": " << fixed(u.lambda_yaw, 4)
       << ", \"clearance_radius\": " << fixed(u.clearance_radius, 3)
@@ -403,6 +428,8 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"min_frontier_cluster\": " << p.min_frontier_cluster
       << ", \"frontier_standoff_factors\": " << listJson(p.frontier_standoff_factors, 4)
       << ", \"frontier_standoff_factor\": " << fixed(p.frontier_standoff_factor, 4)
+      << ", \"target_memory_radius\": " << fixed(p.target_memory_radius, 3)
+      << ", \"target_max_attempts\": " << p.target_max_attempts
       << ",\n      \"bonus\": {\"loop_closure\": " << fixed(p.bonus_lc, 4)
       << ", \"object_reobservation\": " << fixed(p.bonus_reobs, 4)
       << ", \"semantic_uncertainty\": " << fixed(p.bonus_vacuity, 4)
@@ -415,6 +442,32 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
           << jsonString(config.applied[i].first + "=" + config.applied[i].second);
     }
     o << "]}";
+    return o.str();
+}
+
+TargetOutcome targetOutcome(const std::string& examined) {
+    if (examined.empty() || examined == rejectReasonName(RejectReason::STALL)) {
+        return TargetOutcome::ATTEMPT;
+    }
+    if (examined == rejectReasonName(RejectReason::NOT_NAVIGABLE)) {
+        return TargetOutcome::REFUSED;
+    }
+    return TargetOutcome::NONE;
+}
+
+std::string targetMemoryJson(const hesfm::HelixTargetMemory& memory) {
+    std::ostringstream o;
+    o << "{\"targets\": " << memory.size() << ", \"blocked\": " << memory.numBlocked() << "}";
+    return o.str();
+}
+
+std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
+                                   long long blocked_clusters) {
+    std::ostringstream o;
+    o << "{\"radius\": " << fixed(memory.radius(), 3)
+      << ", \"max_attempts\": " << memory.maxAttempts()
+      << ", \"targets\": " << memory.size() << ", \"blocked\": " << memory.numBlocked()
+      << ", \"blocked_clusters\": " << blocked_clusters << "}";
     return o.str();
 }
 
@@ -499,6 +552,7 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
         sum.rejected_invalid += t.rejected_invalid;
         sum.rejected_risk += t.rejected_risk;
         sum.rejected_nonfinite += t.rejected_nonfinite;
+        sum.rejected_at_robot += t.rejected_at_robot;
         sum.proposed += t.proposed;
         sum.rejected_duplicate += t.rejected_duplicate;
         sum.returned += t.returned;
@@ -506,6 +560,8 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
     cycles_with_lc_active_ += stats_.lc_active_landmark_id >= 0 ? 1 : 0;
     lc_activations_ += stats_.lc_activated ? 1 : 0;
     ++lc_endings_[static_cast<std::size_t>(stats_.lc_ended)];
+    blocked_vacuity_total_ += static_cast<long long>(stats_.num_vacuity_clusters_blocked);
+    blocked_frontier_total_ += static_cast<long long>(stats_.num_frontier_clusters_blocked);
     return goals;
 }
 
@@ -514,6 +570,19 @@ void HelixPolicy::onCycle(const CycleFeedback& feedback) {
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
         ++executed_by_type_[static_cast<std::size_t>(
             candidates_[static_cast<std::size_t>(executed_)].type)];
+    }
+    // Target memory: the two rules every frontier consumer follows.
+    for (std::size_t i = 0; i < feedback.examined.size() && i < candidates_.size(); ++i) {
+        switch (targetOutcome(feedback.examined[i])) {
+            case TargetOutcome::ATTEMPT:
+                planner_.noteGoalAttempt(candidates_[i]);
+                break;
+            case TargetOutcome::REFUSED:
+                planner_.blockGoalTarget(candidates_[i]);
+                break;
+            case TargetOutcome::NONE:
+                break;
+        }
     }
 }
 
@@ -532,6 +601,10 @@ std::string HelixPolicy::cycleJson() const {
       << ", \"vacuity_seeds\": " << stats_.num_high_vacuity_cells
       << ", \"vacuity_clusters\": " << stats_.num_vacuity_clusters
       << ", \"mean_cell_vacuity\": " << fixed(stats_.mean_cell_vacuity, 6)
+      << ", \"blocked_clusters\": {\"semantic_uncertainty\": "
+      << stats_.num_vacuity_clusters_blocked << ", \"frontier\": "
+      << stats_.num_frontier_clusters_blocked << "}"
+      << ", \"target_memory\": " << targetMemoryJson(planner_.targetMemory())
       << ", \"tiers\": " << tiersJson(stats_.tiers) << ", \"executed\": ";
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
         const hesfm::HelixCandidate& c = candidates_[static_cast<std::size_t>(executed_)];
@@ -558,12 +631,17 @@ std::string HelixPolicy::describeJson() const {
       << ", \"free_space\": " << ((m.free_space && config_.use_occupancy) ? "true" : "false")
       << ", \"uncertainty_signal\": \"" << (m.entropy_signal ? "entropy" : "vacuity") << "\"}"
       << ",\n    \"planner\": " << helixPlannerConfigJson(config_)
+      << ",\n    \"target_memory\": "
+      << targetMemoryResultJson(planner_.targetMemory(),
+                                blocked_vacuity_total_ + blocked_frontier_total_)
       << ",\n    \"counters\": {\"cycles\": " << cycles_
       << ", \"cycles_with_lc_active\": " << cycles_with_lc_active_
       << ", \"lc_activations\": " << lc_activations_
       << ", \"lc_ended\": {\"cleared\": " << lc_endings_[1] << ", \"reached\": "
       << lc_endings_[2] << ", \"timeout\": " << lc_endings_[3] << "}"
       << ", \"landmarks_given\": " << landmarks_given_total_
+      << ",\n      \"blocked_clusters\": {\"semantic_uncertainty\": " << blocked_vacuity_total_
+      << ", \"frontier\": " << blocked_frontier_total_ << "}"
       << ",\n      \"executed_by_tier\": {";
     for (int i = 0; i < hesfm::kHelixNumGoalTypes; ++i) {
         o << (i ? ", " : "") << "\"" << helixGoalTypeName(static_cast<hesfm::HelixGoalType>(i))

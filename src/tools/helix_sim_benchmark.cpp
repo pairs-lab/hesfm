@@ -30,12 +30,15 @@
  *                  proposes ranked goals, the executor moves the camera along
  *                  the oracle path, every frame is fused and measured. Every
  *                  policy runs on the same shared layers (helix_sim/layers.h):
- *                  simulated odometry drift, the free-space layer and the
- *                  object layer. Policies: helix_full, the ablations abl_p4,
- *                  abl_p3p4, abl_p2p3p4, abl_p1p2p3 and helix_surface
- *                  (helix_sim/helix_policy.h), the baselines nearest_frontier,
- *                  fuel_style (helix_sim/baselines.h) and entropy_ig, and
- *                  random.
+ *                  simulated odometry drift, the free-space layer (built from
+ *                  the depth returns only; --carve-no-return on also carves
+ *                  the pixels without a return) and the object layer, and
+ *                  every policy that plans on clusters keeps the same target
+ *                  memory (helix_sim/helix_policy.h). Policies: helix_full,
+ *                  the ablations abl_p4, abl_p3p4, abl_p2p3p4, abl_p1p2p3 and
+ *                  helix_surface (helix_sim/helix_policy.h), the baselines
+ *                  nearest_frontier, fuel_style (helix_sim/baselines.h) and
+ *                  entropy_ig, and random.
  *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
@@ -1386,11 +1389,18 @@ int usageRun() {
         "  --set <helix.k=v;..>   planner parameters after config/helix_params.yaml and the\n"
         "                         forced keys of the config, e.g. helix.tau_lc=0.2 (may be\n"
         "                         repeated; the tier switches belong to the method name).\n"
+        "                         The frontier baselines read the same planner parameters\n"
+        "                         (clustering, viewpoint validity, target memory), so e.g.\n"
+        "                         helix.target_max_attempts=0 switches the target memory off\n"
+        "                         for every method.\n"
         "                         objects.<key>=<value> overrides the object layer the same\n"
         "                         way, e.g. objects.loop_closure_mode=move_landmark\n"
         "  --drift-q-xy <q>       simulated odometry drift [m^2/m]: 0, 0.0125 or 0.025\n"
         "                         (default: the config's sim.drift.q_xy)\n"
         "  --objects <on|off>     run the object layer (default: the config's)\n"
+        "  --carve-no-return <on|off>  free-space layer: carve the pixels without a depth\n"
+        "                         return free out to the camera range (default: the config's\n"
+        "                         sim.free_space.carve_no_return, off in the protocol)\n"
         "  --out <dir>            output directory (default: $HELIX_SIM_RUNS_ROOT)\n"
         "  --config <yaml>        simulator protocol (default: $HELIX_SIM_CONFIG)\n"
         "  --starts <yaml>        starts file (default: helix_sim/starts_<scan>.yaml next to\n"
@@ -1425,6 +1435,7 @@ int runRun(Args& args) {
     const std::string helix_set = args.str("set");
     const std::string drift_arg = args.str("drift-q-xy");
     const std::string objects_arg = args.str("objects");
+    const std::string carve_arg = args.str("carve-no-return");
     const std::string out_dir = envOr(args, "out", "HELIX_SIM_RUNS_ROOT");
     const std::string config_path = envOr(args, "config", "HELIX_SIM_CONFIG");
     std::string starts_path = args.str("starts");
@@ -1485,6 +1496,12 @@ int runRun(Args& args) {
         config.objects_enabled = objects_arg == "on";
     } else if (!objects_arg.empty()) {
         std::fprintf(stderr, "error: --objects wants on or off\n");
+        return 2;
+    }
+    if (carve_arg == "on" || carve_arg == "off") {
+        config.free_space_carve_no_return = carve_arg == "on";
+    } else if (args.has("carve-no-return")) {
+        std::fprintf(stderr, "error: --carve-no-return wants on or off\n");
         return 2;
     }
     KeyValueList object_overrides;  // from the command line, for the result
@@ -1695,6 +1712,36 @@ int runRun(Args& args) {
     const ExecutorStats stats = executor.run(start_pose);
     const EpisodeResult result = episode.finish();
 
+    // Ground-truth diagnostic: free voxels of the free-space layer against the
+    // floor footprint of the scan (all heights, and the flight band the
+    // frontier tier reads). Counting is independent of the hash order.
+    struct FootprintCount {
+        std::size_t free = 0;
+        std::size_t outside = 0;
+    };
+    FootprintCount free_all, free_band;
+    {
+        const hesfm::HelixOccupancy& occupancy = layers.occupancy();
+        const bool have_footprint =
+            grid.footprint.size() == static_cast<std::size_t>(grid.numCells());
+        for (const auto& voxel : occupancy.voxels()) {
+            if (occupancy.state(voxel.first) != hesfm::HelixOccState::FREE) {
+                continue;
+            }
+            const Eigen::Vector3d centre = occupancy.centerOf(voxel.first);
+            int i = 0;
+            int j = 0;
+            const bool outside = have_footprint && (!grid.cellOf(centre.x(), centre.y(), i, j) ||
+                                                    grid.footprint[grid.index(i, j)] == 0);
+            const bool in_band =
+                std::fabs(centre.z() - start_pose.z) <= layers_config.frontier_band;
+            ++free_all.free;
+            free_all.outside += outside ? 1U : 0U;
+            free_band.free += in_band ? 1U : 0U;
+            free_band.outside += (in_band && outside) ? 1U : 0U;
+        }
+    }
+
     Provenance provenance;
     readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty);
     provenance.config_hash = config.hash;
@@ -1732,6 +1779,10 @@ int runRun(Args& args) {
                       static_cast<unsigned long long>(drift_seed));
         js << buf;
         js << "  \"layers\": " << layers.resultJson() << ",\n";
+        js << "  \"free_space_footprint\": {\"free_voxels\": " << free_all.free
+           << ", \"outside_footprint\": " << free_all.outside
+           << ", \"band_free_voxels\": " << free_band.free
+           << ", \"band_outside_footprint\": " << free_band.outside << "},\n";
         js << "  \"overrides\": {\"helix\": [";
         for (std::size_t i = 0; i < config.helix_overrides.size(); ++i) {
             js << (i ? ", " : "")

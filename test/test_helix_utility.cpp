@@ -1064,6 +1064,294 @@ TEST(HelixMapView, EntropyFieldAndSortedOutputs) {
     }
 }
 
+// ===========================================================================
+// Repeat discount and unknown rays in IG
+// ===========================================================================
+
+namespace {
+
+/// Hand-made ray statistics: `hits` cells plus unknown, blocked and free rays.
+HelixUtility::RayStats makeRays(const std::vector<HelixCell>& hits, int num_unknown,
+                                int num_blocked = 0, int num_free = 0) {
+    HelixUtility::RayStats rays;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        HelixUtility::RayHit hit;
+        hit.key = key(static_cast<int>(i), 0, 0);
+        hit.cell = hits[i];
+        rays.hits.push_back(hit);
+    }
+    rays.num_unknown = num_unknown;
+    rays.num_blocked = num_blocked;
+    rays.num_free = num_free;
+    rays.num_rays = static_cast<int>(hits.size()) + num_unknown + num_blocked + num_free;
+    return rays;
+}
+
+HelixCell seenCell(int cls, float confidence, float vacuity, int num_obs) {
+    HelixCell c = makeCell(cls, confidence, vacuity, 0.0f, 100);
+    c.num_obs = static_cast<uint16_t>(num_obs);
+    return c;
+}
+
+}  // namespace
+
+TEST(HelixRepeatDiscount, RhoIsDecayToThePowerOfTheFrameCount) {
+    EXPECT_EQ(HelixCell().num_obs, 0);  // not counted: no discount
+    EXPECT_DOUBLE_EQ(HelixUtilityConfig().repeat_decay, 0.7);
+    EXPECT_TRUE(HelixUtilityConfig().ig_counts_unknown);
+
+    EXPECT_EQ(helixRepeatDiscount(0.7, 0), 1.0);
+    EXPECT_DOUBLE_EQ(helixRepeatDiscount(0.7, 1), 0.7);
+    EXPECT_DOUBLE_EQ(helixRepeatDiscount(0.7, 3), 0.7 * 0.7 * 0.7);
+    EXPECT_DOUBLE_EQ(helixRepeatDiscount(0.5, 10), 1.0 / 1024.0);
+    // Off, and everything outside (0, 1): exactly 1.
+    for (double off : {1.0, 1.5, 0.0, -0.3, std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::infinity()}) {
+        EXPECT_EQ(helixRepeatDiscount(off, 7), 1.0) << off;
+    }
+    // Saturated count: tiny, finite, never negative.
+    const double tiny = helixRepeatDiscount(0.7, 65535);
+    EXPECT_GE(tiny, 0.0);
+    EXPECT_LT(tiny, 1e-300);
+
+    // The utility stores an unusable decay as 1 and keeps a usable one.
+    HelixUtilityConfig cfg;
+    cfg.repeat_decay = 0.4;
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).config().repeat_decay, 0.4);
+    for (double bad : {0.0, -1.0, 1.2, std::numeric_limits<double>::quiet_NaN()}) {
+        cfg.repeat_decay = bad;
+        EXPECT_EQ(HelixUtility(cfg).config().repeat_decay, 1.0) << bad;
+        HelixUtility util;
+        util.setConfig(cfg);
+        EXPECT_EQ(util.config().repeat_decay, 1.0) << bad;
+    }
+    cfg.repeat_decay = 0.5;
+    const HelixUtility util(cfg);
+    EXPECT_DOUBLE_EQ(util.repeatDiscount(seenCell(0, 0.5f, 0.5f, 2)), 0.25);
+    EXPECT_EQ(util.repeatDiscount(seenCell(0, 0.5f, 0.5f, 0)), 1.0);
+}
+
+TEST(HelixRepeatDiscount, GainTermsByHand) {
+    // A map whose class histogram is known: 6 cells of class 0, 2 of class 1.
+    HelixMapView view(0.1);
+    for (int i = 0; i < 6; ++i) {
+        view.upsert(view.centerOf(key(i, 0, 0)), makeCell(0, 0.5f, 0.5f, 0.0f, 100));
+    }
+    for (int i = 0; i < 2; ++i) {
+        view.upsert(view.centerOf(key(i, 5, 0)), makeCell(1, 0.5f, 0.5f, 0.0f, 100));
+    }
+    view.finalize();
+    ASSERT_DOUBLE_EQ(view.classFrequency(0), 0.75);
+    ASSERT_DOUBLE_EQ(view.classFrequency(1), 0.25);
+
+    // Three hits (seen 0, 1 and 3 times), one unclassified hit seen twice,
+    // 2 unknown rays, 1 blocked and 1 free ray: N = 8.
+    const std::vector<HelixCell> hits = {
+        seenCell(0, 0.75f, 0.5f, 0),
+        seenCell(1, 0.5f, 0.25f, 1),
+        seenCell(0, 0.25f, 0.75f, 3),
+        seenCell(-1, 0.0f, 1.0f, 2),
+    };
+    const HelixUtility::RayStats rays = makeRays(hits, 2, 1, 1);
+    ASSERT_EQ(rays.num_rays, 8);
+
+    HelixUtilityConfig cfg;
+    cfg.repeat_decay = 0.5;
+    cfg.task_relevance = {0.2, 0.8};  // unclassified: the default 0.5
+    const double rho[4] = {1.0, 0.5, 0.125, 0.25};
+
+    // IG = (sum kappa rho + N_unknown) / N.
+    const double hit_mass = 0.5 * rho[0] + 0.25 * rho[1] + 0.75 * rho[2] + 1.0 * rho[3];
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).informationGain(rays), (hit_mass + 2.0) / 8.0);
+    // SN = (N_unknown + sum rho (1 - f_c)) / N; an unclassified hit has novelty 1.
+    const double novelty = rho[0] * 0.25 + rho[1] * 0.75 + rho[2] * 0.25 + rho[3] * 1.0;
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).semanticNovelty(rays, view), (2.0 + novelty) / 8.0);
+    // TR = mean over hits of phi_c * 0.5 (kappa + 1 - confidence) * rho.
+    const double residual[4] = {0.5 * (0.5 + 0.25), 0.5 * (0.25 + 0.5), 0.5 * (0.75 + 0.75),
+                                0.5 * (1.0 + 1.0)};
+    const double phi[4] = {0.2, 0.8, 0.2, 0.5};
+    double relevance = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        relevance += phi[i] * residual[i] * rho[i];
+    }
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).taskRelevance(rays), relevance / 4.0);
+
+    // Without the unknown rays in IG: hits only.
+    cfg.ig_counts_unknown = false;
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).informationGain(rays), hit_mass / 8.0);
+    // SN always counts the unknown rays.
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).semanticNovelty(rays, view), (2.0 + novelty) / 8.0);
+
+    // UR does not depend on the observation count.
+    HelixUtilityConfig plain = cfg;
+    plain.repeat_decay = 1.0;
+    EXPECT_EQ(HelixUtility(cfg).uncertaintyReduction(rays, view),
+              HelixUtility(plain).uncertaintyReduction(rays, view));
+
+    // A surface seen more often is worth less, monotonically, in all three.
+    double last_ig = 2.0, last_sn = 2.0, last_tr = 2.0;
+    cfg.ig_counts_unknown = true;
+    const HelixUtility util(cfg);
+    for (int n : {0, 1, 2, 5, 20}) {
+        const HelixUtility::RayStats repeated =
+            makeRays(std::vector<HelixCell>(6, seenCell(1, 0.5f, 0.5f, n)), 0);
+        const double ig = util.informationGain(repeated);
+        const double sn = util.semanticNovelty(repeated, view);
+        const double tr = util.taskRelevance(repeated);
+        EXPECT_LT(ig, last_ig);
+        EXPECT_LT(sn, last_sn);
+        EXPECT_LT(tr, last_tr);
+        EXPECT_DOUBLE_EQ(ig, 0.5 * std::pow(0.5, n));
+        last_ig = ig;
+        last_sn = sn;
+        last_tr = tr;
+    }
+    // Every ray unknown: IG and SN are both 1, whatever the decay.
+    const HelixUtility::RayStats unknown = makeRays({}, 16);
+    EXPECT_DOUBLE_EQ(util.informationGain(unknown), 1.0);
+    EXPECT_DOUBLE_EQ(util.semanticNovelty(unknown, view), 1.0);
+    EXPECT_DOUBLE_EQ(util.taskRelevance(unknown), 0.0);
+}
+
+// repeat_decay = 1 and ig_counts_unknown = false are the gains as they were
+// before the discount: plain sums that never read num_obs.
+TEST(HelixRepeatDiscount, DecayOneIsTheOldBehaviourBitForBit) {
+    HelixMapView view(0.1), counted(0.1);
+    // A wall with varied cells; `counted` holds the same cells with counts.
+    int i = 0;
+    const HelixMapView::Key lo = view.keyOf(Eigen::Vector3d(1.0, -1.5, -1.0));
+    const HelixMapView::Key hi = view.keyOf(Eigen::Vector3d(1.0, 1.5, 1.0));
+    for (int iy = lo.y; iy <= hi.y; ++iy) {
+        for (int iz = lo.z; iz <= hi.z; ++iz, ++i) {
+            HelixCell cell = makeCell(i % 5 == 0 ? -1 : i % 3, 0.2f + 0.07f * (i % 11),
+                                      0.05f + 0.09f * (i % 10), 0.0f, 100);
+            view.upsert(view.centerOf(key(lo.x, iy, iz)), cell);
+            cell.num_obs = static_cast<uint16_t>(1 + i % 9);
+            counted.upsert(counted.centerOf(key(lo.x, iy, iz)), cell);
+        }
+    }
+    view.finalize();
+    counted.finalize();
+
+    HelixUtilityConfig old;
+    old.repeat_decay = 1.0;
+    old.ig_counts_unknown = false;
+    old.task_relevance = {0.2, 0.7, 0.5};
+    const HelixUtility util(old);
+    const Eigen::Isometry3d vp = poseAt(0.0, 0.0, 0.0, 0.5);
+    const Eigen::Isometry3d robot = poseAt(-0.4, 0.1, 0.0);
+    const HelixUtility::RayStats rays = util.castRays(view, vp);
+    ASSERT_GT(rays.hits.size(), 50u);
+    ASSERT_GT(rays.num_unknown, 0);  // the wall does not fill the frustum
+
+    // The old formulas, written out.
+    double vacuity_sum = 0.0;
+    double novelty_sum = static_cast<double>(rays.num_unknown);
+    double relevance_sum = 0.0;
+    for (const auto& hit : rays.hits) {
+        vacuity_sum += static_cast<double>(hit.cell.vacuity);
+        const int cls = static_cast<int>(hit.cell.pred_class);
+        novelty_sum += cls < 0 ? 1.0 : 1.0 - view.classFrequency(cls);
+        const double residual = 0.5 * (static_cast<double>(hit.cell.vacuity) +
+                                       (1.0 - static_cast<double>(hit.cell.confidence)));
+        const double phi = (cls >= 0 && cls < 3) ? old.task_relevance[cls] : 0.5;
+        relevance_sum += phi * residual;
+    }
+    EXPECT_EQ(util.informationGain(rays), vacuity_sum / rays.num_rays);
+    EXPECT_EQ(util.semanticNovelty(rays, view),
+              std::min(std::max(novelty_sum / rays.num_rays, 0.0), 1.0));
+    EXPECT_EQ(util.taskRelevance(rays),
+              std::min(std::max(relevance_sum / rays.hits.size(), 0.0), 1.0));
+
+    // The observation counts change nothing with decay 1 ...
+    const HelixTerms a = util.evaluate(view, vp, robot);
+    const HelixTerms b = util.evaluate(counted, vp, robot);
+    EXPECT_EQ(a.ig, b.ig);
+    EXPECT_EQ(a.sn, b.sn);
+    EXPECT_EQ(a.tr, b.tr);
+    EXPECT_EQ(a.ur, b.ur);
+    EXPECT_EQ(a.total, b.total);
+    // ... and lower IG, SN, TR and the total with the default decay.
+    HelixUtilityConfig discounted = old;
+    discounted.repeat_decay = 0.7;
+    const HelixTerms c = HelixUtility(discounted).evaluate(counted, vp, robot);
+    EXPECT_LT(c.ig, a.ig);
+    EXPECT_LT(c.sn, a.sn);
+    EXPECT_LT(c.tr, a.tr);
+    EXPECT_EQ(c.ur, a.ur);
+    EXPECT_LT(c.total, a.total);
+    // A view without counts (num_obs = 0) is not discounted at all.
+    const HelixTerms d = HelixUtility(discounted).evaluate(view, vp, robot);
+    EXPECT_EQ(d.ig, a.ig);
+    EXPECT_EQ(d.sn, a.sn);
+    EXPECT_EQ(d.tr, a.tr);
+}
+
+// Unknown space must outrank a surface that was already seen: the unknown
+// ray counts in IG and SN, the seen hit is discounted in IG, SN and TR.
+TEST(HelixRepeatDiscount, UnknownSpaceOutranksASeenSurface) {
+    // Towards +X a wall seen 6 times with the typical map vacuity, towards
+    // -X nothing at all (legacy semantics: every ray there is unknown).
+    HelixMapView view(0.1);
+    HelixCell wall = makeCell(0, 0.6f, 0.37f, 0.0f, 100);
+    wall.num_obs = 6;
+    buildWall(view, 1.0, -2.5, 2.5, -2.0, 2.0, wall);
+    view.finalize();
+    const Eigen::Isometry3d robot = poseAt(0.0, 0.0, 0.0, 0.0);
+    const Eigen::Isometry3d at_wall = poseAt(0.0, 0.0, 0.0, 0.0);
+    const Eigen::Isometry3d at_unknown = poseAt(0.0, 0.0, 0.0, M_PI);
+
+    HelixUtilityConfig old;
+    old.repeat_decay = 1.0;
+    old.ig_counts_unknown = false;
+    const HelixUtility before(old);
+    const HelixUtility after{HelixUtilityConfig()};
+    ASSERT_EQ(before.castRays(view, at_wall).num_unknown, 0);
+    ASSERT_TRUE(before.castRays(view, at_unknown).hits.empty());
+
+    // Gains only (MC differs by the half turn, which is the point of cause 1).
+    const auto gain = [](const HelixTerms& t, const HelixWeights& w) {
+        return w.w_ig * t.ig + w.w_sn * t.sn + w.w_tr * t.tr;
+    };
+    const HelixWeights w;
+    const HelixTerms wall_old = before.evaluate(view, at_wall, robot);
+    const HelixTerms unknown_old = before.evaluate(view, at_unknown, robot);
+    const HelixTerms wall_new = after.evaluate(view, at_wall, robot);
+    const HelixTerms unknown_new = after.evaluate(view, at_unknown, robot);
+    // Before: the unknown view has IG 0 and SN 1, the seen wall IG + SN + TR.
+    EXPECT_DOUBLE_EQ(unknown_old.ig, 0.0);
+    EXPECT_DOUBLE_EQ(unknown_old.sn, 1.0);
+    EXPECT_NEAR(wall_old.ig, 0.37, 1e-6);
+    // After: the unknown view has IG 1 and SN 1; the wall is discounted by 0.7^6.
+    EXPECT_DOUBLE_EQ(unknown_new.ig, 1.0);
+    EXPECT_DOUBLE_EQ(unknown_new.sn, 1.0);
+    const double rho = std::pow(0.7, 6);
+    EXPECT_NEAR(wall_new.ig, 0.37 * rho, 1e-6);
+    EXPECT_NEAR(wall_new.sn, wall_old.sn * rho, 1e-9);
+    EXPECT_NEAR(wall_new.tr, wall_old.tr * rho, 1e-9);
+    EXPECT_GT(gain(unknown_new, w), gain(wall_new, w) + 1.0);
+    // The margin of the unknown view over the wall grew by the whole IG weight.
+    EXPECT_GT(gain(unknown_new, w) - gain(wall_new, w),
+              gain(unknown_old, w) - gain(wall_old, w) + 1.0);
+
+    // With a free-space layer a ray is unknown only where it enters space
+    // that was never carved: here every ray leaves the carved ball.
+    HelixOccupancy occ;
+    for (int i = -3; i <= 3; ++i) {
+        for (int j = -3; j <= 3; ++j) {
+            for (int k = -3; k <= 3; ++k) {
+                const Eigen::Vector3d c((i + 0.5) * 0.1, (j + 0.5) * 0.1, (k + 0.5) * 0.1);
+                occ.integrateRay(c, c, false);  // one free voxel
+            }
+        }
+    }
+    const HelixUtility::RayStats rays = after.castRays(view, at_unknown, &occ);
+    EXPECT_TRUE(rays.hits.empty());
+    EXPECT_EQ(rays.num_unknown, rays.num_rays);
+    EXPECT_DOUBLE_EQ(after.informationGain(rays), 1.0);
+    EXPECT_DOUBLE_EQ(before.informationGain(rays), 0.0);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
