@@ -20,8 +20,13 @@
 #                                        libraries (ROS), OMP_NUM_THREADS=1 and
 #                                        HELIX_SIM_GIT_HASH; it needs no sourced
 #                                        workspace
-#   <dest>/FREEZE.txt                    where it came from and the SHA-256 of
-#                                        every file
+#   <dest>/FREEZE.txt                    where it came from, the SHA-256 of
+#                                        every file, the binary's mtime and the
+#                                        newest source (a source newer than the
+#                                        binary stops the freeze: rebuild first)
+#
+# run_helix_sim_grid.sh refuses a frozen binary that would not load the
+# libraries of <dest>/lib (its env.sh not sourced).
 #
 # HELIX_SIM_GIT_HASH = HEAD of the repository, with "+dirty" appended when a
 # tracked file is modified; files given with --ignore-dirty (default: the two
@@ -56,7 +61,7 @@ FORCE=0
 DEST=""
 
 usage() {
-    sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -81,6 +86,11 @@ if [ ${#IGNORE_DIRTY[@]} -eq 0 ]; then
 fi
 die() { echo "error: $*" >&2; exit 1; }
 [ -x "$BINARY" ] || die "$BINARY is not an executable (build it first)"
+# The binary must be built from the sources as they are: no compiled source
+# may be newer than it.
+NEWER="$(find "$REPO/src" "$REPO/include" "$REPO/CMakeLists.txt" -type f -newer "$BINARY" \
+         2>/dev/null | sed "s|^$REPO/||" | sort)"
+[ -z "$NEWER" ] || die "sources newer than $BINARY (rebuild first): $(echo $NEWER)"
 if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ] && [ "$FORCE" -ne 1 ]; then
     die "$DEST exists and is not empty (--force replaces it)"
 fi
@@ -179,6 +189,11 @@ done
     echo "git_hash $GIT_HASH"
     echo "repository $REPO"
     echo "binary_source $BINARY"
+    echo "binary_mtime $(date -u -r "$BINARY" +%Y-%m-%dT%H:%M:%SZ)"
+    echo "newest_source $(find "$REPO/src" "$REPO/include" "$REPO/CMakeLists.txt" -type f \
+        -printf '%T@ %p\n' | sort -n | tail -1 | sed "s|$REPO/||" |
+        awk '{ cmd = "date -u -d @" $1 " +%Y-%m-%dT%H:%M:%SZ"; cmd | getline t; close(cmd);
+               print t, $2 }') (not newer than the binary)"
     if [ -n "$DIRTY_FILES" ]; then
         echo "modified tracked files:"
         printf '  %s\n' $DIRTY_FILES

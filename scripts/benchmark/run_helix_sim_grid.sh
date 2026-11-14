@@ -106,6 +106,18 @@ fail() { echo "error: $*" >&2; exit 2; }
 [ -n "$POLICIES" ] || fail "--policies is required"
 [ -x "$BINARY" ] || fail "$BINARY is not an executable"
 [ -f "$CONFIG" ] || fail "$CONFIG does not exist"
+# A frozen copy (helix_sim_freeze.sh: <dest>/bin, <dest>/lib, <dest>/FREEZE.txt)
+# must load its own libraries; without its env.sh it would load the live ones.
+FROZEN_DIR="$(cd "$(dirname "$BINARY")/.." && pwd)"
+if [ -f "$FROZEN_DIR/FREEZE.txt" ] && [ -d "$FROZEN_DIR/lib" ]; then
+    for frozen_lib in "$FROZEN_DIR"/lib/*.so*; do
+        [ -e "$frozen_lib" ] || continue
+        loaded="$(ldd "$BINARY" 2>/dev/null |
+                  awk -v n="$(basename "$frozen_lib")" '$1 == n { print $3 }')"
+        [ "$loaded" = "$frozen_lib" ] || fail "the frozen binary loads $(basename "$frozen_lib") \
+from '${loaded:-nowhere}', not $frozen_lib: source $FROZEN_DIR/env.sh first"
+    done
+fi
 case "$JOBS" in ''|*[!0-9]*|0) fail "--jobs wants a positive integer" ;; esac
 case "$LABEL" in *[!A-Za-z0-9.-]*) fail "--label may hold letters, digits, '.' and '-' only" ;; esac
 for model in $SEMANTICS; do
