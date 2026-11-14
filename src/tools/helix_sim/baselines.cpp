@@ -10,6 +10,7 @@
 #include "helix_sim/executor.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -40,13 +41,16 @@ double horizontalDistance(const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
 bool parseNumber(const std::string& text, double& value) {
     char* end = nullptr;
     value = std::strtod(text.c_str(), &end);
-    return !text.empty() && end != nullptr && *end == '\0' && std::isfinite(value);
+    // No leading white space: strtod would skip it, the end test would not.
+    return !text.empty() && !std::isspace(static_cast<unsigned char>(text[0])) &&
+           end != nullptr && *end == '\0' && std::isfinite(value);
 }
 
+/// Every value with 6 significant digits (the effective value, not rounded to mm).
 std::string listJson(const std::vector<double>& values) {
     std::string out = "[";
     for (std::size_t i = 0; i < values.size(); ++i) {
-        out += (i ? ", " : "") + fixed(values[i], 3);
+        out += (i ? ", " : "") + jsonNumber(values[i]);
     }
     return out + "]";
 }
@@ -167,7 +171,7 @@ bool parseRadii(const std::string& text, std::vector<double>& radii) {
         const std::string item =
             text.substr(begin, colon == std::string::npos ? std::string::npos : colon - begin);
         double value = 0.0;
-        if (!parseNumber(item, value) || !(value > 0.0)) {
+        if (!parseNumber(item, value) || !(value >= kMinFrontierRadius)) {
             return false;
         }
         out.push_back(value);
@@ -440,7 +444,7 @@ std::unique_ptr<Policy> makeNearestFrontierPolicy(const PolicyOptions& options) 
             if (options.error != nullptr) {
                 *options.error = "nearest_frontier: bad parameter " + kv.first + "=" + kv.second +
                                  " (ranking=centroid|viewpoint, radii=r1:r2:... with every "
-                                 "radius > 0)";
+                                 "radius >= 0.05 m)";
             }
             return nullptr;
         }

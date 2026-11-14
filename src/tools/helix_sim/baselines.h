@@ -98,7 +98,11 @@ enum class FrontierRanking {
 bool parseFrontierRanking(const std::string& text, FrontierRanking& ranking);
 const char* frontierRankingName(FrontierRanking ranking);
 
-/// "r1:r2:..." -> radii (at least one, every one finite and > 0).
+/// Smallest ring radius --policy-set radii= accepts [m]: one map voxel (a
+/// smaller ring is the cluster centroid itself).
+constexpr double kMinFrontierRadius = 0.05;
+
+/// "r1:r2:..." -> radii (at least one, every one finite and >= kMinFrontierRadius).
 bool parseRadii(const std::string& text, std::vector<double>& radii);
 
 struct NearestFrontierConfig {

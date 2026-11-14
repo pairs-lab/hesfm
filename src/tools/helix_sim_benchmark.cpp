@@ -1619,6 +1619,11 @@ int runRun(Args& args) {
                              item.c_str());
                 return 2;
             }
+            if (policy_options.params.count(item.substr(0, eq)) != 0) {
+                std::fprintf(stderr, "error: --policy-set sets %s twice\n",
+                             item.substr(0, eq).c_str());
+                return 2;
+            }
             policy_options.params[item.substr(0, eq)] = item.substr(eq + 1);
         }
     }

@@ -6639,10 +6639,14 @@ TEST(HelixSimBaselines, NearestFrontierRankingAndRadiiAreSettable) {
     EXPECT_TRUE(parseRadii("1.0:1.5:0.5:2.0", radii));
     EXPECT_EQ(radii.size(), 4u);
     for (const char* bad : {"", ":", "1.0:", ":1.0", "1.0::2.0", "0", "-1", "a", "1.0;2.0",
-                            "1.0,2.0", "nan", "inf", "1.0:-0.5"}) {
+                            "1.0,2.0", "nan", "inf", "1.0:-0.5", "1e-9", "0.049", " 1.0",
+                            "1.0 ", "1.0: 2.0"}) {
         EXPECT_FALSE(parseRadii(bad, radii)) << bad;
     }
     EXPECT_EQ(radii.size(), 4u);  // a bad list leaves the radii alone
+    EXPECT_TRUE(parseRadii("0.05", radii));  // the smallest ring: one map voxel
+    EXPECT_EQ(radii, (std::vector<double>{kMinFrontierRadius}));
+    EXPECT_TRUE(parseRadii("1.0:1.5:0.5:2.0", radii));
     FrontierRanking ranking = FrontierRanking::CENTROID;
     EXPECT_TRUE(parseFrontierRanking("viewpoint", ranking));
     EXPECT_EQ(ranking, FrontierRanking::VIEWPOINT);
@@ -6752,6 +6756,12 @@ TEST(HelixSimBaselines, NearestFrontierRankingAndRadiiAreSettable) {
     EXPECT_EQ(parsed.find("ranking")->string,
               "distance robot to cluster centroid, nearest first");  // as before
     EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(2), 0.5);
+    // The effective radii are recorded unrounded.
+    const std::unique_ptr<Policy> fine = make({{"radii", "0.0525:1.25"}}, &error);
+    ASSERT_NE(fine, nullptr) << error;
+    ASSERT_TRUE(parseJson(fine->describeJson(), parsed, &error)) << error;
+    EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(0), 0.0525);
+    EXPECT_DOUBLE_EQ(parsed.find("radii")->numberAt(1), 1.25);
 }
 
 // fuel_style keeps min_coverage, speed and yaw_rate. yaw_rate = 100 rad/s
