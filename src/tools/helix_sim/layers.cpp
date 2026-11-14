@@ -482,7 +482,18 @@ hesfm::HelixLandmarkList SimLayers::landmarksInTrueFrame() const {
     return out;
 }
 
-void* SimLayers::beforePlan(const PolicyInput& /*input*/) {
+void* SimLayers::beforePlan(const PolicyInput& input) {
+    // Diagnostics: frontier voxels of the flight band, and those below the
+    // robot height (frontierKeys is sorted; the counts are order free).
+    const std::vector<hesfm::HelixOccupancy::Key> frontier = occupancy_.frontierKeys(
+        input.pose.z - config_.frontier_band, input.pose.z + config_.frontier_band);
+    std::size_t below = 0;
+    for (const hesfm::HelixOccupancy::Key& key : frontier) {
+        below += occupancy_.centerOf(key).z() < input.pose.z ? 1U : 0U;
+    }
+    stats_.frontier_voxels = frontier.size();
+    stats_.frontier_voxels_below = below;
+
     planner_.occupancy = &occupancy_;
     planner_.object_layer = config_.objects.enabled;
     planner_.landmarks = landmarksInTrueFrame();
@@ -535,6 +546,8 @@ LandmarkScore SimLayers::scoreLandmarks(bool true_frame) const {
 std::string SimLayers::cycleJson() const {
     std::ostringstream o;
     o << "{\"free_space_voxels\": " << stats_.free_space_voxels
+      << ", \"frontier_voxels\": " << stats_.frontier_voxels
+      << ", \"frontier_voxels_below\": " << stats_.frontier_voxels_below
       << ", \"landmarks\": " << stats_.landmarks_confirmed
       << ", \"tracks\": " << stats_.landmarks_total
       << ", \"max_landmark_variance\": " << fixed(stats_.max_published_variance, 6)
@@ -562,7 +575,9 @@ std::string SimLayers::resultJson() const {
       << ", \"frames\": " << stats_.frames << "}"
       << ",\n    \"free_space\": {\"resolution\": " << fixed(config_.free_space_resolution, 4)
       << ", \"max_range\": " << fixed(config_.free_space_max_range, 3)
-      << ", \"voxels\": " << stats_.free_space_voxels << "}"
+      << ", \"voxels\": " << stats_.free_space_voxels
+      << ", \"frontier_voxels_last_plan\": " << stats_.frontier_voxels
+      << ", \"frontier_voxels_below_last_plan\": " << stats_.frontier_voxels_below << "}"
       << ",\n    \"objects\": {\"enabled\": " << (oc.enabled ? "true" : "false")
       << ", \"loop_closure_mode\": \""
       << (oc.map.loop_closure_mode == hesfm::HelixLoopClosureMode::CORRECT_ROBOT

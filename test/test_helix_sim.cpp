@@ -4461,6 +4461,12 @@ TEST(HelixSimLayers, FreeSpaceComesFromTheRenderedFramesOnly) {
     EXPECT_EQ(layers.stats().ate(), 0.0);
     EXPECT_EQ(layers.stats().final_position_error, 0.0);
     EXPECT_EQ(layers.stats().robot_corrections, 0);
+    // Frontier diagnostics of the last planning step. The robot only turned
+    // in a closed room: most frontier voxels of the flight band are above the
+    // sensor height, on the top faces of the view frustums (the camera sees
+    // only 9 deg above the horizon).
+    EXPECT_GT(layers.stats().frontier_voxels, 100u);
+    EXPECT_LT(layers.stats().frontier_voxels_below, layers.stats().frontier_voxels / 4);
     // The cycle log carries the layers, before the volatile part.
     ASSERT_EQ(run.cycles.size(), 4u);
     EXPECT_NE(run.cycles[3].find("\"layers\": {\"free_space_voxels\": " +

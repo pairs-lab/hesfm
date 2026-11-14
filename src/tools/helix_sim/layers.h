@@ -187,6 +187,9 @@ struct LayersConfig {
     /// A landmark is matched to the nearest ground-truth instance of its
     /// class within this distance [m] (metrics only).
     double landmark_match_radius = 1.0;
+    /// Half height [m] of the band in which frontier voxels are counted for
+    /// the diagnostics (the default band of the planner's frontier tier).
+    double frontier_band = 0.3;
 };
 
 /// Layers of a simulator configuration (drift, carve range, object layer).
@@ -202,6 +205,16 @@ struct LandmarkScore {
 struct LayerStats {
     // ---- free space ----
     std::size_t free_space_voxels = 0;
+    /// Frontier voxels of the flight band (robot height +- frontier_band) at
+    /// the last planning step, and those of them whose centre is below the
+    /// robot height. The camera sees far below the horizon and only a few
+    /// degrees above it, so the space under the sensor height is carved
+    /// completely and its frontiers are real borders of the explored area,
+    /// while above the sensor height the top face of every view frustum is a
+    /// frontier as well. A band of real frontiers has about as many voxels
+    /// below as above.
+    std::size_t frontier_voxels = 0;
+    std::size_t frontier_voxels_below = 0;
     // ---- drift ----
     int frames = 0;
     double ate_sum_sq = 0.0;      ///< sum over frames of the squared position error
