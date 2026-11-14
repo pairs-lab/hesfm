@@ -90,6 +90,57 @@ class Compare(unittest.TestCase):
                     f.write(t)
             self.assertEqual(res.main(["compare", pa, pb]), 0)
             self.assertEqual(res.main(["compare", pa, pc]), 1)
+            # The changed metric can be ignored by its path.
+            self.assertEqual(res.main(["compare", pa, pc, "--ignore", "final.c_s"]), 0)
+            self.assertEqual(res.main(["compare", pa, pc, "--ignore", "final.c_m"]), 1)
+
+    def test_structural_compare_ignores_paths_and_new_keys(self):
+        old = {"final": {"c_s": 0.25, "list": [1, 2, {"x": 1}]}, "provenance": {"hash": "a"},
+               "volatile": {"wall": 1.0}}
+        new = {"final": {"c_s": 0.25, "list": [1, 2, {"x": 1, "added": 3}], "extra": True},
+               "provenance": {"hash": "b"}, "layers": {"carve": False},
+               "volatile": {"wall": 2.0}}
+        a, b = json.dumps(old), json.dumps(new)
+        # Strict: the provenance and every member only B has are differences.
+        strict = res.compare_structural(a, b)
+        self.assertFalse(strict["identical"])
+        self.assertEqual(strict["num_differences"], 4)
+        # Newer tool: new members are fine, the provenance is ignored.
+        report = res.compare_structural(a, b, ignore=["provenance"], new_keys_ok=True)
+        self.assertTrue(report["identical"])
+        self.assertEqual(report["new_keys_in_b"], ["final.extra", "final.list[].added", "layers"])
+        self.assertEqual(report["documents"], 1)
+        # Not symmetric: a member only A has is always a difference.
+        back = res.compare_structural(b, a, ignore=["provenance"], new_keys_ok=True)
+        self.assertFalse(back["identical"])
+        self.assertTrue(any("missing in B" in d for d in back["differences"]))
+        # A changed value, a changed length and a changed type are found.
+        for change in ({"c_s": 0.26, "list": [1, 2, {"x": 1}]}, {"c_s": 0.25, "list": [1, 2]},
+                       {"c_s": "0.25", "list": [1, 2, {"x": 1}]}, {"c_s": 0.25, "list": 3}):
+            other = dict(old, final=change)
+            report = res.compare_structural(a, json.dumps(other), new_keys_ok=True)
+            self.assertFalse(report["identical"], change)
+            self.assertEqual(report["num_differences"], 1)
+        # An ignored path that does not exist is not an error.
+        self.assertTrue(res.compare_structural(a, a, ignore=["no.such.path", "final.c_s.x"])
+                        ["identical"])
+
+    def test_structural_compare_of_json_lines(self):
+        lines_a = [json.dumps({"step": i, "c_s": 0.1 * i, "volatile": {"ms": i}}) for i in range(4)]
+        lines_b = [json.dumps({"step": i, "c_s": 0.1 * i, "map": {"cells": i},
+                               "volatile": {"ms": 9}}) for i in range(4)]
+        report = res.compare_structural("\n".join(lines_a) + "\n", "\n".join(lines_b) + "\n",
+                                        new_keys_ok=True)
+        self.assertTrue(report["identical"])
+        self.assertEqual(report["documents"], 4)
+        self.assertEqual(report["new_keys_in_b"], ["map"])
+        lines_b[2] = json.dumps({"step": 2, "c_s": 0.21, "map": {"cells": 2}})
+        report = res.compare_structural("\n".join(lines_a), "\n".join(lines_b), new_keys_ok=True)
+        self.assertFalse(report["identical"])
+        self.assertTrue(report["differences"][0].startswith("line 3: c_s"))
+        # A missing line is a difference.
+        report = res.compare_structural("\n".join(lines_a), "\n".join(lines_a[:3]))
+        self.assertFalse(report["identical"])
 
 
 class Table(unittest.TestCase):

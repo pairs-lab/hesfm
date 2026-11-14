@@ -41,9 +41,13 @@ Conventions
   estimated and the true position, lower is better), the confirmed landmarks,
   the loop-closure events, the robot corrections and the fallback rotations.
 * ``--episode-table`` prints one row per episode: the executed goals by type,
-  the goals the executor rejected by reason, the fallback rotations, the
-  landmark and drift numbers, and the median planner time per cycle (read
-  from the ``.cycles.jsonl`` next to the result; volatile).
+  the goals the executor rejected by reason, the candidates the HELIX planner
+  dropped as the robot's own pose (``at robot``), the clusters the target
+  memory skipped summed over the planning steps (``blocked``), the free voxels
+  of the free-space layer outside the floor footprint of the scan against all
+  its free voxels (``free outside``, a ground-truth diagnostic), the fallback
+  rotations, the landmark and drift numbers, and the median planner time per
+  cycle (read from the ``.cycles.jsonl`` next to the result; volatile).
 
 Usage
 -----
@@ -152,6 +156,17 @@ def median_plan_ms(result_path: str) -> Optional[float]:
     return float(np.median(values)) if values else None
 
 
+def at_robot_rejections(doc: Dict[str, Any]) -> Optional[int]:
+    """Candidates a HELIX planner dropped as the robot's own pose, over all
+    tiers and planning steps; None for a policy or a result without them."""
+    tiers = _get(doc, "policy.parameters.counters.tiers")
+    if not isinstance(tiers, dict):
+        return None
+    counts = [_get(t, "rejected.at_robot") for t in tiers.values()]
+    counts = [c for c in counts if isinstance(c, (int, float))]
+    return int(sum(counts)) if counts else None
+
+
 def episode_of(doc: Dict[str, Any], path: str,
                group_keys: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
     """One flat episode record from a result document."""
@@ -207,6 +222,15 @@ def episode_of(doc: Dict[str, Any], path: str,
         # ground-truth diagnostic: why the not_navigable goals were not navigable
         "not_navigable_cause": _get(doc, "executor.not_navigable_cause", {}) or {},
         "fallbacks": _get(doc, "executor.fallback_rotations"),
+        # hover fixes (absent in results written before them)
+        "at_robot": at_robot_rejections(doc),
+        "blocked_clusters": _get(doc, "policy.parameters.target_memory.blocked_clusters"),
+        "blocked_targets": _get(doc, "policy.parameters.target_memory.blocked"),
+        "carve_no_return": _get(doc, "layers.free_space.carve_no_return"),
+        "free_voxels": _get(doc, "free_space_footprint.free_voxels"),
+        "free_outside": _get(doc, "free_space_footprint.outside_footprint"),
+        "band_free_voxels": _get(doc, "free_space_footprint.band_free_voxels"),
+        "band_free_outside": _get(doc, "free_space_footprint.band_outside_footprint"),
         # shared layers (absent in results written before the layers existed)
         "has_layers": isinstance(doc.get("layers"), dict),
         "ate": _get(doc, "layers.drift.ate"),
@@ -533,7 +557,8 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
     """One row per episode: goals, rejections, layers and timing."""
     header = (["policy", "model"] + list(extras) +
               ["scan", "st", "seed", "steps", "path m", "C_s", "Cov.Rate", "EpAUC", "mIoU",
-               "executed goals", "rejected goals", "not navigable because", "fallb", "stop",
+               "executed goals", "rejected goals", "not navigable because", "at robot",
+               "blocked", "free outside", "fallb", "stop",
                "lmk", "max var", "LC",
                "corr", "ATE", "drift", "lmk ok", "lmk err", "s", "plan ms"])
     body = []
@@ -544,6 +569,10 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
                      _num(e["path_m"], 2), _num(e["c_s"]), _num(e["cov_rate"]),
                      _num(e["ep_auc"]), _num(e["miou_episode"]), _counts(e["goals_by_type"]),
                      _counts(e["rejected"]), _counts(e["not_navigable_cause"]),
+                     "-" if e["at_robot"] is None else str(e["at_robot"]),
+                     "-" if e["blocked_clusters"] is None else str(e["blocked_clusters"]),
+                     "-" if e["free_outside"] is None
+                     else f"{e['free_outside']}/{e['free_voxels']}",
                      "-" if e["fallbacks"] is None else str(e["fallbacks"]), e["stop"],
                      "-" if e["landmarks"] is None else str(e["landmarks"]),
                      _num(e["max_landmark_var"], 3),
@@ -579,7 +608,9 @@ EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov
                "c_s", "path_m", "steps", "frames", "stop", "stuck", "failed", "exit_code",
                "miou_episode", "wall_s", "fallbacks", "ate", "final_drift", "landmarks",
                "max_landmark_var", "lc_events", "robot_corrections", "landmark_matched",
-               "landmark_error", "plan_ms_median", "path")
+               "landmark_error", "plan_ms_median", "at_robot", "blocked_clusters",
+               "blocked_targets", "carve_no_return", "free_voxels", "free_outside",
+               "band_free_voxels", "band_free_outside", "path")
 PAIR_CSV = ("metric", "pairs", "rooms", "starts", "diff_mean", "ci_lo", "ci_hi", "replicates",
             "seed")
 
@@ -647,7 +678,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.episode_table:
         print("\nper episode (mIoU: unobserved = wrong; executed goals by type; goals the "
               "executor rejected by reason; the not_navigable ones by cause: outside the "
-              "floor footprint of the scan, too close to geometry, other; "
+              "floor footprint of the scan, too close to geometry, other; at robot = "
+              "candidates the HELIX planner dropped as the robot's own pose; blocked = "
+              "clusters the target memory skipped, summed over the planning steps; free "
+              "outside = free voxels of the free-space layer outside the floor footprint / "
+              "all its free voxels; "
               "lmk = confirmed landmarks, max var in m2, "
               "LC = loop-closure events, corr = robot corrections, ATE and final drift in m, "
               "lmk ok / err = landmarks within 1 m of a same-class instance and their mean "

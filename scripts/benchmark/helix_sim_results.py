@@ -8,8 +8,14 @@ byte for byte once that key is dropped.
 
 Subcommands
 -----------
-compare A B        compare two result JSONs, or two step logs (``.jsonl``).
-                   Exit code 0 if identical apart from ``volatile``, else 1.
+compare A B        compare two result JSONs, or two step or cycle logs
+                   (``.jsonl``). Exit code 0 if identical apart from
+                   ``volatile``, else 1. By default the texts are compared byte
+                   for byte. With ``--ignore PATH`` (a dotted path, repeatable)
+                   or ``--new-keys`` the parsed values are compared instead:
+                   the ignored paths are dropped from both sides, and with
+                   ``--new-keys`` an object member that only B has is not a
+                   difference (B was written by a newer tool).
 table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K (over
                    V_obs, and over its labelled voxels), Cov.Rate, EpAUC, mIoU
                    (unobserved = wrong / observed only), ECE, cells and ms per
@@ -21,6 +27,7 @@ table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K (ov
 Example
 -------
     python helix_sim_results.py compare run1/scene0019_00.json run2/scene0019_00.json
+    python helix_sim_results.py compare old.json new.json --new-keys --ignore provenance
     python helix_sim_results.py table runs/*.json --tsv table.tsv
 """
 
@@ -125,12 +132,98 @@ def compare_texts(a: str, b: str) -> Dict[str, Any]:
     return report
 
 
-def compare_files(path_a: str, path_b: str) -> Dict[str, Any]:
+def drop_path(doc: Any, dotted: str) -> None:
+    """Remove the member at ``dotted`` (``a.b.c``) from a parsed document, in
+    place. A path that does not exist is left alone."""
+    parts = dotted.split(".")
+    cur = doc
+    for key in parts[:-1]:
+        if not isinstance(cur, dict) or key not in cur:
+            return
+        cur = cur[key]
+    if isinstance(cur, dict):
+        cur.pop(parts[-1], None)
+
+
+def structural_differences(a: Any, b: Any, new_keys_ok: bool, path: str = "",
+                           differences: Optional[List[str]] = None,
+                           new_keys: Optional[List[str]] = None) -> Tuple[List[str], List[str]]:
+    """(paths where ``a`` and ``b`` differ, paths of members only ``b`` has).
+
+    Values are compared exactly. A member only ``b`` has is a difference
+    unless ``new_keys_ok``; a member only ``a`` has always is one.
+    """
+    differences = [] if differences is None else differences
+    new_keys = [] if new_keys is None else new_keys
+    if isinstance(a, dict) and isinstance(b, dict):
+        for key in a:
+            where = f"{path}.{key}" if path else key
+            if key not in b:
+                differences.append(where + " (missing in B)")
+            else:
+                structural_differences(a[key], b[key], new_keys_ok, where, differences, new_keys)
+        for key in b:
+            if key not in a:
+                where = f"{path}.{key}" if path else key
+                new_keys.append(where)
+                if not new_keys_ok:
+                    differences.append(where + " (missing in A)")
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            differences.append(f"{path} (length {len(a)} vs {len(b)})")
+        else:
+            for i, (x, y) in enumerate(zip(a, b)):
+                structural_differences(x, y, new_keys_ok, f"{path}[{i}]", differences, new_keys)
+    elif type(a) is not type(b) or a != b:
+        differences.append(f"{path} ({a!r} vs {b!r})")
+    return differences, new_keys
+
+
+def _documents(text: str) -> List[Any]:
+    """The JSON documents of a text: one document, or one per line."""
+    try:
+        return [json.loads(text)]
+    except ValueError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def compare_structural(a: str, b: str, ignore: Sequence[str] = (),
+                       new_keys_ok: bool = False) -> Dict[str, Any]:
+    """Compare the parsed values of two result texts (a JSON document or JSON
+    lines) apart from ``volatile``, the ``ignore`` paths and, with
+    ``new_keys_ok``, the members only ``b`` has."""
+    docs_a = [strip_volatile(d) for d in _documents(a)]
+    docs_b = [strip_volatile(d) for d in _documents(b)]
+    differences: List[str] = []
+    new_keys: List[str] = []
+    if len(docs_a) != len(docs_b):
+        differences.append(f"documents ({len(docs_a)} vs {len(docs_b)})")
+    for i, (x, y) in enumerate(zip(docs_a, docs_b)):
+        for dotted in ignore:
+            drop_path(x, dotted)
+            drop_path(y, dotted)
+        prefix = f"line {i + 1}: " if len(docs_a) > 1 else ""
+        found, new = structural_differences(x, y, new_keys_ok)
+        differences.extend(prefix + d for d in found)
+        new_keys.extend(new)
+    # One entry per new key, whatever the line or the list index.
+    names = sorted({re.sub(r"\[\d+\]", "[]", k) for k in new_keys})
+    return {"identical": not differences, "mode": "structural", "documents": len(docs_a),
+            "ignored": list(ignore), "new_keys_ok": new_keys_ok,
+            "num_differences": len(differences), "differences": differences[:20],
+            "new_keys_in_b": names}
+
+
+def compare_files(path_a: str, path_b: str, ignore: Sequence[str] = (),
+                  new_keys_ok: bool = False) -> Dict[str, Any]:
     with open(path_a, "r", encoding="utf-8") as f:
         a = f.read()
     with open(path_b, "r", encoding="utf-8") as f:
         b = f.read()
-    report = compare_texts(a, b)
+    if ignore or new_keys_ok:
+        report = compare_structural(a, b, ignore, new_keys_ok)
+    else:
+        report = compare_texts(a, b)
     report["a"] = path_a
     report["b"] = path_b
     return report
@@ -237,13 +330,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c = sub.add_parser("compare", help="compare two results apart from the volatile key")
     c.add_argument("a")
     c.add_argument("b")
+    c.add_argument("--ignore", action="append", default=[], metavar="PATH",
+                   help="dotted path dropped from both sides before comparing (repeatable); "
+                        "switches to a comparison of the parsed values")
+    c.add_argument("--new-keys", action="store_true",
+                   help="an object member that only B has is not a difference; switches to "
+                        "a comparison of the parsed values")
     t = sub.add_parser("table", help="one row per result JSON")
     t.add_argument("results", nargs="+")
     t.add_argument("--tsv", default=None, help="also write the table to this file")
     args = ap.parse_args(argv)
 
     if args.command == "compare":
-        report = compare_files(args.a, args.b)
+        report = compare_files(args.a, args.b, args.ignore, args.new_keys)
         print(json.dumps(report, indent=1))
         return 0 if report["identical"] else 1
 

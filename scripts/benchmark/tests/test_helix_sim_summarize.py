@@ -335,6 +335,17 @@ class Pairs(unittest.TestCase):
                                         "not_navigable_cause": {"outside_footprint": 3,
                                                                 "clearance": 1, "other": 0},
                                         "fallback_rotations": seed})
+                # The hover fixes: planner-side rejections, target memory, footprint.
+                doc["policy"] = {"parameters": {
+                    "target_memory": {"radius": 0.5, "max_attempts": 2, "targets": 4,
+                                      "blocked": 3, "blocked_clusters": 11 * seed},
+                    "counters": {"tiers": {
+                        "frontier": {"rejected": {"at_robot": 2, "invalid_viewpoint": 9}},
+                        "semantic_uncertainty": {"rejected": {"at_robot": 5}}}}}}
+                doc["layers"]["free_space"] = {"carve_no_return": False}
+                doc["free_space_footprint"] = {"free_voxels": 5000, "outside_footprint": 40,
+                                               "band_free_voxels": 900,
+                                               "band_outside_footprint": 6}
                 name = write_result(root, doc)
                 stem = os.path.join(root, name, name.replace("__", "_"))
                 with open(stem + ".cycles.jsonl", "w") as f:
@@ -357,6 +368,16 @@ class Pairs(unittest.TestCase):
             self.assertFalse(old["has_layers"])
             self.assertIsNone(old["ate"])
             self.assertIsNone(old["plan_ms_median"])        # no cycle log
+            # Planner-side rejections, the target memory and the footprint check.
+            self.assertEqual(e1["at_robot"], 7)
+            self.assertEqual(e1["blocked_clusters"], 11)
+            self.assertEqual(by_seed[("helix_full", 2)]["blocked_clusters"], 22)
+            self.assertEqual(e1["blocked_targets"], 3)
+            self.assertIs(e1["carve_no_return"], False)
+            self.assertEqual((e1["free_outside"], e1["free_voxels"]), (40, 5000))
+            self.assertEqual((e1["band_free_outside"], e1["band_free_voxels"]), (6, 900))
+            for key in ("at_robot", "blocked_clusters", "free_outside", "carve_no_return"):
+                self.assertIsNone(old[key])                 # an older result: no such key
 
             rows = {r["policy"]: r for r in hs.summarize_groups(episodes)}
             self.assertAlmostEqual(rows["helix_full"]["ate_mean"], 0.3)
@@ -372,6 +393,10 @@ class Pairs(unittest.TestCase):
             self.assertIn("not_navigable:4 stall:2", table)
             self.assertIn("clearance:1 outside_footprint:3", table)
             self.assertEqual(len(table.strip().splitlines()), 4)
+            header = table.splitlines()[0]
+            for column in ("at robot", "blocked", "free outside"):
+                self.assertIn(column, header)
+            self.assertIn("40/5000", table)
 
             out = io.StringIO()
             with redirect_stdout(out):
