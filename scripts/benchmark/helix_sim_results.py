@@ -13,7 +13,10 @@ compare A B        compare two result JSONs, or two step logs (``.jsonl``).
 table  R [R ...]   one row per result JSON: frames, path length, C_s, C_m, K (over
                    V_obs, and over its labelled voxels), Cov.Rate, EpAUC, mIoU
                    (unobserved = wrong / observed only), ECE, cells and ms per
-                   frame by stage. ``--tsv`` saves it.
+                   frame by stage; then the chance level of the vacuity AUPRC
+                   (the misclassification rate), the mean cell vacuity and the
+                   share of cells above 0.25, the primitive gate, and the
+                   evidence-bank statistics of an M2 run. ``--tsv`` saves it.
 
 Example
 -------
@@ -36,7 +39,10 @@ COLUMNS = ("scan", "split", "method", "model", "seed", "frames", "path_m", "full
            "stop", "c_s", "c_m", "k", "c_m_lab", "k_lab", "cov_rate", "ep_auc", "miou",
            "miou_observed",
            "classes", "acc", "ece", "brier_1mu", "auprc_vac", "cells", "ms_render",
-           "ms_semantic", "ms_mapper", "ms_snapshot", "ms_metrics", "load_start")
+           "ms_semantic", "ms_mapper", "ms_snapshot", "ms_metrics", "load_start",
+           # appended: uncertainty of the map, the 10 % primitive gate, the evidence bank (M2)
+           "chance", "cell_vac", "cell_vac_gt025", "obs_vox_vac", "drop_pct", "ms_frame",
+           "bank_miss", "bank_fallback", "angle_mean_deg", "angle_p90_deg", "range_gap_m")
 
 
 # -----------------------------------------------------------------------------
@@ -179,6 +185,17 @@ def row_of(doc: Dict[str, Any]) -> Dict[str, Any]:
         "ms_snapshot": _get(ms, "snapshot", "mean"),
         "ms_metrics": _get(ms, "metrics", "mean"),
         "load_start": load[0] if isinstance(load, list) and load else None,
+        "chance": final.get("misclass_rate"),
+        "cell_vac": final.get("mean_cell_vacuity"),
+        "cell_vac_gt025": final.get("cell_vacuity_above_025"),
+        "obs_vox_vac": final.get("mean_observed_vacuity"),
+        "drop_pct": _get(doc, "protocol", "mapper", "drop_top_uncertain_pct"),
+        "ms_frame": _get(ms, "per_frame_mean"),
+        "bank_miss": _get(doc, "semantic_model", "miss_rate"),
+        "bank_fallback": _get(doc, "semantic_model", "fallback_vertex_rate"),
+        "angle_mean_deg": _get(doc, "semantic_model", "angle_gap_mean_deg"),
+        "angle_p90_deg": _get(doc, "semantic_model", "angle_gap_p90_deg"),
+        "range_gap_m": _get(doc, "semantic_model", "range_gap_mean_m"),
     }
 
 
@@ -188,7 +205,7 @@ def _fmt(key: str, value: Any) -> str:
     if isinstance(value, float):
         if key.startswith("ms_"):
             return f"{value:.1f}"
-        if key in ("path_m", "full_path_m", "load_start"):
+        if key in ("path_m", "full_path_m", "load_start", "angle_mean_deg", "angle_p90_deg"):
             return f"{value:.2f}"
         return f"{value:.4f}"
     return str(value)
