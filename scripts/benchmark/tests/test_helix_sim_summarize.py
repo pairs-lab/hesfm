@@ -317,6 +317,68 @@ class Pairs(unittest.TestCase):
                 hs.main([root, "--bootstrap", "200", "--seed", "5"])
             self.assertEqual(again.getvalue(), text)
 
+    def test_layers_and_episode_table(self):
+        layers = {"drift": {"ate": 0.2, "final_position_error": 0.3},
+                  "objects": {"landmarks": 7, "max_landmark_variance": 0.12,
+                              "loop_closure_events": 2, "robot_corrections": 9,
+                              "landmark_error": {"matched": 5, "mean_error": 0.4}}}
+        with tempfile.TemporaryDirectory() as root:
+            for seed, ate in ((1, 0.2), (2, 0.4)):
+                doc = result_doc(seed=seed, policy="helix_full", model="bank",
+                                 extra={"drift": {"q_xy": 0.0125}})
+                doc["layers"] = json.loads(json.dumps(layers))
+                doc["layers"]["drift"]["ate"] = ate
+                doc["executor"].update({"executed_by_type": {"frontier": 3, "loop_closure": 1,
+                                                             "random": 0},
+                                        "rejected_by_reason": {"invalid": 0, "stall": 2},
+                                        "fallback_rotations": seed})
+                name = write_result(root, doc)
+                stem = os.path.join(root, name, name.replace("__", "_"))
+                with open(stem + ".cycles.jsonl", "w") as f:
+                    for ms in (10.0, 30.0, 20.0 * seed):
+                        f.write(json.dumps({"step": 1, "volatile": {"ms": {"plan": ms}}}) + "\n")
+            # A result from before the layers existed.
+            write_result(root, result_doc(seed=1, policy="random", model="bank"))
+
+            episodes, _, _ = hs.load_episodes([root])
+            by_seed = {(e["policy"], e["seed"]): e for e in episodes}
+            e1 = by_seed[("helix_full", 1)]
+            self.assertEqual(e1["extras"], {"drift_q_xy": 0.0125})
+            self.assertEqual(e1["goals_by_type"]["frontier"], 3)
+            self.assertEqual(e1["rejected"]["stall"], 2)
+            self.assertEqual((e1["fallbacks"], e1["landmarks"], e1["lc_events"]), (1, 7, 2))
+            self.assertAlmostEqual(e1["ate"], 0.2)
+            self.assertAlmostEqual(e1["plan_ms_median"], 20.0)
+            self.assertAlmostEqual(by_seed[("helix_full", 2)]["plan_ms_median"], 30.0)
+            old = by_seed[("random", 1)]
+            self.assertFalse(old["has_layers"])
+            self.assertIsNone(old["ate"])
+            self.assertIsNone(old["plan_ms_median"])        # no cycle log
+
+            rows = {r["policy"]: r for r in hs.summarize_groups(episodes)}
+            self.assertAlmostEqual(rows["helix_full"]["ate_mean"], 0.3)
+            self.assertAlmostEqual(rows["helix_full"]["fallbacks_mean"], 1.5)
+            self.assertTrue(rows["helix_full"]["has_layers"])
+            self.assertFalse(rows["random"]["has_layers"])
+            extras = hs.extra_columns(episodes)
+            text = hs.format_layers(list(rows.values()), extras)
+            self.assertIn("helix_full", text)
+            self.assertNotIn("random", text)                # no layers: no row
+            table = hs.format_episodes(episodes, extras)
+            self.assertIn("frontier:3 loop_closure:1", table)   # zero counts are dropped
+            self.assertIn("stall:2", table)
+            self.assertEqual(len(table.strip().splitlines()), 4)
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--episode-table", "--bootstrap", "10"]), 0)
+            self.assertIn("shared layers", out.getvalue())
+            self.assertIn("per episode", out.getvalue())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--bootstrap", "10"]), 0)
+            self.assertNotIn("per episode", out.getvalue())
+
     def test_no_results_is_an_error(self):
         with tempfile.TemporaryDirectory() as root:
             err = io.StringIO()

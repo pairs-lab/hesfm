@@ -36,12 +36,21 @@ Conventions
   drawn room with replacement; the statistic is the mean over the drawn
   starts. The interval is the 2.5-97.5 percentile range. Seeded.
 
+* Shared layers (results that carry a ``layers`` block): a second group table
+  gives the mean ATE_sim (RMSE over frames of the planar distance between the
+  estimated and the true position, lower is better), the confirmed landmarks,
+  the loop-closure events, the robot corrections and the fallback rotations.
+* ``--episode-table`` prints one row per episode: the executed goals by type,
+  the goals the executor rejected by reason, the fallback rotations, the
+  landmark and drift numbers, and the median planner time per cycle (read
+  from the ``.cycles.jsonl`` next to the result; volatile).
+
 Usage
 -----
     helix_sim_summarize.py ROOT [ROOT ...] [--csv groups.csv]
         [--episodes-csv episodes.csv] [--pairs-csv pairs.csv]
         [--reference helix_full] [--bootstrap 2000] [--seed 0]
-        [--group-key dotted.path ...]
+        [--group-key dotted.path ...] [--episode-table]
 """
 
 from __future__ import annotations
@@ -63,6 +72,9 @@ from pool_folds import iou_from  # noqa: E402
 MANIFEST_NAME = "grid_manifest.tsv"
 BUDGET_STOPS = ("budget_path", "budget_steps", "trajectory_end")
 PAIR_METRICS = ("cov_rate", "ep_auc", "c_s")
+# Per-episode numbers of the shared layers that get a group mean.
+LAYER_METRICS = ("ate", "final_drift", "landmarks", "max_landmark_var", "lc_events",
+                 "robot_corrections", "fallbacks", "plan_ms_median")
 
 # Extra grouping keys looked for in a result: (column name, dotted path).
 DEFAULT_GROUP_KEYS = (
@@ -121,6 +133,25 @@ def load_result(path: str) -> Optional[Dict[str, Any]]:
     return doc
 
 
+def median_plan_ms(result_path: str) -> Optional[float]:
+    """Median planner time per cycle [ms] from the cycle log next to a result."""
+    if not result_path.endswith(".json"):
+        return None
+    cycles = result_path[:-len(".json")] + ".cycles.jsonl"
+    values = []
+    try:
+        with open(cycles, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    ms = _get(json.loads(line), "volatile.ms.plan")
+                    if isinstance(ms, (int, float)):
+                        values.append(float(ms))
+    except (OSError, ValueError):
+        return None
+    return float(np.median(values)) if values else None
+
+
 def episode_of(doc: Dict[str, Any], path: str,
                group_keys: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
     """One flat episode record from a result document."""
@@ -170,6 +201,21 @@ def episode_of(doc: Dict[str, Any], path: str,
         "confusion": metrics.get("confusion"),
         "unobserved_gt": metrics.get("unobserved_gt"),
         "miou_classes": metrics.get("miou_protocol_classes"),
+        # goals
+        "goals_by_type": _get(doc, "executor.executed_by_type", {}) or {},
+        "rejected": _get(doc, "executor.rejected_by_reason", {}) or {},
+        "fallbacks": _get(doc, "executor.fallback_rotations"),
+        # shared layers (absent in results written before the layers existed)
+        "has_layers": isinstance(doc.get("layers"), dict),
+        "ate": _get(doc, "layers.drift.ate"),
+        "final_drift": _get(doc, "layers.drift.final_position_error"),
+        "landmarks": _get(doc, "layers.objects.landmarks"),
+        "max_landmark_var": _get(doc, "layers.objects.max_landmark_variance"),
+        "lc_events": _get(doc, "layers.objects.loop_closure_events"),
+        "robot_corrections": _get(doc, "layers.objects.robot_corrections"),
+        "landmark_matched": _get(doc, "layers.objects.landmark_error.matched"),
+        "landmark_error": _get(doc, "layers.objects.landmark_error.mean_error"),
+        "plan_ms_median": median_plan_ms(path),
     }
 
 
@@ -308,10 +354,11 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
             row[name] = value
         row["n"] = len(eps)
         row["rooms"] = len({e["room"] for e in eps})
-        for metric in ("cov_rate", "ep_auc", "c_s", "path_m", "steps", "wall_s"):
+        for metric in ("cov_rate", "ep_auc", "c_s", "path_m", "steps", "wall_s") + LAYER_METRICS:
             mean, std, _ = mean_std([e.get(metric) for e in eps])
             row[metric + "_mean"] = mean
             row[metric + "_std"] = std
+        row["has_layers"] = any(e.get("has_layers") for e in eps)
         row["stuck"] = sum(1 for e in eps if e["stuck"])
         row["failed"] = sum(1 for e in eps if e["failed"])
         row["bad_exit"] = sum(1 for e in eps if e["exit_code"] not in (None, 0))
@@ -457,6 +504,55 @@ def format_groups(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
     return format_aligned(header, body)
 
 
+def format_layers(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
+    """Group means of the shared-layer numbers (groups that have them)."""
+    header = (["policy", "model"] + list(extras) +
+              ["N", "ATE_sim m", "final drift m", "landmarks", "max lm var m2", "LC events",
+               "corrections", "fallbacks", "plan ms (median)"])
+    body = []
+    for r in rows:
+        if not r.get("has_layers"):
+            continue
+        body.append([r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras] +
+                    [str(r["n"]), _pm(r, "ate"), _pm(r, "final_drift"), _pm(r, "landmarks", 1),
+                     _pm(r, "max_landmark_var", 3), _pm(r, "lc_events", 1),
+                     _pm(r, "robot_corrections", 1), _pm(r, "fallbacks", 1),
+                     _pm(r, "plan_ms_median", 1)])
+    return format_aligned(header, body) if body else ""
+
+
+def _counts(counts: Dict[str, Any]) -> str:
+    """``{"frontier": 3, "stall": 0}`` -> ``frontier:3`` (zero entries dropped)."""
+    parts = [f"{k}:{v}" for k, v in sorted(counts.items()) if v]
+    return " ".join(parts) if parts else "-"
+
+
+def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
+    """One row per episode: goals, rejections, layers and timing."""
+    header = (["policy", "model"] + list(extras) +
+              ["scan", "st", "seed", "steps", "path m", "C_s", "Cov.Rate", "EpAUC", "mIoU",
+               "executed goals", "rejected goals", "fallb", "stop", "lmk", "max var", "LC",
+               "corr", "ATE", "drift", "lmk ok", "lmk err", "s", "plan ms"])
+    body = []
+    for e in sorted(episodes, key=lambda e: (group_key(e, extras), e["scan"], e["start"],
+                                             e["seed"])):
+        body.append([e["policy"], e["model"]] + [str(e["extras"].get(k, "-")) for k in extras] +
+                    [e["scan"], str(e["start"]), str(e["seed"]), str(e["steps"]),
+                     _num(e["path_m"], 2), _num(e["c_s"]), _num(e["cov_rate"]),
+                     _num(e["ep_auc"]), _num(e["miou_episode"]), _counts(e["goals_by_type"]),
+                     _counts(e["rejected"]),
+                     "-" if e["fallbacks"] is None else str(e["fallbacks"]), e["stop"],
+                     "-" if e["landmarks"] is None else str(e["landmarks"]),
+                     _num(e["max_landmark_var"], 3),
+                     "-" if e["lc_events"] is None else str(e["lc_events"]),
+                     "-" if e["robot_corrections"] is None else str(e["robot_corrections"]),
+                     _num(e["ate"], 3), _num(e["final_drift"], 3),
+                     "-" if e["landmark_matched"] is None else str(e["landmark_matched"]),
+                     _num(e["landmark_error"], 3), _num(e["wall_s"], 1),
+                     _num(e["plan_ms_median"], 1)])
+    return format_aligned(header, body)
+
+
 def format_pairs(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
     header = (["policy", "reference", "model"] + list(extras) +
               ["metric", "pairs", "rooms", "starts", "diff", "95% CI"])
@@ -473,10 +569,14 @@ def format_pairs(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
 GROUP_CSV = ("n", "rooms", "cov_rate_mean", "cov_rate_std", "ep_auc_mean", "ep_auc_std",
              "c_s_mean", "c_s_std", "path_m_mean", "path_m_std", "steps_mean", "steps_std",
              "stuck", "failed", "bad_exit", "missing", "miou_pooled", "miou_pooled_observed",
-             "acc_pooled", "miou_classes", "wall_s_mean", "wall_s_std")
+             "acc_pooled", "miou_classes", "wall_s_mean", "wall_s_std", "ate_mean", "ate_std",
+             "final_drift_mean", "landmarks_mean", "max_landmark_var_mean", "lc_events_mean",
+             "robot_corrections_mean", "fallbacks_mean", "plan_ms_median_mean")
 EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov_rate", "ep_auc",
                "c_s", "path_m", "steps", "frames", "stop", "stuck", "failed", "exit_code",
-               "miou_episode", "wall_s", "path")
+               "miou_episode", "wall_s", "fallbacks", "ate", "final_drift", "landmarks",
+               "max_landmark_var", "lc_events", "robot_corrections", "landmark_matched",
+               "landmark_error", "plan_ms_median", "path")
 PAIR_CSV = ("metric", "pairs", "rooms", "starts", "diff_mean", "ci_lo", "ci_hi", "replicates",
             "seed")
 
@@ -513,6 +613,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--group-key", action="append", default=[],
                     help="extra dotted path of the result to group on (repeatable); its "
                          "column is named after the last component")
+    ap.add_argument("--episode-table", action="store_true",
+                    help="also print one row per episode: goals by type, rejections, "
+                         "landmarks, drift and timing")
     args = ap.parse_args(argv)
 
     group_keys = list(DEFAULT_GROUP_KEYS) + [(k.split(".")[-1], k) for k in args.group_key]
@@ -533,6 +636,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("mean +- sample std over episodes; mIoU pooled over the summed confusion matrices "
           "(unobserved = wrong); higher is better\n")
     sys.stdout.write(format_groups(groups, extras))
+    layers = format_layers(groups, extras)
+    if layers:
+        print("\nshared layers, mean +- sample std over episodes (ATE_sim: lower is better; "
+              "plan ms is volatile)")
+        sys.stdout.write(layers)
+    if args.episode_table:
+        print("\nper episode (mIoU: unobserved = wrong; executed goals by type; goals the "
+              "executor rejected by reason; lmk = confirmed landmarks, max var in m2, "
+              "LC = loop-closure events, corr = robot corrections, ATE and final drift in m, "
+              "lmk ok / err = landmarks within 1 m of a same-class instance and their mean "
+              "error in m; s and plan ms are volatile)")
+        sys.stdout.write(format_episodes(episodes, extras))
     if missing:
         print("\nmissing results (expected by a manifest, no result JSON):")
         for row in missing:
