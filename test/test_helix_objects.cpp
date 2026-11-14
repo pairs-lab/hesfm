@@ -955,6 +955,261 @@ TEST(HelixObjectMapTest, LoopClosureFlagUsesConfiguredThreshold) {
 }
 
 // =============================================================================
+// Landmark map: loop-closure correction
+// =============================================================================
+
+namespace {
+
+HelixObjectMapConfig correctRobotConfig() {
+    HelixObjectMapConfig cfg;
+    cfg.loop_closure_mode = HelixLoopClosureMode::CORRECT_ROBOT;
+    return cfg;
+}
+
+}  // namespace
+
+// The default mode is today's behaviour: the landmark takes the landmark and
+// the drift share, and nothing is reported for the robot.
+TEST(HelixObjectLoopClosureTest, DefaultModeMovesTheLandmark) {
+    EXPECT_EQ(HelixObjectMapConfig().loop_closure_mode, HelixLoopClosureMode::MOVE_LANDMARK);
+    HelixObjectMap map;
+    double t = 0.0;
+    const Eigen::Vector3d truth(0.0, 3.0, 0.0);
+    const uint32_t id = seedLandmark(map, truth, 3, 0.05, 3, t);
+    drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 10.0);
+    t += 30.0;
+    const Eigen::Vector3d before = map.findTrack(id)->position;
+    const Eigen::Matrix3d P = map.findTrack(id)->P;
+    const Eigen::Matrix3d D = map.findTrack(id)->D;
+
+    const ObjectDetection det = makeDetection(truth + Eigen::Vector3d(0.4, -0.2, 0.0), 3, 0.05);
+    const HelixObjectUpdateResult r = map.update({det}, t);
+    ASSERT_EQ(r.events.size(), 1u);
+    const HelixAssociationEvent& ev = r.events[0];
+    const Eigen::Matrix3d S_inv = (P + D + det.R).inverse();
+    EXPECT_FALSE(r.has_robot_correction);
+    EXPECT_TRUE(r.robot_correction.isZero());
+    EXPECT_FALSE(ev.anchor);
+    EXPECT_TRUE(ev.robot_share.isZero());
+    EXPECT_TRUE(ev.prior_shift.isZero());
+    EXPECT_TRUE(ev.landmark_share.isApprox((P + D) * S_inv * ev.innovation, 1e-12));
+    EXPECT_TRUE(ev.measurement_share.isApprox(det.R * S_inv * ev.innovation, 1e-12));
+    EXPECT_LT((ev.landmark_share + ev.robot_share + ev.measurement_share - ev.innovation).norm(),
+              1e-12);
+    EXPECT_LT((map.findTrack(id)->position - (before + ev.landmark_share)).norm(), 1e-15);
+}
+
+// nu = P S^-1 nu + D S^-1 nu + R S^-1 nu: the landmark moves by the first
+// share only and the second is reported for the robot.
+TEST(HelixObjectLoopClosureTest, CorrectRobotSplitsTheInnovation) {
+    HelixObjectMap map(correctRobotConfig());
+    HelixObjectMap reference;  // MOVE_LANDMARK, same history
+    double t = 0.0, t_ref = 0.0;
+    const Eigen::Vector3d truth(0.0, 3.0, 0.0);
+    const uint32_t id = seedLandmark(map, truth, 3, 0.05, 3, t);
+    seedLandmark(reference, truth, 3, 0.05, 3, t_ref);
+    drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 6.0);
+    drive(reference, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 6.0);
+    t += 30.0;
+
+    const Eigen::Vector3d before = map.findTrack(id)->position;
+    const Eigen::Matrix3d P = map.findTrack(id)->P;
+    const Eigen::Matrix3d D = map.findTrack(id)->D;
+    ASSERT_GT(maxDiag(D), 0.0);
+    const ObjectDetection det = makeDetection(truth + Eigen::Vector3d(0.3, 0.2, -0.05), 3, 0.2);
+    const Eigen::Matrix3d S = P + D + det.R;
+    const Eigen::Matrix3d S_inv = S.inverse();
+    const Eigen::Vector3d nu = det.centroid - before;
+
+    const HelixObjectUpdateResult r = map.update({det}, t);
+    const HelixObjectUpdateResult r_ref = reference.update({det}, t);
+    ASSERT_EQ(r.events.size(), 1u);
+    const HelixAssociationEvent& ev = r.events[0];
+    EXPECT_TRUE(ev.anchor);
+    EXPECT_TRUE(ev.innovation.isApprox(nu, 1e-15));
+    EXPECT_TRUE(ev.landmark_share.isApprox(P * S_inv * nu, 1e-12));
+    EXPECT_TRUE(ev.robot_share.isApprox(D * S_inv * nu, 1e-12));
+    EXPECT_TRUE(ev.measurement_share.isApprox(det.R * S_inv * nu, 1e-12));
+    // The three shares are all of the innovation, and each is a real part.
+    EXPECT_LT((ev.landmark_share + ev.robot_share + ev.measurement_share - nu).norm(), 1e-12);
+    EXPECT_GT(ev.landmark_share.norm(), 1e-3);
+    EXPECT_GT(ev.robot_share.norm(), 1e-3);
+    EXPECT_GT(ev.measurement_share.norm(), 1e-3);
+    EXPECT_TRUE(ev.robot_share_cov.isApprox(D - D * S_inv * D, 1e-12));
+    EXPECT_GE(minEigenvalue(ev.robot_share_cov), -1e-12);
+    EXPECT_TRUE(ev.prior_shift.isZero());
+
+    // The result carries the same correction.
+    EXPECT_TRUE(r.has_robot_correction);
+    EXPECT_EQ(r.robot_correction_landmark, id);
+    EXPECT_TRUE(r.robot_correction.isApprox(ev.robot_share, 1e-15));
+    EXPECT_TRUE(r.robot_correction_cov.isApprox(ev.robot_share_cov, 1e-15));
+
+    // The landmark received only its own share.
+    EXPECT_LT((map.findTrack(id)->position - (before + P * S_inv * nu)).norm(), 1e-12);
+    // Landmark share + robot share = what MOVE_LANDMARK gives the landmark.
+    ASSERT_EQ(r_ref.events.size(), 1u);
+    EXPECT_LT((ev.landmark_share + ev.robot_share - r_ref.events[0].landmark_share).norm(),
+              1e-12);
+    // The published covariance does not depend on the mode.
+    EXPECT_TRUE(map.findTrack(id)->D.isZero());
+    EXPECT_TRUE(map.findTrack(id)->P.isApprox(reference.tracks()[0].P, 1e-12));
+}
+
+// No drift since the last sighting: nothing is attributed to the robot and
+// the update equals MOVE_LANDMARK.
+TEST(HelixObjectLoopClosureTest, WithoutDriftNothingGoesToTheRobot) {
+    HelixObjectMap map(correctRobotConfig());
+    HelixObjectMap reference;
+    double t = 0.0, t_ref = 0.0;
+    const Eigen::Vector3d truth(1.0, 2.0, 0.5);
+    const uint32_t id = seedLandmark(map, truth, 3, 0.05, 2, t);
+    seedLandmark(reference, truth, 3, 0.05, 2, t_ref);
+    ASSERT_TRUE(map.findTrack(id)->D.isZero());
+
+    const ObjectDetection det = makeDetection(truth + Eigen::Vector3d(0.05, -0.03, 0.01), 3, 0.05);
+    const HelixObjectUpdateResult r = map.update({det}, t);
+    reference.update({det}, t);
+    ASSERT_EQ(r.events.size(), 1u);
+    EXPECT_FALSE(r.has_robot_correction);
+    EXPECT_TRUE(r.robot_correction.isZero());
+    EXPECT_FALSE(r.events[0].anchor);
+    EXPECT_TRUE(r.events[0].robot_share.isZero());
+    EXPECT_LT((r.events[0].landmark_share + r.events[0].measurement_share -
+               r.events[0].innovation).norm(), 1e-12);
+    EXPECT_LT((map.findTrack(id)->position - reference.tracks()[0].position).norm(), 1e-15);
+}
+
+// A well-localised landmark seen again after a long drive: the offset of the
+// detection is the odometry drift, and one re-observation recovers it.
+TEST(HelixObjectLoopClosureTest, RecoversAPureDriftOffsetFromOneReobservation) {
+    HelixObjectMap map(correctRobotConfig());
+    double t = 0.0;
+    const Eigen::Vector3d truth(0.0, 3.0, 0.0);
+    const uint32_t id = seedLandmark(map, truth, 3, 0.02, 6, t);
+    const Eigen::Vector3d stored = map.findTrack(id)->position;
+    Eigen::Vector3d p = drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 15.0);
+    drive(map, p, -Eigen::Vector3d::UnitX(), 15.0);
+    t += 60.0;
+
+    const Eigen::Vector3d drift(0.6, -0.5, 0.0);  // error of the pose estimate
+    const HelixObjectUpdateResult r = map.update({makeDetection(truth + drift, 3, 0.02)}, t);
+    ASSERT_TRUE(r.has_robot_correction);
+    ASSERT_EQ(r.events.size(), 1u);
+    EXPECT_TRUE(r.events[0].loop_closure);
+    EXPECT_LT((r.robot_correction - drift).norm(), 0.02) << r.robot_correction.transpose();
+    // The landmark stayed where it was mapped.
+    EXPECT_LT((map.findTrack(id)->position - stored).norm(), 0.01);
+    // The drift left after the correction is far smaller than before it.
+    EXPECT_LT(maxDiag(r.robot_correction_cov), 0.01 * r.events[0].max_drift_var);
+
+    // With the corrected pose the next detection lands on the landmark.
+    drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 0.5);
+    t += 1.0;
+    const Eigen::Vector3d residual = drift - r.robot_correction;
+    const HelixObjectUpdateResult r2 = map.update({makeDetection(truth + residual, 3, 0.02)}, t);
+    ASSERT_EQ(r2.events.size(), 1u);
+    EXPECT_LT(r2.events[0].innovation.norm(), 0.02);
+    EXPECT_LT(r2.robot_correction.norm(), 0.02);
+}
+
+// Three landmarks with the same drift seen in one frame give ONE correction
+// (the anchor's), not three: the others are fused against the corrected
+// robot position.
+TEST(HelixObjectLoopClosureTest, OneCorrectionPerFrameFromTheMostDriftedLandmark) {
+    HelixObjectMap map(correctRobotConfig());
+    double t = 0.0;
+    const std::vector<Eigen::Vector3d> truth = {Eigen::Vector3d(0.0, 3.0, 0.0),
+                                                Eigen::Vector3d(3.0, 3.0, 0.0),
+                                                Eigen::Vector3d(6.0, 4.0, 0.0)};
+    std::vector<uint32_t> ids;
+    for (int k = 0; k < 4; ++k) {
+        std::vector<ObjectDetection> dets;
+        for (const auto& p : truth) dets.push_back(makeDetection(p, 3, 0.02));
+        const HelixObjectUpdateResult r = map.update(dets, t);
+        ids.assign(r.detection_landmark.begin(), r.detection_landmark.end());
+        t += 0.5;
+    }
+    ASSERT_EQ(map.size(), 3u);
+    Eigen::Vector3d p = drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 12.0);
+    drive(map, p, -Eigen::Vector3d::UnitX(), 12.0);
+    t += 60.0;
+
+    // The landmark with the largest accumulated drift before the update.
+    uint32_t most_drifted = 0;
+    double largest = -1.0;
+    for (const HelixObjectTrack& track : map.tracks()) {
+        if (maxDiag(track.D) > largest) {
+            largest = maxDiag(track.D);
+            most_drifted = track.id;
+        }
+    }
+
+    const Eigen::Vector3d drift(0.5, 0.3, 0.0);
+    std::vector<ObjectDetection> dets;
+    for (const auto& q : truth) dets.push_back(makeDetection(q + drift, 3, 0.02));
+    const HelixObjectUpdateResult r = map.update(dets, t);
+    ASSERT_EQ(r.events.size(), 3u);
+    ASSERT_TRUE(r.has_robot_correction);
+    EXPECT_LT((r.robot_correction - drift).norm(), 0.03) << r.robot_correction.transpose();
+    int anchors = 0;
+    for (const HelixAssociationEvent& ev : r.events) {
+        anchors += ev.anchor ? 1 : 0;
+        EXPECT_LT((ev.landmark_share + ev.robot_share + ev.measurement_share - ev.innovation)
+                      .norm(), 1e-12);
+        EXPECT_LT((ev.robot_share - r.robot_correction).norm(), 1e-12);
+        EXPECT_TRUE(ev.prior_shift.isZero());  // all were last seen at the same odometer
+    }
+    EXPECT_EQ(anchors, 1);
+    EXPECT_EQ(r.robot_correction_landmark, most_drifted);
+    // No landmark was dragged into the drifted frame.
+    for (size_t k = 0; k < truth.size(); ++k) {
+        EXPECT_LT((map.findTrack(ids[k])->position - truth[k]).norm(), 0.03);
+        EXPECT_TRUE(map.findTrack(ids[k])->D.isZero());
+    }
+}
+
+// A landmark first mapped at the end of the drifted stretch was mapped in the
+// drifted frame: it moves with the robot when the loop closes. A landmark
+// born in the closing frame is created in the corrected frame.
+TEST(HelixObjectLoopClosureTest, LandmarksMappedDuringTheDriftFollowTheCorrection) {
+    HelixObjectMap map(correctRobotConfig());
+    double t = 0.0;
+    const Eigen::Vector3d truth_a(0.0, 3.0, 0.0);
+    const Eigen::Vector3d truth_b(2.0, -3.0, 0.0);
+    const Eigen::Vector3d truth_c(-2.0, -2.0, 0.0);
+    const uint32_t a = seedLandmark(map, truth_a, 3, 0.02, 6, t);
+
+    // 10 m out and back; the pose estimate is now off by `drift`.
+    Eigen::Vector3d p = drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 10.0);
+    p = drive(map, p, -Eigen::Vector3d::UnitX(), 10.0);
+    t += 60.0;
+    const Eigen::Vector3d drift(0.5, -0.4, 0.0);
+
+    // B is mapped now, in the drifted frame, without A in view.
+    const uint32_t b = seedLandmark(map, truth_b + drift, 3, 0.02, 3, t);
+    drive(map, p, Eigen::Vector3d::UnitX(), 0.5);
+    t += 5.0;
+
+    // The loop closes on A; C is seen for the first time in the same frame.
+    const HelixObjectUpdateResult r =
+        map.update({makeDetection(truth_a + drift, 3, 0.02),
+                    makeDetection(truth_c + drift, 3, 0.02)}, t);
+    ASSERT_TRUE(r.has_robot_correction);
+    EXPECT_EQ(r.robot_correction_landmark, a);
+    EXPECT_LT((r.robot_correction - drift).norm(), 0.03);
+    ASSERT_EQ(r.new_ids.size(), 1u);
+
+    // B was last seen 20.0 m into A's 20.5 m drift path.
+    const double w = 20.0 / 20.5;
+    EXPECT_LT((map.findTrack(b)->position - (truth_b + drift - w * r.robot_correction)).norm(),
+              1e-9);
+    EXPECT_LT((map.findTrack(b)->position - truth_b).norm(), 0.05);
+    EXPECT_LT((map.findTrack(a)->position - truth_a).norm(), 0.02);
+    EXPECT_LT((map.findTrack(r.new_ids[0])->position - truth_c).norm(), 0.03);
+}
+
+// =============================================================================
 // Landmark map: misses
 // =============================================================================
 

@@ -34,6 +34,20 @@
  *     landmark RELATIVE to the current robot pose expressed in map axes; it
  *     is not a world-frame marginal. Re-observing the landmark resets D_j.
  *
+ *  4. Loop-closure correction (HelixObjectMapConfig::loop_closure_mode). A
+ *     re-observation has the innovation nu = z - mu and S = P_plus + D + R.
+ *     nu splits exactly into three shares:
+ *
+ *         P_plus S^-1 nu   error of the stored landmark
+ *         D      S^-1 nu   odometry drift accumulated since the last sighting
+ *         R      S^-1 nu   noise of this measurement
+ *
+ *     MOVE_LANDMARK (default) moves the landmark by the first two shares:
+ *     the landmark is re-anchored to the drifted robot frame and the robot
+ *     pose is left alone. CORRECT_ROBOT gives the landmark only its own
+ *     share and reports the drift share as a correction of the robot
+ *     position, which the caller must subtract from its pose estimate.
+ *
  * Conventions:
  *  - Every detection centroid is in the map frame, computed by the caller
  *    with the robot's ESTIMATED pose (never the sensor frame).
@@ -385,6 +399,19 @@ struct HelixObjectTrack {
     Eigen::Matrix3d publishedCovariance() const { return P + D; }
 };
 
+/// What a re-observation does with the drift share of the innovation.
+enum class HelixLoopClosureMode : uint8_t {
+    /// The landmark absorbs the drift share (it is re-anchored to the drifted
+    /// robot frame). The robot pose is never corrected. Used by the live node.
+    MOVE_LANDMARK = 0,
+    /// The landmark receives only its own share; the drift share is reported
+    /// in HelixObjectUpdateResult::robot_correction. One correction per
+    /// update() call, taken from the ANCHOR: the fused association with the
+    /// largest drift (max diagonal of D; the first in detection order wins a
+    /// tie). See HelixObjectMap::update.
+    CORRECT_ROBOT = 1,
+};
+
 /// Parameters of HelixObjectMap.
 struct HelixObjectMapConfig {
     // ---- drift growth (placeholders; calibrate on the real odometry) ------
@@ -445,6 +472,9 @@ struct HelixObjectMapConfig {
     /// An association is flagged loop_closure when the max diagonal of D
     /// just before the reset exceeds this [m^2].
     double loop_closure_drift_var = 0.25;
+
+    // ---- loop-closure correction ------------------------------------------------
+    HelixLoopClosureMode loop_closure_mode = HelixLoopClosureMode::MOVE_LANDMARK;
 };
 
 /// One fused detection, reported by HelixObjectMap::update.
@@ -468,6 +498,25 @@ struct HelixAssociationEvent {
     bool loop_closure = false;
     /// Landmark is CONFIRMED after this update.
     bool confirmed = false;
+
+    // ---- split of the innovation -------------------------------------------------
+    // landmark_share + robot_share + measurement_share == innovation.
+    /// Part applied to the landmark position by the filter update.
+    Eigen::Vector3d landmark_share = Eigen::Vector3d::Zero();
+    /// Part attributed to the robot's odometry drift (always zero in
+    /// MOVE_LANDMARK mode). For the anchor it is D S^-1 nu.
+    Eigen::Vector3d robot_share = Eigen::Vector3d::Zero();
+    /// Part left as measurement noise.
+    Eigen::Vector3d measurement_share = Eigen::Vector3d::Zero();
+    /// Anchor only: covariance of the drift that is left after the
+    /// correction, D - D S^-1 D. Zero for every other event.
+    Eigen::Matrix3d robot_share_cov = Eigen::Matrix3d::Zero();
+    /// True for the association the robot correction was taken from.
+    bool anchor = false;
+    /// CORRECT_ROBOT, non-anchor landmarks: shift applied to the landmark
+    /// before its own update, because it was mapped in a drifted frame (see
+    /// HelixObjectMap::update). Zero otherwise.
+    Eigen::Vector3d prior_shift = Eigen::Vector3d::Zero();
 };
 
 /// Outcome of one HelixObjectMap::update call.
@@ -486,6 +535,18 @@ struct HelixObjectUpdateResult {
     /// Unmatched detections inside an existing landmark's box that created
     /// no landmark (birth_overlap_margin); their detection_landmark is -1.
     int num_suppressed_births = 0;
+
+    // ---- CORRECT_ROBOT mode only ---------------------------------------------------
+    /// True when an anchor association gave a robot correction.
+    bool has_robot_correction = false;
+    /// Drift attributed to the robot [m], map axes. The caller subtracts it
+    /// from its position estimate; detections of later frames must be
+    /// computed with the corrected pose.
+    Eigen::Vector3d robot_correction = Eigen::Vector3d::Zero();
+    /// Covariance of the drift left after the correction, D - D S^-1 D.
+    Eigen::Matrix3d robot_correction_cov = Eigen::Matrix3d::Zero();
+    /// Landmark the correction was taken from.
+    uint32_t robot_correction_landmark = 0;
 };
 
 /**
@@ -542,6 +603,18 @@ public:
 
     /**
      * @brief Associate and fuse one frame of detections, then handle misses.
+     *
+     * CORRECT_ROBOT mode. The anchor association (largest drift D among the
+     * fused ones) gives the robot correction c = D S^-1 nu; the anchor
+     * landmark moves by P_plus S^-1 nu only. A landmark that was last seen
+     * AFTER the anchor was mapped in a frame that had already drifted, so it
+     * is first shifted by -w c, with w the share of the anchor's drift path
+     * that had been travelled at its own last sighting
+     * (w = (s_j - s_a) / (s_now - s_a) on the odometer, clamped to [0,1]).
+     * The other detections of the frame are then fused as usual against the
+     * corrected robot position (innovation nu_j - (1 - w_j) c). Hence K
+     * landmarks seen in one frame give ONE correction, not K. The published
+     * covariance P + D after the update is the same in both modes.
      *
      * @param detections  detections of this frame (map frame).
      * @param now_sec     frame time [s].

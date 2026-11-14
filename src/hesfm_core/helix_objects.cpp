@@ -485,6 +485,54 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
         }
     }
 
+    // ---- loop-closure correction (CORRECT_ROBOT) -----------------------------------
+    // One robot correction per frame, from the fused association with the
+    // largest accumulated drift. Landmarks last seen after the anchor were
+    // mapped in an already drifted frame: they move with the robot, in
+    // proportion to the share of the anchor's drift path travelled by then.
+    const auto rateLimited = [&](const HelixObjectTrack& t) {
+        const double since = now_sec - t.last_seen;
+        return since >= 0.0 && since < config_.min_update_interval - 1e-9;
+    };
+    int anchor = -1;  // position in det_index
+    Eigen::Vector3d correction = Eigen::Vector3d::Zero();
+    std::vector<double> track_follow(num_tracks, 0.0);  // w_j per track
+    if (config_.loop_closure_mode == HelixLoopClosureMode::CORRECT_ROBOT) {
+        double best_drift = 0.0;
+        for (int i = 0; i < M; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (det_track[si] < 0) continue;
+            const HelixObjectTrack& t = tracks_[static_cast<size_t>(det_track[si])];
+            if (rateLimited(t)) continue;
+            const double drift = t.D.diagonal().maxCoeff();
+            if (drift > best_drift) {  // strict: no drift, no correction
+                best_drift = drift;
+                anchor = i;
+            }
+        }
+        if (anchor >= 0) {
+            const size_t sa = static_cast<size_t>(anchor);
+            const size_t ja = static_cast<size_t>(det_track[sa]);
+            const HelixObjectTrack& a = tracks_[ja];
+            const ObjectDetection& d = detections[static_cast<size_t>(det_index[sa])];
+            const Eigen::Matrix3d S = a.P + a.D + det_R[sa];
+            const Eigen::Matrix3d S_inv = S.inverse();
+            correction = a.D * S_inv * (d.centroid - a.position);
+            result.has_robot_correction = true;
+            result.robot_correction = correction;
+            result.robot_correction_cov = symmetrize(a.D - a.D * S_inv * a.D);
+            result.robot_correction_landmark = a.id;
+
+            const double span = odometer_ - a.odometer_at_seen;
+            for (size_t j = 0; j < num_tracks; ++j) {
+                if (j == ja || !(span > 1e-9)) continue;
+                const double w = (tracks_[j].odometer_at_seen - a.odometer_at_seen) / span;
+                track_follow[j] = std::min(std::max(w, 0.0), 1.0);
+                tracks_[j].position -= track_follow[j] * correction;
+            }
+        }
+    }
+
     // ---- fuse matched detections ---------------------------------------------------
     std::vector<char> track_matched(num_tracks, 0);
     std::vector<int> unmatched;  // positions in det_index
@@ -496,23 +544,28 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
         }
         const size_t di = static_cast<size_t>(det_index[si]);
         const ObjectDetection& d = detections[di];
-        HelixObjectTrack& t = tracks_[static_cast<size_t>(det_track[si])];
-        track_matched[static_cast<size_t>(det_track[si])] = 1;
+        const size_t ti = static_cast<size_t>(det_track[si]);
+        HelixObjectTrack& t = tracks_[ti];
+        track_matched[ti] = 1;
         result.detection_landmark[di] = static_cast<int64_t>(t.id);
 
         // Consecutive frames from one viewpoint are correlated: fuse a
         // landmark at most once per min_update_interval.
-        const double since = now_sec - t.last_seen;
-        if (since >= 0.0 && since < config_.min_update_interval - 1e-9) {
+        if (rateLimited(t)) {
             ++result.num_rate_limited;
             continue;
         }
 
+        const bool is_anchor = (i == anchor);
         const Eigen::Matrix3d& R = det_R[si];
         const Eigen::Matrix3d P_minus = t.P + t.D;
         const Eigen::Matrix3d S = P_minus + R;
-        const Eigen::Vector3d nu = d.centroid - t.position;
-        const Eigen::Matrix3d K = P_minus * S.inverse();
+        const Eigen::Matrix3d S_inv = S.inverse();
+        const Eigen::Matrix3d K = P_minus * S_inv;
+        // Innovation against the stored landmark as it was before this
+        // update (any shift of this frame's robot correction undone).
+        const Eigen::Vector3d shift = -track_follow[ti] * correction;
+        const Eigen::Vector3d nu = d.centroid - (t.position - shift);
 
         HelixAssociationEvent ev;
         ev.landmark_id = t.id;
@@ -524,9 +577,25 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
         ev.max_drift_var = t.D.diagonal().maxCoeff();
         ev.max_published_var = P_minus.diagonal().maxCoeff();
         ev.loop_closure = ev.max_drift_var > config_.loop_closure_drift_var;
+        ev.anchor = is_anchor;
+        ev.prior_shift = shift;
 
-        // EKF position update (H = I), Joseph form.
-        t.position += K * nu;
+        // EKF position update (H = I), Joseph form. The covariance is that
+        // of the landmark relative to the robot and is the same in both
+        // loop-closure modes; the modes differ in who moves.
+        if (is_anchor) {
+            ev.robot_share = correction;  // D S^-1 nu
+            ev.landmark_share = t.P * S_inv * nu;
+            ev.measurement_share = R * S_inv * nu;
+            ev.robot_share_cov = result.robot_correction_cov;
+        } else {
+            // Detection against the corrected robot position.
+            ev.robot_share = (1.0 - track_follow[ti]) * correction;
+            const Eigen::Vector3d residual = nu - ev.robot_share;
+            ev.landmark_share = K * residual;
+            ev.measurement_share = R * S_inv * residual;
+        }
+        t.position += ev.landmark_share;
         const Eigen::Matrix3d IK = Eigen::Matrix3d::Identity() - K;
         t.P = clampEigenvalues(IK * P_minus * IK.transpose() + K * R * K.transpose(),
                                floor_var);
@@ -583,7 +652,8 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
             for (size_t j = 0; j < num_tracks; ++j) {
                 const HelixObjectTrack& t = tracks_[j];
                 if (!classCompatible(t.opinion.dominantClass(), det_class[si])) continue;
-                const Eigen::Vector3d rel = d.centroid - t.position;
+                // `correction` is zero unless this frame corrected the robot.
+                const Eigen::Vector3d rel = d.centroid - correction - t.position;
                 const double c = std::cos(t.yaw), s = std::sin(t.yaw);
                 const Eigen::Vector3d local(c * rel.x() + s * rel.y(),
                                             -s * rel.x() + c * rel.y(), rel.z());
@@ -659,7 +729,7 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
 
         HelixObjectTrack t;
         t.id = next_id_++;
-        t.position = d.centroid;
+        t.position = d.centroid - correction;  // in the corrected robot frame
         t.P = clampEigenvalues(det_R[si], floor_var);
         t.D.setZero();
         t.opinion = d.opinion;
