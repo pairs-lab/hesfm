@@ -1,0 +1,190 @@
+/**
+ * @file mapper_adapter.h
+ * @brief In-process HESFM mapper for the HELIX teleport simulator.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * Drives hesfm::HESFMPipeline the way src/tools/hesfm_benchmark.cpp does:
+ * the same point construction from a frame (alpha floor 1, class = argmax,
+ * confidence = max alpha / S, vacuity = C / S, evidence = alpha - 1) and the
+ * same per-frame path (uncertainty decomposition, primitives, functional
+ * attributes, the per-frame percentile gate, SemanticMap::update). The stock
+ * benchmark binary stays untouched; the pieces needed here are copied.
+ *
+ * Configuration = a base HESFM YAML (config/benchmark_scannet.yaml) plus a
+ * list of "section.key=value" overrides with the key names of
+ * hesfm_benchmark's --set, so one list configures both binaries.
+ *
+ * Map lattice: the map origin is snapped to a multiple of the resolution, so
+ * map cell (i, j, k) is simulator voxel floor(coordinate / resolution) and
+ * hesfm::HelixMapView (which uses that same rule) lines up with the ground
+ * truth voxels.
+ *
+ * MERGE NOTE: MapSnapshot keeps the normalised Shannon entropy of each cell in
+ * a side table keyed like the map view, because hesfm::HelixCell has no
+ * entropy field in this branch. When HelixCell gains one, fill it in
+ * MapperAdapter::snapshot() and drop the table.
+ */
+
+#ifndef HESFM_HELIX_SIM_MAPPER_ADAPTER_H
+#define HESFM_HELIX_SIM_MAPPER_ADAPTER_H
+
+#include "helix_sim/metrics.h"
+#include "helix_sim/semantic_model.h"
+
+#include "hesfm/helix_utility.h"
+#include "hesfm/hesfm.h"
+
+#include <Eigen/Core>
+
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace helix_sim {
+
+using OverrideList = std::vector<std::pair<std::string, std::string>>;
+
+// =============================================================================
+// Configuration
+// =============================================================================
+
+/// Apply one "section.key = value" override. Same key names and value syntax
+/// as hesfm_benchmark --set (a subset; an unknown key is an error).
+bool applyMapperOverride(hesfm::HESFMConfig& config, const std::string& key,
+                         const std::string& value, std::string& error);
+
+struct MapperSettings {
+    hesfm::HESFMConfig config;  ///< base YAML + overrides, class count applied
+    /// Per-frame gate: drop this share of the most uncertain primitives
+    /// (benchmark.drop_top_uncertain_pct of the base YAML, or the override
+    /// "benchmark.drop_top_uncertain_pct").
+    double drop_top_uncertain_pct = 0.0;
+    std::string base_config_path;
+    OverrideList overrides;
+};
+
+/// Load the base YAML the way hesfm_benchmark does (HESFMConfig::loadFromYAML,
+/// then map.max_cells, uncertainty.max_density, uncertainty.temporal_resolution,
+/// primitives.kmeans_* and benchmark.drop_top_uncertain_pct), apply the
+/// overrides, and set the class count. The pseudo key
+/// "benchmark.drop_top_uncertain_pct" overrides the gate.
+bool loadMapperSettings(const std::string& base_config_path, const OverrideList& overrides,
+                        int num_classes, MapperSettings& settings, std::string* error = nullptr);
+
+/// Axis-aligned map volume: [origin, origin + size).
+struct MapBounds {
+    Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+    Eigen::Vector3d size = Eigen::Vector3d::Zero();
+};
+
+/// Protocol bounds: a box centred on the start pose in xy, fixed z range, all
+/// faces snapped outwards to the voxel lattice. Uses no ground truth.
+MapBounds startCentredBounds(const Eigen::Vector3d& start, double margin_xy, double z_min,
+                             double z_max, double resolution);
+
+/// hesfm_benchmark's rule: bounding box of all points and sensor origins of
+/// the frames, grown by `margin` on every side (not snapped).
+class FrameBoundsAccumulator {
+public:
+    void add(const MapperFrame& frame);
+    bool empty() const { return min_.x() > max_.x(); }
+    MapBounds bounds(double margin) const;
+
+private:
+    Eigen::Vector3d min_ = Eigen::Vector3d(1e30, 1e30, 1e30);
+    Eigen::Vector3d max_ = Eigen::Vector3d(-1e30, -1e30, -1e30);
+};
+
+// =============================================================================
+// Map snapshot for planners
+// =============================================================================
+
+struct MapSnapshot {
+    using Key = hesfm::HelixMapView::Key;
+    using KeyHash = hesfm::HelixMapView::KeyHash;
+
+    explicit MapSnapshot(double resolution = 0.05) : view(resolution) {}
+
+    /// Every observed map cell: class, confidence, vacuity, conflict, nav_cost.
+    hesfm::HelixMapView view;
+
+    /// Normalised Shannon entropy H / ln(C) of each cell's class posterior, in
+    /// [0, 1]; same keys as `view`. Never iterated for an output.
+    std::unordered_map<Key, float, KeyHash> entropy;
+
+    /// Entropy of the cell holding `position`; 1 (maximum) for an unknown cell.
+    float entropyAt(const Eigen::Vector3d& position) const;
+    float entropyAt(const Key& key) const;
+
+    std::size_t num_cells = 0;        ///< observed cells
+    double vacuity_sum = 0.0;         ///< sum over the cells, in sorted key order
+    double entropy_sum = 0.0;         ///< sum over the cells, in sorted key order
+    std::size_t num_lethal = 0;       ///< cells with nav_cost >= 90
+    std::size_t num_free = 0;         ///< cells with nav_cost in [0, 50]
+};
+
+/// Map access for the metrics through the planner view (float precision).
+MapQuery snapshotQuery(const MapSnapshot& snapshot);
+
+/// Map access for the metrics through SemanticMap::getCell, the way
+/// hesfm_benchmark evaluates a query point.
+MapQuery semanticMapQuery(const hesfm::SemanticMap& map);
+
+/// Write the map as hesfm_benchmark --dump-map does (one CSV row per observed
+/// cell: x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost), rows sorted.
+bool writeMapCsv(const hesfm::SemanticMap& map, const std::string& path,
+                 std::string* error = nullptr);
+
+// =============================================================================
+// Adapter
+// =============================================================================
+
+struct InsertStats {
+    int points = 0;            ///< semantic points given to the mapper
+    int primitives_built = 0;  ///< primitives of this frame before the gate
+    int primitives = 0;        ///< primitives that reached the map update
+    double ms = 0.0;           ///< wall time of the mapper call
+};
+
+class MapperAdapter {
+public:
+    MapperAdapter(const MapperSettings& settings, const MapBounds& bounds);
+
+    /// Fuse one frame. A frame with no point is a no-op.
+    InsertStats insert(const MapperFrame& frame);
+
+    /// Build the planner view of the current map (cells in sorted key order).
+    void snapshot(MapSnapshot& out) const;
+
+    const hesfm::SemanticMap& map() const;
+    hesfm::HESFMPipeline& pipeline() { return *pipeline_; }
+
+    /// SemanticMap::getNumCells(), the count hesfm_benchmark reports.
+    std::size_t numCells() const;
+
+    const MapBounds& bounds() const { return bounds_; }
+    const MapperSettings& settings() const { return settings_; }
+    int numFrames() const { return num_frames_; }
+
+    /// Convert a frame to mapper points (hesfm_benchmark buildPoints).
+    static void buildPoints(const MapperFrame& frame, const std::set<int>& traversable,
+                            std::vector<hesfm::SemanticPoint>& points, hesfm::Vector3d& origin);
+
+private:
+    MapperSettings settings_;
+    MapBounds bounds_;
+    std::unique_ptr<hesfm::HESFMPipeline> pipeline_;
+    std::set<int> traversable_;
+    std::vector<hesfm::SemanticPoint> points_;
+    std::vector<hesfm::GaussianPrimitive> last_primitives_;
+    std::size_t processed_ = 0;
+    int num_frames_ = 0;
+};
+
+}  // namespace helix_sim
+
+#endif  // HESFM_HELIX_SIM_MAPPER_ADAPTER_H
