@@ -9,11 +9,12 @@ Reads every result JSON under one or more roots (the layout written by
    Cov.Rate, EpAUC, final C_s, path length and planning steps, the count of
    stuck / no_goal / failed / wall_clock / missing episodes, the POOLED mIoU,
    the floor (C_s right after the start panorama), the coverage AUC over
-   simulated time and the misclassification AP of the vacuity with its chance
-   level;
+   simulated time, the misclassification AP of the vacuity with its chance
+   level, and Cov.Rate without zero-path frames with the C_s they gained;
 2. when two policies share (scan, start, seed): the paired difference
-   ``policy - reference`` of Cov.Rate, EpAUC, final C_s, the time-axis AUC and
-   the pooled mIoU, with a 95 % interval.
+   ``policy - reference`` of Cov.Rate, Cov.Rate without zero-path frames,
+   EpAUC, final C_s, the time-axis AUC and the pooled mIoU, with a 95 %
+   interval.
 
 Conventions
 -----------
@@ -43,6 +44,20 @@ Conventions
   truth in the pooled group.
 * floor = ``panorama.c_s_after``, the coverage every method has before its
   first planning step (the do-nothing floor).
+* Cov.Rate no 0-path = ``final.cov_rate_no_zero_path``: Cov.Rate of the C_s
+  that leaves out the frames of planning steps that moved 0 m (fallback
+  rotations, goals that only turn). Turning on the spot is free on the path
+  axis, and only a method that runs out of goals gets fallback rotations (3 of
+  them end every no_goal or stuck episode). 0-path gain =
+  ``final.zero_path_c_s_gain``, the C_s gained on those frames. A selection or
+  a claim on Cov.Rate should hold on both.
+* A mean whose value is missing in some episodes of its group (a drift@L the
+  path never reached, a result without a step log) is printed with the count
+  behind it, ``[k/N]``.
+* Results of different protocol versions (start panorama, step and path
+  budget, no_goal stop, max-range and no-return carving) are never mixed: when
+  the roots hold more than one, a ``protocol`` column splits the groups and the
+  pairs, and a WARNING says so.
 * time AUC = (1/T) integral of C_s over simulated time 0..T (``sim_time`` of
   the step log next to the result), the curve held after the episode ends,
   T = ``--time-horizon`` (120 s). Secondary: the primary axis is path length.
@@ -55,8 +70,9 @@ Conventions
   ``sceneXXXX``, rescans share a room; df = rooms - 1), centred on the mean of
   the room means (the point estimate when every room has as many pairs); with
   fewer than 2 rooms it is n/a. The pooled mIoU difference sums the confusion
-  matrices of the paired units per method; its interval is the t interval
-  over the per-room pooled differences.
+  matrices of the paired units per method; its interval is centred on that
+  difference, with the jackknife standard error over rooms (the difference
+  re-pooled without each room in turn) and df = rooms - 1.
 * ``--ci bootstrap`` keeps the earlier hierarchical bootstrap: the unit is a
   start pose, seeds of one (scan, start) are averaged first; a replicate
   resamples the rooms with replacement and then the starts inside each drawn
@@ -115,7 +131,7 @@ BUDGET_STOPS = ("budget_path", "budget_steps", "trajectory_end")
 # Stops of a completed episode: a budget, the end of a replay, or nothing left
 # to explore.
 COMPLETED_STOPS = BUDGET_STOPS + ("no_goal",)
-PAIR_METRICS = ("cov_rate", "ep_auc", "c_s", "time_auc")
+PAIR_METRICS = ("cov_rate", "cov_rate_no_zero_path", "ep_auc", "c_s", "time_auc")
 POOLED_METRIC = "miou_pooled"
 DEFAULT_TIME_HORIZON = 120.0
 # Per-episode numbers of the shared layers that get a group mean.
@@ -123,7 +139,19 @@ LAYER_METRICS = ("ate", "final_drift", "landmarks", "max_landmark_var", "lc_even
                  "robot_corrections", "fallbacks", "plan_ms_median", "drift_at_5",
                  "drift_at_10", "drift_at_20", "lm_one_to_one", "instances_seen")
 # Per-episode numbers of the protocol amendments that get a group mean.
-EXTRA_METRICS = ("floor", "time_auc", "ap_vacuity", "misclass_rate")
+EXTRA_METRICS = ("floor", "time_auc", "ap_vacuity", "misclass_rate", "cov_rate_no_zero_path",
+                 "zero_path_c_s_gain")
+# The protocol switches of a result: (name, dotted path, value when absent =
+# the behaviour before the switch existed, or None when unknown). Results that
+# differ in one of them are never grouped or paired together.
+PROTOCOL_KEYS = (
+    ("pano", "executor_config.start_panorama_frames", 1),
+    ("steps", "budget.max_steps", None),
+    ("B", "budget.path_length_m", None),
+    ("no_goal", "executor_config.no_goal_stop", False),
+    ("max_range", "layers.free_space.carve_max_range", False),
+    ("no_return", "layers.free_space.carve_no_return", None),
+)
 
 # Extra grouping keys looked for in a result: (column name, dotted path).
 DEFAULT_GROUP_KEYS = (
@@ -366,7 +394,28 @@ def episode_of(doc: Dict[str, Any], path: str,
         "not_navigable": (_get(doc, "executor.rejected_by_reason", {}) or {}).get(
             "not_navigable"),
         "git_hash": _get(doc, "provenance.git_hash"),
+        # free turns after the start panorama (absent in results written before)
+        "cov_rate_no_zero_path": final.get("cov_rate_no_zero_path"),
+        "zero_path_c_s_gain": final.get("zero_path_c_s_gain"),
+        "zero_path_frames": final.get("zero_path_frames"),
+        "protocol": protocol_of(doc),
     }
+
+
+def protocol_of(doc: Dict[str, Any]) -> Tuple:
+    """The protocol switches of a result (PROTOCOL_KEYS), in order."""
+    return tuple(_get(doc, path, default) for _, path, default in PROTOCOL_KEYS)
+
+
+def protocol_label(protocol: Tuple) -> str:
+    """``pano=4,steps=200,...``: a protocol as one table cell."""
+    def text(value: Any) -> str:
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, float) and value == int(value):
+            return str(int(value))
+        return "?" if value is None else str(value)
+    return ",".join(f"{name}={text(v)}" for (name, _, _), v in zip(PROTOCOL_KEYS, protocol))
 
 
 def read_manifests(roots: Sequence[str]) -> List[Dict[str, str]]:
@@ -401,7 +450,9 @@ def load_episodes(roots: Sequence[str],
                   group_keys: Sequence[Tuple[str, str]] = DEFAULT_GROUP_KEYS,
                   time_horizon: float = DEFAULT_TIME_HORIZON
                   ) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
-    """(episodes, result paths, duplicate warnings)."""
+    """(episodes, result paths, warnings). Two results of one episode under
+    different protocols are not duplicates: when the roots hold more than one
+    protocol, every episode gets the extra grouping column ``protocol``."""
     episodes, paths, warnings = [], [], []
     seen: Dict[Tuple, str] = {}
     for path in find_result_files(roots):
@@ -411,12 +462,19 @@ def load_episodes(roots: Sequence[str],
         ep = episode_of(doc, path, group_keys, time_horizon)
         paths.append(path)
         key = (ep["scan"], ep["start"], ep["seed"], ep["policy"], ep["model"],
-               tuple(sorted(ep["extras"].items())))
+               tuple(sorted(ep["extras"].items())), ep["protocol"])
         if key in seen:
             warnings.append(f"duplicate episode, kept {seen[key]}, ignored {path}")
             continue
         seen[key] = path
         episodes.append(ep)
+    protocols = sorted({ep["protocol"] for ep in episodes}, key=str)
+    if len(protocols) > 1:
+        for ep in episodes:
+            ep["extras"]["protocol"] = protocol_label(ep["protocol"])
+        warnings.append(f"the results come from {len(protocols)} protocol versions: "
+                        + "; ".join(protocol_label(p) for p in protocols)
+                        + "; the column protocol keeps them apart (groups and pairs)")
     return episodes, paths, warnings
 
 
@@ -424,9 +482,14 @@ def load_episodes(roots: Sequence[str],
 # groups
 # -----------------------------------------------------------------------------
 
-def extra_columns(episodes: Sequence[Dict[str, Any]]) -> List[str]:
-    """Extra grouping columns present in at least one episode, sorted."""
-    return sorted({k for ep in episodes for k in ep["extras"]})
+def extra_columns(episodes: Sequence[Dict[str, Any]],
+                  missing: Sequence[Dict[str, str]] = ()) -> List[str]:
+    """Extra grouping columns present in at least one episode, sorted; "tag"
+    also when a missing episode (a manifest row) has a grid label."""
+    columns = {k for ep in episodes for k in ep["extras"]}
+    if any(row.get("label") for row in missing):
+        columns.add("tag")
+    return sorted(columns)
 
 
 def group_key(ep: Dict[str, Any], extras: Sequence[str]) -> Tuple:
@@ -512,7 +575,7 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
     (a manifest row without a result) is counted in every group of its
     (policy, model, grid label); the other extra columns (a drift level read
     from the results) cannot be known for it and are ignored."""
-    extras = extra_columns(episodes)
+    extras = extra_columns(episodes, missing)
     groups: Dict[Tuple, List[Dict[str, Any]]] = {}
     for ep in episodes:
         groups.setdefault(group_key(ep, extras), []).append(ep)
@@ -537,9 +600,10 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
         row["rooms"] = len({e["room"] for e in eps})
         for metric in (("cov_rate", "ep_auc", "c_s", "path_m", "steps", "wall_s") +
                        LAYER_METRICS + EXTRA_METRICS):
-            mean, std, _ = mean_std([e.get(metric) for e in eps])
+            mean, std, count = mean_std([e.get(metric) for e in eps])
             row[metric + "_mean"] = mean
             row[metric + "_std"] = std
+            row[metric + "_n"] = count  # episodes behind the mean
         row["has_layers"] = any(e.get("has_layers") for e in eps)
         row["stuck"] = sum(1 for e in eps if e["stuck"])
         row["no_goal"] = sum(1 for e in eps if e.get("no_goal"))
@@ -650,6 +714,20 @@ def t_interval(room_values: Sequence[float], level: float = 0.95) -> Tuple[float
     centre = float(x.mean())
     half = t_quantile(0.5 + 0.5 * level, x.size - 1) * float(x.std(ddof=1)) / math.sqrt(x.size)
     return centre - half, centre + half
+
+
+def jackknife_t_interval(point: float, leave_one_out: Sequence[float],
+                         level: float = 0.95) -> Tuple[float, float]:
+    """Student t interval centred on ``point`` with the jackknife standard
+    error of the leave-one-room-out values (df = rooms - 1); (nan, nan) with
+    fewer than 2 rooms. For a mean of room means it is the t interval of
+    ``t_interval``."""
+    x = np.asarray(list(leave_one_out), dtype=np.float64)
+    if x.size < 2:
+        return float("nan"), float("nan")
+    se = math.sqrt((x.size - 1) / x.size * float(np.sum((x - x.mean()) ** 2)))
+    half = t_quantile(0.5 + 0.5 * level, x.size - 1) * se
+    return point - half, point + half
 
 
 def hierarchical_bootstrap(values_by_room: Dict[str, Dict[Any, float]], replicates: int,
@@ -851,7 +929,9 @@ def _pooled_pair(key, ref_key, extras, mine, theirs, shared, ci, replicates, see
     if ci == "bootstrap":
         lo, hi = hierarchical_bootstrap_pooled(starts, difference, replicates, seed)
     else:
-        lo, hi = t_interval([difference(us) for us in rooms.values()])
+        # Centred on the pooled difference (verifier V3): the jackknife over rooms.
+        lo, hi = jackknife_t_interval(
+            point, [difference([u for u in units if room_of(u[0]) != room]) for room in rooms])
     return _pair_row(key, ref_key, extras, POOLED_METRIC, pairs=len(units), rooms=len(rooms),
                      starts=sum(len(v) for v in starts.values()), diff_mean=point, ci_lo=lo,
                      ci_hi=hi, replicates=replicates if ci == "bootstrap" else None,
@@ -872,10 +952,13 @@ def _num(value: Any, digits: int = 4) -> str:
 
 
 def _pm(row: Dict[str, Any], metric: str, digits: int = 4) -> str:
+    """mean +- std, with ``[k/N]`` when only k of the N episodes have a value."""
     mean, std = row[metric + "_mean"], row[metric + "_std"]
     if mean is None or (isinstance(mean, float) and math.isnan(mean)):
         return "-"
-    return f"{mean:.{digits}f} +- {std:.{digits}f}"
+    count, n = row.get(metric + "_n"), row.get("n")
+    short = f" [{count}/{n}]" if count is not None and n is not None and count < n else ""
+    return f"{mean:.{digits}f} +- {std:.{digits}f}{short}"
 
 
 def format_aligned(header: Sequence[str], body: Sequence[Sequence[str]]) -> str:
@@ -887,19 +970,21 @@ def format_aligned(header: Sequence[str], body: Sequence[Sequence[str]]) -> str:
 
 def format_groups(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
     header = (["policy", "model"] + list(extras) +
-              ["N", "rooms", "Cov.Rate", "EpAUC", "C_s", "path m", "steps", "stuck", "no_goal",
-               "failed", "wall_clock", "missing", "mIoU pooled", "mIoU pooled (obs)", "classes",
-               "floor", "time AUC", "AP_vac", "chance", "s/episode"])
+              ["N", "rooms", "Cov.Rate", "Cov.Rate no 0-path", "EpAUC", "C_s", "path m", "steps",
+               "stuck", "no_goal", "failed", "wall_clock", "missing", "mIoU pooled",
+               "mIoU pooled (obs)", "classes", "floor", "0-path gain", "time AUC", "AP_vac",
+               "chance", "s/episode"])
     body = []
     for r in rows:
         body.append([r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras] +
-                    [str(r["n"]), str(r["rooms"]), _pm(r, "cov_rate"), _pm(r, "ep_auc"),
+                    [str(r["n"]), str(r["rooms"]), _pm(r, "cov_rate"),
+                     _pm(r, "cov_rate_no_zero_path"), _pm(r, "ep_auc"),
                      _pm(r, "c_s"), _pm(r, "path_m", 2), _pm(r, "steps", 1), str(r["stuck"]),
                      str(r["no_goal"]), str(r["failed"]), str(r["wall_clock"]),
                      str(r["missing"]), _num(r["miou_pooled"]),
                      _num(r["miou_pooled_observed"]), str(r["miou_classes"]),
-                     _pm(r, "floor"), _pm(r, "time_auc"), _pm(r, "ap_vacuity"),
-                     _num(r["misclass_rate_mean"]), _pm(r, "wall_s", 1)])
+                     _pm(r, "floor"), _pm(r, "zero_path_c_s_gain"), _pm(r, "time_auc"),
+                     _pm(r, "ap_vacuity"), _num(r["misclass_rate_mean"]), _pm(r, "wall_s", 1)])
     return format_aligned(header, body)
 
 
@@ -943,7 +1028,8 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
                "blocked", "free outside", "fallb", "stop",
                "lmk", "max var", "LC",
                "corr", "ATE", "drift", "lmk ok", "lmk err", "s", "plan ms",
-               "floor", "time AUC", "AP_vac/chance", "lmk 1:1", "drift@5/10/20"])
+               "floor", "time AUC", "AP_vac/chance", "lmk 1:1", "drift@5/10/20",
+               "0-path frames/gain", "Cov.Rate no 0-path"])
     body = []
     for e in sorted(episodes, key=lambda e: (group_key(e, extras), e["scan"], e["start"],
                                              e["seed"])):
@@ -951,6 +1037,8 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
                                                          "drift_at_20"))
         one_to_one = ("-" if e.get("lm_one_to_one") is None
                       else f"{e['lm_one_to_one']}/{e.get('instances_seen')}")
+        zero_path = ("-" if e.get("zero_path_frames") is None
+                     else f"{e['zero_path_frames']}/{_num(e.get('zero_path_c_s_gain'))}")
         body.append([e["policy"], e["model"]] + [str(e["extras"].get(k, "-")) for k in extras] +
                     [e["scan"], str(e["start"]), str(e["seed"]), str(e["steps"]),
                      _num(e["path_m"], 2), _num(e["c_s"]), _num(e["cov_rate"]),
@@ -969,7 +1057,8 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
                      "-" if e["landmark_matched"] is None else str(e["landmark_matched"]),
                      _num(e["landmark_error"], 3), _num(e["wall_s"], 1),
                      _num(e["plan_ms_median"], 1), _num(e.get("floor")),
-                     _num(e.get("time_auc")), _ap_and_chance(e), one_to_one, drift_at])
+                     _num(e.get("time_auc")), _ap_and_chance(e), one_to_one, drift_at,
+                     zero_path, _num(e.get("cov_rate_no_zero_path"))])
     return format_aligned(header, body)
 
 
@@ -1004,7 +1093,10 @@ GROUP_CSV = ("n", "rooms", "cov_rate_mean", "cov_rate_std", "ep_auc_mean", "ep_a
              "no_goal", "wall_clock", "floor_mean", "floor_std", "time_auc_mean",
              "time_auc_std", "ap_vacuity_mean", "ap_vacuity_std", "misclass_rate_mean",
              "drift_at_5_mean", "drift_at_10_mean", "drift_at_20_mean", "lm_one_to_one_mean",
-             "instances_seen_mean")
+             "instances_seen_mean",
+             # free turns, and the episodes behind the drift@L means
+             "cov_rate_no_zero_path_mean", "cov_rate_no_zero_path_std",
+             "zero_path_c_s_gain_mean", "drift_at_5_n", "drift_at_10_n", "drift_at_20_n")
 EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov_rate", "ep_auc",
                "c_s", "path_m", "steps", "frames", "stop", "stuck", "failed", "exit_code",
                "miou_episode", "wall_s", "fallbacks", "ate", "final_drift", "landmarks",
@@ -1016,7 +1108,9 @@ EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov
                "no_goal", "wall_clock", "floor", "panorama_frames", "time_auc", "ap_vacuity",
                "auprc_vacuity", "misclass_rate", "drift_at_5", "drift_at_10", "drift_at_20",
                "lm_one_to_one", "lm_one_to_one_error", "instances_seen", "carve_max_range",
-               "rays_beyond_range", "rays_no_hit", "not_navigable", "git_hash")
+               "rays_beyond_range", "rays_no_hit", "not_navigable", "git_hash",
+               # free turns
+               "cov_rate_no_zero_path", "zero_path_c_s_gain", "zero_path_frames")
 PAIR_CSV = ("metric", "pairs", "rooms", "starts", "diff_mean", "ci_lo", "ci_hi", "replicates",
             "seed", "ci_method", "df", "wins", "reference_tag")
 
@@ -1089,10 +1183,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"common units: {len(shared)} of {len(all_units)} (scan, start, seed) units are "
               f"in all {n_groups} groups; {loaded - len(episodes)} episodes left out")
 
-    extras = extra_columns(episodes)
+    extras = extra_columns(episodes, missing)
     groups = summarize_groups(episodes, missing)
     print(f"episodes: {loaded} results, {len(manifest)} expected by a manifest, "
           f"{len(missing)} missing")
+    if "protocol" in extras:
+        print("WARNING: the results come from more than one protocol version; the column "
+              "protocol keeps them apart in the groups and the pairs")
     for r in groups:
         if r["missing"] > 0:
             label = " ".join([r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras])
@@ -1105,15 +1202,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"normal grid never reaches; counted as failed):")
         for e in wall:
             print("  " + e["path"])
-    print("mean +- sample std over episodes; mIoU pooled over the summed confusion matrices "
-          "(unobserved = wrong); floor = C_s after the start panorama; time AUC = coverage "
-          f"over simulated time 0-{args.time_horizon:g} s; AP_vac = misclassification AP of "
-          "the vacuity, chance = its misclassification rate; higher is better\n")
+    print("mean +- sample std over episodes ([k/N]: only k of the N have the value); mIoU "
+          "pooled over the summed confusion matrices (unobserved = wrong); Cov.Rate no 0-path "
+          "= Cov.Rate without the coverage of the planning steps that moved 0 m (fallback "
+          "rotations, goals that only turn), a check a Cov.Rate claim must also pass; floor = "
+          "C_s after the start panorama; 0-path gain = C_s gained on those steps; time AUC = "
+          f"coverage over simulated time 0-{args.time_horizon:g} s; AP_vac = misclassification "
+          "AP of the vacuity, chance = its misclassification rate; higher is better\n")
     sys.stdout.write(format_groups(groups, extras))
+    if any(r["policy"] == "random" for r in groups):
+        print("random = oracle-feasible random (amendment A12): its goals are drawn around the "
+              "true pose and filtered on the ground-truth navigable grid")
     layers = format_layers(groups, extras)
     if layers:
         print("\nshared layers, mean +- sample std over episodes (ATE_sim and drift@L m: lower "
-              "is better, drift@L = position error when the path first reaches L m; 1:1 "
+              "is better, drift@L = position error when the path first reaches L m, [k/N] = "
+              "only k of the N episodes reached L; 1:1 "
               "matched = landmarks assigned one to one to seen object instances within 0.5 m; "
               "plan ms is volatile)")
         sys.stdout.write(layers)
@@ -1148,8 +1252,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("\npaired differences policy - reference over shared (scan, start, seed); "
                   "point = mean over the pairs; 95 % CI = Student t over the per-room mean "
                   "differences (df = rooms - 1), n/a with fewer than 2 rooms; miou_pooled = "
-                  "difference of the pooled mIoUs of the paired units; wins = pairs with a "
-                  "positive difference")
+                  "difference of the pooled mIoUs of the paired units, its CI centred on it "
+                  "with the jackknife error over rooms; wins = pairs with a positive "
+                  "difference; a cov_rate claim must also hold on cov_rate_no_zero_path")
         else:
             print(f"\npaired differences policy - reference, hierarchical bootstrap "
                   f"(rooms, then starts; {args.bootstrap} replicates, seed {args.seed})")

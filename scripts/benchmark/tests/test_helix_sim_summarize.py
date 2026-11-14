@@ -366,7 +366,11 @@ class Pairs(unittest.TestCase):
             episodes, _, _ = hs.load_episodes([root])
             by_seed = {(e["policy"], e["seed"]): e for e in episodes}
             e1 = by_seed[("helix_full", 1)]
-            self.assertEqual(e1["extras"], {"drift_q_xy": 0.0125})
+            self.assertEqual(e1["extras"]["drift_q_xy"], 0.0125)
+            # The older result has no free-space layer: another protocol
+            # version, kept apart by the column protocol.
+            self.assertNotEqual(e1["extras"]["protocol"],
+                                by_seed[("random", 1)]["extras"]["protocol"])
             self.assertEqual(e1["goals_by_type"]["frontier"], 3)
             self.assertEqual(e1["rejected"]["stall"], 2)
             self.assertEqual((e1["fallbacks"], e1["landmarks"], e1["lc_events"]), (1, 7, 2))
@@ -526,13 +530,17 @@ class Amendments(unittest.TestCase):
         self.assertAlmostEqual(p["diff_mean"], overall, places=12)
         per_room = [iou_mean(m, (0, 0), (0, 1)) - iou_mean(r, (0, 0), (0, 1))
                     for m, r in units.values()]
-        centre = sum(per_room) / 2.0
-        half = T_975_DF1 * abs(per_room[0] - per_room[1]) / math.sqrt(2.0) / math.sqrt(2.0)
-        self.assertAlmostEqual(p["ci_lo"], centre - half, places=8)
-        self.assertAlmostEqual(p["ci_hi"], centre + half, places=8)
+        # The interval is centred on the pooled difference; its half width is
+        # t (df 1) times the jackknife error over the two rooms: leaving one
+        # room out leaves the other room's difference, so the error is
+        # |d_1 - d_2| / 2.
+        half = T_975_DF1 * abs(per_room[0] - per_room[1]) / 2.0
+        self.assertAlmostEqual(p["ci_lo"], overall - half, places=8)
+        self.assertAlmostEqual(p["ci_hi"], overall + half, places=8)
         self.assertEqual((p["pairs"], p["rooms"], p["df"]), (2, 2, 1))
-        # The pooled difference is not the mean of the per-room differences.
-        self.assertGreater(abs(overall - centre), 0.01)
+        # The pooled difference is not the mean of the per-room differences
+        # (the old interval was centred there).
+        self.assertGreater(abs(overall - sum(per_room) / 2.0), 0.01)
         # The bootstrap variant re-sums the drawn units: its interval holds the
         # two room values.
         boot = [r for r in hs.paired_differences(episodes_of(docs), "helix_full", 400, 1,
@@ -724,6 +732,191 @@ class Amendments(unittest.TestCase):
         self.assertAlmostEqual(hs.curve_average([0.0, 0.0, 10.0], [0.2, 0.4, 0.4], B), 0.4)
         self.assertAlmostEqual(hs.curve_average([2.0, 20.0], [0.5, 0.5], B, 1.0), 0.55)
         self.assertAlmostEqual(hs.curve_average([], [], B, 0.0), 0.0)
+
+
+class Repairs(unittest.TestCase):
+    """The verifier's findings on the amendments: free turns after the start
+    panorama (V1), the pooled-mIoU interval (V3), counts behind partial means
+    (V4), protocol versions (V5), the label of an all-missing group (V6), the
+    name of random (V7)."""
+
+    def test_cov_rate_without_zero_path_frames(self):
+        # nearest_frontier gains 0.03 Cov.Rate in room 0426 from its stop window
+        # alone: ahead of helix_full on Cov.Rate there, behind without it.
+        docs = []
+        for scan, ref, mine, mine_nzp, gain in (("scene0019_00", 0.80, 0.82, 0.82, 0.0),
+                                                ("scene0426_00", 0.70, 0.72, 0.69, 0.05),
+                                                ("scene0549_00", 0.75, 0.74, 0.74, 0.0)):
+            h = result_doc(scan=scan, policy="helix_full", model="bank", cov=ref)
+            h["final"].update({"cov_rate_no_zero_path": ref, "zero_path_c_s_gain": 0.0,
+                               "zero_path_frames": 0})
+            n = result_doc(scan=scan, policy="nearest_frontier", model="bank", cov=mine,
+                           stop="no_goal" if gain else "budget_path")
+            n["final"].update({"cov_rate_no_zero_path": mine_nzp, "zero_path_c_s_gain": gain,
+                               "zero_path_frames": 3 if gain else 0})
+            docs += [h, n]
+        episodes = episodes_of(docs)
+        rows = {r["policy"]: r for r in hs.summarize_groups(episodes)}
+        nf = rows["nearest_frontier"]
+        self.assertAlmostEqual(nf["cov_rate_mean"], (0.82 + 0.72 + 0.74) / 3)
+        self.assertAlmostEqual(nf["cov_rate_no_zero_path_mean"], (0.82 + 0.69 + 0.74) / 3)
+        self.assertAlmostEqual(nf["zero_path_c_s_gain_mean"], 0.05 / 3)
+        pairs = {r["metric"]: r for r in hs.paired_differences(episodes, "helix_full")}
+        self.assertAlmostEqual(pairs["cov_rate"]["diff_mean"], 0.01, places=12)
+        self.assertAlmostEqual(pairs["cov_rate_no_zero_path"]["diff_mean"], 0.0, places=12)
+        self.assertEqual(pairs["cov_rate"]["wins"], 2)
+        self.assertEqual(pairs["cov_rate_no_zero_path"]["wins"], 1)
+        text = hs.format_groups(list(rows.values()), [])
+        self.assertIn("Cov.Rate no 0-path", text.splitlines()[0])
+        self.assertIn("0-path gain", text.splitlines()[0])
+        table = hs.format_episodes(episodes, [])
+        self.assertIn("0-path frames/gain", table.splitlines()[0])
+        self.assertIn("3/0.0500", table)
+        # A result written before the key: no value, no pair row for it.
+        old = episodes_of([result_doc(scan="scene0019_00", policy=p, cov=0.5)
+                           for p in ("helix_full", "random")])
+        self.assertIsNone(old[0]["cov_rate_no_zero_path"])
+        self.assertNotIn("cov_rate_no_zero_path",
+                         {r["metric"] for r in hs.paired_differences(old, "helix_full")})
+        with tempfile.TemporaryDirectory() as root:
+            for d in docs:
+                write_result(root, d)
+            groups_csv, episodes_csv = os.path.join(root, "g.csv"), os.path.join(root, "e.csv")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--csv", groups_csv, "--episodes-csv",
+                                          episodes_csv]), 0)
+            self.assertIn("cov_rate_no_zero_path", out.getvalue())
+            with open(groups_csv) as f:
+                g = {r["policy"]: r for r in csv.DictReader(f)}
+            self.assertEqual(g["nearest_frontier"]["zero_path_c_s_gain_mean"], "0.016667")
+            with open(episodes_csv) as f:
+                e = [r for r in csv.DictReader(f) if r["scan"] == "scene0426_00"
+                     and r["policy"] == "nearest_frontier"][0]
+            self.assertEqual((e["cov_rate_no_zero_path"], e["zero_path_frames"]),
+                             ("0.690000", "3"))
+
+    def test_pooled_miou_interval_is_centred_on_the_pooled_difference(self):
+        units = {"scene0019_00": ((5, 1, 0, 4), (3, 3, 0, 4)),
+                 "scene0426_00": ((4, 0, 2, 4), (4, 0, 0, 6)),
+                 "scene0549_00": ((9, 1, 1, 1), (6, 2, 2, 2))}
+        docs = []
+        for scan, (mine, ref) in units.items():
+            docs.append(result_doc(scan=scan, policy="random", confusion=mine))
+            docs.append(result_doc(scan=scan, policy="helix_full", confusion=ref))
+        p = [r for r in hs.paired_differences(episodes_of(docs), "helix_full")
+             if r["metric"] == "miou_pooled"][0]
+
+        def pooled_difference(rooms):
+            mine = [sum(units[r][0][i] for r in rooms) for i in range(4)]
+            ref = [sum(units[r][1][i] for r in rooms) for i in range(4)]
+            return iou_mean(mine, (0, 0), (0, 1)) - iou_mean(ref, (0, 0), (0, 1))
+
+        point = pooled_difference(list(units))
+        loo = [pooled_difference([r for r in units if r != left]) for left in units]
+        mean = sum(loo) / 3.0
+        se = math.sqrt(2.0 / 3.0 * sum((x - mean) ** 2 for x in loo))
+        self.assertAlmostEqual(p["diff_mean"], point, places=12)
+        self.assertAlmostEqual(0.5 * (p["ci_lo"] + p["ci_hi"]), point, places=12)
+        self.assertAlmostEqual(p["ci_hi"] - point, T_975_DF2 * se, places=9)
+        self.assertEqual((p["rooms"], p["df"]), (3, 2))
+        # For a mean of room means the jackknife interval is the t interval.
+        values = [0.1, 0.25, 0.7]
+        loo_means = [(sum(values) - v) / 2.0 for v in values]
+        lo, hi = hs.jackknife_t_interval(sum(values) / 3.0, loo_means)
+        self.assertAlmostEqual(lo, hs.t_interval(values)[0], places=12)
+        self.assertAlmostEqual(hi, hs.t_interval(values)[1], places=12)
+        self.assertTrue(math.isnan(hs.jackknife_t_interval(0.1, [0.2])[0]))
+
+    def test_partial_means_show_their_count(self):
+        docs = []
+        for scan, at10 in (("scene0019_00", 0.1), ("scene0426_00", None),
+                           ("scene0549_00", 0.3)):
+            d = result_doc(scan=scan, policy="helix_full", model="bank")
+            d["layers"] = {"drift": {"ate": 0.2, "error_at_m": {"5": 0.05, "10": at10}}}
+            docs.append(d)
+        rows = hs.summarize_groups(episodes_of(docs))
+        r = rows[0]
+        self.assertEqual((r["n"], r["drift_at_5_n"], r["drift_at_10_n"]), (3, 3, 2))
+        self.assertAlmostEqual(r["drift_at_10_mean"], 0.2)
+        text = hs.format_layers(rows, [])
+        self.assertIn("0.2000 +- 0.1414 [2/3]", text)
+        self.assertIn("0.0500 +- 0.0000", text)
+        self.assertNotIn("0.0500 +- 0.0000 [", text)    # a full mean has no count
+
+    def test_protocol_versions_are_kept_apart(self):
+        new = {"executor_config": {"start_panorama_frames": 4, "no_goal_stop": True},
+               "layers": {"free_space": {"carve_max_range": True, "carve_no_return": False}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root, new_root = os.path.join(tmp, "a_old"), os.path.join(tmp, "b_new")
+            for scan in ("scene0019_00", "scene0426_00"):
+                for policy, old_cov, new_cov in (("helix_full", 0.5, 0.8),
+                                                 ("nearest_frontier", 0.7, 0.75)):
+                    o = result_doc(scan=scan, policy=policy, model="bank", cov=old_cov,
+                                   extra={"budget": {"max_steps": 30, "path_length_m": 20.0}})
+                    o["layers"] = {"free_space": {"carve_no_return": False}}
+                    n = result_doc(scan=scan, policy=policy, model="bank", cov=new_cov,
+                                   extra=dict(new, budget={"max_steps": 200,
+                                                           "path_length_m": 20.0}))
+                    write_result(old_root, o)
+                    write_result(new_root, n)
+            episodes, _, warnings = hs.load_episodes([old_root, new_root])
+            self.assertEqual(len(episodes), 8)                  # no "duplicate" dropped
+            self.assertFalse(any(w.startswith("duplicate") for w in warnings))
+            self.assertTrue(any("2 protocol versions" in w for w in warnings))
+            rows = hs.summarize_groups(episodes)
+            self.assertEqual(len(rows), 4)
+            labels = {r["protocol"] for r in rows}
+            self.assertEqual(labels, {
+                "pano=1,steps=30,B=20,no_goal=off,max_range=off,no_return=off",
+                "pano=4,steps=200,B=20,no_goal=on,max_range=on,no_return=off"})
+            means = {(r["policy"], r["protocol"][:6]): r["cov_rate_mean"] for r in rows}
+            self.assertAlmostEqual(means[("helix_full", "pano=1")], 0.5)
+            self.assertAlmostEqual(means[("helix_full", "pano=4")], 0.8)
+            # Pairs stay inside a protocol.
+            pairs = [r for r in hs.paired_differences(episodes, "helix_full", pooled=False)
+                     if r["metric"] == "cov_rate"]
+            self.assertEqual(sorted(round(r["diff_mean"], 6) for r in pairs), [-0.05, 0.2])
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(hs.main([old_root, new_root]), 0)
+            self.assertIn("WARNING: the results come from more than one protocol version",
+                          out.getvalue())
+            # One protocol: no column.
+            single, _, _ = hs.load_episodes([new_root])
+            self.assertNotIn("protocol", hs.extra_columns(single))
+
+    def test_an_all_missing_labelled_group_keeps_its_label(self):
+        with tempfile.TemporaryDirectory() as root:
+            names = [write_result(root, result_doc(scan=s, policy="nearest_frontier",
+                                                   model="bank"))
+                     for s in ("scene0019_00", "scene0426_00")]
+            rows = [(n, n.split("__")[0], 0, 1, "nearest_frontier", "bank", "") for n in names]
+            rows.append(("scene0019_00__nearest_frontier__bank__st0__s1__vp", "scene0019_00", 0,
+                         1, "nearest_frontier", "bank", "vp"))
+            write_manifest(root, rows)
+            episodes, paths, _ = hs.load_episodes([root])
+            missing = hs.missing_episodes(hs.read_manifests([root]), paths)
+            groups = hs.summarize_groups(episodes, missing)
+            self.assertEqual([(r["policy"], r["tag"], r["n"], r["missing"]) for r in groups],
+                             [("nearest_frontier", "-", 2, 0), ("nearest_frontier", "vp", 0, 1)])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root]), 0)
+            self.assertIn("WARNING: group nearest_frontier bank vp: 1 expected", out.getvalue())
+
+    def test_random_is_named_oracle_feasible(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_result(root, result_doc(policy="random"))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                hs.main([root])
+            self.assertIn("random = oracle-feasible random", out.getvalue())
+            write_result(os.path.join(root, "other"), result_doc(policy="helix_full"))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                hs.main([os.path.join(root, "other")])
+            self.assertNotIn("oracle-feasible", out.getvalue())
 
 
 FAKE_BINARY = r"""#!/usr/bin/env bash
