@@ -6,9 +6,11 @@
  *
  * All planning logic lives in the ROS-free library (helix_planner.h):
  * four-priority candidate generation, the seven-term utility, the validity
- * and risk gates, ranking and the loop-closure lifecycle. This node only
- * converts messages, resolves the robot pose, maintains the ray-carved
- * free-space layer and publishes the result.
+ * and risk gates, ranking, the loop-closure lifecycle and the target memory.
+ * This node only converts messages, resolves the robot pose, maintains the
+ * ray-carved free-space layer, tells the planner when the robot reached the
+ * goal it last published on helix/top_goal (HelixPlanner::noteGoalAttempt)
+ * and publishes the result.
  *
  * Subscriptions:
  *   - evidential_map (sensor_msgs/PointCloud2): mapper's evidential voxel map
@@ -134,6 +136,10 @@ private:
         // Output and gates
         load("max_goals", cfg.max_goals);
         load("risk_gate", cfg.risk_gate);
+        load("min_goal_dist", cfg.min_goal_dist);
+        load("min_goal_yaw", cfg.min_goal_yaw);
+        load("target_memory_radius", cfg.target_memory_radius);
+        load("target_max_attempts", cfg.target_max_attempts);
         load("enable_p1", cfg.enable_p1);
         load("enable_p2", cfg.enable_p2);
         load("enable_p3", cfg.enable_p3);
@@ -206,6 +212,12 @@ private:
         load("task_relevance", util.task_relevance);
         load("obs_decay", util.obs_decay);
         load("vacuity_min", util.vacuity_min);
+        load("repeat_decay", util.repeat_decay);
+        load("ig_counts_unknown", util.ig_counts_unknown);
+        if (!(util.repeat_decay > 0.0) || !(util.repeat_decay <= 1.0)) {
+            ROS_WARN("repeat_decay must be in (0, 1], using 1.0 (no repeat discount)");
+            util.repeat_decay = 1.0;
+        }
         load("max_distance", util.max_distance);
         load("lambda_yaw", util.lambda_yaw);
         load("lambda_alt", util.lambda_alt);
@@ -312,6 +324,9 @@ private:
      * Fields are located by name first; missing fields fall back to the
      * packed offsets above when the point step is large enough. An optional
      * FLOAT32 field "entropy" (found by name only) fills HelixCell::entropy.
+     * An optional FLOAT32 field "num_obs" (found by name only: the number of
+     * frames that updated the cell) fills HelixCell::num_obs; without it the
+     * count stays 0 and the planner applies no repeat discount.
      */
     void mapCallback(const sensor_msgs::PointCloud2::ConstPtr& msg) {
         if (!sameFrame(msg->header.frame_id, map_frame_)) {
@@ -324,7 +339,7 @@ private:
 
         int off_x = -1, off_y = -1, off_z = -1, off_label = -1;
         int off_confidence = -1, off_vacuity = -1, off_conflict = -1;
-        int off_nav_cost = -1, off_entropy = -1;
+        int off_nav_cost = -1, off_entropy = -1, off_num_obs = -1;
 
         for (const auto& f : msg->fields) {
             const bool f32 = (f.datatype == sensor_msgs::PointField::FLOAT32);
@@ -338,6 +353,7 @@ private:
             else if (f.name == "conflict"   && f32) off_conflict = static_cast<int>(f.offset);
             else if (f.name == "nav_cost"   && f32) off_nav_cost = static_cast<int>(f.offset);
             else if (f.name == "entropy"    && f32) off_entropy = static_cast<int>(f.offset);
+            else if (f.name == "num_obs"    && f32) off_num_obs = static_cast<int>(f.offset);
         }
 
         const bool packed = (msg->point_step >= 32);
@@ -426,6 +442,14 @@ private:
                 float v;
                 std::memcpy(&v, ptr + off_entropy, sizeof(float));
                 if (std::isfinite(v)) cell.entropy = v;
+            }
+            if (fits(off_num_obs, 4)) {
+                float v;
+                std::memcpy(&v, ptr + off_num_obs, sizeof(float));
+                if (std::isfinite(v) && v > 0.0f) {
+                    cell.num_obs =
+                        static_cast<uint16_t>(std::lround(std::min(v, 65535.0f)));
+                }
             }
 
             map_.upsert(Eigen::Vector3d(x, y, z), cell);
@@ -624,12 +648,31 @@ private:
             return;
         }
 
+        // The robot reached the goal last published as the top goal: one
+        // attempt at its target (counted once per goal).
+        if (has_top_goal_ && !top_goal_noted_ &&
+            samePose(robot_pose, top_goal_.pose, planner_.config().lc_reach_dist,
+                     planner_.config().lc_reach_yaw)) {
+            planner_.noteGoalAttempt(top_goal_);
+            top_goal_noted_ = true;
+        }
+
         hesfm::HelixPlanStats stats;
         const std::vector<hesfm::HelixCandidate> goals = planner_.plan(
             map_, occupancyLayer(), robot_pose, freshLandmarks(now),
             now.toSec(), &stats);
 
         logLifecycle(stats);
+
+        // Remember the new top goal unless it is the one already tracked.
+        if (!goals.empty() &&
+            !(has_top_goal_ && goals.front().type == top_goal_.type &&
+              samePose(goals.front().pose, top_goal_.pose, planner_.config().dedup_dist,
+                       planner_.config().dedup_yaw))) {
+            top_goal_ = goals.front();
+            has_top_goal_ = true;
+            top_goal_noted_ = false;
+        }
 
         publishGoalArray(goals, stats, now);
         publishTopGoal(goals, now);
@@ -650,6 +693,16 @@ private:
                       stats.tiers[0].returned, stats.tiers[1].returned,
                       stats.tiers[2].returned, stats.tiers[3].returned);
         }
+    }
+
+    /// True when @p a is within @p max_dist [m] and @p max_yaw [rad] of @p b.
+    static bool samePose(const Eigen::Isometry3d& a, const Eigen::Isometry3d& b,
+                         double max_dist, double max_yaw) {
+        const Eigen::Vector3d ha = a.linear() * Eigen::Vector3d::UnitX();
+        const Eigen::Vector3d hb = b.linear() * Eigen::Vector3d::UnitX();
+        const double dyaw = std::atan2(ha.y(), ha.x()) - std::atan2(hb.y(), hb.x());
+        return (a.translation() - b.translation()).norm() <= max_dist &&
+               std::fabs(std::atan2(std::sin(dyaw), std::cos(dyaw))) <= max_yaw;
     }
 
     /// The free-space layer, or nullptr while planning is surface-only.
@@ -1140,6 +1193,11 @@ private:
     bool has_map_ = false;
     bool has_occupancy_ = false;
     ros::Time last_occupancy_time_;
+
+    // The goal last published on helix/top_goal, for the target memory
+    hesfm::HelixCandidate top_goal_;
+    bool has_top_goal_ = false;
+    bool top_goal_noted_ = false;  ///< its attempt was already counted
 
     // Last robot_pose message
     Eigen::Isometry3d pose_msg_ = Eigen::Isometry3d::Identity();
