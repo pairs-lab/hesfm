@@ -40,6 +40,16 @@ std::string poseJson(const RobotPose& p) {
            fixed(p.z, 4) + ", \"yaw\": " + fixed(p.yaw, 5) + "}";
 }
 
+std::string causesJson(const std::array<int, kNumNotNavigableCauses>& causes) {
+    std::string out = "{";
+    for (int c = 0; c < kNumNotNavigableCauses; ++c) {
+        out += std::string(c ? ", " : "") + "\"" +
+               notNavigableCauseName(static_cast<NotNavigableCause>(c)) + "\": " +
+               std::to_string(causes[c]);
+    }
+    return out + "}";
+}
+
 std::string rejectedJson(const std::array<int, kNumRejectReasons>& rejected) {
     std::string out = "{";
     for (int r = 0; r < kNumRejectReasons; ++r) {
@@ -118,6 +128,35 @@ const char* rejectReasonName(RejectReason reason) {
     return "unknown";
 }
 
+const char* notNavigableCauseName(NotNavigableCause cause) {
+    switch (cause) {
+        case NotNavigableCause::OUTSIDE_FOOTPRINT:
+            return "outside_footprint";
+        case NotNavigableCause::CLEARANCE:
+            return "clearance";
+        case NotNavigableCause::OTHER:
+            return "other";
+    }
+    return "other";
+}
+
+NotNavigableCause notNavigableCause(const NavGrid& grid, double x, double y) {
+    const std::size_t cells = static_cast<std::size_t>(grid.numCells());
+    if (grid.footprint.size() != cells) {
+        return NotNavigableCause::OTHER;
+    }
+    int i = 0;
+    int j = 0;
+    if (!grid.cellOf(x, y, i, j) || grid.footprint[grid.index(i, j)] == 0) {
+        return NotNavigableCause::OUTSIDE_FOOTPRINT;
+    }
+    const bool occupied =
+        grid.occupied.size() == cells && grid.occupied[grid.index(i, j)] != 0;
+    const bool close = grid.distance.size() == cells &&
+                       static_cast<double>(grid.distance[grid.index(i, j)]) < grid.clearance;
+    return (occupied || close) ? NotNavigableCause::CLEARANCE : NotNavigableCause::OTHER;
+}
+
 double wrapAngle(double angle) {
     if (!std::isfinite(angle)) {
         return angle;
@@ -149,6 +188,8 @@ GoalSelection selectGoal(const NavGrid& grid, const RobotPose& robot,
             Eigen::Vector2d snapped;
             if (!snapToNavigable(grid, wanted, config.snap_radius, snapped)) {
                 reason = RejectReason::NOT_NAVIGABLE;
+                ++sel.not_navigable_cause[static_cast<int>(
+                    notNavigableCause(grid, wanted.x(), wanted.y()))];
                 break;
             }
             PathResult path = planPath(grid, from, snapped);
@@ -272,6 +313,7 @@ std::string cycleJson(const CycleRecord& r) {
     o << ", \"snapped\": " << (r.snapped ? "true" : "false")
       << ", \"snap_distance\": " << fixed(r.snap_distance, 4)
       << ", \"rejected\": " << rejectedJson(r.rejected)
+      << ", \"not_navigable_cause\": " << causesJson(r.not_navigable_cause)
       << ", \"planned_length\": " << fixed(r.planned_length, 4)
       << ", \"move_length\": " << fixed(r.move_length, 4)
       << ", \"turn\": " << fixed(r.turn, 5)
@@ -318,6 +360,7 @@ std::string executorStatsJson(const ExecutorStats& s) {
         first = false;
     }
     o << "}, \"rejected_by_reason\": " << rejectedJson(s.rejected)
+      << ", \"not_navigable_cause\": " << causesJson(s.not_navigable_cause)
       << ",\n    \"start\": " << poseJson(s.start) << ", \"end\": " << poseJson(s.end) << "}";
     return o.str();
 }
@@ -430,6 +473,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
         rec.examined = static_cast<int>(sel.rejected.size()) + (sel.index >= 0 ? 1 : 0);
         rec.executed = sel.index;
         rec.rejected = sel.rejected_by_reason;
+        rec.not_navigable_cause = sel.not_navigable_cause;
 
         // ---- move ----
         MotionPlan motion;
@@ -486,6 +530,9 @@ ExecutorStats Executor::run(const RobotPose& start) {
         stats.empty_plans += goals.empty() ? 1 : 0;
         for (int r = 0; r < kNumRejectReasons; ++r) {
             stats.rejected[r] += sel.rejected_by_reason[r];
+        }
+        for (int c = 0; c < kNumNotNavigableCauses; ++c) {
+            stats.not_navigable_cause[c] += sel.not_navigable_cause[c];
         }
         if (sel.index >= 0) {
             ++stats.goals_executed;

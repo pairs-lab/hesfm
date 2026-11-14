@@ -3655,6 +3655,57 @@ TEST(HelixSimExecutor, GoalFilterTakesTheFirstQualifyingGoal) {
     }
 }
 
+TEST(HelixSimExecutor, NotNavigableGoalsAreCountedByCause) {
+    // 20 x 10 cells of 0.05 m. Columns 0-7 are navigable; 8-11 are over the
+    // floor but within the clearance of geometry (column 10); 12-15 are over
+    // the floor and clear but not in the mask; 16-19 are off the floor.
+    NavGrid grid = makeFineGrid(0, 0, 20, 10);
+    for (int j = 0; j < grid.ny; ++j) {
+        for (int i = 0; i < grid.nx; ++i) {
+            const int c = grid.index(i, j);
+            grid.navigable[c] = i < 8 ? 1 : 0;
+            grid.footprint[c] = i < 16 ? 1 : 0;
+            grid.occupied[c] = i == 10 ? 1 : 0;
+            grid.distance[c] = i < 12 ? static_cast<float>(std::abs(i - 10) * 0.05) : 0.5f;
+        }
+    }
+    grid.distance[grid.index(3, 5)] = 0.5f;  // (navigable cells are never asked)
+    auto x = [](int column) { return (column + 0.5) * 0.05; };
+    EXPECT_EQ(notNavigableCause(grid, x(9), 0.2), NotNavigableCause::CLEARANCE);
+    EXPECT_EQ(notNavigableCause(grid, x(10), 0.2), NotNavigableCause::CLEARANCE);
+    EXPECT_EQ(notNavigableCause(grid, x(13), 0.2), NotNavigableCause::OTHER);
+    EXPECT_EQ(notNavigableCause(grid, x(17), 0.2), NotNavigableCause::OUTSIDE_FOOTPRINT);
+    EXPECT_EQ(notNavigableCause(grid, -1.0, 0.2), NotNavigableCause::OUTSIDE_FOOTPRINT);
+    EXPECT_STREQ(notNavigableCauseName(NotNavigableCause::OUTSIDE_FOOTPRINT),
+                 "outside_footprint");
+    EXPECT_STREQ(notNavigableCauseName(NotNavigableCause::CLEARANCE), "clearance");
+    EXPECT_STREQ(notNavigableCauseName(NotNavigableCause::OTHER), "other");
+
+    // The goal filter counts the cause of every NOT_NAVIGABLE rejection.
+    ExecutorConfig exec;
+    exec.snap_radius = 0.0;
+    const RobotPose robot = makeRobot(x(0), 0.2, 0.0);
+    const std::vector<Goal> goals = {makeGoal(x(17), 0.2, 0.0), makeGoal(x(13), 0.2, 0.0),
+                                     makeGoal(5.0, 5.0, 0.0),   makeGoal(x(9), 0.2, 0.0),
+                                     makeGoal(x(7), 0.2, 0.0),  makeGoal(x(18), 0.2, 0.0)};
+    const GoalSelection sel = selectGoal(grid, robot, goals, exec);
+    EXPECT_EQ(sel.index, 4);  // the first navigable goal; the last one is never examined
+    EXPECT_EQ(sel.rejected_by_reason[static_cast<int>(RejectReason::NOT_NAVIGABLE)], 4);
+    EXPECT_EQ(sel.not_navigable_cause[0], 2);  // outside the footprint (one of them off the grid)
+    EXPECT_EQ(sel.not_navigable_cause[1], 1);  // clearance
+    EXPECT_EQ(sel.not_navigable_cause[2], 1);  // other
+    CycleRecord record;
+    record.not_navigable_cause = sel.not_navigable_cause;
+    EXPECT_NE(cycleJson(record).find("\"not_navigable_cause\": {\"outside_footprint\": 2, "
+                                     "\"clearance\": 1, \"other\": 1}"),
+              std::string::npos);
+
+    // A grid without the footprint masks cannot tell.
+    NavGrid bare = grid;
+    bare.footprint.clear();
+    EXPECT_EQ(notNavigableCause(bare, x(17), 0.2), NotNavigableCause::OTHER);
+}
+
 TEST(HelixSimExecutor, MotionFramesEveryHalfMetreAndAtTheGoal) {
     const ExecutorConfig cfg;
     const RobotPose from = makeRobot(0.0, 0.0, 0.0);

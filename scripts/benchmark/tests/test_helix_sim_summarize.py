@@ -330,7 +330,10 @@ class Pairs(unittest.TestCase):
                 doc["layers"]["drift"]["ate"] = ate
                 doc["executor"].update({"executed_by_type": {"frontier": 3, "loop_closure": 1,
                                                              "random": 0},
-                                        "rejected_by_reason": {"invalid": 0, "stall": 2},
+                                        "rejected_by_reason": {"invalid": 0, "stall": 2,
+                                                               "not_navigable": 4},
+                                        "not_navigable_cause": {"outside_footprint": 3,
+                                                                "clearance": 1, "other": 0},
                                         "fallback_rotations": seed})
                 name = write_result(root, doc)
                 stem = os.path.join(root, name, name.replace("__", "_"))
@@ -366,7 +369,8 @@ class Pairs(unittest.TestCase):
             self.assertNotIn("random", text)                # no layers: no row
             table = hs.format_episodes(episodes, extras)
             self.assertIn("frontier:3 loop_closure:1", table)   # zero counts are dropped
-            self.assertIn("stall:2", table)
+            self.assertIn("not_navigable:4 stall:2", table)
+            self.assertIn("clearance:1 outside_footprint:3", table)
             self.assertEqual(len(table.strip().splitlines()), 4)
 
             out = io.StringIO()

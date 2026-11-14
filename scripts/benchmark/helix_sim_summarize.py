@@ -204,6 +204,8 @@ def episode_of(doc: Dict[str, Any], path: str,
         # goals
         "goals_by_type": _get(doc, "executor.executed_by_type", {}) or {},
         "rejected": _get(doc, "executor.rejected_by_reason", {}) or {},
+        # ground-truth diagnostic: why the not_navigable goals were not navigable
+        "not_navigable_cause": _get(doc, "executor.not_navigable_cause", {}) or {},
         "fallbacks": _get(doc, "executor.fallback_rotations"),
         # shared layers (absent in results written before the layers existed)
         "has_layers": isinstance(doc.get("layers"), dict),
@@ -531,7 +533,8 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
     """One row per episode: goals, rejections, layers and timing."""
     header = (["policy", "model"] + list(extras) +
               ["scan", "st", "seed", "steps", "path m", "C_s", "Cov.Rate", "EpAUC", "mIoU",
-               "executed goals", "rejected goals", "fallb", "stop", "lmk", "max var", "LC",
+               "executed goals", "rejected goals", "not navigable because", "fallb", "stop",
+               "lmk", "max var", "LC",
                "corr", "ATE", "drift", "lmk ok", "lmk err", "s", "plan ms"])
     body = []
     for e in sorted(episodes, key=lambda e: (group_key(e, extras), e["scan"], e["start"],
@@ -540,7 +543,7 @@ def format_episodes(episodes: Sequence[Dict[str, Any]], extras: Sequence[str]) -
                     [e["scan"], str(e["start"]), str(e["seed"]), str(e["steps"]),
                      _num(e["path_m"], 2), _num(e["c_s"]), _num(e["cov_rate"]),
                      _num(e["ep_auc"]), _num(e["miou_episode"]), _counts(e["goals_by_type"]),
-                     _counts(e["rejected"]),
+                     _counts(e["rejected"]), _counts(e["not_navigable_cause"]),
                      "-" if e["fallbacks"] is None else str(e["fallbacks"]), e["stop"],
                      "-" if e["landmarks"] is None else str(e["landmarks"]),
                      _num(e["max_landmark_var"], 3),
@@ -643,7 +646,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(layers)
     if args.episode_table:
         print("\nper episode (mIoU: unobserved = wrong; executed goals by type; goals the "
-              "executor rejected by reason; lmk = confirmed landmarks, max var in m2, "
+              "executor rejected by reason; the not_navigable ones by cause: outside the "
+              "floor footprint of the scan, too close to geometry, other; "
+              "lmk = confirmed landmarks, max var in m2, "
               "LC = loop-closure events, corr = robot corrections, ATE and final drift in m, "
               "lmk ok / err = landmarks within 1 m of a same-class instance and their mean "
               "error in m; s and plan ms are volatile)")

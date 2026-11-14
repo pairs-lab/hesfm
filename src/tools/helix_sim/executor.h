@@ -76,6 +76,20 @@ enum class RejectReason : int {
 constexpr int kNumRejectReasons = 4;
 const char* rejectReasonName(RejectReason reason);
 
+/// Why a goal position is not navigable (a ground-truth diagnostic for the
+/// logs; a policy never sees it).
+enum class NotNavigableCause : int {
+    OUTSIDE_FOOTPRINT = 0,  ///< outside the grid or outside the floor footprint of the scan
+    CLEARANCE = 1,          ///< over the floor, nearer than the clearance to flight-band geometry
+    OTHER = 2,              ///< over the floor with clearance, outside the navigable component
+};
+constexpr int kNumNotNavigableCauses = 3;
+const char* notNavigableCauseName(NotNavigableCause cause);
+
+/// Cause for the point (x, y), which must not be in the navigable mask. A
+/// grid without footprint data reports OTHER.
+NotNavigableCause notNavigableCause(const NavGrid& grid, double x, double y);
+
 /// Angle wrapped to (-pi, pi].
 double wrapAngle(double angle);
 
@@ -90,6 +104,8 @@ struct GoalSelection {
     /// or all of them when none qualifies).
     std::vector<RejectReason> rejected;
     std::array<int, kNumRejectReasons> rejected_by_reason{{0, 0, 0, 0}};
+    /// The NOT_NAVIGABLE rejections by cause.
+    std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};
 };
 
 /// The first goal of `goals` that passes the three tests. The robot must be
@@ -147,6 +163,7 @@ struct CycleRecord {
     bool snapped = false;
     double snap_distance = 0.0;
     std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
+    std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};
     double planned_length = 0.0; ///< [m] full path to the goal
     double move_length = 0.0;    ///< [m] executed
     double turn = 0.0;           ///< [rad] executed, absolute
@@ -191,6 +208,7 @@ struct ExecutorStats {
     int truncated_moves = 0;     ///< moves cut by the path budget (0 or 1)
     std::map<std::string, int> executed_by_type;   ///< sorted by type
     std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
+    std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};
     RobotPose start;
     RobotPose end;
     // ---- volatile ----
