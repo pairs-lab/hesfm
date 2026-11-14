@@ -1113,6 +1113,47 @@ TEST(HelixObjectLoopClosureTest, RecoversAPureDriftOffsetFromOneReobservation) {
     EXPECT_LT(r2.robot_correction.norm(), 0.02);
 }
 
+// With a drift threshold, a re-observation after a short drive is fused as
+// in MOVE_LANDMARK mode; only a loop closure corrects the robot.
+TEST(HelixObjectLoopClosureTest, CorrectionCanBeLimitedToLoopClosures) {
+    HelixObjectMapConfig cfg = correctRobotConfig();
+    cfg.correct_robot_min_drift_var = cfg.loop_closure_drift_var;
+    EXPECT_DOUBLE_EQ(HelixObjectMapConfig().correct_robot_min_drift_var, 0.0);
+    HelixObjectMap map(cfg);
+    HelixObjectMap reference;  // MOVE_LANDMARK
+    double t = 0.0, t_ref = 0.0;
+    const Eigen::Vector3d truth(0.0, 3.0, 0.0);
+    const uint32_t id = seedLandmark(map, truth, 3, 0.05, 3, t);
+    seedLandmark(reference, truth, 3, 0.05, 3, t_ref);
+
+    // 2 m: the drift is far below the threshold.
+    drive(map, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 2.0);
+    drive(reference, Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitX(), 2.0);
+    t += 10.0;
+    ASSERT_LT(maxDiag(map.findTrack(id)->D), cfg.loop_closure_drift_var);
+    const ObjectDetection near_det = makeDetection(truth + Eigen::Vector3d(0.1, 0.05, 0.0), 3, 0.05);
+    const HelixObjectUpdateResult r1 = map.update({near_det}, t);
+    reference.update({near_det}, t);
+    ASSERT_EQ(r1.events.size(), 1u);
+    EXPECT_FALSE(r1.has_robot_correction);
+    EXPECT_FALSE(r1.events[0].anchor);
+    EXPECT_TRUE(r1.events[0].robot_share.isZero());
+    EXPECT_LT((map.findTrack(id)->position - reference.tracks()[0].position).norm(), 1e-15);
+
+    // 30 m: a loop closure, the robot is corrected.
+    Eigen::Vector3d p = drive(map, Eigen::Vector3d(2.0, 0.0, 0.0), Eigen::Vector3d::UnitX(), 15.0);
+    drive(map, p, -Eigen::Vector3d::UnitX(), 15.0);
+    t += 60.0;
+    ASSERT_GT(maxDiag(map.findTrack(id)->D), cfg.loop_closure_drift_var);
+    const Eigen::Vector3d stored = map.findTrack(id)->position;
+    const HelixObjectUpdateResult r2 =
+        map.update({makeDetection(stored + Eigen::Vector3d(0.6, 0.0, 0.0), 3, 0.05)}, t);
+    ASSERT_TRUE(r2.has_robot_correction);
+    EXPECT_TRUE(r2.events[0].anchor);
+    EXPECT_TRUE(r2.events[0].loop_closure);
+    EXPECT_GT(r2.robot_correction.x(), 0.5);
+}
+
 // Three landmarks with the same drift seen in one frame give ONE correction
 // (the anchor's), not three: the others are fused against the corrected
 // robot position.

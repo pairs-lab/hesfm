@@ -505,7 +505,8 @@ HelixObjectUpdateResult HelixObjectMap::updateImpl(
             const HelixObjectTrack& t = tracks_[static_cast<size_t>(det_track[si])];
             if (rateLimited(t)) continue;
             const double drift = t.D.diagonal().maxCoeff();
-            if (drift > best_drift) {  // strict: no drift, no correction
+            // Strict: no drift, no correction.
+            if (drift > best_drift && drift > config_.correct_robot_min_drift_var) {
                 best_drift = drift;
                 anchor = i;
             }

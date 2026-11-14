@@ -475,6 +475,13 @@ struct HelixObjectMapConfig {
 
     // ---- loop-closure correction ------------------------------------------------
     HelixLoopClosureMode loop_closure_mode = HelixLoopClosureMode::MOVE_LANDMARK;
+    /// CORRECT_ROBOT only: an association can be the anchor only when the max
+    /// diagonal of its drift D exceeds this [m^2]. A frame without an anchor
+    /// is fused as in MOVE_LANDMARK mode. 0 corrects on every re-observation
+    /// that has any drift; loop_closure_drift_var corrects on loop closures
+    /// only (useful when the detection noise R is not calibrated: with a
+    /// small D the innovation is mostly detection noise).
+    double correct_robot_min_drift_var = 0.0;
 };
 
 /// One fused detection, reported by HelixObjectMap::update.
