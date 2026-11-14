@@ -243,6 +243,10 @@ struct StepRecord {
     /// What the frame belongs to, e.g. "panorama" for the frames of the start
     /// panorama (executor.h). Empty: not written.
     std::string type;
+    /// The frame of a planning step whose executed path is 0 m (a fallback
+    /// rotation, a goal that only turns): its coverage is free on the path
+    /// axis. Written only when true.
+    bool zero_path = false;
 
     Eigen::Vector3d position = Eigen::Vector3d::Zero();  ///< sensor centre, world
     double yaw = 0.0;           ///< heading of the boresight [rad]
@@ -252,6 +256,9 @@ struct StepRecord {
     double sim_time = 0.0;      ///< cumulative [s]
 
     double c_s = 0.0;           ///< sensor coverage
+    /// C_s of the frames that are not zero_path (the start panorama and the
+    /// frames of moves): the coverage the path axis pays for.
+    double c_s_no_zero_path = 0.0;
     double c_m = 0.0;           ///< map coverage
     double k = 1.0;             ///< mean vacuity over V_obs, unobserved = 1
     double mean_observed_vacuity = 0.0;
@@ -304,6 +311,14 @@ struct EpisodeResult {
     std::size_t num_observable_labelled = 0;
     double cov_rate = 0.0;      ///< (1/B) integral of C_s
     double ep_auc = 0.0;        ///< 1 - (1/B) integral of K
+    /// Check of cov_rate: (1/B) integral of StepRecord::c_s_no_zero_path, the
+    /// coverage of the zero-path frames left out (turning on the spot after
+    /// the start panorama earns nothing).
+    double cov_rate_no_zero_path = 0.0;
+    double c_s_no_zero_path = 0.0;     ///< final value of that curve
+    int zero_path_frames = 0;          ///< frames with StepRecord::zero_path
+    /// C_s gained on the zero-path frames: their first hits / |V_obs|.
+    double zero_path_c_s_gain = 0.0;
     std::vector<double> coverage_lengths;  ///< [m]
     std::vector<double> c_s_at;            ///< C_s at coverage_lengths
     double l80 = -1.0;          ///< path length where C_s reaches 0.8, -1 = never
@@ -384,6 +399,10 @@ public:
     /// StepRecord::type of the next frame only (default: empty).
     void setNextFrameType(const std::string& type) { next_type_ = type; }
 
+    /// Mark the next frame only as a zero-path frame (StepRecord::zero_path):
+    /// it adds to C_s but not to C_s without zero-path frames.
+    void setNextFrameZeroPath() { next_zero_path_ = true; }
+
     /// True if a registered observer asks for the rays beyond range_max: every
     /// frame is then traced without a range limit.
     bool tracesBeyondRange() const;
@@ -407,6 +426,7 @@ private:
     SemanticModel& model_;
     MapperAdapter mapper_;
     CoverageTracker coverage_;
+    CoverageTracker coverage_no_zero_path_;  ///< every frame but the zero-path ones
     MapSnapshot snapshot_;
     uint64_t noise_seed_;
     bool snapshot_each_step_ = true;
@@ -421,6 +441,7 @@ private:
     bool has_estimate_ = false;
     Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
     std::string next_type_;
+    bool next_zero_path_ = false;
 };
 
 // =============================================================================

@@ -1820,6 +1820,11 @@ int runRun(Args& args) {
         "better (not a share of label-known voxels)\", "
         "\"ep_auc\": \"1 - (1/B) integral of k over the path length 0..B\", "
         "\"cov_rate\": \"(1/B) integral of c_s over the path length 0..B, last value held\", "
+        "\"cov_rate_no_zero_path\": \"cov_rate of the c_s that leaves out the frames of "
+        "planning steps that moved 0 m (fallback rotations, goals that only turn; zero_path "
+        "in the step log): a check of cov_rate, turning on the spot after the start panorama "
+        "earns nothing on it\", "
+        "\"zero_path_c_s_gain\": \"c_s gained on those frames (their first hits / |V_obs|)\", "
         "\"auprc_vacuity\": \"hesfm_benchmark trapezoid from (recall 0, precision 1); a "
         "constant score gets 0.5 (1 + misclass_rate)\", "
         "\"ap_vacuity\": \"step-wise average precision of misclassification ranked by "
@@ -1937,6 +1942,9 @@ int runRun(Args& args) {
     std::printf("start panorama: %d frame(s), C_s %.4f C_m %.4f after it, %.1f s\n",
                 stats.panorama_frames, stats.panorama_c_s, stats.panorama_c_m,
                 stats.panorama_sim_time);
+    std::printf("zero-path frames: %d, C_s gained on them %.4f, CovRate without them %.4f\n",
+                result.zero_path_frames, result.zero_path_c_s_gain,
+                result.cov_rate_no_zero_path);
     std::printf("layers: drift q_xy %.4f ATE %.4f m final error %.4f m landmarks %d "
                 "max var %.4f m2 loop closures %d corrections %d\n",
                 layers_config.drift.q_xy, layers.stats().ate(),

@@ -20,6 +20,10 @@
  *         Trapezoid rule on the per-step samples; the last value is carried
  *         forward when the episode ends before B; the curve is cut at B by
  *         linear interpolation when a step crosses it.
+ *   Cov.Rate without zero-path frames: the same integral of the C_s of every
+ *         frame except those of planning steps that moved 0 m (fallback
+ *         rotations, goals that only turn; executor.h). A check of Cov.Rate:
+ *         turning on the spot after the start panorama earns nothing.
  *   mIoU  confusion matrix over the label-consistent V_obs voxels whose label
  *         is a scored class; unobserved counts as wrong (primary) or is left
  *         out (secondary). ECE, Brier and AUPRC follow hesfm_benchmark.

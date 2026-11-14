@@ -425,7 +425,9 @@ ExecutorStats Executor::run(const RobotPose& start) {
     double path = 0.0;
     double sim_time = 0.0;
     int consecutive_fallbacks = 0;
-    int consecutive_empty = 0;  ///< planning steps in a row without any goal
+    // The fallbacks since the last executed goal (the stop window): was a goal
+    // in them refused for anything but a stall?
+    bool window_refused_not_stall = false;
 
     // The planner view is rebuilt once per planning step, not per frame.
     episode_.setSnapshotEachStep(false);
@@ -531,7 +533,17 @@ ExecutorStats Executor::run(const RobotPose& start) {
             rec.type = "fallback_rotation";
             ++consecutive_fallbacks;
         }
-        consecutive_empty = goals.empty() ? consecutive_empty + 1 : 0;
+        if (sel.index >= 0) {
+            window_refused_not_stall = false;
+        } else {
+            for (RejectReason reason : sel.rejected) {
+                window_refused_not_stall =
+                    window_refused_not_stall || reason != RejectReason::STALL;
+            }
+        }
+        // A step that moves 0 m (a fallback rotation, a goal that only turns):
+        // its frames are free on the path axis.
+        const bool zero_path = !(motion.length > kArcEps);
         t0 = Clock::now();
         for (std::size_t i = 0; i < motion.frames.size(); ++i) {
             const MotionFrame& f = motion.frames[i];
@@ -540,6 +552,9 @@ ExecutorStats Executor::run(const RobotPose& start) {
             at.y = f.y;
             at.z = config_.z_flight;
             at.yaw = f.yaw;
+            if (zero_path) {
+                episode_.setNextFrameZeroPath();
+            }
             observeAt(at, path + f.arc, sim_time + f.time, step, static_cast<int64_t>(i));
         }
         rec.ms_frames = msSince(t0);
@@ -618,12 +633,13 @@ ExecutorStats Executor::run(const RobotPose& start) {
         }
 
         if (sel.index < 0 && consecutive_fallbacks >= config_.max_fallbacks) {
-            if (config_.no_goal_stop && consecutive_empty >= config_.max_fallbacks) {
+            if (config_.no_goal_stop && goals.empty() && !window_refused_not_stall) {
                 // The policy has nothing left to explore (e.g. every cluster
-                // is blocked by the target memory).
+                // is blocked by the target memory): its last plan was empty
+                // and a goal it offered in the window was at most a stall.
                 stats.stop_reason = "no_goal";
             } else {
-                // Goals were offered and all were refused.
+                // Goals were offered and refused.
                 stats.stop_reason = "stuck";
                 stats.stuck = true;
             }

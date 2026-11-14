@@ -22,9 +22,16 @@
  *      frame_spacing with interpolated yaw and one at the goal with the goal
  *      yaw. A move that would pass the path budget is cut at the budget.
  *   4. no goal qualifies: rotate fallback_turn in place (one frame). After
- *      max_fallbacks consecutive such steps the episode ends: "no_goal" when
- *      the policy offered no goal in each of them (and no_goal_stop is set),
- *      else "stuck" (goals were offered and all were refused).
+ *      max_fallbacks consecutive such steps (the stop window) the episode
+ *      ends: "no_goal" (with no_goal_stop set) when the last plan offered no
+ *      goal and every goal refused in the window was a stall (the robot was
+ *      already there, e.g. the last target before the target memory blocked
+ *      it), else "stuck" (goals were offered and refused).
+ *
+ * The frames of a step that moves 0 m (a fallback rotation, a goal that only
+ * turns) are marked zero_path (Episode::setNextFrameZeroPath): their coverage
+ * is free on the path axis, so EpisodeResult::cov_rate_no_zero_path leaves it
+ * out. The start panorama is not a step: its frames count.
  *
  * Clock: every step costs plan_time + path / speed + |dyaw| / yaw_rate.
  *
@@ -70,7 +77,7 @@ struct ExecutorConfig {
     double wall_clock_cap_s = 1800.0;
     double z_flight = 1.2;           ///< [m]
     int start_panorama_frames = 1;   ///< frames of the start panorama, start frame included
-    bool no_goal_stop = false;       ///< tell "no_goal" from "stuck"
+    bool no_goal_stop = false;       ///< tell "no_goal" from "stuck" (rule: step 4 above)
 };
 
 /// The protocol executor for a simulator configuration (budgets, frame

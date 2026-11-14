@@ -204,6 +204,9 @@ std::string stepJson(const StepRecord& r) {
     if (!r.type.empty()) {
         o << ", \"type\": " << jsonString(r.type);
     }
+    if (r.zero_path) {
+        o << ", \"zero_path\": true";
+    }
     o << ", \"source_frame\": " << r.source_frame
       << ", \"noise_key\": [" << r.noise_step << ", " << r.noise_frame << "]"
       << ", \"pose\": {\"x\": " << fixed(r.position.x(), 4) << ", \"y\": "
@@ -215,6 +218,7 @@ std::string stepJson(const StepRecord& r) {
       << ", \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
       << ", \"k\": " << fixed(r.k, 6)
       << ", \"mean_observed_vacuity\": " << fixed(r.mean_observed_vacuity, 6)
+      << ", \"c_s_no_zero_path\": " << fixed(r.c_s_no_zero_path, 6)
       << ", \"cells\": " << r.cells << ", \"observed_cells\": "
       << (r.has_snapshot ? std::to_string(r.observed_cells) : std::string("null"))
       << ", \"in_range\": " << r.in_range << ", \"returns\": " << r.returns;
@@ -246,6 +250,10 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"k_labelled\": " << fixed(r.k_labelled, 6)
       << ",\n    \"cov_rate\": " << fixed(r.cov_rate, 6)
       << ", \"ep_auc\": " << fixed(r.ep_auc, 6)
+      << ", \"cov_rate_no_zero_path\": " << fixed(r.cov_rate_no_zero_path, 6)
+      << ", \"c_s_no_zero_path\": " << fixed(r.c_s_no_zero_path, 6)
+      << ", \"zero_path_frames\": " << r.zero_path_frames
+      << ", \"zero_path_c_s_gain\": " << fixed(r.zero_path_c_s_gain, 6)
       << ", \"c_s_at\": {";
     for (std::size_t i = 0; i < r.coverage_lengths.size(); ++i) {
         o << (i ? ", " : "") << "\"" << fixed(r.coverage_lengths[i], 1) << "\": "
@@ -316,6 +324,7 @@ Episode::Episode(const SimConfig& config, const MapperSettings& mapper, const Sc
       model_(model),
       mapper_(mapper, bounds),
       coverage_(voxels),
+      coverage_no_zero_path_(voxels),
       snapshot_(mapper.config.map.resolution),
       noise_seed_(noise_seed) {}
 
@@ -362,6 +371,8 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     rec.noise_frame = noise_frame;
     rec.type = next_type_;
     next_type_.clear();
+    rec.zero_path = next_zero_path_;
+    next_zero_path_ = false;
     rec.path_length = path_length;
     rec.sim_time = sim_time;
 
@@ -436,6 +447,10 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     t0 = Clock::now();
     rec.new_voxels = coverage_.addFrame(frame_);
     rec.c_s = coverage_.coverage();
+    if (!rec.zero_path) {
+        coverage_no_zero_path_.addFrame(frame_);
+    }
+    rec.c_s_no_zero_path = coverage_no_zero_path_.coverage();
     const MapCoverage mc = measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()));
     rec.c_m = mc.coverage;
     rec.k = mc.mean_vacuity;
@@ -463,26 +478,39 @@ EpisodeResult Episode::finish() {
 
     std::vector<double> length;
     std::vector<double> c_s;
+    std::vector<double> c_s_no_zero_path;
     std::vector<double> k;
+    long long zero_path_hits = 0;
     for (const StepRecord& s : steps_) {
         length.push_back(s.path_length);
         c_s.push_back(s.c_s);
+        c_s_no_zero_path.push_back(s.c_s_no_zero_path);
         k.push_back(s.k);
         r.points_total += s.points;
         r.primitives_built_total += s.primitives_built;
         r.primitives_total += s.primitives;
+        if (s.zero_path) {
+            ++r.zero_path_frames;
+            zero_path_hits += s.new_voxels;
+        }
     }
     if (!steps_.empty()) {
         const StepRecord& last = steps_.back();
         r.path_length = last.path_length;
         r.sim_time = last.sim_time;
         r.c_s = last.c_s;
+        r.c_s_no_zero_path = last.c_s_no_zero_path;
         r.c_m = last.c_m;
         r.k = last.k;
         r.mean_observed_vacuity = last.mean_observed_vacuity;
     }
     r.cov_rate = pathAverage(length, c_s, r.budget, 0.0);
     r.ep_auc = 1.0 - pathAverage(length, k, r.budget, 1.0);
+    r.cov_rate_no_zero_path = pathAverage(length, c_s_no_zero_path, r.budget, 0.0);
+    if (r.num_observable > 0) {
+        r.zero_path_c_s_gain =
+            static_cast<double>(zero_path_hits) / static_cast<double>(r.num_observable);
+    }
     r.coverage_lengths = config_.coverage_lengths;
     for (double at : r.coverage_lengths) {
         r.c_s_at.push_back(valueAtLength(length, c_s, at, 0.0));

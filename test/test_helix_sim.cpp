@@ -4402,9 +4402,10 @@ TEST(HelixSimExecutor, StartPanoramaScansOnTheSpotBeforeTheFirstStep) {
     EXPECT_NEAR(three.stats.panorama_sim_time, 2.0 * kPi / 0.6, 1e-9);
 }
 
-// Amendment A7: when the policy offered no goal in each of the last
-// max_fallbacks steps the episode ends as "no_goal" (nothing left to explore,
-// a completed episode); "stuck" stays for goals offered and all refused.
+// Amendment A7: when the last plan of the max_fallbacks fallback steps (the
+// stop window) offered no goal and every goal refused in the window was a
+// stall, the episode ends as "no_goal" (nothing left to explore, a completed
+// episode); "stuck" stays for goals offered and refused.
 TEST(HelixSimExecutor, NoGoalIsToldApartFromStuck) {
     const ExecutorFixture fx;
     ExecutorConfig exec;
@@ -4455,6 +4456,44 @@ TEST(HelixSimExecutor, NoGoalIsToldApartFromStuck) {
     EXPECT_EQ(f.stats.stop_reason, "no_goal");
     EXPECT_EQ(f.stats.steps, 5);
 
+    // A goal refused as a stall in the window (the robot is already there: a
+    // last target the target memory then blocks) and an empty last plan:
+    // nothing is left to explore, no_goal.
+    const std::vector<Goal> here = {makeGoal(0.0, 0.0, 0.5, "here")};  // the start pose
+    ScriptedPolicy stalled;
+    stalled.script = {here, none, none};
+    const ExecutorRun h = runExecutor(fx, exec, stalled, start, 1, 2);
+    EXPECT_EQ(h.stats.stop_reason, "no_goal");
+    EXPECT_FALSE(h.stats.stuck);
+    EXPECT_EQ(h.stats.steps, 3);
+    EXPECT_EQ(h.stats.rejected[static_cast<int>(RejectReason::STALL)], 1);
+    ScriptedPolicy stalled_late;  // the stall in the middle of the window
+    stalled_late.script = {none, {makeGoal(0.0, 0.0, 0.5 + kPi / 2.0, "here")}, none};
+    const ExecutorRun h2 = runExecutor(fx, exec, stalled_late, start, 1, 2);
+    EXPECT_EQ(h2.stats.stop_reason, "no_goal");
+    EXPECT_EQ(h2.stats.rejected[static_cast<int>(RejectReason::STALL)], 1);
+    // The last plan still offers a goal (a stall again): stuck.
+    ScriptedPolicy insisting;
+    insisting.script = {none, none, {makeGoal(0.0, 0.0, 0.5 + kPi, "here")}};
+    const ExecutorRun i = runExecutor(fx, exec, insisting, start, 1, 2);
+    EXPECT_EQ(i.stats.stop_reason, "stuck");
+    EXPECT_EQ(i.stats.rejected[static_cast<int>(RejectReason::STALL)], 1);
+    // A stall and a goal refused as not navigable in the window: stuck.
+    ScriptedPolicy both;
+    both.script = {here, refused, none};
+    const ExecutorRun j = runExecutor(fx, exec, both, start, 1, 2);
+    EXPECT_EQ(j.stats.stop_reason, "stuck");
+    // A refusal before an executed goal does not count in the later window:
+    // not navigable, the move, then the same goal again (now a stall), empty.
+    ScriptedPolicy earlier;
+    const std::vector<Goal> east = {makeGoal(0.5, 0.0, 0.0, "a")};
+    earlier.script = {refused, east, east, none, none};
+    const ExecutorRun k = runExecutor(fx, exec, earlier, start, 1, 2);
+    EXPECT_EQ(k.stats.stop_reason, "no_goal");
+    EXPECT_EQ(k.stats.steps, 5);
+    EXPECT_EQ(k.stats.rejected[static_cast<int>(RejectReason::NOT_NAVIGABLE)], 1);
+    EXPECT_EQ(k.stats.rejected[static_cast<int>(RejectReason::STALL)], 1);
+
     // Switched off: every such stop is "stuck", as before.
     exec.no_goal_stop = false;
     ScriptedPolicy silent_again;
@@ -4464,6 +4503,80 @@ TEST(HelixSimExecutor, NoGoalIsToldApartFromStuck) {
     // The trajectory does not depend on the label.
     EXPECT_EQ(a.steps, g.steps);
     EXPECT_EQ(a.cycles, g.cycles);
+}
+
+// Turning on the spot is free on the path axis. After the start panorama the
+// frames of a step that moves 0 m (a goal that only turns, a fallback
+// rotation) add to C_s but not to C_s without zero-path frames, whose integral
+// is cov_rate_no_zero_path: the 270 deg the stop window of a no_goal stop
+// turns earns nothing there. The panorama frames count in both curves.
+TEST(HelixSimExecutor, ZeroPathFramesEarnNothingOnTheCheckCurve) {
+    const ExecutorFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.start_panorama_frames = 4;
+    exec.no_goal_stop = true;
+    const RobotPose start = makeRobot(-0.5, 0.0, 0.0);
+    const std::vector<Goal> none;
+    ScriptedPolicy policy;  // 1.0 m east, a quarter turn on the spot, then nothing
+    policy.script = {{makeGoal(0.5, 0.0, 0.0, "east")}, {makeGoal(0.5, 0.0, kPi / 2.0, "turn")},
+                     none, none, none};
+    const ExecutorRun run = runExecutor(fx, exec, policy, start, 1, 2);
+    EXPECT_EQ(run.stats.stop_reason, "no_goal");
+    EXPECT_EQ(run.stats.steps, 5);
+    // Frames: 4 of the panorama, 2 of the move (0.5 and 1.0 m), the turn, 3 fallbacks.
+    ASSERT_EQ(run.frames.size(), 10u);
+    const std::vector<bool> zero = {false, false, false, false, false,
+                                    false, true,  true,  true,  true};
+    double gain = 0.0;
+    for (std::size_t i = 0; i < run.frames.size(); ++i) {
+        SCOPED_TRACE(i);
+        const StepRecord& f = run.frames[i];
+        EXPECT_EQ(f.zero_path, zero[i]);
+        EXPECT_EQ(run.steps[i].find("\"zero_path\": true") != std::string::npos, zero[i]);
+        EXPECT_NE(run.steps[i].find("\"c_s_no_zero_path\": "), std::string::npos);
+        EXPECT_LE(f.c_s_no_zero_path, f.c_s + 1e-12);
+        if (zero[i]) {
+            EXPECT_DOUBLE_EQ(f.c_s_no_zero_path, run.frames[i - 1].c_s_no_zero_path);
+            gain += f.c_s - run.frames[i - 1].c_s;
+        } else {
+            EXPECT_DOUBLE_EQ(f.c_s_no_zero_path, f.c_s);  // nothing left out yet
+        }
+    }
+    EXPECT_GT(gain, 0.0);  // turning on the spot sees more of the room
+    const EpisodeResult& r = run.result;
+    EXPECT_EQ(r.zero_path_frames, 4);
+    EXPECT_NEAR(r.zero_path_c_s_gain, gain, 1e-12);
+    EXPECT_DOUBLE_EQ(r.c_s_no_zero_path, run.frames[5].c_s);
+    EXPECT_NEAR(r.c_s - r.c_s_no_zero_path, gain, 1e-12);  // no move saw those voxels again
+    // The curves part at 1.0 m and both are held to B.
+    std::vector<double> length;
+    std::vector<double> c_s_no_zero_path;
+    for (const StepRecord& f : run.frames) {
+        length.push_back(f.path_length);
+        c_s_no_zero_path.push_back(f.c_s_no_zero_path);
+    }
+    EXPECT_DOUBLE_EQ(r.cov_rate_no_zero_path,
+                     pathAverage(length, c_s_no_zero_path, exec.budget_path, 0.0));
+    EXPECT_NEAR(r.cov_rate - r.cov_rate_no_zero_path,
+                gain * (exec.budget_path - 1.0) / exec.budget_path, 1e-9);
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(resultJson(r), doc, &error)) << error;
+    EXPECT_NEAR(doc.find("cov_rate_no_zero_path")->number, r.cov_rate_no_zero_path, 1e-6);
+    EXPECT_NEAR(doc.find("c_s_no_zero_path")->number, r.c_s_no_zero_path, 1e-6);
+    EXPECT_NEAR(doc.find("zero_path_c_s_gain")->number, gain, 1e-6);
+    EXPECT_DOUBLE_EQ(doc.find("zero_path_frames")->number, 4.0);
+
+    // Moves only: the two curves are one.
+    exec.budget_steps = 2;
+    ScriptedPolicy mover;
+    mover.script = {{makeGoal(0.5, 0.0, 0.0, "east")}, {makeGoal(-0.5, 0.0, kPi, "west")}};
+    const ExecutorRun moved = runExecutor(fx, exec, mover, start, 1, 2);
+    EXPECT_EQ(moved.result.zero_path_frames, 0);
+    EXPECT_DOUBLE_EQ(moved.result.zero_path_c_s_gain, 0.0);
+    EXPECT_DOUBLE_EQ(moved.result.cov_rate_no_zero_path, moved.result.cov_rate);
+    EXPECT_DOUBLE_EQ(moved.result.c_s_no_zero_path, moved.result.c_s);
 }
 
 // A frozen copy of the tool is not in a git tree: HELIX_SIM_GIT_HASH, when
