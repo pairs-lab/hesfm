@@ -4129,9 +4129,15 @@ struct ObjectRoomFixture : ExecutorFixture {
     }
 };
 
-LayersConfig testLayersConfig(double q_xy) {
+/// The protocol layers at a drift level. `correct_always` lets every
+/// re-observation correct the pose estimate (the protocol corrects on loop
+/// closures only, which a short test episode does not reach).
+LayersConfig testLayersConfig(double q_xy, bool correct_always = false) {
     SimConfig config = protocolSimConfig();
     config.drift_q_xy = q_xy;
+    if (correct_always) {
+        config.objects_overrides.emplace_back("correct_robot_min_drift_var", "0.0");
+    }
     LayersConfig layers;
     std::string error;
     EXPECT_TRUE(layersConfigFrom(config, layers, &error)) << error;
@@ -4356,7 +4362,10 @@ TEST(HelixSimLayers, ObjectLayerConfigFollowsTheProtocol) {
     EXPECT_EQ(objects.detector.merge_groups, (std::vector<std::vector<int>>{{6, 13}}));
     EXPECT_EQ(objects.map.merge_groups, objects.detector.merge_groups);
     EXPECT_EQ(objects.map.loop_closure_mode, hesfm::HelixLoopClosureMode::CORRECT_ROBOT);
-    EXPECT_DOUBLE_EQ(objects.map.correct_robot_min_drift_var, 0.0);
+    // Only a loop closure corrects the robot (the threshold of the LC flag).
+    EXPECT_DOUBLE_EQ(objects.map.correct_robot_min_drift_var, 0.25);
+    EXPECT_DOUBLE_EQ(objects.map.correct_robot_min_drift_var,
+                     objects.map.loop_closure_drift_var);
     // The filter's growth model is the simulated drift, planar, distance only.
     EXPECT_DOUBLE_EQ(objects.map.q_xy, 0.0125);
     EXPECT_NEAR(objects.map.q_psi_s, 3.75e-4, 1e-15);
@@ -4385,12 +4394,12 @@ TEST(HelixSimLayers, ObjectLayerConfigFollowsTheProtocol) {
 
     // Overrides are applied in order; a typo or a bad value is an error.
     config.objects_overrides.emplace_back("loop_closure_mode", "move_landmark");
-    config.objects_overrides.emplace_back("correct_robot_min_drift_var", "0.25");
+    config.objects_overrides.emplace_back("correct_robot_min_drift_var", "0.1");
     config.objects_enabled = false;
     ASSERT_TRUE(loadObjectLayerConfig(config, objects, &error)) << error;
     EXPECT_FALSE(objects.enabled);
     EXPECT_EQ(objects.map.loop_closure_mode, hesfm::HelixLoopClosureMode::MOVE_LANDMARK);
-    EXPECT_DOUBLE_EQ(objects.map.correct_robot_min_drift_var, 0.25);
+    EXPECT_DOUBLE_EQ(objects.map.correct_robot_min_drift_var, 0.1);
     config.objects_overrides.emplace_back("min_pionts", "3");
     EXPECT_FALSE(loadObjectLayerConfig(config, objects, &error));
     EXPECT_NE(error.find("min_pionts"), std::string::npos);
@@ -4489,7 +4498,7 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
         LayerRun out;
         ScriptedPolicy policy;
         policy.script = script;
-        SimLayers layers(testLayersConfig(q_xy), drift_seed, &fx.room);
+        SimLayers layers(testLayersConfig(q_xy, true), drift_seed, &fx.room);
         out.run = runExecutor(fx, exec, policy, start, 1, 2, &out.observer, nullptr, &layers);
         out.stats = layers.stats();
         out.json = layers.resultJson();

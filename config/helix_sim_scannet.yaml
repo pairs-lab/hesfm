@@ -112,7 +112,14 @@ sim:
     enabled: true           # command line: --objects on|off
     base_config: helix_objects.yaml
     overrides:
-      loop_closure_mode: correct_robot   # a re-observation corrects the pose estimate
+      loop_closure_mode: correct_robot   # a loop closure corrects the pose estimate
+      # Correct only when the drift variance accumulated since the landmark's
+      # last sighting is above the loop-closure threshold (= tau_lc). Below it
+      # the innovation is mostly the view-dependent shift of the detection
+      # centroid, which the placeholder measurement noise does not model:
+      # correcting on every re-observation (0.0) raised ATE_sim 2 to 4 times
+      # on the validation room.
+      correct_robot_min_drift_var: 0.25
       num_classes: 37
       # cabinet bed chair sofa table door window bookshelf picture counter desk
       # shelves dresser fridge tv whiteboard night_stand toilet sink bathtub

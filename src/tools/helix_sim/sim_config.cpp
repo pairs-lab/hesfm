@@ -144,6 +144,8 @@ SimConfig defaultSimConfig() {
     const std::string object_classes = yamlList(protocolObjectClasses());
     c.objects_overrides = {
         {"loop_closure_mode", "correct_robot"},
+        // Only a loop closure (drift variance above tau_lc) corrects the robot.
+        {"correct_robot_min_drift_var", "0.25"},
         {"num_classes", std::to_string(kNumSun37)},
         {"object_classes", object_classes},
         {"structural_classes", "[0, 1, 21]"},
