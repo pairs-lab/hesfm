@@ -4597,6 +4597,96 @@ TEST(HelixSimLayers, DriftMovesTheEstimateNotTheMap) {
     EXPECT_NE(json_drift, json_exact);
 }
 
+// End to end through the simulator: the robot maps the box, drives 6 m with
+// its back to it under a strong drift, and comes back to the pose of the first
+// sighting. The same view gives the same detection, so the innovation is the
+// drift, and the loop closure takes most of it out of the pose estimate.
+TEST(HelixSimLayers, ALoopClosureCorrectsThePoseEstimate) {
+    const ObjectRoomFixture fx;
+    ExecutorConfig exec;
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_steps = 8;
+    const RobotPose start = makeRobot(-0.5, 0.0, 0.0);
+    const std::vector<std::vector<Goal>> script = {
+        {makeGoal(-0.5, 0.0, 0.4)},    // a second sighting: the landmark is confirmed
+        {makeGoal(-1.2, 0.6, kPi)},    // turn the back to the box ...
+        {makeGoal(-1.2, -0.6, kPi)},   // ... and drive up and down
+        {makeGoal(-1.2, 0.6, kPi)},
+        {makeGoal(-1.2, -0.6, kPi)},
+        {makeGoal(-1.2, 0.6, kPi)},
+        {makeGoal(-1.2, -0.6, kPi)},
+        {makeGoal(-0.5, 0.0, 0.0)},    // back to the first view
+    };
+    struct Outcome {
+        LayerStats stats;
+        double error_before_return = 0.0;
+        double max_variance_before_return = 0.0;
+        int corrections_before_return = 0;
+        PlanarTransform drift;
+    };
+    auto runWith = [&](const char* mode, uint64_t drift_seed) {
+        SimConfig config = protocolSimConfig();
+        config.drift_q_xy = 0.1;  // far above the protocol levels: 6 m give about 1 m
+        config.objects_overrides.emplace_back("loop_closure_mode", mode);
+        LayersConfig layers_config;
+        std::string error;
+        EXPECT_TRUE(layersConfigFrom(config, layers_config, &error)) << error;
+        ScriptedPolicy policy;
+        policy.script = script;
+        SimLayers layers(layers_config, drift_seed, &fx.room);
+        const ExecutorRun run =
+            runExecutor(fx, exec, policy, start, 1, 2, nullptr, nullptr, &layers);
+        Outcome out;
+        out.stats = layers.stats();
+        out.drift = layers.drift().drift();
+        EXPECT_EQ(run.cycles.size(), 8u);
+        if (run.cycles.size() == 8u) {
+            JsonValue cycle;
+            EXPECT_TRUE(parseJson(run.cycles[6], cycle, &error)) << error;
+            const JsonValue* before = cycle.find("layers");
+            EXPECT_NE(before, nullptr);
+            if (before != nullptr) {
+                out.error_before_return = before->find("position_error")->number;
+                out.max_variance_before_return = before->find("max_landmark_variance")->number;
+                out.corrections_before_return =
+                    static_cast<int>(before->find("robot_corrections")->number);
+            }
+        }
+        return out;
+    };
+    int improved = 0;
+    for (uint64_t seed : {1u, 2u, 3u, 4u}) {
+        const Outcome corrected = runWith("correct_robot", seed);
+        const Outcome moved = runWith("move_landmark", seed);
+        SCOPED_TRACE("drift seed " + std::to_string(seed));
+        // Until the return the two modes are the same episode.
+        EXPECT_EQ(corrected.corrections_before_return, 0);
+        EXPECT_DOUBLE_EQ(corrected.error_before_return, moved.error_before_return);
+        // The landmark drifted past the loop-closure threshold.
+        EXPECT_GT(corrected.max_variance_before_return, 0.25);
+        // MOVE_LANDMARK never touches the estimate.
+        EXPECT_EQ(moved.stats.robot_corrections, 0);
+        EXPECT_GE(moved.stats.loop_closure_events, 1);
+        // CORRECT_ROBOT closes the loop once and the error drops.
+        EXPECT_GE(corrected.stats.loop_closure_events, 1);
+        EXPECT_GE(corrected.stats.robot_corrections, 1);
+        EXPECT_GT(corrected.stats.correction_gain, 0.0);
+        EXPECT_LT(corrected.stats.final_position_error, moved.stats.final_position_error);
+        improved += corrected.stats.final_position_error <
+                            0.5 * moved.stats.final_position_error
+                        ? 1
+                        : 0;
+        // The yaw is not corrected (the correction is planar).
+        EXPECT_DOUBLE_EQ(corrected.drift.yaw, moved.drift.yaw);
+        std::printf("  seed %llu: error before the return %.3f m, final %.3f m corrected, "
+                    "%.3f m uncorrected, %d correction(s) of %.3f m in total\n",
+                    static_cast<unsigned long long>(seed), corrected.error_before_return,
+                    corrected.stats.final_position_error, moved.stats.final_position_error,
+                    corrected.stats.robot_corrections, corrected.stats.correction_sum);
+    }
+    EXPECT_GE(improved, 3);  // at least halved in three of the four walks
+}
+
 // =============================================================================
 // A synthetic world for the planners: a box room with one opening
 // =============================================================================
