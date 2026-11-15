@@ -13,12 +13,16 @@
  * and publishes the result.
  *
  * Subscriptions:
- *   - evidential_map (sensor_msgs/PointCloud2): mapper's evidential voxel map
+ *   - evidential_map (sensor_msgs/PointCloud2): mapper's evidential voxel map,
+ *     fields found by name; its num_obs field (frames per cell) feeds the
+ *     repeat discount (see mapCallback)
  *   - robot_pose (geometry_msgs/PoseStamped): robot pose (optional; TF is
  *     used whenever no message younger than pose_timeout exists)
  *   - object_landmarks (hesfm/ObjectLandmarkArray): sparse object landmarks
+ *     (helix_object_layer_node)
  *   - occupancy_cloud (sensor_msgs/PointCloud2): current depth frame in the
- *     sensor frame (optional, use_occupancy); ray-carved into free space
+ *     sensor frame (optional, use_occupancy); ray-carved into free space.
+ *     launch/helix.launch remaps it to the semantic cloud.
  *
  * Publications:
  *   - helix/goals (hesfm/HelixGoalArray): ranked goals with term breakdown
@@ -326,7 +330,9 @@ private:
      * FLOAT32 field "entropy" (found by name only) fills HelixCell::entropy.
      * An optional FLOAT32 field "num_obs" (found by name only: the number of
      * frames that updated the cell) fills HelixCell::num_obs; without it the
-     * count stays 0 and the planner applies no repeat discount.
+     * count stays 0 and the planner applies no repeat discount. The HESFM
+     * mapper publishes num_obs at offset 32 (point_step 36). Whether the
+     * field is there is logged on the first cloud and whenever that changes.
      */
     void mapCallback(const sensor_msgs::PointCloud2::ConstPtr& msg) {
         if (!sameFrame(msg->header.frame_id, map_frame_)) {
@@ -390,6 +396,10 @@ private:
         size_t num_points = static_cast<size_t>(msg->width) * msg->height;
         num_points = std::min(num_points, msg->data.size() / step);
 
+        const bool has_num_obs = fits(off_num_obs, 4);
+        size_t num_counted = 0;      // cells with num_obs > 0
+        unsigned max_num_obs = 0;
+
         std::lock_guard<std::mutex> lock(data_mutex_);
 
         // Rebuild from scratch: the cloud always contains all observed cells.
@@ -450,12 +460,43 @@ private:
                     cell.num_obs =
                         static_cast<uint16_t>(std::lround(std::min(v, 65535.0f)));
                 }
+                if (cell.num_obs > 0) {
+                    ++num_counted;
+                    max_num_obs = std::max<unsigned>(max_num_obs, cell.num_obs);
+                }
             }
 
             map_.upsert(Eigen::Vector3d(x, y, z), cell);
         }
         map_.finalize();
         has_map_ = true;
+        logNumObs(has_num_obs, num_points, num_counted, max_num_obs);
+    }
+
+    /// Say once, and again whenever it changes, whether the evidential map
+    /// carries num_obs, i.e. whether the repeat discount has its input.
+    void logNumObs(bool has_num_obs, size_t num_points, size_t num_counted,
+                   unsigned max_num_obs) {
+        if (num_obs_logged_ && has_num_obs == map_had_num_obs_) {
+            return;
+        }
+        num_obs_logged_ = true;
+        map_had_num_obs_ = has_num_obs;
+        const double decay = planner_config_.utility.repeat_decay;
+        if (has_num_obs) {
+            ROS_INFO("HELIX: evidential_map carries num_obs (%zu of %zu cells "
+                     "counted, max %u frames); repeat discount %s "
+                     "(repeat_decay %.3f)",
+                     num_counted, num_points, max_num_obs,
+                     decay < 1.0 ? "on" : "off", decay);
+        } else if (decay < 1.0) {
+            ROS_WARN("HELIX: evidential_map has no FLOAT32 num_obs field: every "
+                     "cell counts as never seen, so repeat_decay %.3f has no "
+                     "effect", decay);
+        } else {
+            ROS_INFO("HELIX: evidential_map has no num_obs field (repeat "
+                     "discount off, repeat_decay 1)");
+        }
     }
 
     void poseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg) {
@@ -1193,6 +1234,8 @@ private:
     bool has_map_ = false;
     bool has_occupancy_ = false;
     ros::Time last_occupancy_time_;
+    bool num_obs_logged_ = false;    ///< logNumObs() has reported once
+    bool map_had_num_obs_ = false;   ///< the last evidential_map had num_obs
 
     // The goal last published on helix/top_goal, for the target memory
     hesfm::HelixCandidate top_goal_;

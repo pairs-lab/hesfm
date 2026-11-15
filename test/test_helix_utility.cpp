@@ -4,20 +4,24 @@
  *        evidential map view (HelixMapView) and every utility term of
  *        HelixUtility, evaluated on synthetic walls and blocks; exact ray
  *        casting, the pinhole frustum, the sensor mount and the
- *        occupancy-aware semantics on a ray-carved box room.
+ *        occupancy-aware semantics on a ray-carved box room; the per-cell
+ *        frame count of the live mapper (HelixFrameCounter, num_obs).
  * @author Anonymous Authors
  * @date 2026
  */
 
 #include <gtest/gtest.h>
+#include "hesfm/helix_frame_counter.h"
 #include "hesfm/helix_occupancy.h"
 #include "hesfm/helix_utility.h"
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -1350,6 +1354,215 @@ TEST(HelixRepeatDiscount, UnknownSpaceOutranksASeenSurface) {
     EXPECT_EQ(rays.num_unknown, rays.num_rays);
     EXPECT_DOUBLE_EQ(after.informationGain(rays), 1.0);
     EXPECT_DOUBLE_EQ(before.informationGain(rays), 0.0);
+}
+
+// =============================================================================
+// HelixFrameCounter: the num_obs input of the live mapper
+// =============================================================================
+
+namespace {
+
+MapConfig counterMapConfig() {
+    MapConfig cfg;
+    cfg.resolution = 0.05;
+    cfg.num_classes = 5;
+    cfg.origin_x = -1.0;
+    cfg.origin_y = -1.0;
+    cfg.origin_z = -0.5;
+    cfg.size_x = 2.0;
+    cfg.size_y = 2.0;
+    cfg.size_z = 1.0;
+    return cfg;
+}
+
+/// One frame of primitives: @p copies identical primitives at @p centre, so
+/// every cell they reach gets @p copies kernel updates in this frame.
+std::vector<GaussianPrimitive> framePrimitives(const Vector3d& centre, int copies,
+                                               int cls, double timestamp) {
+    std::vector<GaussianPrimitive> prims;
+    for (int i = 0; i < copies; ++i) {
+        GaussianPrimitive g(static_cast<uint32_t>(i), centre, cls);
+        g.covariance = Matrix3d::Identity() * 0.004;
+        g.class_probabilities.assign(5, 0.05);
+        g.class_probabilities[static_cast<size_t>(cls)] = 0.8;
+        g.uncertainty = 0.2;
+        g.conflict = 0.1;
+        g.point_count = 20;
+        g.total_weight = 1.0;
+        g.length_scale = 0.15;
+        g.reachability = 0.7;
+        g.timestamp = timestamp;
+        prims.push_back(g);
+    }
+    return prims;
+}
+
+/// Exact float position of a cell view, the independent key of the tests.
+std::tuple<float, float, float> exactPosition(const SemanticMap::CellView& v) {
+    return std::make_tuple(v.x, v.y, v.z);
+}
+
+}  // namespace
+
+TEST(HelixFrameCounter, CountsFramesNotKernelUpdates) {
+    const MapConfig cfg = counterMapConfig();
+    SemanticMap map(cfg);
+    AdaptiveKernel kernel{KernelConfig()};
+    HelixFrameCounter counter(map.getConfig());
+
+    // Frames 1 and 2: two overlapping primitives (two kernel updates per cell
+    // and frame). Frame 3: one primitive elsewhere.
+    const std::vector<std::vector<GaussianPrimitive>> frames = {
+        framePrimitives(Vector3d(0.0, 0.0, 0.0), 2, 1, 1.0),
+        framePrimitives(Vector3d(0.0, 0.0, 0.0), 2, 1, 2.0),
+        framePrimitives(Vector3d(0.6, 0.0, 0.0), 1, 2, 3.0),
+    };
+    std::map<std::tuple<float, float, float>, int> expected;  // independent count
+    for (const auto& prims : frames) {
+        map.update(prims, kernel);
+        const std::vector<SemanticMap::CellView> touched = map.popDirtyViews();
+        ASSERT_FALSE(touched.empty());
+        for (const auto& v : touched) {
+            ++expected[exactPosition(v)];
+        }
+        counter.addFrame(touched);
+        EXPECT_TRUE(map.popDirtyViews().empty()) << "popDirtyViews() clears the set";
+    }
+
+    const std::vector<SemanticMap::CellView> views = map.getCellViews();
+    ASSERT_EQ(views.size(), expected.size());
+    EXPECT_EQ(counter.size(), expected.size());
+    int seen_twice = 0;
+    int seen_once = 0;
+    for (const auto& v : views) {
+        const auto it = expected.find(exactPosition(v));
+        ASSERT_NE(it, expected.end());
+        EXPECT_EQ(counter.frames(v), it->second);
+        seen_twice += it->second == 2 ? 1 : 0;
+        seen_once += it->second == 1 ? 1 : 0;
+    }
+    EXPECT_GT(seen_twice, 0) << "cells of frames 1 and 2";
+    EXPECT_GT(seen_once, 0) << "cells of frame 3 only";
+
+    // The mapper's own counter counts kernel updates: 2 per frame near the
+    // overlapping primitives, so it is larger than the frame count there.
+    bool kernel_updates_exceed_frames = false;
+    for (const MapCell& cell : map.getOccupiedCells()) {
+        SemanticMap::CellView v;
+        v.x = static_cast<float>(cell.position.x());
+        v.y = static_cast<float>(cell.position.y());
+        v.z = static_cast<float>(cell.position.z());
+        EXPECT_GE(cell.state.observation_count, counter.frames(v));
+        kernel_updates_exceed_frames |= cell.state.observation_count > counter.frames(v);
+    }
+    EXPECT_TRUE(kernel_updates_exceed_frames);
+
+    // The vector form gives the same counts, in order.
+    const std::vector<uint16_t> bulk = counter.frames(views);
+    ASSERT_EQ(bulk.size(), views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        EXPECT_EQ(bulk[i], counter.frames(views[i]));
+    }
+}
+
+TEST(HelixFrameCounter, PoppingTheDirtySetDoesNotChangeTheMap) {
+    const MapConfig cfg = counterMapConfig();
+    SemanticMap counted(cfg);
+    SemanticMap plain(cfg);
+    AdaptiveKernel kernel{KernelConfig()};
+    HelixFrameCounter counter(counted.getConfig());
+
+    for (int f = 0; f < 4; ++f) {
+        const Vector3d centre(0.1 * f, -0.05 * f, 0.02 * f);
+        const auto prims = framePrimitives(centre, 1 + f % 2, 1 + f % 3, 10.0 + f);
+        counted.update(prims, kernel);
+        counter.addFrame(counted.popDirtyViews());
+        plain.update(prims, kernel);  // its dirty set is never read
+    }
+
+    auto byIndex = [](std::vector<MapCell> cells) {
+        std::sort(cells.begin(), cells.end(), [](const MapCell& a, const MapCell& b) {
+            return std::make_tuple(a.ix, a.iy, a.iz) < std::make_tuple(b.ix, b.iy, b.iz);
+        });
+        return cells;
+    };
+    const std::vector<MapCell> a = byIndex(counted.getOccupiedCells());
+    const std::vector<MapCell> b = byIndex(plain.getOccupiedCells());
+    ASSERT_EQ(a.size(), b.size());
+    ASSERT_GT(a.size(), 10u);
+    for (size_t i = 0; i < a.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(std::make_tuple(a[i].ix, a[i].iy, a[i].iz),
+                  std::make_tuple(b[i].ix, b[i].iy, b[i].iz));
+        ASSERT_EQ(a[i].state.log_odds.size(), b[i].state.log_odds.size());
+        for (int c = 0; c < a[i].state.log_odds.size(); ++c) {
+            EXPECT_EQ(a[i].state.log_odds(c), b[i].state.log_odds(c));
+        }
+        EXPECT_EQ(a[i].state.observation_count, b[i].state.observation_count);
+        EXPECT_EQ(a[i].state.last_update_time, b[i].state.last_update_time);
+        EXPECT_EQ(a[i].nav_cost, b[i].nav_cost);
+        EXPECT_EQ(a[i].vacuity, b[i].vacuity);
+        EXPECT_EQ(a[i].conflict, b[i].conflict);
+        EXPECT_EQ(a[i].vacuity_acc, b[i].vacuity_acc);
+        EXPECT_EQ(a[i].conflict_acc, b[i].conflict_acc);
+        EXPECT_EQ(a[i].weight_acc, b[i].weight_acc);
+        EXPECT_EQ(a[i].functional.traversable, b[i].functional.traversable);
+        EXPECT_EQ(a[i].functional.obstacle, b[i].functional.obstacle);
+        EXPECT_EQ(a[i].functional.confidence, b[i].functional.confidence);
+    }
+}
+
+TEST(HelixFrameCounter, SaturatesAt65535AndClears) {
+    MapConfig cfg = counterMapConfig();
+    HelixFrameCounter counter(cfg);
+    SemanticMap::CellView v{};
+    const Vector3d centre = cfg.indexToPosition(7, 8, 9);
+    v.x = static_cast<float>(centre.x());
+    v.y = static_cast<float>(centre.y());
+    v.z = static_cast<float>(centre.z());
+    SemanticMap::CellView other = v;
+    other.x += static_cast<float>(cfg.resolution);
+
+    EXPECT_EQ(counter.frames(v), 0u) << "never counted";
+    const std::vector<SemanticMap::CellView> frame = {v};
+    for (int i = 0; i < 65540; ++i) {
+        counter.addFrame(frame);
+    }
+    EXPECT_EQ(counter.frames(v), 65535u);
+    EXPECT_EQ(counter.frames(other), 0u) << "the neighbour is a different cell";
+    EXPECT_EQ(counter.size(), 1u);
+
+    counter.clear();
+    EXPECT_EQ(counter.size(), 0u);
+    EXPECT_EQ(counter.frames(v), 0u);
+}
+
+TEST(HelixFrameCounter, KeysFollowTheMapLatticeNotTheOriginZeroGrid) {
+    // Origin half a voxel off the origin-0 grid: every cell centre lies on a
+    // boundary of that grid, so floor(centre / resolution) is ambiguous. The
+    // counter keys by the map's own lattice index and keeps neighbours apart.
+    MapConfig cfg = counterMapConfig();
+    cfg.origin_x = -1.025;
+    cfg.origin_y = -1.025;
+    cfg.origin_z = -0.525;
+    HelixFrameCounter counter(cfg);
+    std::vector<SemanticMap::CellView> row;
+    for (int i = 0; i < 40; ++i) {
+        const Vector3d c = cfg.indexToPosition(i, 3, 4);
+        SemanticMap::CellView v{};
+        v.x = static_cast<float>(c.x());
+        v.y = static_cast<float>(c.y());
+        v.z = static_cast<float>(c.z());
+        row.push_back(v);
+    }
+    for (int i = 0; i < 40; ++i) {
+        // Cell i is counted in frames i..39: 40 - i frames.
+        counter.addFrame(std::vector<SemanticMap::CellView>(row.begin(), row.begin() + i + 1));
+    }
+    EXPECT_EQ(counter.size(), 40u);
+    for (int i = 0; i < 40; ++i) {
+        EXPECT_EQ(counter.frames(row[static_cast<size_t>(i)]), 40 - i) << "cell " << i;
+    }
 }
 
 int main(int argc, char** argv) {

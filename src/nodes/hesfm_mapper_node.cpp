@@ -14,6 +14,10 @@
  * 
  * Publications:
  *   - semantic_map (sensor_msgs/PointCloud2): 3D semantic map
+ *   - evidential_map (sensor_msgs/PointCloud2): evidential cells for the
+ *     HELIX planner and the costmap (x y z label confidence vacuity conflict
+ *     nav_cost num_obs, see publishEvidentialMap); on unless
+ *     ~publish_evidential_map is false
  *   - primitives (visualization_msgs/MarkerArray): Gaussian primitives
  *   - uncertainty_map (sensor_msgs/PointCloud2): Per-cell uncertainty
  *   - uncertainty_cloud (sensor_msgs/PointCloud2): Per-point uncertainty decomposition
@@ -42,6 +46,7 @@
 
 
 #include "hesfm/hesfm.h"
+#include "hesfm/helix_frame_counter.h"
 #include "hesfm/ros_params.h"
 #include "hesfm/ros_corridor_markers.h"
 
@@ -440,7 +445,10 @@ private:
     void initializeHESFM() {
         // Create HESFM pipeline
         pipeline_ = std::make_unique<hesfm::HESFMPipeline>(config_);
-        
+
+        // Frame count of the evidential map (num_obs), on the map's lattice
+        frame_counter_ = hesfm::HelixFrameCounter(pipeline_->getMap().getConfig());
+
         // Set traversable classes
         std::set<int> trav_set(traversable_classes_.begin(), traversable_classes_.end());
         traversable_set_ = std::unordered_set<int>(traversable_classes_.begin(), traversable_classes_.end());
@@ -539,6 +547,12 @@ private:
         // (this runs uncertainty_decomposer_.processPointCloud() which fills all 4 components)
         int num_primitives = pipeline_->process(points, sensor_origin);
 
+        // One more frame for every cell this update touched (num_obs of the
+        // evidential map). Reading the dirty set does not change the map.
+        if (publish_evidential_map_) {
+            frame_counter_.addFrame(pipeline_->getMap().popDirtyViews());
+        }
+
         // Cache the latest sensor origin as the corridor seed (robot pose).
         last_sensor_origin_ = sensor_origin;
         has_sensor_origin_ = true;
@@ -581,9 +595,10 @@ private:
         if (publish_corridors_)        publishCorridors();
     }
     
-    bool resetMapCallback(std_srvs::Empty::Request& req,
-                          std_srvs::Empty::Response& res) {
+    bool resetMapCallback(std_srvs::Empty::Request& /*req*/,
+                          std_srvs::Empty::Response& /*res*/) {
         pipeline_->reset();
+        frame_counter_.clear();
         ROS_INFO("Map reset");
         return true;
     }
@@ -745,9 +760,12 @@ private:
      * @brief Publish the evidential map consumed by the HELIX planner.
      *
      * Layout: x(f32) y(f32) z(f32) label(u32) confidence(f32) vacuity(f32)
-     * conflict(f32) nav_cost(f32) — 32 bytes/point. Points are the voxel
-     * centers of all observed cells (free + occupied); label 255 = unknown
-     * class, nav_cost -1.0 = unknown cost (otherwise 0..100).
+     * conflict(f32) nav_cost(f32) num_obs(f32) — 36 bytes/point. Points are
+     * the voxel centers of all observed cells (free + occupied); label 255 =
+     * unknown class, nav_cost -1.0 = unknown cost (otherwise 0..100), num_obs =
+     * number of frames that updated the cell (an integer in 0..65535, see
+     * hesfm/helix_frame_counter.h; the planner's repeat discount). Consumers
+     * must find the fields by name.
      */
     void publishEvidentialMap(const std::vector<hesfm::SemanticMap::CellView>& cells) {
         if (evidential_map_pub_.getNumSubscribers() == 0 || cells.empty()) return;
@@ -756,9 +774,9 @@ private:
         struct EvPoint {
             float x, y, z;
             uint32_t label;
-            float confidence, vacuity, conflict, nav_cost;
+            float confidence, vacuity, conflict, nav_cost, num_obs;
         };
-        static_assert(sizeof(EvPoint) == 32, "");
+        static_assert(sizeof(EvPoint) == 36, "");
 
         sensor_msgs::PointCloud2 msg;
         msg.header.stamp    = ros::Time::now();
@@ -767,7 +785,7 @@ private:
         msg.is_bigendian = false;
         msg.is_dense     = true;
         msg.point_step   = sizeof(EvPoint);
-        msg.fields.resize(8);
+        msg.fields.resize(9);
         {
             auto mk = [](const char* n, uint32_t off, uint8_t dt) {
                 sensor_msgs::PointField f; f.name=n; f.offset=off; f.datatype=dt; f.count=1; return f;
@@ -780,6 +798,7 @@ private:
             msg.fields[5] = mk("vacuity",    20, sensor_msgs::PointField::FLOAT32);
             msg.fields[6] = mk("conflict",   24, sensor_msgs::PointField::FLOAT32);
             msg.fields[7] = mk("nav_cost",   28, sensor_msgs::PointField::FLOAT32);
+            msg.fields[8] = mk("num_obs",    32, sensor_msgs::PointField::FLOAT32);
         }
 
         msg.data.resize(cells.size() * sizeof(EvPoint));
@@ -797,6 +816,7 @@ private:
             out[i].conflict   = cell.conflict;
             out[i].nav_cost   = cell.nav_cost < 0 ? -1.0f
                                                   : static_cast<float>(cell.nav_cost);
+            out[i].num_obs    = static_cast<float>(frame_counter_.frames(cell));
         }
 
         msg.width    = static_cast<uint32_t>(cells.size());
@@ -980,7 +1000,7 @@ private:
     // Statistics
     // =========================================================================
     
-    void updateStatistics(double processing_time, size_t num_points, int num_primitives) {
+    void updateStatistics(double processing_time, size_t num_points, int /*num_primitives*/) {
         total_frames_++;
         total_points_ += num_points;
         total_processing_time_ += processing_time;
@@ -1048,6 +1068,9 @@ private:
 
     // Evidential map output for the HELIX planner (opt-out, default on)
     bool publish_evidential_map_    = true;
+
+    // Frames that updated each cell: the num_obs field of the evidential map
+    hesfm::HelixFrameCounter frame_counter_;
 
     // Affordance-corridor seeding (latest sensor origin = robot pose)
     hesfm::Vector3d last_sensor_origin_ = hesfm::Vector3d::Zero();
