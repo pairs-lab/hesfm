@@ -44,7 +44,10 @@
  *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
- * render-check writes nothing unless --dump or --json is given.
+ * render-check writes nothing unless --dump or --json is given. run and
+ * replay-human write the final map with --dump-map <csv> (the CSV layout of
+ * hesfm_benchmark --dump-map) and, with --dump-map-every <n>, the map after
+ * every n-th frame; the dumps read the map only.
  */
 
 #include "helix_sim/bvh.h"
@@ -960,6 +963,14 @@ int usageReplay(const char* name) {
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n",
         name);
+    if (std::strcmp(name, "replay-human") == 0) {
+        std::fprintf(stderr,
+            "  --dump-map <csv>       write the final map (hesfm_benchmark --dump-map layout,\n"
+            "                         rows sorted; scripts/tools/render_map.py reads it)\n"
+            "  --dump-map-every <n>   also write the map after every n-th frame (frames 0, n,\n"
+            "                         2n, ...: the step of the step log) to <csv>_step<NNN>.csv\n"
+            "                         (<csv> without .csv, NNN = the frame); needs --dump-map\n");
+    }
     if (std::strcmp(name, "dump-hbf") == 0) {
         std::fprintf(stderr,
             "  --margin <m>           hesfm_benchmark map margin for the in-process check (2.0)\n"
@@ -1025,6 +1036,76 @@ std::string shellQuote(const std::string& text) {
     return "'" + text + "'";
 }
 
+/// --dump-map <csv> and --dump-map-every <n> of run and replay-human: the
+/// final map, and the map after every n-th frame (0 = none). False, with
+/// `error`, for a bad n or an n without a path.
+bool readMapDumpOptions(Args& args, std::string& path, int& every, std::string& error) {
+    path = args.str("dump-map");
+    const std::string every_text = args.str("dump-map-every");
+    every = 0;
+    if (args.has("dump-map") && path.empty()) {
+        error = "--dump-map wants a file name";
+        return false;
+    }
+    if (args.has("dump-map-every")) {
+        char* end = nullptr;
+        const long n = std::strtol(every_text.c_str(), &end, 10);
+        if (every_text.empty() || end == nullptr || *end != '\0' || n < 1 || n > 1000000) {
+            error = "--dump-map-every wants a whole number of frames >= 1, got \"" + every_text +
+                    "\"";
+            return false;
+        }
+        every = static_cast<int>(n);
+    }
+    if (every > 0 && path.empty()) {
+        error = "--dump-map-every needs --dump-map <csv>: the snapshots are named after it";
+        return false;
+    }
+    return true;
+}
+
+/// Create the directory of a map dump (nothing to do for an empty path).
+bool makeDumpDirectory(const std::string& path, std::string& error) {
+    if (path.empty()) {
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(directoryOf(path), ec);
+    if (ec) {
+        error = "cannot create the directory of " + path;
+        return false;
+    }
+    return true;
+}
+
+/// After the last frame: write the final map to `path` (nothing for an empty
+/// path) and check the snapshots of `dumps` (may be null). False after
+/// printing the error.
+bool writeEpisodeMapDumps(const helix_sim::Episode& episode, const std::string& path,
+                          const helix_sim::MapDumpObserver* dumps) {
+    if (path.empty()) {
+        return true;
+    }
+    std::string error;
+    if (!helix_sim::writeMapCsv(episode.mapper().map(), path, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return false;
+    }
+    if (dumps != nullptr && dumps->failed() > 0) {
+        std::fprintf(stderr, "error: %d map snapshot(s) not written: %s\n", dumps->failed(),
+                     dumps->error().c_str());
+        return false;
+    }
+    std::printf("map: %s, %d snapshot(s) before it\n", path.c_str(),
+                dumps != nullptr ? dumps->written() : 0);
+    return true;
+}
+
+/// `, "map": "<path>"` for the volatile paths of a result (empty: nothing).
+std::string mapPathJson(const std::string& path) {
+    return path.empty() ? std::string() : ", \"map\": " + helix_sim::jsonString(path);
+}
+
 int runReplay(Args& args, bool dump_mode) {
     using namespace helix_sim;
     const char* name = dump_mode ? "dump-hbf" : "replay-human";
@@ -1047,7 +1128,17 @@ int runReplay(Args& args, bool dump_mode) {
     const std::string tag = args.str("tag");
     const std::string label_source = args.str("label-source", "auto");
     const double margin = dump_mode ? args.num("margin", 2.0) : 2.0;
-    const std::string dump_map = dump_mode ? args.str("dump-map") : std::string();
+    // dump-hbf: the map of the in-process check; replay-human: the episode map
+    // (final, and every n-th frame with --dump-map-every).
+    std::string dump_map;
+    int dump_every = 0;
+    std::string dump_error;
+    bool dump_ok = true;
+    if (dump_mode) {
+        dump_map = args.str("dump-map");
+    } else {
+        dump_ok = readMapDumpOptions(args, dump_map, dump_every, dump_error);
+    }
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1060,6 +1151,10 @@ int runReplay(Args& args, bool dump_mode) {
         std::fprintf(stderr, "error: --scan, --config, --scannet-root, --cache-root and "
                              "--out-dir are required\n");
         return usageReplay(name);
+    }
+    if (!dump_ok || !makeDumpDirectory(dump_mode ? std::string() : dump_map, dump_error)) {
+        std::fprintf(stderr, "error: %s\n", dump_error.c_str());
+        return 2;
     }
 
     // ---- configuration ----
@@ -1182,6 +1277,11 @@ int runReplay(Args& args, bool dump_mode) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
         return 1;
     }
+    std::unique_ptr<MapDumpObserver> map_dumps;  // reads the map only
+    if (dump_every > 0) {
+        map_dumps = std::make_unique<MapDumpObserver>(episode.mapper(), dump_map, dump_every);
+        episode.addObserver(map_dumps.get());
+    }
 
     // ---- frames ----
     FrameBoundsAccumulator frame_bounds;
@@ -1208,6 +1308,9 @@ int runReplay(Args& args, bool dump_mode) {
         }
     }
     const EpisodeResult result = episode.finish();
+    if (!dump_mode && !writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
+        return 1;
+    }
 
     Provenance provenance;
     readGitState(directoryOf(config_path), provenance.git_hash, provenance.git_dirty,
@@ -1345,7 +1448,7 @@ int runReplay(Args& args, bool dump_mode) {
            << ",\n     \"paths\": {\"config\": " << jsonString(config_path)
            << ", \"cache\": " << jsonString(cache_dir) << ", \"steps\": "
            << jsonString(stem + ".steps.jsonl") << ", \"result\": " << jsonString(stem + ".json")
-           << "}}\n";
+           << mapPathJson(dump_map) << "}}\n";
         js << "}\n";
         if (!js) {
             std::fprintf(stderr, "error: cannot write %s.json\n", stem.c_str());
@@ -1426,6 +1529,13 @@ int usageRun() {
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
+        "  --dump-map <csv>       write the final map (hesfm_benchmark --dump-map layout,\n"
+        "                         rows sorted; scripts/tools/render_map.py reads it)\n"
+        "  --dump-map-every <n>   also write the map after every n-th frame (frames 0, n,\n"
+        "                         2n, ...: the step of the step log) to <csv>_step<NNN>.csv\n"
+        "                         (<csv> without .csv, NNN = the frame); needs --dump-map.\n"
+        "                         The dumps only read the map: no result changes (their time\n"
+        "                         counts towards --wall-cap-s)\n"
         "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
         "frame), .cycles.jsonl (one line per planning step) and .json (the result).\n"
         "The behaviour before the protocol amendments A5-A8: --start-panorama 1 --max-steps 30\n"
@@ -1476,6 +1586,10 @@ int runRun(Args& args) {
     const bool no_noise = args.flag("no-noise");
     const std::string tag = args.str("tag");
     const std::string label_source = args.str("label-source", "auto");
+    std::string dump_map;
+    int dump_every = 0;
+    std::string dump_error;
+    const bool dump_ok = readMapDumpOptions(args, dump_map, dump_every, dump_error);
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1488,6 +1602,10 @@ int runRun(Args& args) {
         std::fprintf(stderr, "error: --scan, --policy, --out, --config, --scannet-root and "
                              "--cache-root are required\n");
         return usageRun();
+    }
+    if (!dump_ok || !makeDumpDirectory(dump_map, dump_error)) {
+        std::fprintf(stderr, "error: %s\n", dump_error.c_str());
+        return 2;
     }
 
     // ---- configuration ----
@@ -1760,6 +1878,12 @@ int runRun(Args& args) {
     Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
     executor.setPoseEstimator(&layers);
     executor.setPlanningLayers(&layers);
+    // Map snapshots: registered after the layers, reads the map only.
+    std::unique_ptr<MapDumpObserver> map_dumps;
+    if (dump_every > 0) {
+        map_dumps = std::make_unique<MapDumpObserver>(episode.mapper(), dump_map, dump_every);
+        episode.addObserver(map_dumps.get());
+    }
     if (!episode.openStepLog(stem + ".steps.jsonl", &error) ||
         !executor.openCycleLog(stem + ".cycles.jsonl", &error)) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
@@ -1768,6 +1892,9 @@ int runRun(Args& args) {
 
     const ExecutorStats stats = executor.run(start_pose);
     const EpisodeResult result = episode.finish();
+    if (!writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
+        return 1;
+    }
 
     // Ground-truth diagnostic: free voxels of the free-space layer against the
     // floor footprint of the scan (all heights, and the flight band the
@@ -1918,7 +2045,7 @@ int runRun(Args& args) {
            << ", \"cache\": " << jsonString(cache_dir)
            << ", \"steps\": " << jsonString(stem + ".steps.jsonl")
            << ", \"cycles\": " << jsonString(stem + ".cycles.jsonl")
-           << ", \"result\": " << jsonString(stem + ".json") << "}}\n";
+           << ", \"result\": " << jsonString(stem + ".json") << mapPathJson(dump_map) << "}}\n";
         js << "}\n";
         js.close();
         if (!js) {

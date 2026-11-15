@@ -121,6 +121,30 @@ public:
 void buildFrameObservation(const RenderedFrame& frame, const MapperFrame& mapper_frame,
                            const CameraModel& camera, FrameObservation& out);
 
+/// Writes the map after every `every`-th frame (frames 0, every, 2 every, ...:
+/// FrameObservation::frame, the "step" of the step log) with writeMapCsv() to
+/// mapDumpStepPath(path, frame). It only reads the map, so registering it
+/// changes no result (its time counts in the volatile observer time and
+/// towards a wall-clock cap). A failed write is counted and the first error
+/// kept; the episode goes on.
+class MapDumpObserver : public FrameObserver {
+public:
+    MapDumpObserver(const MapperAdapter& mapper, std::string path, int every);
+    void onFrame(const FrameObservation& observation) override;
+
+    int written() const { return written_; }
+    int failed() const { return failed_; }
+    const std::string& error() const { return error_; }
+
+private:
+    const MapperAdapter& mapper_;
+    std::string path_;
+    int every_;
+    int written_ = 0;
+    int failed_ = 0;
+    std::string error_;
+};
+
 // =============================================================================
 // Policies
 // =============================================================================

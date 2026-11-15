@@ -397,7 +397,26 @@ bool writeMapCsv(const hesfm::SemanticMap& map, const std::string& path, std::st
     for (const std::string& row : rows) {
         out << row << '\n';
     }
-    return static_cast<bool>(out);
+    out.close();
+    if (!out) {
+        if (error != nullptr) {
+            *error = "cannot write " + path;
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string mapDumpStepPath(const std::string& path, int step) {
+    const std::string suffix = ".csv";
+    std::string stem = path;
+    if (stem.size() >= suffix.size() &&
+        stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        stem.resize(stem.size() - suffix.size());
+    }
+    char number[32];
+    std::snprintf(number, sizeof(number), "_step%03d.csv", step);
+    return stem + number;
 }
 
 // =============================================================================

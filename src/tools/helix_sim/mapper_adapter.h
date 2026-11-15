@@ -166,6 +166,11 @@ MapQuery semanticMapQuery(const hesfm::SemanticMap& map);
 bool writeMapCsv(const hesfm::SemanticMap& map, const std::string& path,
                  std::string* error = nullptr);
 
+/// File of the map snapshot after frame `step` for a final dump at `path`
+/// (--dump-map-every): `path` without a trailing ".csv", "_step", the step
+/// with at least three digits, ".csv". "out/map.csv", 7 -> "out/map_step007.csv".
+std::string mapDumpStepPath(const std::string& path, int step);
+
 // =============================================================================
 // Adapter
 // =============================================================================

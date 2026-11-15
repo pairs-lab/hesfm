@@ -15,6 +15,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -156,6 +157,23 @@ void buildFrameObservation(const RenderedFrame& frame, const MapperFrame& mapper
         if (frame.in_range[px] != 0) {
             out.true_hits.push_back(frame.point_true[px]);
         }
+    }
+}
+
+MapDumpObserver::MapDumpObserver(const MapperAdapter& mapper, std::string path, int every)
+    : mapper_(mapper), path_(std::move(path)), every_(std::max(every, 1)) {}
+
+void MapDumpObserver::onFrame(const FrameObservation& observation) {
+    if (observation.frame % every_ != 0) {
+        return;
+    }
+    std::string error;
+    if (writeMapCsv(mapper_.map(), mapDumpStepPath(path_, observation.frame), &error)) {
+        ++written_;
+        return;
+    }
+    if (failed_++ == 0) {
+        error_ = error;
     }
 }
 

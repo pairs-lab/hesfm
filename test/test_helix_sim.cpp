@@ -40,7 +40,9 @@
 #include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -3447,6 +3449,155 @@ TEST(HelixSimEpisode, MapCsvMatchesTheCellViews) {
         ++rows;
     }
     EXPECT_EQ(rows, cells);
+}
+
+TEST(HelixSimEpisode, MapDumpStepPathNamesTheFrame) {
+    EXPECT_EQ(mapDumpStepPath("out/map.csv", 7), "out/map_step007.csv");
+    EXPECT_EQ(mapDumpStepPath("out/map", 12), "out/map_step012.csv");
+    EXPECT_EQ(mapDumpStepPath("map.csv", 1234), "map_step1234.csv");
+    EXPECT_EQ(mapDumpStepPath("a.csv.csv", 0), "a.csv_step000.csv");
+}
+
+namespace {
+
+std::string fileText(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+/// The rows of a map CSV, each split into its numbers; `header` gets line 1.
+std::vector<std::vector<double>> mapCsvRows(const std::string& path, std::string& header) {
+    std::vector<std::vector<double>> rows;
+    std::ifstream in(path);
+    std::getline(in, header);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<double> row;
+        std::stringstream fields(line);
+        std::string field;
+        while (std::getline(fields, field, ',')) {
+            row.push_back(std::strtod(field.c_str(), nullptr));
+        }
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+}  // namespace
+
+TEST(HelixSimEpisode, MapDumpObserverWritesSnapshotsAndChangesNoResult) {
+    // The box room of BoxRoomEndToEnd, three frames along a short line.
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    std::vector<SurfaceSample> samples;
+    sampleSurface(room, 0.01, 11, samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, 0.05, 0.9, voxels);
+    for (auto& v : voxels.voxels) {
+        v.flags |= kVoxelObservable;
+    }
+    SimConfig config = defaultSimConfig();
+    config.camera.width = 106;
+    config.camera.height = 60;
+    const MapperSettings settings = protocolMapperSettings();
+    const Renderer renderer(room, bvh, config.camera);
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                                config.bounds_z_min, config.bounds_z_max, 0.05);
+    TempDir tmp;
+    const std::string dump_path = tmp.path + "/map.csv";
+
+    // The same episode without and with a snapshot every second frame.
+    auto run = [&](bool dump, std::vector<std::string>& lines, std::string& result,
+                   const std::string& final_csv) {
+        OracleModel model(0.1);
+        Episode episode(config, settings, room, voxels, model, bounds, 5);
+        MapDumpObserver dumper(episode.mapper(), dump_path, 2);
+        if (dump) {
+            episode.addObserver(&dumper);
+        }
+        for (int i = 0; i < 3; ++i) {
+            const StepRecord& rec = episode.observe(
+                renderer, makeBodyPose(0.3 * i, 0.2 * i, 1.2, i * kPi / 2.0), 0.3 * i, 2.0 * i, i, 0);
+            lines.push_back(withoutVolatile(stepJson(rec)));
+        }
+        result = resultJson(episode.finish());
+        std::string error;
+        ASSERT_TRUE(writeMapCsv(episode.mapper().map(), final_csv, &error)) << error;
+        EXPECT_EQ(dumper.written(), dump ? 2 : 0);  // frames 0 and 2
+        EXPECT_EQ(dumper.failed(), 0);
+        if (!dump) {
+            return;
+        }
+        // Every row is one cell view, in the hesfm_benchmark column order.
+        std::string header;
+        const std::vector<std::vector<double>> rows = mapCsvRows(final_csv, header);
+        EXPECT_EQ(header, "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost");
+        const auto views = episode.mapper().map().getCellViews();
+        ASSERT_EQ(rows.size(), views.size());
+        auto key = [](double x, double y, double z) {
+            // Cell centres sit at odd multiples of 0.025 m.
+            return std::make_tuple(std::lround(x * 40.0), std::lround(y * 40.0),
+                                   std::lround(z * 40.0));
+        };
+        std::map<std::tuple<long, long, long>, const hesfm::SemanticMap::CellView*> by_key;
+        for (const auto& v : views) {
+            by_key[key(v.x, v.y, v.z)] = &v;
+        }
+        ASSERT_EQ(by_key.size(), views.size());
+        std::set<int> labels;
+        for (const std::vector<double>& row : rows) {
+            ASSERT_EQ(row.size(), 10u);
+            const auto it = by_key.find(key(row[0], row[1], row[2]));
+            ASSERT_NE(it, by_key.end());
+            const hesfm::SemanticMap::CellView& v = *it->second;
+            EXPECT_NEAR(row[0], v.x, 1e-4);
+            EXPECT_NEAR(row[1], v.y, 1e-4);
+            EXPECT_NEAR(row[2], v.z, 1e-4);
+            EXPECT_EQ(static_cast<int>(row[3]), static_cast<int>(v.pred_class));
+            EXPECT_NEAR(row[4], v.confidence, 1e-5);
+            EXPECT_NEAR(row[5], v.vacuity, 1e-5);
+            EXPECT_NEAR(row[6], v.conflict, 1e-5);
+            EXPECT_NEAR(row[7], v.trav, 1e-5);
+            EXPECT_NEAR(row[8], v.obs, 1e-5);
+            EXPECT_EQ(static_cast<int>(row[9]), static_cast<int>(v.nav_cost));
+            labels.insert(static_cast<int>(row[3]));
+        }
+        EXPECT_GE(labels.size(), 2u);  // floor and wall at least
+        // A write that fails is counted, the first error kept, no exception.
+        MapDumpObserver bad(episode.mapper(), tmp.path + "/no/such/dir/map.csv", 2);
+        FrameObservation observation;
+        observation.frame = 1;
+        bad.onFrame(observation);  // not a multiple of 2: nothing to write
+        EXPECT_EQ(bad.failed(), 0);
+        observation.frame = 2;
+        bad.onFrame(observation);
+        EXPECT_EQ(bad.written(), 0);
+        EXPECT_EQ(bad.failed(), 1);
+        EXPECT_NE(bad.error().find("cannot write"), std::string::npos);
+    };
+
+    std::vector<std::string> lines_plain, lines_dump;
+    std::string result_plain, result_dump;
+    run(false, lines_plain, result_plain, tmp.path + "/final_plain.csv");
+    run(true, lines_dump, result_dump, tmp.path + "/final_dump.csv");
+
+    // No result changes: same step lines and result, same final map.
+    EXPECT_EQ(lines_plain, lines_dump);
+    EXPECT_EQ(result_plain, result_dump);
+    const std::string final_plain = fileText(tmp.path + "/final_plain.csv");
+    EXPECT_FALSE(final_plain.empty());
+    EXPECT_EQ(final_plain, fileText(tmp.path + "/final_dump.csv"));
+    // Snapshots after frames 0 and 2 only; the last one is the final map.
+    namespace fs = std::filesystem;
+    EXPECT_TRUE(fs::exists(tmp.path + "/map_step000.csv"));
+    EXPECT_FALSE(fs::exists(tmp.path + "/map_step001.csv"));
+    EXPECT_EQ(fileText(tmp.path + "/map_step002.csv"), final_plain);
+    std::string header;
+    EXPECT_LT(mapCsvRows(tmp.path + "/map_step000.csv", header).size(),
+              mapCsvRows(tmp.path + "/map_step002.csv", header).size());  // the map grows
 }
 
 // =============================================================================
