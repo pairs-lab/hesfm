@@ -5940,14 +5940,16 @@ TEST(HelixSimHelix, ParametersComeFromTheFileThenTheProtocolThenTheCommandLine) 
     EXPECT_DOUBLE_EQ(p.target_memory_radius, config.target_memory_radius);
     EXPECT_EQ(p.target_max_attempts, config.target_memory_max_attempts);
 
-    // Everything else is config/helix_params.yaml, which spells the library
-    // defaults.
+    // Everything else is config/helix_params.yaml: the library defaults,
+    // except that it ships the evaluated planner. The validation leave-one-out
+    // removed SN, TR, UR, MC, the no-op filter and the extra frontier rings,
+    // so their weights are 0, min_goal_dist is 0 and one ring is left.
     const hesfm::HelixPlannerConfig lib;
     EXPECT_DOUBLE_EQ(u.weights.w_ig, lib.utility.weights.w_ig);
-    EXPECT_DOUBLE_EQ(u.weights.w_sn, lib.utility.weights.w_sn);
-    EXPECT_DOUBLE_EQ(u.weights.w_tr, lib.utility.weights.w_tr);
-    EXPECT_DOUBLE_EQ(u.weights.w_ur, lib.utility.weights.w_ur);
-    EXPECT_DOUBLE_EQ(u.weights.w_mc, lib.utility.weights.w_mc);
+    EXPECT_DOUBLE_EQ(u.weights.w_sn, 0.0);
+    EXPECT_DOUBLE_EQ(u.weights.w_tr, 0.0);
+    EXPECT_DOUBLE_EQ(u.weights.w_ur, 0.0);
+    EXPECT_DOUBLE_EQ(u.weights.w_mc, 0.0);
     EXPECT_DOUBLE_EQ(u.weights.w_risk, lib.utility.weights.w_risk);
     EXPECT_DOUBLE_EQ(u.weights.w_3d, lib.utility.weights.w_3d);
     EXPECT_EQ(u.sensor.num_rays, 256);
@@ -5967,17 +5969,18 @@ TEST(HelixSimHelix, ParametersComeFromTheFileThenTheProtocolThenTheCommandLine) 
     EXPECT_EQ(p.max_clusters, 15);
     EXPECT_DOUBLE_EQ(p.frontier_cluster_radius, 0.5);
     EXPECT_EQ(p.min_frontier_cluster, 5);
-    EXPECT_EQ(p.frontier_standoff_factors, (std::vector<double>{0.25, 0.45, 0.7}));
-    EXPECT_EQ(p.frontier_standoff_factors, lib.frontier_standoff_factors);
+    EXPECT_EQ(p.frontier_standoff_factors, (std::vector<double>{0.7}));
+    EXPECT_EQ(lib.frontier_standoff_factors, (std::vector<double>{0.25, 0.45, 0.7}));
     EXPECT_DOUBLE_EQ(p.bonus_lc, 0.3);
     EXPECT_DOUBLE_EQ(p.bonus_frontier, 0.0);
     EXPECT_DOUBLE_EQ(p.dedup_dist, 0.25);
-    // Repeat discount, no-op goals and target memory: the library defaults.
+    // Repeat discount and target memory: the library defaults. The no-op
+    // filter is off in the shipped file (min_goal_dist 0; library 0.3).
     EXPECT_DOUBLE_EQ(u.repeat_decay, 0.7);
     EXPECT_DOUBLE_EQ(u.repeat_decay, lib.utility.repeat_decay);
     EXPECT_TRUE(u.ig_counts_unknown);
-    EXPECT_DOUBLE_EQ(p.min_goal_dist, 0.3);
-    EXPECT_DOUBLE_EQ(p.min_goal_dist, lib.min_goal_dist);
+    EXPECT_DOUBLE_EQ(p.min_goal_dist, 0.0);
+    EXPECT_DOUBLE_EQ(lib.min_goal_dist, 0.3);
     EXPECT_NEAR(p.min_goal_yaw, 20.0 * kDeg, 1e-7);
     EXPECT_NEAR(p.min_goal_yaw, lib.min_goal_yaw, 1e-7);
     EXPECT_DOUBLE_EQ(p.target_memory_radius, lib.target_memory_radius);
@@ -6406,7 +6409,10 @@ TEST(HelixSimHelix, TargetMemoryFollowsTheTwoRules) {
 
     const BoxWorld world;
     SimConfig config;
-    const std::unique_ptr<Policy> policy = protocolPolicy("abl_p4", &config);
+    // The shipped planner has one frontier ring; the box world needs the three
+    // rings of the original design to offer three well separated targets.
+    const std::unique_ptr<Policy> policy = protocolPolicy(
+        "abl_p4", &config, {{"frontier_standoff_factors", "[0.25, 0.45, 0.7]"}});
     HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get());
     ASSERT_NE(helix, nullptr);
     // The simulator's parameters are the planner's.
@@ -6493,7 +6499,9 @@ TEST(HelixSimHelix, TargetMemoryFollowsTheTwoRules) {
 
     // Off from the command line: the same verdicts change nothing.
     const std::unique_ptr<Policy> off =
-        protocolPolicy("abl_p4", nullptr, {{"target_max_attempts", "0"}});
+        protocolPolicy("abl_p4", nullptr,
+                       {{"frontier_standoff_factors", "[0.25, 0.45, 0.7]"},
+                        {"target_max_attempts", "0"}});
     const std::vector<Goal> off_first = off->plan(world.input(0.0));
     ASSERT_EQ(off_first.size(), first.size());
     off->onCycle(verdicts({"not_navigable", "stall", ""}));

@@ -12,19 +12,25 @@
 # for free space (`occupancy_cloud`; launch/helix.launch feeds it
 # /semantic_cloud) and the object landmarks of helix_object_layer_node
 # (`object_landmarks`). The robot pose is TF map_frame -> robot_frame unless a
-# `robot_pose` message is fresh. It ranks candidate viewpoints with the
-# seven-term HELIX utility:
+# `robot_pose` message is fresh. The library implements a seven-term utility
 #
 #   U(v) = w_ig*IG + w_sn*SN + w_tr*TR + w_ur*UR - w_mc*MC - w_risk*Risk - w_3d*C3D
 #
-# Every term is normalized to [0,1] before weighting (see
-# include/hesfm/helix_utility.h).
+# (every term normalized to [0,1], see include/hesfm/helix_utility.h). The
+# values below are the evaluated HELIX planner: a pre-registered leave-one-out
+# on the validation rooms of the ScanNet benchmark showed that SN, TR, UR, MC,
+# the no-op filter and the extra frontier rings do not change coverage, so
+# their weights are 0 here and the utility is
 #
-# Three rules keep the planner from hovering (include/hesfm/helix_planner.h):
+#   U(v) = w_ig*IG - w_risk*Risk - w_3d*C3D      (+ the tier bonus)
+#
+# Set w_sn 0.5, w_tr 0.5, w_ur 0.75, w_mc 0.5, min_goal_dist 0.3 and
+# frontier_standoff_factors [0.25, 0.45, 0.7] for the original design.
+#
+# Two rules keep the planner from hovering (include/hesfm/helix_planner.h):
 #   - repeat discount: a map cell that n frames updated counts with the weight
-#     repeat_decay^n in IG, SN, TR and in the P3 seeds, and an unknown ray
-#     counts as vacuity 1 in IG;
-#   - no-op goals: a P2-P4 viewpoint at the robot's own pose is discarded;
+#     repeat_decay^n in IG (and SN, TR if enabled) and in the P3 seeds, and an
+#     unknown ray counts as vacuity 1 in IG;
 #   - target memory: a P3 or P4 target is given up after target_max_attempts
 #     visits.
 # =============================================================================
@@ -33,10 +39,10 @@
 # Utility weights (HelixWeights)
 # -----------------------------------------------------------------------------
 w_ig:   1.0     # information gain: visible epistemic (vacuity) mass, unknown space included
-w_sn:   0.5     # semantic novelty: unknown space + rare classes
-w_tr:   0.5     # task relevance of still-uncertain regions
-w_ur:   0.75    # expected reduction of global map vacuity
-w_mc:   0.5     # motion cost (distance + yaw + altitude), subtracted
+w_sn:   0.0     # semantic novelty: unknown space + rare classes (original design 0.5)
+w_tr:   0.0     # task relevance of still-uncertain regions (original design 0.5)
+w_ur:   0.0     # expected reduction of global map vacuity (original design 0.75)
+w_mc:   0.0     # motion cost (distance + yaw + altitude), subtracted (original design 0.5)
 w_risk: 0.75    # collision risk (clearance + approach path), subtracted
 w_3d:   0.5     # evidential 3D costmap value at the viewpoint, subtracted
 
@@ -63,7 +69,7 @@ vacuity_min: 0.05       # sensor vacuity floor kappa_min
 # the num_obs field of evidential_map (include/hesfm/helix_frame_counter.h),
 # counted like the simulator does. A cloud without that field (n = 0) gets no
 # discount; the planner node logs which case it sees.
-repeat_decay: 0.7       # gamma_o in (0, 1]; 1.0 = off (provisional value, not tuned)
+repeat_decay: 0.7       # gamma_o in (0, 1]; 1.0 = off (chosen on the validation rooms among 0.3, 0.5, 0.7, 0.9)
 ig_counts_unknown: true # IG counts an unknown ray as vacuity 1; false: IG sums the hit cells only
 
 # -----------------------------------------------------------------------------
@@ -82,7 +88,7 @@ robot_radius: 0.3       # body ball for C3D averaging and the body-fit test [m]
 unknown_risk: 0.5       # rho assigned to unobserved voxels
 lethal_cost: 90         # nav_cost >= this is lethal
 risk_gate: 0.85         # candidates with Risk above this are discarded
-min_goal_dist: 0.3      # a P2-P4 candidate nearer than this [m] ... (<= 0: keep such goals)
+min_goal_dist: 0.0      # a P2-P4 candidate nearer than this [m] ... (<= 0: keep such goals; original design 0.3)
 min_goal_yaw: 0.34906585     # ... AND this yaw [rad] (20 deg) to the robot pose is discarded: a no-op goal
 body_collision: "any_cell"      # map cells that block the body: "any_cell" (every stored voxel is a surface) or "lethal_only"
 allow_unknown_viewpoint: false  # false: a viewpoint must be in known-free space; true: unknown space is accepted too
@@ -144,7 +150,7 @@ frontier_z_below: -0.3          # frontier band, lower edge relative to the robo
 frontier_z_above: 0.3           # frontier band, upper edge relative to the robot altitude [m]
 frontier_cluster_radius: 0.5    # frontier voxel clustering radius [m]
 min_frontier_cluster: 5         # min frontier voxels per cluster
-frontier_standoff_factors: [0.25, 0.45, 0.7]  # ring radii around a frontier cluster, as fractions of sensor_range
+frontier_standoff_factors: [0.7]  # ring radii around a frontier cluster, as fractions of sensor_range (original design [0.25, 0.45, 0.7])
                                 # (1.1, 2.0 and 3.2 m at 4.5 m; one group per cluster, the best viewpoint wins)
 frontier_standoff_factor: 0.7   # single radius used only when the list above is empty
 frontier_free_cost: 50          # legacy rule only (no free-space layer): nav_cost <= this is traversable
