@@ -282,6 +282,12 @@ Diagnostics:
 
 ### HELIX exploration benchmark (ScanNet)
 
+![HELIX in a validation room](docs/images/helix_teaser.png)
+
+*HELIX in a validation room: the final evidential map from above, by most likely class, and the
+camera path coloured by the tier of the goal it flew to. Regenerate with
+`scripts/tools/helix_figures.py`.*
+
 A ROS-free teleport simulator renders ScanNet v2 meshes for a flying RGB-D camera (1.2 m height,
 87 x 58 deg, 0.4-4.5 m, depth noise) and runs the same mapper, free-space layer and object layer for
 every method. The semantic input (M2) is a bank of real network outputs on the real ScanNet frames,
