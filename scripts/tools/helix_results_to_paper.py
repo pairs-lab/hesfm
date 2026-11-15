@@ -418,6 +418,99 @@ def cmd_pairs(args: argparse.Namespace) -> None:
     print(f"wrote {stem}.pdf, .png, .csv")
 
 
+def read_pgm(path: str) -> np.ndarray:
+    with open(path, "rb") as f:
+        data = f.read()
+    tokens, pos = [], 0
+    while len(tokens) < 4:  # P5, width, height, maxval (no comments in our writer)
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        start = pos
+        while not data[pos:pos + 1].isspace():
+            pos += 1
+        tokens.append(data[start:pos])
+    if tokens[0] != b"P5":
+        raise SystemExit(f"{path}: not a binary PGM")
+    w, h = int(tokens[1]), int(tokens[2])
+    return np.frombuffer(data[pos + 1:pos + 1 + w * h], dtype=np.uint8).reshape(h, w)
+
+
+def episode_track(roots: Sequence[str], m: Method, scan: str, start: int, seed: int, model: str):
+    """(x, y) of every frame of one episode, and the panorama pose."""
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, "**", f"{scan}_*.json"), recursive=True)):
+            try:
+                with open(path) as f:
+                    doc = json.load(f)
+            except (OSError, ValueError):
+                continue
+            pol = doc.get("policy")
+            name = pol.get("name") if isinstance(pol, dict) else pol
+            if (name != m.policy or _tag(doc.get("tag")) != m.tag or doc.get("scan") != scan
+                    or int(doc.get("start_index", -1)) != start or int(doc.get("seed", -1)) != seed
+                    or (doc.get("semantic_model") or {}).get("model") != model):
+                continue
+            xs, ys = [], []
+            with open(path[:-len(".json")] + ".steps.jsonl") as f:
+                for line in f:
+                    if line.strip():
+                        pose = json.loads(line)["pose"]
+                        xs.append(float(pose["x"]))
+                        ys.append(float(pose["y"]))
+            final = doc.get("final") or {}
+            return np.asarray(xs), np.asarray(ys), final
+    raise SystemExit(f"{m}: no episode {scan} start {start} seed {seed} under {roots}")
+
+
+def cmd_trajectory(args: argparse.Namespace) -> None:
+    methods = parse_methods(args.method)
+    cache = os.path.join(args.cache_root, args.scan)
+    with open(os.path.join(cache, "summary.json")) as f:
+        summary = json.load(f)
+    nav = summary["nav"]
+    res = float(summary["config"]["resolution"])
+    img = read_pgm(os.path.join(cache, "nav.pgm"))
+    shade = np.full(img.shape, 1.0)          # outside the scan: white
+    shade[img == 80] = 0.80                  # footprint, not navigable
+    shade[img == 160] = 0.55                 # occupied at flight height
+    shade[img == 255] = 0.95                 # navigable
+    x0, y0 = nav["ix0"] * res, nav["iy0"] * res
+    extent = [x0, x0 + nav["nx"] * res, y0, y0 + nav["ny"] * res]
+    plt = setup_matplotlib()
+    fig, ax = plt.subplots(figsize=(COLUMN_IN, args.height), constrained_layout=True)
+    ax.imshow(shade, cmap="gray", vmin=0.0, vmax=1.0, extent=extent, origin="upper",
+              interpolation="nearest")
+    rows = []
+    for i, m in enumerate(methods):
+        xs, ys, final = episode_track(args.root, m, args.scan, args.start, args.seed, args.model)
+        color = OKABE_ITO[i % len(OKABE_ITO)]
+        label = tex_escape(m.label)
+        if final.get("c_s") is not None:
+            label += f" ($C_s$ {float(final['c_s']):.2f})"
+        ax.plot(xs, ys, color=color, linestyle=LINESTYLES[i % len(LINESTYLES)], linewidth=1.0,
+                marker=MARKERS[i % len(MARKERS)], markersize=1.8, markevery=max(1, len(xs) // 25),
+                label=label)
+        rows.extend([[m.label, k, f"{x:.4f}", f"{y:.4f}"] for k, (x, y) in enumerate(zip(xs, ys))])
+    xs0, ys0, _ = episode_track(args.root, methods[0], args.scan, args.start, args.seed, args.model)
+    ax.plot([xs0[0]], [ys0[0]], marker="*", color="#000000", markersize=6, linestyle="none",
+            label="start")
+    ax.set_aspect("equal")
+    ax.set_xlabel("$x$ [m]")
+    ax.set_ylabel("$y$ [m]")
+    leg = ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2,
+                    handlelength=1.8, columnspacing=1.0)
+    leg.set_in_layout(True)
+    os.makedirs(args.out, exist_ok=True)
+    stem = os.path.join(args.out, f"{args.name}_traj_{args.scan}_st{args.start}_s{args.seed}")
+    fig.savefig(stem + ".pdf")
+    fig.savefig(stem + ".png")
+    with open(stem + ".csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["label", "frame", "x", "y"])
+        w.writerows(rows)
+    print(f"wrote {stem}.pdf, .png, .csv")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -453,6 +546,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--reference", required=True)
     p.add_argument("--drift", default=None)
     p.set_defaults(func=cmd_pairs)
+
+    tr = sub.add_parser("trajectory", help="executed paths of one episode over the room's navigable grid")
+    common(tr)
+    tr.add_argument("--root", action="append", required=True)
+    tr.add_argument("--cache-root", required=True, help="the simulator cache (HELIX_SIM_CACHE_ROOT)")
+    tr.add_argument("--scan", required=True)
+    tr.add_argument("--start", type=int, required=True)
+    tr.add_argument("--seed", type=int, required=True)
+    tr.add_argument("--height", type=float, default=2.8)
+    tr.set_defaults(func=cmd_trajectory)
 
     args = ap.parse_args(argv)
     args.func(args)
