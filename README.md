@@ -344,7 +344,21 @@ identical input. Rooms are split into validation (`scene0019`, `0426`, `0549`) a
        --method "Nearest frontier=nearest_frontier:" --out results --name val
    ```
 
-Test-room results will be added with the HELIX paper.
+Test rooms (7 rooms x 5 starts x 2 seeds, run once). Cov.Rate: area under the surface-coverage
+curve over 20 m of path, higher is better. Differences are paired by room, start and seed, with
+95 % Student-t intervals over the 7 room means.
+
+| Method | Cov.Rate | Difference to HELIX [95 % CI] |
+|---|---|---|
+| HELIX | 0.743 | – |
+| Entropy signal (same planner) | 0.745 | +0.002 [−0.008, +0.012] |
+| Nearest frontier (tuned) | 0.793 | +0.050 [+0.030, +0.071] |
+| FUEL-style (tuned) | 0.776 | +0.033 [+0.019, +0.048] |
+| Random (oracle-feasible) | 0.722 | −0.021 [−0.041, −0.001] |
+
+On coverage per metre of path, the tuned frontier baselines are better than HELIX in this
+benchmark, and the vacuity signal does no better than entropy. The landmark tiers do not change
+coverage; they only act under simulated odometry drift, where they trigger loop-closure goals.
 
 ### Figures and videos
 
