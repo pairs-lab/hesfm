@@ -69,7 +69,7 @@ def parse_methods(specs: Sequence[str]) -> List[Method]:
     for spec in specs:
         if "=" not in spec:
             raise SystemExit(f"bad --method {spec!r}: expected LABEL=POLICY[:TAG]")
-        label, rest = spec.split("=", 1)
+        label, rest = spec.rsplit("=", 1)  # the label may contain '=' (LaTeX math); POLICY:TAG never does
         policy, _, tag = rest.partition(":")
         if not label or not policy:
             raise SystemExit(f"bad --method {spec!r}")
