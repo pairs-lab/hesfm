@@ -91,7 +91,7 @@ tmux send-keys -t $SESSION_NAME "$SETUP_ROS_STRING; sleep 8; roslaunch hesfm hel
 # 1.3 — RViz
 tmux select-pane -t $SESSION_NAME:1.3
 if [ "$LAUNCH_RVIZ" = "true" ]; then
-  tmux send-keys -t $SESSION_NAME "$SETUP_ROS_STRING; sleep 10; rviz -d $WORKSPACE/src/hesfm/rviz/hesfm_exploration.rviz" Enter
+  tmux send-keys -t $SESSION_NAME "$SETUP_ROS_STRING; sleep 10; rviz -d $WORKSPACE/src/hesfm/rviz/helix.rviz" Enter
 else
   tmux send-keys -t $SESSION_NAME "$SETUP_ROS_STRING; echo 'RViz disabled (LAUNCH_RVIZ=false). Pane ready.'" Enter
 fi

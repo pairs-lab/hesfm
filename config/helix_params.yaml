@@ -7,9 +7,13 @@
 # `pnh.param("<name>", ...)`. A missing key keeps the library default
 # (include/hesfm/helix_planner.h, helix_utility.h, helix_occupancy.h).
 #
-# The planner consumes the mapper's `evidential_map` PointCloud2, an optional
-# depth cloud for free space (`occupancy_cloud`) and the object landmarks, and
-# ranks candidate viewpoints with the seven-term HELIX utility:
+# The planner consumes the mapper's `evidential_map` PointCloud2 (fields x y z
+# label confidence vacuity conflict nav_cost num_obs), an optional depth cloud
+# for free space (`occupancy_cloud`; launch/helix.launch feeds it
+# /semantic_cloud) and the object landmarks of helix_object_layer_node
+# (`object_landmarks`). The robot pose is TF map_frame -> robot_frame unless a
+# `robot_pose` message is fresh. It ranks candidate viewpoints with the
+# seven-term HELIX utility:
 #
 #   U(v) = w_ig*IG + w_sn*SN + w_tr*TR + w_ur*UR - w_mc*MC - w_risk*Risk - w_3d*C3D
 #
@@ -55,8 +59,10 @@ vacuity_min: 0.05       # sensor vacuity floor kappa_min
 # Repeat discount. The map vacuity does not fall when the same evidence is
 # fused again, so every hit cell is weighted by repeat_decay^n in IG, SN and TR
 # (and in the P3 seeds), n = number of frames that updated the cell. The count
-# comes with the map view (HelixCell::num_obs); a view without it (n = 0, the
-# live evidential_map cloud today) gets no discount.
+# comes with the map view (HelixCell::num_obs): the live mapper publishes it as
+# the num_obs field of evidential_map (include/hesfm/helix_frame_counter.h),
+# counted like the simulator does. A cloud without that field (n = 0) gets no
+# discount; the planner node logs which case it sees.
 repeat_decay: 0.7       # gamma_o in (0, 1]; 1.0 = off (provisional value, not tuned)
 ig_counts_unknown: true # IG counts an unknown ray as vacuity 1; false: IG sums the hit cells only
 
@@ -84,7 +90,8 @@ allow_unknown_viewpoint: false  # false: a viewpoint must be in known-free space
 # -----------------------------------------------------------------------------
 # Free-space layer (HelixOccupancy, ray-carved from occupancy_cloud)
 # -----------------------------------------------------------------------------
-use_occupancy: true             # subscribe to occupancy_cloud; until a cloud arrives planning is surface-only (legacy)
+use_occupancy: true             # subscribe to occupancy_cloud (a depth cloud in a sensor frame, TF at its stamp; helix.launch
+                                # arg use_occupancy); until a cloud arrives planning is surface-only (legacy)
 occupancy_resolution: 0.1       # voxel edge [m]; keep an integer multiple of map_resolution
 occupancy_max_range: 4.5        # rays are carved out to this range [m]; farther points count as no return
 occupancy_min_range: 0.1        # points closer than this to the sensor are dropped (invalid depth, own body) [m]
@@ -177,3 +184,4 @@ task_relevance: [0.2, 0.7,  0.5, 0.5,  0.6,  0.8,  0.4, 0.6, 0.2, 0.5, 0.3,  0.6
 map_frame: "map"          # overridden by the map_frame launch arg
 robot_frame: "base_link"  # overridden by the base_frame launch arg
 pose_timeout: 1.0         # a robot_pose message older than this is ignored and TF (map_frame -> robot_frame) is used [s]
+                          # (nothing in launch/helix.launch publishes robot_pose: the live pose is TF)

@@ -3,14 +3,50 @@
   helix.launch
   Launch file for HESFM with the HELIX active semantic SLAM planner
 
-  Extends the base HESFM system with:
+  Extends the base HESFM system (hesfm.launch) with:
+  - The HELIX object landmark layer (helix_object_layer_node): labelled
+    semantic cloud in, object landmarks with a drift-grown covariance out
   - The seven-term HELIX viewpoint utility planner (helix_planner_node)
   - Evidential map publication forced on the mapper
-  - Optional goal relay republishing the top goal to move_base
+  - Optional goal relay sending the top goal to move_base
+
+  Topics (all top level):
+    /semantic_cloud    semantic_cloud_node -> mapper, object layer, and the
+                       planner's free-space layer (occupancy_cloud)
+    /evidential_map    mapper -> planner, costmap_node: x y z label confidence
+                       vacuity conflict nav_cost num_obs (num_obs = frames
+                       that updated the cell, the planner's repeat discount)
+    /object_landmarks  object layer -> planner (P1 loop-closure, P2 goals)
+    /helix/goals, /helix/top_goal, /helix/goal_poses, /helix/goal_markers
+  Nothing here publishes /robot_pose: the planner takes the robot pose from
+  TF map_frame -> base_frame.
+
+  TF. The planner and the object layer look up map_frame -> base_frame;
+  the mapper, the object layer and the planner look up map_frame -> the
+  frame of /semantic_cloud (cloud_frame) at the cloud stamp. base_frame must
+  be a body frame (x forward, z up) at the robot centre, high enough above
+  the floor for the planner's body ball (robot_radius); the sensor mount of
+  config/helix_params.yaml (mount_offset, mount_pitch_down) is relative to
+  it. The cloud is computed from the depth aligned to colour, so its true
+  frame is camera_color_optical_frame; cloud_frame:="" keeps
+  semantic_cloud/output_frame of config/hesfm_params.yaml ("base_link").
+
+  Bare D455 camera, camera_link as the robot frame:
+    with OpenVINS (ov_msckf: global -> imu; hesfm.launch: static
+    world -> global and imu -> camera_link; RealSense: camera_link ->
+    optical frames), map_frame must be a frame of that tree:
+      roslaunch hesfm helix.launch map_frame:=global base_frame:=camera_link cloud_frame:=camera_color_optical_frame
+    without OpenVINS (hesfm.launch publishes the static identity
+    map_frame -> odom_frame -> base_frame, so the camera stays at the map
+    origin: a bench test):
+      roslaunch hesfm helix.launch launch_ov_msckf:=false base_frame:=camera_link cloud_frame:=camera_color_optical_frame
+  scripts/tools/helix_live_smoke.py runs the second command without
+  hardware (synthetic camera and segmentation input) and checks the outputs.
 
   Usage:
     roslaunch hesfm helix.launch
     roslaunch hesfm helix.launch use_goal_relay:=true
+    roslaunch hesfm helix.launch launch_objects:=false use_occupancy:=false
 
   Author: Anonymous Authors
   Date: 2026
@@ -27,6 +63,14 @@
   <arg name="base_frame" default="base_link"/>
   <arg name="segmentation_backend" default="dformer"/>
 
+  <!-- Frame of /semantic_cloud; "" keeps the config file's
+       semantic_cloud/output_frame (see the header) -->
+  <arg name="cloud_frame" default=""/>
+
+  <!-- OpenVINS VIO (ov_msckf, started by hesfm.launch). false: hesfm.launch
+       publishes the static TF map_frame -> odom_frame -> base_frame instead. -->
+  <arg name="launch_ov_msckf" default="true"/>
+
   <!-- Base HESFM feature toggles -->
   <arg name="launch_camera" default="true"/>
   <arg name="launch_segmentation" default="true"/>
@@ -34,9 +78,26 @@
   <arg name="launch_mapper" default="true"/>
   <arg name="launch_costmap" default="true"/>
   <arg name="launch_visualization" default="true"/>
+  <!-- Semantic cloud + mapper as nodelets in one manager (same node names) -->
+  <arg name="use_nodelets" default="false"/>
+
+  <!-- Labelled cloud of semantic_cloud_node: fields x y z rgb label (UINT32)
+       uncertainty, in cloud_frame -->
+  <arg name="semantic_cloud_topic" default="/semantic_cloud"/>
+
+  <!-- HELIX object landmark layer (publishes /object_landmarks) -->
+  <arg name="launch_objects" default="true"/>
+  <arg name="objects_config" default="$(find hesfm)/config/helix_objects.yaml"/>
 
   <!-- HELIX planner configuration -->
   <arg name="helix_config" default="$(find hesfm)/config/helix_params.yaml"/>
+
+  <!-- Free-space layer of the planner: a depth cloud in a sensor frame (its
+       origin is the ray origin; the planner resolves it with TF at the cloud
+       stamp). hesfm.launch turns the RealSense point cloud off, so the depth
+       cloud of this stack is the semantic cloud. false: surface-only planning. -->
+  <arg name="use_occupancy" default="true"/>
+  <arg name="occupancy_cloud_topic" default="$(arg semantic_cloud_topic)"/>
 
   <!-- Relay the top HELIX goal to move_base -->
   <arg name="use_goal_relay" default="false"/>
@@ -51,13 +112,17 @@
   <include file="$(find hesfm)/launch/hesfm.launch">
     <arg name="camera_name" value="$(arg camera_name)"/>
     <arg name="map_frame" value="$(arg map_frame)"/>
+    <arg name="odom_frame" value="$(arg odom_frame)"/>
+    <arg name="base_frame" value="$(arg base_frame)"/>
     <arg name="segmentation_backend" value="$(arg segmentation_backend)"/>
+    <arg name="launch_ov_msckf" value="$(arg launch_ov_msckf)"/>
     <arg name="launch_camera" value="$(arg launch_camera)"/>
     <arg name="launch_segmentation" value="$(arg launch_segmentation)"/>
     <arg name="semantic_cloud" value="$(arg semantic_cloud)"/>
     <arg name="launch_mapper" value="$(arg launch_mapper)"/>
     <arg name="launch_costmap" value="$(arg launch_costmap)"/>
     <arg name="launch_visualization" value="$(arg launch_visualization)"/>
+    <arg name="use_nodelets" value="$(arg use_nodelets)"/>
     <arg name="rviz" value="false"/>  <!-- We'll launch our own RViz -->
   </include>
 
@@ -65,6 +130,33 @@
        mapper's private publish_evidential_map switch regardless of the
        defaults inside hesfm.launch (same node name in node/nodelet mode). -->
   <param name="hesfm_mapper_node/publish_evidential_map" value="true"/>
+
+  <!-- Frame of the semantic cloud. semantic_cloud_node reads the nested key
+       semantic_cloud/output_frame of the config file first and then this flat
+       key, which wins (same node name in node/nodelet mode). -->
+  <param if="$(eval cloud_frame != '')"
+         name="semantic_cloud_node/output_frame" value="$(arg cloud_frame)"/>
+
+  <!-- ===================================================================== -->
+  <!-- HELIX Object Landmark Layer -->
+  <!-- ===================================================================== -->
+
+  <group if="$(arg launch_objects)">
+    <node name="helix_object_layer_node" pkg="hesfm" type="helix_object_layer_node"
+          output="screen" respawn="false">
+      <!-- All object-layer private parameters. Its class table is the
+           13-class space of navigation/relevant_classes in
+           config/hesfm_params.yaml, the labels of the semantic cloud. -->
+      <rosparam file="$(arg objects_config)" command="load"/>
+
+      <param name="map_frame" value="$(arg map_frame)"/>
+      <param name="robot_frame" value="$(arg base_frame)"/>
+      <param name="cloud_topic" value="$(arg semantic_cloud_topic)"/>
+
+      <!-- Publishes object_landmarks (and object_landmark_markers) at the
+           top level, where the planner subscribes. -->
+    </node>
+  </group>
 
   <!-- ===================================================================== -->
   <!-- HELIX Planner Node -->
@@ -75,15 +167,21 @@
     <!-- All HELIX private parameters -->
     <rosparam file="$(arg helix_config)" command="load"/>
 
-    <!-- Frame IDs (override the yaml defaults) -->
+    <!-- Frame IDs and the free-space switch (override the yaml) -->
     <param name="map_frame" value="$(arg map_frame)"/>
     <param name="robot_frame" value="$(arg base_frame)"/>
+    <param name="use_occupancy" value="$(arg use_occupancy)"/>
 
     <!-- Evidential map from the HESFM mapper: hesfm_mapper_node advertises
          "evidential_map" on its public handle, i.e. at the top level. -->
     <remap from="evidential_map" to="/evidential_map"/>
 
-    <!-- robot_pose and object_landmarks intentionally stay top-level names -->
+    <!-- Depth cloud for the free-space layer (read only with use_occupancy) -->
+    <remap from="occupancy_cloud" to="$(arg occupancy_cloud_topic)"/>
+
+    <!-- object_landmarks stays top level (helix_object_layer_node).
+         robot_pose is optional and has no publisher here: the planner uses
+         TF map_frame -> base_frame whenever no fresh message exists. -->
   </node>
 
   <!-- ===================================================================== -->
@@ -91,10 +189,11 @@
   <!-- ===================================================================== -->
 
   <group if="$(arg use_goal_relay)">
+    <!-- Sends goals to the move_base action server (it waits for it). -->
     <node name="helix_goal_relay" pkg="hesfm" type="exploration_goal_relay.py"
           output="screen">
       <remap from="exploration_goal" to="helix/top_goal"/>
-      <remap from="move_base_goal" to="/move_base_simple/goal"/>
+      <remap from="exploration_goals" to="helix/goal_poses"/>
       <param name="goal_tolerance" value="0.5"/>
       <param name="replan_interval" value="10.0"/>
     </node>
@@ -106,7 +205,7 @@
 
   <group if="$(arg rviz)">
     <node name="rviz" pkg="rviz" type="rviz"
-          args="-d $(find hesfm)/rviz/hesfm_exploration.rviz"
+          args="-d $(find hesfm)/rviz/helix.rviz -f $(arg map_frame)"
           output="screen"/>
   </group>
 
