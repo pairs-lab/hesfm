@@ -51,6 +51,27 @@ LINESTYLES = ["-", "--", "-.", ":", (0, (5, 1, 1, 1)), (0, (3, 1, 1, 1, 1, 1)), 
               (0, (6, 2))]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 
+# One colour and line style per method in every figure and in the video
+# (Okabe-Ito, in the order of the TEST figures). Unknown policies fall back to
+# the index order.
+METHOD_STYLES = {
+    "helix_full": ("#0072B2", "-"),
+    "entropy_ig": ("#D55E00", "--"),
+    "nearest_frontier": ("#009E73", "-."),
+    "fuel_style": ("#CC79A7", ":"),
+    "random": ("#E69F00", (0, (5, 1, 1, 1))),
+    "abl_p4": ("#56B4E9", (0, (3, 1, 1, 1, 1, 1))),
+    "abl_p3p4": ("#F0E442", (0, (1, 1))),
+    "abl_p2p3p4": ("#000000", (0, (6, 2))),
+    "abl_p1p2p3": ("#999999", (0, (2, 2))),
+}
+
+
+def method_style(policy: str, index: int):
+    """(colour, line style) of a method: fixed per policy, else by display index."""
+    return METHOD_STYLES.get(policy, (OKABE_ITO[index % len(OKABE_ITO)],
+                                      LINESTYLES[index % len(LINESTYLES)]))
+
 
 # ----------------------------------------------------------------------------
 # method specs
@@ -351,8 +372,8 @@ def cmd_curves(args: argparse.Namespace) -> None:
     rows = []
     for i, m in enumerate(methods):
         mean, lo, hi, k, n = method_curves(args.root, m, grid, args.axis, args.model, args.drift)
-        color = OKABE_ITO[i % len(OKABE_ITO)]
-        ax.plot(grid, mean, color=color, linestyle=LINESTYLES[i % len(LINESTYLES)],
+        color, style = method_style(m.policy, i)
+        ax.plot(grid, mean, color=color, linestyle=style,
                 label=tex_escape(m.label))
         if np.all(np.isfinite(lo)):
             ax.fill_between(grid, lo, hi, color=color, alpha=0.15, linewidth=0)
@@ -391,7 +412,7 @@ def cmd_pairs(args: argparse.Namespace) -> None:
             if p is None:
                 continue
             d, lo, hi = _f(p, "diff_mean"), _f(p, "ci_lo"), _f(p, "ci_hi")
-            color = OKABE_ITO[methods.index(m) % len(OKABE_ITO)]
+            color = method_style(m.policy, methods.index(m))[0]
             if lo is not None and hi is not None:
                 ax.plot([lo, hi], [y + off, y + off], color=color, linewidth=1.0)
             ax.plot([d], [y + off], marker="o" if filled else "s", color=color,
@@ -483,11 +504,11 @@ def cmd_trajectory(args: argparse.Namespace) -> None:
     rows = []
     for i, m in enumerate(methods):
         xs, ys, final = episode_track(args.root, m, args.scan, args.start, args.seed, args.model)
-        color = OKABE_ITO[i % len(OKABE_ITO)]
+        color, style = method_style(m.policy, i)
         label = tex_escape(m.label)
         if final.get("c_s") is not None:
             label += f" ($C_s$ {float(final['c_s']):.2f})"
-        ax.plot(xs, ys, color=color, linestyle=LINESTYLES[i % len(LINESTYLES)], linewidth=1.0,
+        ax.plot(xs, ys, color=color, linestyle=style, linewidth=1.0,
                 marker=MARKERS[i % len(MARKERS)], markersize=1.8, markevery=max(1, len(xs) // 25),
                 label=label)
         rows.extend([[m.label, k, f"{x:.4f}", f"{y:.4f}"] for k, (x, y) in enumerate(zip(xs, ys))])

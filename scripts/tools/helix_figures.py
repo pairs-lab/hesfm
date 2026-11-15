@@ -396,7 +396,9 @@ def render_mesh(xyz: np.ndarray, rgb: np.ndarray, faces: np.ndarray, view: View
              "mesh_z_p99": float(np.percentile(xyz[:, 2], 99)),
              "mesh_z_max": float(xyz[:, 2].max())}
     dpi = 100.0
-    fig = plt.figure(figsize=(view.width / dpi, view.height / dpi), dpi=dpi)
+    # A hair over the pixel count: the canvas truncates width x dpi, and
+    # w / dpi * dpi can land just below w.
+    fig = plt.figure(figsize=((view.width + 1e-3) / dpi, (view.height + 1e-3) / dpi), dpi=dpi)
     fig.patch.set_alpha(0.0)
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(view.x0, view.x1)
@@ -865,7 +867,10 @@ def coverage_axes(ax, curves: Sequence[Tuple[str, Episode]], scale: float = 1.0)
             raise SystemExit(f"{ep.path}: another path budget")
         stem = ep.path[:-len(".json")]
         cs = hrp.episode_curve(stem + ".steps.jsonl", grid, "path")
-        color, style, marker = METHOD_STYLE[i % len(METHOD_STYLE)]
+        pol = ep.result.get("policy")
+        policy = pol.get("name") if isinstance(pol, dict) else str(pol)
+        color, style = hrp.method_style(policy, i)  # the colours of every other figure
+        marker = METHOD_STYLE[i % len(METHOD_STYLE)][2]
         every = max(1, int(round(2.5 / 0.05)))
         ax.plot(grid, cs, color=color, linestyle=style, linewidth=1.1 * scale, marker=marker,
                 markersize=3.0 * scale, markevery=(i * every // 4, every),
