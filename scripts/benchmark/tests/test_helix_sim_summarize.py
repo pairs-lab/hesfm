@@ -1102,8 +1102,12 @@ class GridDriver(unittest.TestCase):
             self.assertEqual(rec["binary_sha256"], hashlib.sha256(f.read()).hexdigest())
         with open(self.config, "rb") as f:
             self.assertEqual(rec["config_sha256"], hashlib.sha256(f.read()).hexdigest())
+        # The time budget and the clock are not in this file: "" (the built-in
+        # values of the first protocol).
         self.assertEqual(rec["config_protocol"],
                          {"max_steps": "200", "path_length_m": "20.0",
+                          "time_s": "", "goal_overhead_s": "", "speed_m_s": "",
+                          "yaw_rate_rad_s": "", "plan_time_s": "",
                           "start_panorama_frames": "4", "no_goal_stop": "true",
                           "carve_max_range": "true", "carve_no_return": "false"})
         self.assertEqual((rec["extra_arguments"], rec["label"], rec["jobs"]), ([], "", 4))
@@ -1146,6 +1150,66 @@ class GridDriver(unittest.TestCase):
                            stderr=subprocess.STDOUT, universal_newlines=True)
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("finished 1 / 1", r.stdout)
+
+    def test_protocol_time_takes_the_second_config(self):
+        """--protocol time runs with HELIX_SIM_CONFIG_TIME and records its
+        budget and clock; --config wins over both variables."""
+        time_config = os.path.join(self.tmp.name, "config_time.yaml")
+        with open(time_config, "w") as f:
+            f.write("budget:\n  time_s: 120.0\n  path_length_m: 0.0\n  max_steps: 400\n"
+                    "motion:\n  frame_spacing_m: 0.5\n  goal_overhead_s: 2.12   # measured\n"
+                    "  speed_m_s: 2.32\n  yaw_rate_rad_s: 2.35\n  plan_time_s: 0.0\n")
+        env = {"HELIX_SIM_RUNS_ROOT": self.root, "HELIX_SIM_BINARY": self.binary,
+               "HELIX_SIM_CONFIG": self.config, "HELIX_SIM_CONFIG_TIME": time_config,
+               "HELIX_SIM_SCANNET_ROOT": self.tmp.name, "HELIX_SIM_CACHE_ROOT": self.tmp.name,
+               "FAKE_CALLS": self.calls, "PATH": os.environ.get("PATH", "")}
+
+        def run(*args, drop=()):
+            used = {k: v for k, v in env.items() if k not in drop}
+            return subprocess.run(["bash", GRID, "--scans", "sceneA_00", "--starts", "0",
+                                   "--seeds", "1", "--policies", "random"] + list(args),
+                                  env=used, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  universal_newlines=True)
+
+        def config_of(label):
+            """The --config of the command the driver logged for an episode."""
+            log = os.path.join(self.root, "sceneA_00__random__oracle__st0__s1__" + label,
+                               "episode.log")
+            with open(log) as f:
+                command = [line for line in f if line.startswith("# command:")][0]
+            return command.split("--config ")[1].split(" ")[0]
+
+        r = run("--protocol", "time", "--label", "t")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(config_of("t"), time_config)
+        r = run("--label", "p")                      # the default: the first protocol
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(config_of("p"), self.config)
+        r = run("--protocol", "path", "--label", "p2")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(config_of("p2"), self.config)
+        r = run("--protocol", "time", "--config", self.config, "--label", "c")
+        self.assertEqual(r.returncode, 0, r.stdout)  # --config wins
+        self.assertEqual(config_of("c"), self.config)
+        with open(os.path.join(self.root, "grid_info.json")) as f:
+            info = json.load(f)
+        self.assertEqual([rec["config"] for rec in info],
+                         [time_config, self.config, self.config, self.config])
+        self.assertEqual(info[0]["config_protocol"]["time_s"], "120.0")
+        self.assertEqual(info[0]["config_protocol"]["path_length_m"], "0.0")
+        self.assertEqual(info[0]["config_protocol"]["max_steps"], "400")
+        self.assertEqual(info[0]["config_protocol"]["goal_overhead_s"], "2.12")
+        self.assertEqual(info[0]["config_protocol"]["speed_m_s"], "2.32")
+        self.assertEqual(info[0]["config_protocol"]["yaw_rate_rad_s"], "2.35")
+        self.assertEqual(info[0]["config_protocol"]["plan_time_s"], "0.0")
+        self.assertEqual(info[1]["config_protocol"]["time_s"], "")
+        # Errors: an unknown protocol, and the time protocol without its file.
+        r = run("--protocol", "clock")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--protocol wants path or time", r.stdout)
+        r = run("--protocol", "time", "--label", "x", drop=("HELIX_SIM_CONFIG_TIME",))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("HELIX_SIM_CONFIG_TIME", r.stdout)
 
 
 if __name__ == "__main__":

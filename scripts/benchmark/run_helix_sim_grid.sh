@@ -21,15 +21,22 @@
 # Usage:
 #   run_helix_sim_grid.sh --root <dir> --scans "<scan> ..." --policies "<name> ..."
 #       [--starts "0 1 2 3 4"] [--seeds "1 2"] [--semantics "oracle bank"]
-#       [--jobs <n>] [--label <text>] [--dry-run] [-- <extra arguments of run>]
+#       [--protocol path|time] [--jobs <n>] [--label <text>] [--dry-run]
+#       [-- <extra arguments of run>]
 #
 # Paths (argument, else environment variable):
 #   --root          HELIX_SIM_RUNS_ROOT      output root
 #   --binary        HELIX_SIM_BINARY         helix_sim_benchmark
 #   --config        HELIX_SIM_CONFIG         config/helix_sim_scannet.yaml
+#                   HELIX_SIM_CONFIG_TIME    config/helix_sim_scannet_time.yaml
 #   --scannet-root  HELIX_SIM_SCANNET_ROOT   dataset root
 #   --cache-root    HELIX_SIM_CACHE_ROOT     cache written by `prepare`
 #   --bank-dir      HELIX_SIM_BANK_ROOT      <scan>.bank files (model "bank")
+#
+# --protocol picks the protocol file when --config is not given: path (the
+# default) is HELIX_SIM_CONFIG, the first protocol with its path budget; time
+# is HELIX_SIM_CONFIG_TIME, the mission-time protocol (120 s, the measured
+# clock). --config <yaml> names a file directly and wins.
 #
 # --label names a variant of the grid (for example a drift level or one
 # configuration of a method): it is part of the directory and file names
@@ -41,9 +48,12 @@
 # git hash the results will carry (HELIX_SIM_GIT_HASH if set, else the git
 # tree of the config), the SHA-256 of the binary and of the config, the
 # protocol switches as the config file sets them (budget.max_steps,
-# budget.path_length_m, episode.start_panorama_frames, episode.no_goal_stop,
-# sim.free_space.carve_max_range, sim.free_space.carve_no_return) and the extra
-# arguments, which override them.
+# budget.path_length_m, budget.time_s, the clock motion.goal_overhead_s,
+# speed_m_s, yaw_rate_rad_s and plan_time_s, episode.start_panorama_frames,
+# episode.no_goal_stop, sim.free_space.carve_max_range,
+# sim.free_space.carve_no_return; "" for a key the file does not set: the
+# built-in value of the first protocol) and the extra arguments, which
+# override them.
 #
 # Example:
 #   run_helix_sim_grid.sh --root "$RUNS/random_m2" --scans "scene0019_00" \
@@ -55,7 +65,8 @@ set -u
 
 ROOT="${HELIX_SIM_RUNS_ROOT:-}"
 BINARY="${HELIX_SIM_BINARY:-}"
-CONFIG="${HELIX_SIM_CONFIG:-}"
+CONFIG=""
+PROTOCOL="path"
 SCANNET_ROOT="${HELIX_SIM_SCANNET_ROOT:-}"
 CACHE_ROOT="${HELIX_SIM_CACHE_ROOT:-}"
 BANK_DIR="${HELIX_SIM_BANK_ROOT:-}"
@@ -70,7 +81,7 @@ DRY_RUN=0
 EXTRA=()
 
 usage() {
-    sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -79,6 +90,7 @@ while [ $# -gt 0 ]; do
         --root) ROOT="$2"; shift 2 ;;
         --binary) BINARY="$2"; shift 2 ;;
         --config) CONFIG="$2"; shift 2 ;;
+        --protocol) PROTOCOL="$2"; shift 2 ;;
         --scannet-root) SCANNET_ROOT="$2"; shift 2 ;;
         --cache-root) CACHE_ROOT="$2"; shift 2 ;;
         --bank-dir) BANK_DIR="$2"; shift 2 ;;
@@ -97,9 +109,17 @@ while [ $# -gt 0 ]; do
 done
 
 fail() { echo "error: $*" >&2; exit 2; }
+case "$PROTOCOL" in
+    path) CONFIG_VARIABLE="HELIX_SIM_CONFIG" ;;
+    time) CONFIG_VARIABLE="HELIX_SIM_CONFIG_TIME" ;;
+    *) fail "--protocol wants path or time" ;;
+esac
+if [ -z "$CONFIG" ]; then
+    CONFIG="${!CONFIG_VARIABLE:-}"
+fi
 [ -n "$ROOT" ] || fail "--root (or HELIX_SIM_RUNS_ROOT) is required"
 [ -n "$BINARY" ] || fail "--binary (or HELIX_SIM_BINARY) is required"
-[ -n "$CONFIG" ] || fail "--config (or HELIX_SIM_CONFIG) is required"
+[ -n "$CONFIG" ] || fail "--config (or $CONFIG_VARIABLE, for --protocol $PROTOCOL) is required"
 [ -n "$SCANNET_ROOT" ] || fail "--scannet-root (or HELIX_SIM_SCANNET_ROOT) is required"
 [ -n "$CACHE_ROOT" ] || fail "--cache-root (or HELIX_SIM_CACHE_ROOT) is required"
 [ -n "$SCANS" ] || fail "--scans is required"
@@ -176,6 +196,11 @@ grid_info_record() {
         "$(json_str "$(sha256_of "$CONFIG")")"
     printf '  "config_protocol": {"max_steps": %s, "path_length_m": %s, ' \
         "$(json_str "$(yaml_value max_steps)")" "$(json_str "$(yaml_value path_length_m)")"
+    printf '"time_s": %s, "goal_overhead_s": %s, "speed_m_s": %s, ' \
+        "$(json_str "$(yaml_value time_s)")" "$(json_str "$(yaml_value goal_overhead_s)")" \
+        "$(json_str "$(yaml_value speed_m_s)")"
+    printf '"yaw_rate_rad_s": %s, "plan_time_s": %s, ' \
+        "$(json_str "$(yaml_value yaw_rate_rad_s)")" "$(json_str "$(yaml_value plan_time_s)")"
     printf '"start_panorama_frames": %s, "no_goal_stop": %s, "carve_max_range": %s, ' \
         "$(json_str "$(yaml_value start_panorama_frames)")" \
         "$(json_str "$(yaml_value no_goal_stop)")" "$(json_str "$(yaml_value carve_max_range)")"

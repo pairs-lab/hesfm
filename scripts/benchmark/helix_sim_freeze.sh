@@ -7,8 +7,10 @@
 #   <dest>/bin/helix_sim_benchmark       the built binary
 #   <dest>/lib/*.so                      the workspace libraries it links
 #                                        (libhesfm_core.so)
-#   <dest>/config/                       config/ of the repository (the protocol,
-#                                        the mapper and planner files, the starts)
+#   <dest>/config/                       config/ of the repository (the two
+#                                        protocol files helix_sim_scannet.yaml
+#                                        and helix_sim_scannet_time.yaml, the
+#                                        mapper and planner files, the starts)
 #   <dest>/scripts/                      run_helix_sim_grid.sh,
 #                                        helix_sim_summarize.py,
 #                                        helix_sim_results.py, pool_folds.py and
@@ -19,7 +21,11 @@
 #                                        directories of the other non-system
 #                                        libraries (ROS), OMP_NUM_THREADS=1 and
 #                                        HELIX_SIM_GIT_HASH; it needs no sourced
-#                                        workspace
+#                                        workspace. HELIX_SIM_CONFIG is the
+#                                        first protocol (path budget) and
+#                                        HELIX_SIM_CONFIG_TIME the mission-time
+#                                        protocol: the grid driver takes the
+#                                        second one with --protocol time
 #   <dest>/FREEZE.txt                    where it came from, the SHA-256 of
 #                                        every file, the binary's mtime and the
 #                                        newest source (a source newer than the
@@ -42,7 +48,8 @@
 #   helix_sim_freeze.sh <dest_dir> [--binary <path>] [--scannet-root <dir>]
 #       [--cache-root <dir>] [--bank-dir <dir>] [--ignore-dirty <path> ...] [--force]
 #   source <dest_dir>/env.sh
-#   "$HELIX_SIM_GRID" --root ... --scans ... --policies ...
+#   "$HELIX_SIM_GRID" --root ... --scans ... --policies ...                  (first protocol)
+#   "$HELIX_SIM_GRID" --protocol time --root ... --scans ... --policies ...  (time protocol)
 #   ~/.venvs/edl-train/bin/python "$HELIX_SIM_SUMMARIZE" <root>
 #
 # Exit code: 0 on success, 2 on a usage error, 1 when a copy or a check fails.
@@ -61,7 +68,7 @@ FORCE=0
 DEST=""
 
 usage() {
-    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -137,6 +144,10 @@ for d in $OTHER_DIRS; do
     LIB_PATH="$LIB_PATH:$d"
 done
 cp -rp "$REPO/config" "$DEST/config"
+# Both protocol files travel with the copy.
+for protocol in helix_sim_scannet.yaml helix_sim_scannet_time.yaml; do
+    [ -f "$DEST/config/$protocol" ] || die "config/$protocol is missing in $REPO"
+done
 SCRIPTS=(run_helix_sim_grid.sh helix_sim_summarize.py helix_sim_results.py pool_folds.py)
 for s in "${SCRIPTS[@]}"; do
     cp -p "$HERE/$s" "$DEST/scripts/$s"
@@ -160,6 +171,7 @@ done
     echo "# Frozen HELIX simulator: source this file before a grid (helix_sim_freeze.sh)."
     echo "export HELIX_SIM_BINARY=$DEST/bin/helix_sim_benchmark"
     echo "export HELIX_SIM_CONFIG=$DEST/config/helix_sim_scannet.yaml"
+    echo "export HELIX_SIM_CONFIG_TIME=$DEST/config/helix_sim_scannet_time.yaml"
     [ -z "$SCANNET_ROOT" ] || echo "export HELIX_SIM_SCANNET_ROOT=$SCANNET_ROOT"
     [ -z "$CACHE_ROOT" ] || echo "export HELIX_SIM_CACHE_ROOT=$CACHE_ROOT"
     [ -z "$BANK_DIR" ] || echo "export HELIX_SIM_BANK_ROOT=$BANK_DIR"
