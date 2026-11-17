@@ -6013,6 +6013,8 @@ TEST(HelixSimHelix, MethodNamesMapToTheTierSwitches) {
         {"abl_p1p2p3", true, true, true, false, true, true, false},
         {"helix_surface", true, true, true, true, true, false, false},
         {"entropy_ig", false, false, true, true, false, true, true},
+        {"abl_p1p2p4", true, true, false, true, true, true, false},
+        {"helix_entropy", true, true, true, true, true, true, true},
     };
     std::vector<std::string> names;
     for (const Expected& e : table) {

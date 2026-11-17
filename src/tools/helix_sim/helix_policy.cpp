@@ -68,6 +68,8 @@ const std::vector<HelixMethod>& methods() {
         add("abl_p1p2p3",     true,  true,  true,  false, true,  true,  false);
         add("helix_surface",  true,  true,  true,  true,  true,  false, false);
         add("entropy_ig",     false, false, true,  true,  false, true,  true);
+        add("abl_p1p2p4",     true,  true,  false, true,  true,  true,  false);
+        add("helix_entropy",  true,  true,  true,  true,  true,  true,  true);
         return t;
     }();
     return table;

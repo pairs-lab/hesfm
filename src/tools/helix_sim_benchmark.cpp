@@ -37,7 +37,8 @@
  *                  carves the rays that leave the mesh) and the object layer, and
  *                  every policy that plans on clusters keeps the same target
  *                  memory (helix_sim/helix_policy.h). Policies: helix_full,
- *                  the ablations abl_p4, abl_p3p4, abl_p2p3p4, abl_p1p2p3 and
+ *                  the ablations abl_p4, abl_p3p4, abl_p2p3p4, abl_p1p2p3, abl_p1p2p4,
+ *                  helix_entropy (all tiers, entropy as the uncertainty signal) and
  *                  helix_surface (helix_sim/helix_policy.h), the baselines
  *                  nearest_frontier, fuel_style (helix_sim/baselines.h) and
  *                  entropy_ig, and random.
