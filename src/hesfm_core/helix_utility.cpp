@@ -68,6 +68,9 @@ HelixUtilityConfig sanitized(HelixUtilityConfig config) {
     if (!(config.path_frame_spacing > 0.0) || !std::isfinite(config.path_frame_spacing)) {
         config.path_frame_spacing = 0.0;
     }
+    if (!(config.path_frame_period > 0.0) || !std::isfinite(config.path_frame_period)) {
+        config.path_frame_period = 0.0;
+    }
     if (!(config.union_cell > 0.0) || !std::isfinite(config.union_cell)) {
         config.union_cell = 0.2;
     }
@@ -489,7 +492,23 @@ std::vector<Eigen::Isometry3d> HelixUtility::pathFrames(const Eigen::Isometry3d&
     const Eigen::Vector3d a = robot_pose.translation();
     const Eigen::Vector3d b = viewpoint.translation();
     const double length = (b - a).norm();
-    if (spacing > 0.0 && std::isfinite(length) && length > spacing) {
+    const double period = config_.path_frame_period;
+    if (period > 0.0) {
+        // Fixed rate in time: the pose moves evenly over the motion time.
+        const double duration = motionTime(viewpoint, robot_pose);
+        const double yaw_a = yawOf(robot_pose);
+        const double dyaw = wrapAngle(yawOf(viewpoint) - yaw_a);
+        if (std::isfinite(duration) && std::isfinite(length)) {
+            for (int k = 1; k * period < duration - 1e-9; ++k) {
+                const double share = (k * period) / duration;
+                Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+                pose.translation() = a + share * (b - a);
+                pose.linear() = Eigen::AngleAxisd(yaw_a + share * dyaw, Eigen::Vector3d::UnitZ())
+                                    .toRotationMatrix();
+                frames.push_back(pose);
+            }
+        }
+    } else if (spacing > 0.0 && std::isfinite(length) && length > spacing) {
         const double yaw_a = yawOf(robot_pose);
         const double dyaw = wrapAngle(yawOf(viewpoint) - yaw_a);
         for (int k = 1; k * spacing < length - 1e-9; ++k) {
@@ -773,7 +792,8 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
     // Single ray-cast pass shared by the four gain terms.
     const RayStats rays = castRays(map, viewpoint, occupancy);
 
-    const bool with_path = options.path_frames && config_.path_frame_spacing > 0.0;
+    const bool with_path = options.path_frames &&
+                           (config_.path_frame_spacing > 0.0 || config_.path_frame_period > 0.0);
     if (with_path) {
         // IG over the frames of the move; the last frame is the viewpoint.
         const std::vector<Eigen::Isometry3d> poses = pathFrames(robot_pose, viewpoint);

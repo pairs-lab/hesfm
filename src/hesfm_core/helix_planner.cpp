@@ -778,14 +778,24 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     first_pass.unknown_memory = unknown_.enabled() ? &unknown_ : nullptr;
     first_pass.have_point_costs = true;
 
-    // Free voxels of the layer that holds the robot altitude, on the grid.
+    // Free voxels of the layer that holds the robot altitude, on the grid,
+    // and the robot's own position (a turn on the spot is a viewpoint too).
+    std::vector<Eigen::Vector3d> positions;
     const int layer = occ->keyOf(robot_pose.translation()).z;
+    bool robot_on_grid = false;
     for (const HelixOccupancy::Key& key : occ->freeKeys(z - res, z + res)) {
         if (key.z != layer || floorMod(key.x, step) != 0 || floorMod(key.y, step) != 0) {
             continue;
         }
         Eigen::Vector3d position = occ->centerOf(key);
         position.z() = z;
+        robot_on_grid = robot_on_grid || (position - robot_pose.translation()).norm() < 0.5 * res;
+        positions.push_back(position);
+    }
+    if (!robot_on_grid) {
+        positions.push_back(robot_pose.translation());
+    }
+    for (const Eigen::Vector3d& position : positions) {
         if (targets_.blocked(position)) {
             ++st.num_lattice_blocked;
             continue;
@@ -838,7 +848,8 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         }
         out.resize(keep);
     }
-    const bool refine = utility_.config().path_frame_spacing > 0.0;
+    const bool refine = utility_.config().path_frame_spacing > 0.0 ||
+                        utility_.config().path_frame_period > 0.0;
     std::vector<HelixCandidate> refined;
     refined.reserve(out.size());
     for (HelixCandidate& c : out) {

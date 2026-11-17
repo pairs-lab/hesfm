@@ -363,6 +363,12 @@ struct HelixUtilityConfig {
     /// Frames along the straight move to the viewpoint, one every this many
     /// metres [m], besides the frame at the viewpoint. 0: that frame only.
     double path_frame_spacing = 0.0;
+    /// Frames along the move at a fixed rate in time instead: one every
+    /// path_frame_period seconds of the motion time T(v), the pose moving
+    /// evenly from the robot pose to the viewpoint over T(v) (a camera that
+    /// keeps recording while the robot turns), besides the frame at the
+    /// viewpoint. Used when > 0; path_frame_spacing is then ignored.
+    double path_frame_period = 0.0;
     /// Edge [m] of the cubes in which the frames of a move are merged.
     double union_cell = 0.2;
     /// Motion time T(v) = clock_overhead + distance / clock_speed +
@@ -493,7 +499,10 @@ public:
      *        from @p robot_pose to @p viewpoint: one every
      *        config().path_frame_spacing metres (strictly before the end,
      *        yaw interpolated along the shortest turn), then the viewpoint.
-     *        With path_frame_spacing <= 0 the viewpoint only.
+     *        With config().path_frame_period > 0 instead one every that
+     *        many seconds of motionTime(), position and yaw both moving
+     *        evenly over the motion (so a turn on the spot has frames too).
+     *        With neither set the viewpoint only.
      */
     std::vector<Eigen::Isometry3d> pathFrames(const Eigen::Isometry3d& robot_pose,
                                               const Eigen::Isometry3d& viewpoint) const;

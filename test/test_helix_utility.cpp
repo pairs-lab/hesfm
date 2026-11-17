@@ -1657,6 +1657,25 @@ TEST(HelixTimeBudget, PathFramesAndMotionTime) {
     EXPECT_NEAR(util.motionTime(goal, robot), 2.0 + 1.2 / 2.0 + (M_PI / 2.0) / 1.0, 1e-12);
     cfg.path_frame_spacing = 0.0;
     EXPECT_EQ(HelixUtility(cfg).pathFrames(robot, goal).size(), 1u);
+
+    // Fixed rate in time: T = 2 + 0.6 + pi/2 = 4.17 s, a frame every second,
+    // position and yaw moving evenly; a turn on the spot has frames too.
+    cfg.path_frame_period = 1.0;
+    cfg.path_frame_spacing = 0.5;  // ignored when the period is set
+    const HelixUtility timed(cfg);
+    const double duration = timed.motionTime(goal, robot);
+    const auto ticks = timed.pathFrames(robot, goal);
+    ASSERT_EQ(ticks.size(), 5u);  // at 1, 2, 3, 4 s and the viewpoint
+    for (int k = 1; k <= 4; ++k) {
+        EXPECT_NEAR(ticks[k - 1].translation().x(), 1.2 * k / duration, 1e-12);
+        EXPECT_NEAR(yaw(ticks[k - 1]), (M_PI / 2.0) * k / duration, 1e-12);
+    }
+    const auto spin = timed.pathFrames(robot, poseAt(0.0, 0.0, 1.0, M_PI / 2.0));
+    ASSERT_EQ(spin.size(), 4u);   // T = 2 + pi/2 = 3.57 s: 1, 2, 3 s and the viewpoint
+    EXPECT_NEAR(yaw(spin[0]), (M_PI / 2.0) / (2.0 + M_PI / 2.0), 1e-12);
+    EXPECT_NEAR(spin[0].translation().x(), 0.0, 1e-12);
+    cfg.path_frame_period = 0.0;
+    cfg.path_frame_spacing = 0.0;
     cfg.clock_speed = 0.0;     // a part without a rate is left out
     cfg.clock_yaw_rate = 0.0;
     EXPECT_DOUBLE_EQ(HelixUtility(cfg).motionTime(goal, robot), 2.0);

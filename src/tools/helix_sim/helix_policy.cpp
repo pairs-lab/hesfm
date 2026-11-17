@@ -262,6 +262,9 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "path_frame_spacing") {
         ok = parseValue(value, u.path_frame_spacing) && u.path_frame_spacing >= 0.0;
     }
+    else if (key == "path_frame_period") {
+        ok = parseValue(value, u.path_frame_period) && u.path_frame_period >= 0.0;
+    }
     else if (key == "union_cell") ok = parseValue(value, u.union_cell) && u.union_cell > 0.0;
     else if (key == "clock_overhead") {
         ok = parseValue(value, u.clock_overhead) && u.clock_overhead >= 0.0;
@@ -431,6 +434,7 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"view_aware\": " << (u.view_aware ? "true" : "false")
       << ", \"view_decay\": " << fixed(u.view_decay, 6)
       << ", \"path_frame_spacing\": " << fixed(u.path_frame_spacing, 3)
+      << ", \"path_frame_period\": " << fixed(u.path_frame_period, 3)
       << ", \"union_cell\": " << fixed(u.union_cell, 3)
       << ", \"clock\": {\"overhead\": " << fixed(u.clock_overhead, 3)
       << ", \"speed\": " << fixed(u.clock_speed, 3)
