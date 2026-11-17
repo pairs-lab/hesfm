@@ -327,12 +327,13 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         }
         if (const YAML::Node n = root["motion"]) {
             if (!checkKeys(n, "motion",
-                           {"frame_spacing_m", "goal_overhead_s", "speed_m_s", "yaw_rate_rad_s",
-                            "plan_time_s"},
+                           {"frame_spacing_m", "frame_period_s", "goal_overhead_s", "speed_m_s",
+                            "yaw_rate_rad_s", "plan_time_s"},
                            err)) {
                 return fail(err);
             }
             read(n, "frame_spacing_m", config.frame_spacing_m);
+            read(n, "frame_period_s", config.frame_period_s);
             read(n, "goal_overhead_s", config.goal_overhead_s);
             read(n, "speed_m_s", config.speed_m_s);
             read(n, "yaw_rate_rad_s", config.yaw_rate_rad_s);

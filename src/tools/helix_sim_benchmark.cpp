@@ -1543,6 +1543,9 @@ int usageRun() {
         "  --yaw-rate <rad/s>     clock: yaw rate (default: the config's motion.yaw_rate_rad_s)\n"
         "  --plan-time-s <s>      clock: seconds charged per planning step (default: the\n"
         "                         config's motion.plan_time_s)\n"
+        "  --frame-period-s <s>   one frame every <s> seconds of the mission clock, also\n"
+        "                         while the robot turns; 0 = frames every frame_spacing_m\n"
+        "                         of path (default: the config's motion.frame_period_s)\n"
         "  --time-horizon <s>     range T of final.cov_time_auc and of the quality checkpoints\n"
         "                         when there is no time budget (default: the config's\n"
         "                         metrics.time_horizon_s, 120)\n"
@@ -1615,6 +1618,7 @@ int runRun(Args& args) {
         {"speed", "", &SimConfig::speed_m_s},
         {"yaw-rate", "", &SimConfig::yaw_rate_rad_s},
         {"plan-time-s", "", &SimConfig::plan_time_s},
+        {"frame-period-s", "", &SimConfig::frame_period_s},
         {"time-horizon", "", &SimConfig::time_horizon_s},
     };
     for (NumberOption& option : clock_options) {

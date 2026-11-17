@@ -86,6 +86,9 @@ struct ExecutorConfig {
     double fallback_turn_deg = 90.0; ///< in-place rotation when no goal qualifies
     int max_fallbacks = 3;           ///< consecutive fallbacks that end the episode
     double frame_spacing = 0.5;      ///< [m] frames along a move
+    /// [s] > 0: frames at a fixed rate in time instead (see "Frames in time"
+    /// below); frame_spacing is then not used.
+    double frame_period = 0.0;
     double speed = 0.5;              ///< [m/s]
     double yaw_rate = 0.6;           ///< [rad/s]
     double plan_time = 2.0;          ///< [s] per planning step
@@ -169,6 +172,9 @@ struct MotionFrame {
     double yaw = 0.0;
     double arc = 0.0;    ///< [m] from the start of the move
     double time = 0.0;   ///< [s] from the start of the planning step
+    /// false: no frame is taken here; the entry only says where the robot
+    /// stops (the last entry of a motion with frames in time).
+    bool observe = true;
 };
 
 /// What cut a motion short.
@@ -207,14 +213,23 @@ constexpr double kNoTimeLimit = std::numeric_limits<double>::infinity();
 /// `max_time` [s], the time left at the start of the step: the last frame is
 /// taken there; no frame at all when `max_time` ends inside plan_time +
 /// goal_overhead.
+///
+/// Frames in time (config.frame_period > 0). The camera takes one frame at
+/// every multiple of frame_period on the mission clock; `start_time` is the
+/// clock at the start of the step. The robot stands still for plan_time and
+/// then moves evenly, in position and in yaw, over the rest of the step
+/// (goal_overhead + path / speed + turn / yaw_rate), so a turn on the spot
+/// has frames too and no extra frame is taken at the goal. A time budget
+/// cuts the motion at the share of it that fits. The last entry of
+/// MotionPlan::frames is where the robot stops (observe = false).
 MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
                       double goal_yaw, double max_length, const ExecutorConfig& config,
-                      double max_time = kNoTimeLimit);
+                      double max_time = kNoTimeLimit, double start_time = 0.0);
 
 /// One frame after turning `turn` radians in place; cut by `max_time` as a
-/// pure turn of planMotion().
+/// pure turn of planMotion(). With frames in time: the frames of that turn.
 MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config,
-                        double max_time = kNoTimeLimit);
+                        double max_time = kNoTimeLimit, double start_time = 0.0);
 
 // =============================================================================
 // Records

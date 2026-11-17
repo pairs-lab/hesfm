@@ -149,6 +149,10 @@ struct TimeFixture {
             << error;
         config.camera.width = 53;  // an eighth of the protocol camera: fast
         config.camera.height = 30;
+        // These episodes pin the budget cut with frames along the path; the
+        // frames in time of the protocol file have their own tests below
+        // (HelixTimeFrames, which set frame_period again).
+        config.frame_period_s = 0.0;
         EXPECT_TRUE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
                                        config.mapper_overrides, kNumSun37, settings, &error))
             << error;
@@ -283,6 +287,8 @@ TEST(HelixTimeClock, TimeProtocolFileChangesOnlyBudgetClockAndMetrics) {
     EXPECT_DOUBLE_EQ(first.plan_time_s, 2.0);
     EXPECT_DOUBLE_EQ(first.pathRange(), 20.0);
     EXPECT_DOUBLE_EQ(first.timeRange(), 120.0);  // the horizon of cov_time_auc
+    EXPECT_DOUBLE_EQ(first.frame_period_s, 0.0);  // frames along the path
+    EXPECT_EQ(first.val_rooms, (std::vector<std::string>{"0019", "0426", "0549"}));
     // The second protocol (amendment R1).
     EXPECT_DOUBLE_EQ(second.budget_time_s, 120.0);
     EXPECT_DOUBLE_EQ(second.budget_path_m, 0.0);
@@ -296,6 +302,9 @@ TEST(HelixTimeClock, TimeProtocolFileChangesOnlyBudgetClockAndMetrics) {
     EXPECT_EQ(second.start_panorama_frames, 4);
     EXPECT_EQ(second.coverage_times, (std::vector<double>{30.0, 60.0, 90.0, 120.0}));
     EXPECT_EQ(second.quality_checkpoints, 4);
+    EXPECT_DOUBLE_EQ(second.frame_period_s, 1.0);  // one frame per second of the clock
+    EXPECT_EQ(second.val_rooms, (std::vector<std::string>{"0019", "0426", "0549", "0316", "0647",
+                                                          "0131", "0690", "0644"}));
     EXPECT_NE(first.hash, second.hash);
     const ExecutorConfig exec = executorConfigFrom(second);
     EXPECT_DOUBLE_EQ(exec.budget_time, 120.0);
@@ -313,6 +322,8 @@ TEST(HelixTimeClock, TimeProtocolFileChangesOnlyBudgetClockAndMetrics) {
     undone.speed_m_s = first.speed_m_s;
     undone.yaw_rate_rad_s = first.yaw_rate_rad_s;
     undone.plan_time_s = first.plan_time_s;
+    undone.frame_period_s = first.frame_period_s;
+    undone.val_rooms = first.val_rooms;
     EXPECT_EQ(undone.camera.width, first.camera.width);
     EXPECT_EQ(undone.camera.height, first.camera.height);
     EXPECT_DOUBLE_EQ(undone.camera.range_max, first.camera.range_max);
@@ -1404,6 +1415,135 @@ TEST(HelixTimeBaselines, NoNoGoalStopWithAfterRandom) {
         EXPECT_EQ(runs[1].result_json, runs[2].result_json) << name;
         EXPECT_EQ(described[1], described[2]) << name;
     }
+}
+
+// =============================================================================
+// Frames in time (ExecutorConfig::frame_period)
+// =============================================================================
+
+ExecutorConfig timedConfig() {
+    ExecutorConfig c;
+    c.plan_time = 0.0;
+    c.goal_overhead = 2.0;
+    c.speed = 2.0;
+    c.yaw_rate = 2.0;
+    c.frame_period = 1.0;
+    return c;
+}
+
+TEST(HelixTimeFrames, AMoveHasAFrameAtEveryTickOfTheClock) {
+    const ExecutorConfig c = timedConfig();
+    RobotPose from;
+    from.z = 1.2;
+    const std::vector<Eigen::Vector2d> path = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(4.0, 0.0)};
+    const double pi = 3.14159265358979323846;
+    const double duration = 2.0 + 4.0 / 2.0 + (pi / 2.0) / 2.0;  // 4.785 s
+    // The step starts at 10.25 s on the clock: ticks at 11, 12, 13, 14, 15 s.
+    const MotionPlan m = planMotion(from, path, pi / 2.0, std::numeric_limits<double>::infinity(),
+                                    c, kNoTimeLimit, 10.25);
+    ASSERT_EQ(m.frames.size(), 6u);  // five frames and where the robot stops
+    for (int i = 0; i < 5; ++i) {
+        const double tau = 0.75 + i;
+        EXPECT_TRUE(m.frames[i].observe);
+        EXPECT_NEAR(m.frames[i].time, tau, 1e-9);
+        EXPECT_NEAR(m.frames[i].x, 4.0 * tau / duration, 1e-9);  // even motion over the step
+        EXPECT_NEAR(m.frames[i].arc, 4.0 * tau / duration, 1e-9);
+        EXPECT_NEAR(m.frames[i].yaw, (pi / 2.0) * tau / duration, 1e-9);
+    }
+    EXPECT_FALSE(m.frames.back().observe);
+    EXPECT_DOUBLE_EQ(m.frames.back().x, 4.0);
+    EXPECT_NEAR(m.frames.back().yaw, pi / 2.0, 1e-12);
+    EXPECT_NEAR(m.duration, duration, 1e-12);
+    EXPECT_NEAR(m.length, 4.0, 1e-12);
+    EXPECT_NEAR(m.turn, pi / 2.0, 1e-12);
+    EXPECT_EQ(m.cut, MotionCut::NONE);
+}
+
+TEST(HelixTimeFrames, ATurnOnTheSpotHasFramesAndTheBudgetCutsItsShare) {
+    const ExecutorConfig c = timedConfig();
+    RobotPose from;
+    from.x = 1.0;
+    from.y = 2.0;
+    const double pi = 3.14159265358979323846;
+    const double duration = 2.0 + pi / 2.0;  // 3.571 s
+    const MotionPlan turn = planRotation(from, pi, c, kNoTimeLimit, 0.0);
+    ASSERT_EQ(turn.frames.size(), 4u);  // 1, 2, 3 s and where it stops
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(turn.frames[i].observe);
+        EXPECT_NEAR(turn.frames[i].yaw, pi * (i + 1.0) / duration, 1e-9);
+        EXPECT_DOUBLE_EQ(turn.frames[i].x, 1.0);
+        EXPECT_DOUBLE_EQ(turn.frames[i].arc, 0.0);
+    }
+    EXPECT_FALSE(turn.frames.back().observe);
+    EXPECT_NEAR(turn.turn, pi, 1e-12);
+    EXPECT_NEAR(turn.duration, duration, 1e-12);
+
+    // 1.5 s left: one frame, and the robot stops at the share it has turned.
+    const MotionPlan cut = planRotation(from, pi, c, 1.5, 0.0);
+    ASSERT_EQ(cut.frames.size(), 2u);
+    EXPECT_NEAR(cut.frames[0].time, 1.0, 1e-9);
+    EXPECT_EQ(cut.cut, MotionCut::TIME);
+    EXPECT_TRUE(cut.truncated);
+    EXPECT_NEAR(cut.duration, 1.5, 1e-12);
+    EXPECT_NEAR(cut.turn, pi * 1.5 / duration, 1e-9);
+    EXPECT_NEAR(cut.frames.back().yaw, pi * 1.5 / duration, 1e-9);
+    // A frame exactly at the end of the motion is taken (step from 0.429 s to 4.0 s).
+    const MotionPlan exact = planRotation(from, pi, c, kNoTimeLimit, 4.0 - duration);
+    ASSERT_EQ(exact.frames.size(), 5u);
+    EXPECT_NEAR(exact.frames[3].time, duration, 1e-9);
+    EXPECT_NEAR(exact.frames[3].yaw, pi, 1e-9);
+}
+
+TEST(HelixTimeFrames, AnEpisodeTakesOneFramePerSecondOfTheClock) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    policy.script = {{makeGoal(1.0, 0.0, 0.0, "a")}, {makeGoal(-1.0, 0.0, 1.0, "a")}};
+    ExecutorConfig exec = fx.executor(30.0, 4);
+    exec.frame_period = 1.0;  // the rule of config/helix_sim_scannet_time.yaml
+    const TimeRun run = runEpisode(fx, exec, policy, makeRobot(0.0, 0.0, 0.3));
+    const double sector = kOverhead + (kPi / 2.0) / kYawRate;  // 2.788 s per turn
+    // The start frame, then one frame per second: the four turns of the
+    // panorama take 11.154 s, so 11 more frames belong to it.
+    EXPECT_EQ(run.stats.panorama_frames, 12);
+    EXPECT_NEAR(run.stats.panorama_sim_time, 4.0 * sector, 1e-9);
+    ASSERT_GE(run.frames.size(), 14u);
+    for (std::size_t i = 0; i < run.frames.size(); ++i) {
+        EXPECT_NEAR(run.frames[i].sim_time, static_cast<double>(i), 1e-9) << i;
+        EXPECT_LE(run.frames[i].sim_time, 30.0 + 1e-9);
+    }
+    // During the panorama the camera turns evenly inside each turn.
+    EXPECT_NEAR(wrapAngle(run.frames[1].yaw - (0.3 + (kPi / 2.0) * 1.0 / sector)), 0.0, 1e-6);
+    EXPECT_NEAR(wrapAngle(run.frames[3].yaw - (0.3 + (kPi / 2.0) * (1.0 + (3.0 - sector) / sector))),
+                0.0, 1e-6);
+    EXPECT_DOUBLE_EQ(run.frames[1].path_length, 0.0);
+    // The first move (1 m, a turn of 0.3 rad) starts at 11.154 s and takes
+    // 2.12 + 1 / 2.32 + 0.3 / 2.35 s; the frame at 12 s is on its way.
+    const double move = kOverhead + 1.0 / kSpeed + 0.3 / kYawRate;
+    EXPECT_NEAR(run.frames[12].path_length, (12.0 - 4.0 * sector) / move, 1e-9);
+    ASSERT_FALSE(run.cycles.empty());
+    EXPECT_NEAR(run.cycles[0].sim_time, 4.0 * sector + move, 1e-9);
+    EXPECT_NEAR(run.cycles[0].move_length, 1.0, 1e-9);
+    EXPECT_EQ(run.stats.stop_reason, "budget_time");
+    // A step that would start with no more than the overhead left is not
+    // taken, and no frame follows the last step: here 0, 1, ..., 28 s.
+    EXPECT_EQ(run.frames.size(), 29u);
+    EXPECT_DOUBLE_EQ(run.stats.sim_time, 30.0);
+}
+
+TEST(HelixTimeFrames, PeriodZeroKeepsTheFramesAlongThePath) {
+    ExecutorConfig c = timedConfig();
+    c.frame_period = 0.0;
+    RobotPose from;
+    const std::vector<Eigen::Vector2d> path = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(1.2, 0.0)};
+    const MotionPlan m =
+        planMotion(from, path, 0.0, std::numeric_limits<double>::infinity(), c, kNoTimeLimit, 7.3);
+    ASSERT_EQ(m.frames.size(), 3u);  // 0.5 m, 1.0 m and the goal
+    for (const MotionFrame& f : m.frames) {
+        EXPECT_TRUE(f.observe);
+    }
+    EXPECT_DOUBLE_EQ(m.frames[0].x, 0.5);
+    EXPECT_DOUBLE_EQ(ExecutorConfig().frame_period, 0.0);
+    EXPECT_DOUBLE_EQ(defaultSimConfig().frame_period_s, 0.0);
 }
 
 int main(int argc, char** argv) {

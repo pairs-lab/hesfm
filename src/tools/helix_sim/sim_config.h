@@ -70,6 +70,10 @@ struct SimConfig {
     /// not the step count, ends a normal episode (protocol amendment A6).
     int budget_steps = 200;
     double frame_spacing_m = 0.5;     ///< frames along a planned path
+    /// Frames at a fixed rate in time instead: one every frame_period_s
+    /// seconds of the mission clock, wherever the camera is, also while the
+    /// robot turns (executor.h). 0 = off: frames by frame_spacing_m.
+    double frame_period_s = 0.0;
 
     // ---- clock of planned episodes (executor.h) ----
     /// One motion (an executed goal, a fallback rotation, one turn of the

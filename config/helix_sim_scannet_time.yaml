@@ -3,15 +3,19 @@
 # =============================================================================
 #
 # Read by helix_sim_benchmark (--config). This is config/helix_sim_scannet.yaml
-# (the first protocol) with four changes, all in the sections "budget",
-# "motion" and "metrics"; a unit test checks that nothing else differs:
+# (the first protocol) with six changes, in the sections "budget", "motion",
+# "metrics" and "split"; a unit test checks that nothing else differs:
 #   1. a mission-time budget of 120 s of simulated time ends an episode;
 #   2. there is no path budget (the step cap is 400);
 #   3. the clock is the one measured on the lab UAV flight stack (82 goto
 #      flights): one motion costs 2.12 s + path / 2.32 m/s + |turn| / 2.35
 #      rad/s. A motion is an executed goal, a fallback rotation or one turn of
 #      the start panorama (4 frames = 4 motions);
-#   4. planning is free on the clock.
+#   4. planning is free on the clock;
+#   5. the camera takes one frame per second of mission time, wherever it is,
+#      also while the robot turns (the first protocol takes a frame every
+#      0.5 m of path and at the goal, so a turning camera sees nothing);
+#   6. the validation rooms are the eight of the second experiment.
 # The file and the mapper base config are hashed into every result
 # ("provenance.config_hash").
 #
@@ -111,7 +115,11 @@ episode:
 # before the robot moves. Command line: --goal-overhead-s, --speed,
 # --yaw-rate, --plan-time-s.
 motion:
-  frame_spacing_m: 0.5    # frames along a planned path and at the goal
+  frame_spacing_m: 0.5    # not used here: frame_period_s is set
+  # One frame every frame_period_s seconds of the mission clock. The robot
+  # moves evenly, in position and yaw, over each motion. Command line:
+  # --frame-period-s (0 = frames every frame_spacing_m of path).
+  frame_period_s: 1.0
   goal_overhead_s: 2.12   # [s] per motion (measured: take a goal, accelerate, settle)
   speed_m_s: 2.32         # [m/s]
   yaw_rate_rad_s: 2.35    # [rad/s]
@@ -132,7 +140,8 @@ replay:
   frame_rate_hz: 30.0     # ScanNet sensor rate, gives the simulated time of a replay
 
 split:
-  val_rooms: ["0019", "0426", "0549"]   # every other room is TEST
+  # every other room is TEST
+  val_rooms: ["0019", "0426", "0549", "0316", "0647", "0131", "0690", "0644"]
 
 # -----------------------------------------------------------------------------
 # Shared layers: every method (HELIX, ablations, baselines) gets the same
