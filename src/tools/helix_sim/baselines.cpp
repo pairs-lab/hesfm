@@ -77,8 +77,11 @@ std::vector<Goal> toGoals(const std::vector<FrontierGoal>& ranked, const char* t
     return goals;
 }
 
+/// `random_goals` < 0: the after=stop mode, nothing about the random walk is
+/// written (the line of before).
 std::string infoJson(const FrontierPlanInfo& info, const std::vector<FrontierGoal>& goals,
-                     int executed, const hesfm::HelixTargetMemory& memory) {
+                     int executed, const hesfm::HelixTargetMemory& memory,
+                     int random_goals = -1) {
     std::ostringstream o;
     o << "{\"frontier_cells\": " << info.frontier_cells
       << ", \"frontier_clusters\": " << info.clusters
@@ -98,8 +101,58 @@ std::string infoJson(const FrontierPlanInfo& info, const std::vector<FrontierGoa
     } else {
         o << "null";
     }
+    if (random_goals >= 0) {
+        const bool frontier = executed >= 0 && executed < static_cast<int>(goals.size());
+        o << ", \"after_random\": {\"random_goals\": " << random_goals << ", \"executed\": \""
+          << (executed < 0 ? "none" : (frontier ? "frontier" : "random")) << "\"}";
+    }
     o << "}";
     return o.str();
+}
+
+/// after=random: the candidates of the random walk after the frontier goals.
+/// Returns how many were added.
+int appendRandomWalk(const RandomPolicyConfig& config, const PolicyInput& input,
+                     std::vector<Goal>& goals) {
+    RandomPolicy walk(config);
+    const std::vector<Goal> random = walk.plan(input);
+    goals.insert(goals.end(), random.begin(), random.end());
+    return static_cast<int>(random.size());
+}
+
+/// Count one planning step of a baseline (`frontier_goals` in its plan,
+/// `executed` the index the executor took, -1 = none).
+void countCycle(AfterCounters& counters, std::size_t frontier_goals, int executed) {
+    ++counters.plans;
+    counters.plans_without_frontier += frontier_goals == 0 ? 1 : 0;
+    if (executed >= 0) {
+        if (executed < static_cast<int>(frontier_goals)) {
+            ++counters.executed_frontier;
+        } else {
+            ++counters.executed_random;
+        }
+    }
+}
+
+/// The keys both baselines add to their parameters for the after mode.
+std::string afterJson(AfterFrontiers after, const RandomPolicyConfig& random,
+                      const AfterCounters& counters) {
+    std::ostringstream o;
+    o << "\"after\": \"" << afterFrontiersName(after) << "\"";
+    if (after == AfterFrontiers::RANDOM) {
+        o << ", \"after_random\": {\"radius\": " << fixed(random.radius, 3)
+          << ", \"candidates\": " << random.candidates << "}";
+    }
+    o << ", \"goals_executed\": {\"frontier\": " << counters.executed_frontier
+      << ", \"random\": " << counters.executed_random << "}"
+      << ", \"plans\": " << counters.plans
+      << ", \"plans_without_frontier_goal\": " << counters.plans_without_frontier;
+    return o.str();
+}
+
+std::string clockJson(const BaselineClock& clock) {
+    return "{\"goal_overhead\": " + fixed(clock.goal_overhead, 3) + ", \"speed\": " +
+           fixed(clock.speed, 3) + ", \"yaw_rate\": " + fixed(clock.yaw_rate, 3) + "}";
 }
 
 /// The shared planner configuration of a baseline, or nullptr with the
@@ -162,11 +215,51 @@ bool parseFrontierRanking(const std::string& text, FrontierRanking& ranking) {
         ranking = FrontierRanking::VIEWPOINT;
         return true;
     }
+    if (text == "time") {
+        ranking = FrontierRanking::TIME;
+        return true;
+    }
     return false;
 }
 
 const char* frontierRankingName(FrontierRanking ranking) {
-    return ranking == FrontierRanking::VIEWPOINT ? "viewpoint" : "centroid";
+    switch (ranking) {
+        case FrontierRanking::VIEWPOINT:
+            return "viewpoint";
+        case FrontierRanking::TIME:
+            return "time";
+        case FrontierRanking::CENTROID:
+            break;
+    }
+    return "centroid";
+}
+
+BaselineClock baselineClockFrom(const SimConfig& config) {
+    BaselineClock clock;
+    clock.goal_overhead = config.goal_overhead_s;
+    clock.speed = config.speed_m_s;
+    clock.yaw_rate = config.yaw_rate_rad_s;
+    return clock;
+}
+
+double motionTime(const BaselineClock& clock, double distance, double abs_turn) {
+    return clock.goal_overhead + distance / clock.speed + abs_turn / clock.yaw_rate;
+}
+
+bool parseAfterFrontiers(const std::string& text, AfterFrontiers& after) {
+    if (text == "stop") {
+        after = AfterFrontiers::STOP;
+        return true;
+    }
+    if (text == "random") {
+        after = AfterFrontiers::RANDOM;
+        return true;
+    }
+    return false;
+}
+
+const char* afterFrontiersName(AfterFrontiers after) {
+    return after == AfterFrontiers::RANDOM ? "random" : "stop";
 }
 
 bool parseRadii(const std::string& text, std::vector<double>& radii) {
@@ -203,7 +296,8 @@ NearestFrontierPolicy::NearestFrontierPolicy(const HelixPolicyConfig& helix,
 
 void NearestFrontierPolicy::onCycle(const CycleFeedback& feedback) {
     executed_ = feedback.executed;
-    rememberTargets(feedback, goals_, memory_);
+    rememberTargets(feedback, goals_, memory_);  // the frontier goals come first
+    countCycle(after_, goals_.size(), feedback.executed);
 }
 
 std::vector<FrontierGoal> NearestFrontierPolicy::rank(const hesfm::HelixMapView& map,
@@ -254,10 +348,21 @@ std::vector<FrontierGoal> NearestFrontierPolicy::rank(const hesfm::HelixMapView&
         best.distance = horizontalDistance(cluster.centroid, position);
         // The centroid is about one ring radius from where the robot would
         // fly; the viewpoint ranking uses the distance it actually flies
-        // (up to the path around obstacles).
-        best.cost = config_.ranking == FrontierRanking::VIEWPOINT
-                        ? horizontalDistance(best.pose.translation(), position)
-                        : best.distance;
+        // (up to the path around obstacles), the time ranking what the clock
+        // charges for that motion: the turn to the viewpoint yaw included.
+        switch (config_.ranking) {
+            case FrontierRanking::VIEWPOINT:
+                best.cost = horizontalDistance(best.pose.translation(), position);
+                break;
+            case FrontierRanking::TIME:
+                best.cost = motionTime(config_.clock,
+                                       horizontalDistance(best.pose.translation(), position),
+                                       std::fabs(wrapAngle(yawOf(best.pose) - robot.yaw)));
+                break;
+            case FrontierRanking::CENTROID:
+                best.cost = best.distance;
+                break;
+        }
         goals.push_back(best);
     }
     sortByCost(goals);
@@ -268,28 +373,44 @@ std::vector<Goal> NearestFrontierPolicy::plan(const PolicyInput& input) {
     goals_.clear();
     info_ = FrontierPlanInfo();
     executed_ = -1;
+    random_goals_ = 0;
     const hesfm::HelixOccupancy* occupancy = occupancyOf(input);
-    if (input.map == nullptr || occupancy == nullptr) {
-        return {};
+    if (input.map != nullptr && occupancy != nullptr) {
+        goals_ = rank(*input.map, *occupancy, input.pose, &info_);
+        blocked_total_ += static_cast<long long>(info_.blocked_clusters);
     }
-    goals_ = rank(*input.map, *occupancy, input.pose, &info_);
-    blocked_total_ += static_cast<long long>(info_.blocked_clusters);
-    return toGoals(goals_, "frontier");
+    std::vector<Goal> goals = toGoals(goals_, "frontier");
+    if (config_.after == AfterFrontiers::RANDOM) {
+        random_goals_ = appendRandomWalk(config_.random, input, goals);
+    }
+    return goals;
 }
 
 std::string NearestFrontierPolicy::cycleJson() const {
-    return infoJson(info_, goals_, executed_, memory_);
+    return infoJson(info_, goals_, executed_, memory_,
+                    config_.after == AfterFrontiers::RANDOM ? random_goals_ : -1);
 }
 
 std::string NearestFrontierPolicy::describeJson() const {
     const hesfm::HelixPlannerConfig& p = helix_.planner;
     std::ostringstream o;
     o << "{\"radii\": " << listJson(config_.radii) << ", \"num_angles\": " << config_.num_angles
-      << ", \"ranking\": "
-      << (config_.ranking == FrontierRanking::VIEWPOINT
-              ? "\"distance robot to the viewpoint of the cluster, nearest first\""
-              : "\"distance robot to cluster centroid, nearest first\"")
-      << ", \"ranking_mode\": \"" << frontierRankingName(config_.ranking) << "\""
+      << ", \"ranking\": ";
+    switch (config_.ranking) {
+        case FrontierRanking::VIEWPOINT:
+            o << "\"distance robot to the viewpoint of the cluster, nearest first\"";
+            break;
+        case FrontierRanking::TIME:
+            o << "\"clock time of the motion robot pose to the viewpoint pose of the cluster "
+                 "(goal_overhead + distance / speed + yaw change / yaw_rate), shortest first\"";
+            break;
+        case FrontierRanking::CENTROID:
+            o << "\"distance robot to cluster centroid, nearest first\"";
+            break;
+    }
+    o << ", \"ranking_mode\": \"" << frontierRankingName(config_.ranking) << "\""
+      << ", \"clock\": " << clockJson(config_.clock)
+      << ",\n    " << afterJson(config_.after, config_.random, after_)
       << ",\n    \"target_memory\": " << targetMemoryResultJson(memory_, blocked_total_)
       << ",\n    \"shared_with_helix\": {\"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
       << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
@@ -312,7 +433,8 @@ FuelStylePolicy::FuelStylePolicy(const HelixPolicyConfig& helix, const FuelStyle
 
 void FuelStylePolicy::onCycle(const CycleFeedback& feedback) {
     executed_ = feedback.executed;
-    rememberTargets(feedback, goals_, memory_);
+    rememberTargets(feedback, goals_, memory_);  // the frontier goals come first
+    countCycle(after_, goals_.size(), feedback.executed);
 }
 
 int FuelStylePolicy::coverage(const hesfm::HelixOccupancy& occupancy,
@@ -376,7 +498,9 @@ std::vector<FrontierGoal> FuelStylePolicy::rank(const hesfm::HelixMapView& map,
                 }
                 const double distance = horizontalDistance(pose.translation(), position);
                 const double turn = std::fabs(wrapAngle(yawOf(pose) - robot.yaw));
-                const double cost = std::max(distance / config_.speed, turn / config_.yaw_rate);
+                // The overhead is the same for every goal: no ranking changes.
+                const double cost = config_.goal_overhead +
+                                    std::max(distance / config_.speed, turn / config_.yaw_rate);
                 if (!found || seen > best.coverage ||
                     (seen == best.coverage && cost < best.cost)) {
                     found = true;
@@ -405,17 +529,22 @@ std::vector<Goal> FuelStylePolicy::plan(const PolicyInput& input) {
     goals_.clear();
     info_ = FrontierPlanInfo();
     executed_ = -1;
+    random_goals_ = 0;
     const hesfm::HelixOccupancy* occupancy = occupancyOf(input);
-    if (input.map == nullptr || occupancy == nullptr) {
-        return {};
+    if (input.map != nullptr && occupancy != nullptr) {
+        goals_ = rank(*input.map, *occupancy, input.pose, &info_);
+        blocked_total_ += static_cast<long long>(info_.blocked_clusters);
     }
-    goals_ = rank(*input.map, *occupancy, input.pose, &info_);
-    blocked_total_ += static_cast<long long>(info_.blocked_clusters);
-    return toGoals(goals_, "frontier");
+    std::vector<Goal> goals = toGoals(goals_, "frontier");
+    if (config_.after == AfterFrontiers::RANDOM) {
+        random_goals_ = appendRandomWalk(config_.random, input, goals);
+    }
+    return goals;
 }
 
 std::string FuelStylePolicy::cycleJson() const {
-    return infoJson(info_, goals_, executed_, memory_);
+    return infoJson(info_, goals_, executed_, memory_,
+                    config_.after == AfterFrontiers::RANDOM ? random_goals_ : -1);
 }
 
 std::string FuelStylePolicy::describeJson() const {
@@ -426,6 +555,8 @@ std::string FuelStylePolicy::describeJson() const {
       << ", \"speed\": " << fixed(config_.speed, 3)
       << ", \"yaw_rate\": " << fixed(config_.yaw_rate, 3)
       << ", \"ranking\": \"max(distance / speed, yaw change / yaw_rate), smallest first\""
+      << ", \"goal_overhead\": " << fixed(config_.goal_overhead, 3)
+      << ",\n    " << afterJson(config_.after, config_.random, after_)
       << ",\n    \"target_memory\": " << targetMemoryResultJson(memory_, blocked_total_)
       << ",\n    \"shared_with_helix\": {\"frontier_z_below\": " << fixed(p.frontier_z_below, 3)
       << ", \"frontier_z_above\": " << fixed(p.frontier_z_above, 3)
@@ -443,14 +574,18 @@ std::string FuelStylePolicy::describeJson() const {
 
 std::unique_ptr<Policy> makeNearestFrontierPolicy(const PolicyOptions& options) {
     NearestFrontierConfig config;
+    // The clock of the active configuration (ranking=time).
+    const SimConfig fallback = defaultSimConfig();
+    config.clock = baselineClockFrom(options.config != nullptr ? *options.config : fallback);
     for (const auto& kv : options.params) {
         const bool ok = (kv.first == "ranking" && parseFrontierRanking(kv.second, config.ranking)) ||
-                        (kv.first == "radii" && parseRadii(kv.second, config.radii));
+                        (kv.first == "radii" && parseRadii(kv.second, config.radii)) ||
+                        (kv.first == "after" && parseAfterFrontiers(kv.second, config.after));
         if (!ok) {
             if (options.error != nullptr) {
                 *options.error = "nearest_frontier: bad parameter " + kv.first + "=" + kv.second +
-                                 " (ranking=centroid|viewpoint, radii=r1:r2:... with every "
-                                 "radius >= 0.05 m)";
+                                 " (ranking=centroid|viewpoint|time, radii=r1:r2:... with every "
+                                 "radius >= 0.05 m, after=stop|random)";
             }
             return nullptr;
         }
@@ -464,6 +599,13 @@ std::unique_ptr<Policy> makeNearestFrontierPolicy(const PolicyOptions& options) 
 
 std::unique_ptr<Policy> makeFuelStylePolicy(const PolicyOptions& options) {
     FuelStyleConfig config;
+    // The clock of the active configuration; speed= and yaw_rate= replace it.
+    const SimConfig fallback = defaultSimConfig();
+    const BaselineClock clock =
+        baselineClockFrom(options.config != nullptr ? *options.config : fallback);
+    config.speed = clock.speed;
+    config.yaw_rate = clock.yaw_rate;
+    config.goal_overhead = clock.goal_overhead;
     for (const auto& kv : options.params) {
         double value = 0.0;
         const bool number = parseNumber(kv.second, value);
@@ -473,10 +615,13 @@ std::unique_ptr<Policy> makeFuelStylePolicy(const PolicyOptions& options) {
             config.speed = value;
         } else if (kv.first == "yaw_rate" && number && value > 0.0) {
             config.yaw_rate = value;
+        } else if (kv.first == "after" && parseAfterFrontiers(kv.second, config.after)) {
+            // set
         } else {
             if (options.error != nullptr) {
                 *options.error = "fuel_style: bad parameter " + kv.first + "=" + kv.second +
-                                 " (min_coverage >= 1, speed > 0, yaw_rate > 0)";
+                                 " (min_coverage >= 1, speed > 0, yaw_rate > 0, "
+                                 "after=stop|random)";
             }
             return nullptr;
         }

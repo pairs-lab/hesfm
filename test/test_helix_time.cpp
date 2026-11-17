@@ -16,6 +16,7 @@
 #include "helix_sim/episode.h"
 #include "helix_sim/executor.h"
 #include "helix_sim/json_min.h"
+#include "helix_sim/layers.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -28,6 +29,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -183,7 +187,7 @@ struct TimeRun {
 /// < 0 keeps the configuration's number of quality checkpoints.
 TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& policy,
                    const RobotPose& start, uint64_t noise_seed = 1, uint64_t policy_seed = 2,
-                   int checkpoints = -1) {
+                   int checkpoints = -1, SimLayers* layers = nullptr) {
     TimeRun out;
     OracleModel model(0.1);
     SimConfig cfg = fx.config;
@@ -194,7 +198,12 @@ TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& po
     const Renderer renderer(fx.room, fx.bvh, cfg.camera);
     Episode episode(cfg, fx.settings, fx.room, fx.voxels, model, fx.bounds, noise_seed);
     episode.setQualityCheckpoints(qualityCheckpointTimes(cfg));
+    episode.addObserver(layers);
     Executor executor(exec, fx.grid, episode, renderer, policy, SimRng(policy_seed));
+    if (layers != nullptr) {
+        executor.setPoseEstimator(layers);
+        executor.setPlanningLayers(layers);
+    }
     out.stats = executor.run(start);
     out.result = episode.finish();
     out.cycles = executor.cycles();
@@ -901,6 +910,500 @@ TEST(HelixTimeMetrics, QualityCheckpointsEvaluateTheMapAtTheFirstFrameAtOrAfterT
     EXPECT_EQ(qualityCheckpointTimes(cfg), (std::vector<double>{60.0, 120.0}));
     cfg.quality_checkpoints = 0;
     EXPECT_TRUE(qualityCheckpointTimes(cfg).empty());
+}
+
+// =============================================================================
+// Baseline modes: ranking=time and after=random
+// =============================================================================
+
+namespace {
+
+/// Room interior x in [0, 4], y in [0, 3], z in [0, 2.4]: walls, floor and
+/// ceiling occupied, the interior free. With `opening` the +x wall is open
+/// for y in [0.5, 2.5], z in [0, 2] with unknown space behind it (frontiers);
+/// without it the room is closed and has no frontier.
+struct BoxWorld {
+    hesfm::HelixOccupancy occupancy;
+    hesfm::HelixMapView map{0.05};
+    PlannerLayers layers;
+
+    static bool inOpening(double y, double z) { return y > 0.5 && y < 2.5 && z < 2.0; }
+
+    explicit BoxWorld(bool opening = true) {
+        for (int i = -1; i <= 40; ++i) {
+            for (int j = -1; j <= 30; ++j) {
+                for (int k = -1; k <= 24; ++k) {
+                    const Eigen::Vector3d centre((i + 0.5) * 0.1, (j + 0.5) * 0.1,
+                                                 (k + 0.5) * 0.1);
+                    const bool interior =
+                        i >= 0 && i <= 39 && j >= 0 && j <= 29 && k >= 0 && k <= 23;
+                    if (opening && !interior && i == 40 && inOpening(centre.y(), centre.z())) {
+                        continue;  // stays unknown
+                    }
+                    occupancy.integrateRay(centre, centre, !interior);
+                }
+            }
+        }
+        hesfm::HelixCell wall_cell;
+        wall_cell.pred_class = 0;
+        wall_cell.confidence = 0.6f;
+        wall_cell.vacuity = 0.4f;
+        wall_cell.nav_cost = 100;
+        wall_cell.entropy = 0.4f;
+        hesfm::HelixCell floor_cell = wall_cell;
+        floor_cell.pred_class = 1;
+        floor_cell.nav_cost = 0;
+        floor_cell.vacuity = 0.2f;
+        floor_cell.entropy = 0.2f;
+        const double step = 0.04;
+        for (double a = 0.02; a < 4.0; a += step) {
+            for (double b = 0.02; b < 3.0; b += step) {
+                map.upsert(Eigen::Vector3d(a, b, -0.05), floor_cell);
+                map.upsert(Eigen::Vector3d(a, b, 2.45), wall_cell);
+            }
+            for (double z = 0.02; z < 2.4; z += step) {
+                map.upsert(Eigen::Vector3d(a, -0.05, z), wall_cell);
+                map.upsert(Eigen::Vector3d(a, 3.05, z), wall_cell);
+            }
+        }
+        for (double y = 0.02; y < 3.0; y += step) {
+            for (double z = 0.02; z < 2.4; z += step) {
+                map.upsert(Eigen::Vector3d(-0.05, y, z), wall_cell);
+                if (!(opening && inOpening(y, z))) {
+                    map.upsert(Eigen::Vector3d(4.05, y, z), wall_cell);
+                }
+            }
+        }
+        map.finalize();
+        layers.occupancy = &occupancy;
+        layers.object_layer = true;
+    }
+
+    PolicyInput input(const RobotPose& robot, SimRng* rng = nullptr) const {
+        PolicyInput in;
+        in.map = &map;
+        in.pose = robot;
+        in.step = 1;
+        in.remaining_steps = 30;
+        in.remaining_path = 20.0;
+        in.rng = rng;
+        in.extra = const_cast<PlannerLayers*>(&layers);
+        return in;
+    }
+};
+
+std::unique_ptr<Policy> makeBaseline(const std::string& name, const SimConfig& config,
+                                     const std::map<std::string, std::string>& params,
+                                     std::string* error = nullptr) {
+    PolicyOptions options;
+    options.config = &config;
+    options.params = params;
+    std::string local;
+    std::unique_ptr<Policy> policy = makePolicy(name, options, &local);
+    if (error != nullptr) {
+        *error = local;
+    } else {
+        EXPECT_NE(policy, nullptr) << name << ": " << local;
+    }
+    return policy;
+}
+
+SimConfig loadProtocol(const std::string& file) {
+    SimConfig c;
+    std::string error;
+    EXPECT_TRUE(loadSimConfig(sourcePath(file), c, &error)) << error;
+    return c;
+}
+
+double yawOfPose(const Eigen::Isometry3d& pose) {
+    const Eigen::Vector3d heading = pose.linear().col(0);
+    return std::atan2(heading.y(), heading.x());
+}
+
+}  // namespace
+
+TEST(HelixTimeBaselines, RankingTimeOrdersTheClustersByTheClock) {
+    // ---- the clock of a motion, by hand ----
+    BaselineClock clock;
+    clock.goal_overhead = kOverhead;
+    clock.speed = kSpeed;
+    clock.yaw_rate = kYawRate;
+    // Goal A: 1 m away behind the robot (a 3 rad turn): 2.12 + 0.431 + 1.277 = 3.828 s.
+    // Goal B: 3 m away, almost ahead (0.2 rad): 2.12 + 1.293 + 0.085 = 3.498 s.
+    EXPECT_NEAR(motionTime(clock, 1.0, 3.0), 3.828, 1e-3);
+    EXPECT_NEAR(motionTime(clock, 3.0, 0.2), 3.498, 1e-3);
+    EXPECT_LT(motionTime(clock, 3.0, 0.2), motionTime(clock, 1.0, 3.0));  // B first, A is nearer
+    // The constant overhead changes no order.
+    BaselineClock bare = clock;
+    bare.goal_overhead = 0.0;
+    EXPECT_NEAR(motionTime(clock, 1.0, 3.0) - motionTime(bare, 1.0, 3.0), kOverhead, 1e-12);
+    EXPECT_LT(motionTime(bare, 3.0, 0.2), motionTime(bare, 1.0, 3.0));
+
+    // ---- parsing and the factory ----
+    FrontierRanking ranking = FrontierRanking::CENTROID;
+    EXPECT_TRUE(parseFrontierRanking("time", ranking));
+    EXPECT_EQ(ranking, FrontierRanking::TIME);
+    EXPECT_STREQ(frontierRankingName(FrontierRanking::TIME), "time");
+    EXPECT_FALSE(parseFrontierRanking("Time", ranking));
+    const SimConfig first = loadProtocol("config/helix_sim_scannet.yaml");
+    const SimConfig second = loadProtocol("config/helix_sim_scannet_time.yaml");
+    const std::unique_ptr<Policy> by_view = makeBaseline("nearest_frontier", second, {{"ranking", "viewpoint"}});
+    const std::unique_ptr<Policy> by_time = makeBaseline("nearest_frontier", second, {{"ranking", "time"}});
+    const std::unique_ptr<Policy> by_time_first = makeBaseline("nearest_frontier", first, {{"ranking", "time"}});
+    ASSERT_TRUE(by_view != nullptr && by_time != nullptr && by_time_first != nullptr);
+    const auto* v = dynamic_cast<const NearestFrontierPolicy*>(by_view.get());
+    const auto* t = dynamic_cast<const NearestFrontierPolicy*>(by_time.get());
+    const auto* t1 = dynamic_cast<const NearestFrontierPolicy*>(by_time_first.get());
+    ASSERT_TRUE(v != nullptr && t != nullptr && t1 != nullptr);
+    // The clock is the one of the active configuration.
+    EXPECT_EQ(t->config().ranking, FrontierRanking::TIME);
+    EXPECT_DOUBLE_EQ(t->config().clock.goal_overhead, 2.12);
+    EXPECT_DOUBLE_EQ(t->config().clock.speed, 2.32);
+    EXPECT_DOUBLE_EQ(t->config().clock.yaw_rate, 2.35);
+    EXPECT_DOUBLE_EQ(t1->config().clock.goal_overhead, 0.0);
+    EXPECT_DOUBLE_EQ(t1->config().clock.speed, 0.5);
+    EXPECT_DOUBLE_EQ(t1->config().clock.yaw_rate, 0.6);
+    std::string error;
+    EXPECT_EQ(makeBaseline("nearest_frontier", second, {{"ranking", "clock"}}, &error), nullptr);
+    EXPECT_NE(error.find("ranking=centroid|viewpoint|time"), std::string::npos);
+
+    // ---- the box world: the robot looks away from the opening ----
+    const BoxWorld world;
+    const RobotPose robot = makeRobot(1.0, 0.8, 2.6);
+    PolicyInput input = world.input(robot);
+    by_view->plan(input);
+    by_time->plan(input);
+    by_time_first->plan(input);
+    const std::vector<FrontierGoal>& gv = v->lastGoals();
+    const std::vector<FrontierGoal>& gt = t->lastGoals();
+    ASSERT_GE(gv.size(), 2u);
+    ASSERT_EQ(gt.size(), gv.size());
+    // The same clusters with the same viewpoints, in another order.
+    std::map<int, Eigen::Vector3d> viewpoint_of;
+    for (const FrontierGoal& f : gv) {
+        viewpoint_of[f.cluster] = f.pose.translation();
+    }
+    std::vector<int> order_view, order_time;
+    for (std::size_t i = 0; i < gt.size(); ++i) {
+        const FrontierGoal& f = gt[i];
+        ASSERT_EQ(viewpoint_of.count(f.cluster), 1u);
+        EXPECT_TRUE(viewpoint_of[f.cluster].isApprox(f.pose.translation()));
+        // The key, by hand: overhead + distance / speed + |yaw change| / yaw rate.
+        const double distance =
+            std::hypot(f.pose.translation().x() - robot.x, f.pose.translation().y() - robot.y);
+        const double turn = std::fabs(wrapAngle(yawOfPose(f.pose) - robot.yaw));
+        EXPECT_NEAR(f.cost, 2.12 + distance / 2.32 + turn / 2.35, 1e-12) << i;
+        if (i > 0) {
+            EXPECT_GE(f.cost, gt[i - 1].cost);  // shortest first
+        }
+        order_time.push_back(f.cluster);
+        order_view.push_back(gv[i].cluster);
+    }
+    // With the slow yaw of the first protocol's clock (0.6 rad/s) the turn
+    // decides: the order differs from the nearest-viewpoint order.
+    const std::vector<FrontierGoal>& g1 = t1->lastGoals();
+    ASSERT_EQ(g1.size(), gv.size());
+    std::vector<int> order_first;
+    for (std::size_t i = 0; i < g1.size(); ++i) {
+        const FrontierGoal& f = g1[i];
+        const double distance =
+            std::hypot(f.pose.translation().x() - robot.x, f.pose.translation().y() - robot.y);
+        const double turn = std::fabs(wrapAngle(yawOfPose(f.pose) - robot.yaw));
+        EXPECT_NEAR(f.cost, distance / 0.5 + turn / 0.6, 1e-12) << i;
+        if (i > 0) {
+            EXPECT_GE(f.cost, g1[i - 1].cost);
+        }
+        order_first.push_back(f.cluster);
+    }
+    std::printf("  clusters by viewpoint distance:");
+    for (const FrontierGoal& f : gv) {
+        std::printf(" %d (%.2f m, turn %.2f rad)", f.cluster, f.cost,
+                    std::fabs(wrapAngle(yawOfPose(f.pose) - robot.yaw)));
+    }
+    std::printf("\n  by time, measured clock:");
+    for (const FrontierGoal& f : gt) {
+        std::printf(" %d (%.2f s)", f.cluster, f.cost);
+    }
+    std::printf("\n  by time, first clock:");
+    for (const FrontierGoal& f : g1) {
+        std::printf(" %d (%.2f s)", f.cluster, f.cost);
+    }
+    std::printf("\n");
+    EXPECT_NE(order_first, order_view);
+    EXPECT_NE(order_time, order_view);
+    // The plan lists the goals in that order and the parameters name the clock.
+    const std::vector<Goal> goals = by_time->plan(input);
+    ASSERT_EQ(goals.size(), gt.size());
+    EXPECT_NEAR(goals[0].x, gt[0].pose.translation().x(), 1e-12);
+    EXPECT_NEAR(goals[0].score, -gt[0].cost, 1e-12);
+    JsonValue doc;
+    ASSERT_TRUE(parseJson(by_time->describeJson(), doc, &error)) << error;
+    EXPECT_EQ(doc.find("ranking_mode")->string, "time");
+    EXPECT_NE(doc.find("ranking")->string.find("goal_overhead + distance / speed"), std::string::npos);
+    EXPECT_DOUBLE_EQ(doc.find("clock")->find("goal_overhead")->number, 2.12);
+    EXPECT_DOUBLE_EQ(doc.find("clock")->find("speed")->number, 2.32);
+    EXPECT_DOUBLE_EQ(doc.find("clock")->find("yaw_rate")->number, 2.35);
+    EXPECT_EQ(doc.find("after")->string, "stop");
+    // The old rankings describe themselves as before.
+    ASSERT_TRUE(parseJson(by_view->describeJson(), doc, &error)) << error;
+    EXPECT_EQ(doc.find("ranking")->string,
+              "distance robot to the viewpoint of the cluster, nearest first");
+    EXPECT_EQ(doc.find("ranking_mode")->string, "viewpoint");
+}
+
+TEST(HelixTimeBaselines, FuelStyleUsesTheClockOfTheConfiguration) {
+    const SimConfig first = loadProtocol("config/helix_sim_scannet.yaml");
+    const SimConfig second = loadProtocol("config/helix_sim_scannet_time.yaml");
+    const std::unique_ptr<Policy> old_clock = makeBaseline("fuel_style", first, {});
+    const std::unique_ptr<Policy> new_clock = makeBaseline("fuel_style", second, {});
+    const std::unique_ptr<Policy> set = makeBaseline(
+        "fuel_style", second, {{"yaw_rate", "100"}, {"speed", "0.5"}, {"min_coverage", "7"}});
+    const auto* o = dynamic_cast<const FuelStylePolicy*>(old_clock.get());
+    const auto* n = dynamic_cast<const FuelStylePolicy*>(new_clock.get());
+    const auto* s = dynamic_cast<const FuelStylePolicy*>(set.get());
+    ASSERT_TRUE(o != nullptr && n != nullptr && s != nullptr);
+    // The first protocol: what it always was.
+    EXPECT_DOUBLE_EQ(o->config().speed, 0.5);
+    EXPECT_DOUBLE_EQ(o->config().yaw_rate, 0.6);
+    EXPECT_DOUBLE_EQ(o->config().goal_overhead, 0.0);
+    // The time protocol: the measured clock, unless the parameters say otherwise.
+    EXPECT_DOUBLE_EQ(n->config().speed, 2.32);
+    EXPECT_DOUBLE_EQ(n->config().yaw_rate, 2.35);
+    EXPECT_DOUBLE_EQ(n->config().goal_overhead, 2.12);
+    EXPECT_DOUBLE_EQ(s->config().speed, 0.5);
+    EXPECT_DOUBLE_EQ(s->config().yaw_rate, 100.0);
+    EXPECT_EQ(s->config().min_coverage, 7);
+    EXPECT_DOUBLE_EQ(s->config().goal_overhead, 2.12);
+
+    // The cost of a goal: overhead + max(distance / speed, turn / yaw rate).
+    const BoxWorld world;
+    const RobotPose robot = makeRobot(1.0, 0.8, 0.0);
+    PolicyInput input = world.input(robot);
+    old_clock->plan(input);
+    new_clock->plan(input);
+    const std::vector<FrontierGoal>& go = o->lastGoals();
+    const std::vector<FrontierGoal>& gn = n->lastGoals();
+    ASSERT_FALSE(gn.empty());
+    ASSERT_EQ(go.size(), gn.size());
+    for (const FrontierGoal& f : gn) {
+        const double distance =
+            std::hypot(f.pose.translation().x() - robot.x, f.pose.translation().y() - robot.y);
+        const double turn = std::fabs(wrapAngle(yawOfPose(f.pose) - robot.yaw));
+        EXPECT_NEAR(f.cost, 2.12 + std::max(distance / 2.32, turn / 2.35), 1e-12);
+    }
+    for (const FrontierGoal& f : go) {
+        const double distance =
+            std::hypot(f.pose.translation().x() - robot.x, f.pose.translation().y() - robot.y);
+        const double turn = std::fabs(wrapAngle(yawOfPose(f.pose) - robot.yaw));
+        EXPECT_EQ(f.cost, std::max(distance / 0.5, turn / 0.6));  // bit for bit the old key
+    }
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(new_clock->describeJson(), doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("goal_overhead")->number, 2.12);
+    EXPECT_DOUBLE_EQ(doc.find("speed")->number, 2.32);
+    EXPECT_EQ(doc.find("after")->string, "stop");
+    EXPECT_EQ(makeBaseline("fuel_style", second, {{"after", "walk"}}, &error), nullptr);
+    EXPECT_NE(error.find("after=stop|random"), std::string::npos);
+}
+
+TEST(HelixTimeBaselines, AfterRandomContinuesWithTheRandomWalkAndReturnsToFrontiers) {
+    AfterFrontiers after = AfterFrontiers::STOP;
+    EXPECT_TRUE(parseAfterFrontiers("random", after));
+    EXPECT_EQ(after, AfterFrontiers::RANDOM);
+    EXPECT_TRUE(parseAfterFrontiers("stop", after));
+    EXPECT_EQ(after, AfterFrontiers::STOP);
+    EXPECT_FALSE(parseAfterFrontiers("", after));
+    EXPECT_FALSE(parseAfterFrontiers("Random", after));
+    EXPECT_STREQ(afterFrontiersName(AfterFrontiers::RANDOM), "random");
+    EXPECT_STREQ(afterFrontiersName(AfterFrontiers::STOP), "stop");
+
+    const SimConfig config = loadProtocol("config/helix_sim_scannet_time.yaml");
+    const BoxWorld open(true);     // frontiers at the opening
+    const BoxWorld closed(false);  // no frontier
+    const RobotPose robot = makeRobot(1.0, 1.5, 0.0);
+    for (const char* name : {"nearest_frontier", "fuel_style"}) {
+        const std::unique_ptr<Policy> stop = makeBaseline(name, config, {});
+        const std::unique_ptr<Policy> walk = makeBaseline(name, config, {{"after", "random"}});
+        ASSERT_TRUE(stop != nullptr && walk != nullptr) << name;
+
+        // No frontier: after=stop has no goal; after=random plans the random
+        // walk, exactly the goals of the random policy on the same stream.
+        SimRng rng_stop(77), rng_walk(77), rng_reference(77);
+        EXPECT_TRUE(stop->plan(closed.input(robot, &rng_stop)).empty()) << name;
+        EXPECT_EQ(rng_stop.state(), SimRng(77).state());  // after=stop draws nothing
+        const std::vector<Goal> random_only = walk->plan(closed.input(robot, &rng_walk));
+        RandomPolicy reference;
+        const std::vector<Goal> wanted = reference.plan(closed.input(robot, &rng_reference));
+        ASSERT_EQ(random_only.size(), 64u) << name;
+        ASSERT_EQ(wanted.size(), 64u);
+        for (std::size_t i = 0; i < wanted.size(); ++i) {
+            EXPECT_EQ(random_only[i].type, "random");
+            EXPECT_DOUBLE_EQ(random_only[i].x, wanted[i].x);
+            EXPECT_DOUBLE_EQ(random_only[i].y, wanted[i].y);
+            EXPECT_DOUBLE_EQ(random_only[i].yaw, wanted[i].yaw);
+            EXPECT_LE(std::hypot(random_only[i].x - robot.x, random_only[i].y - robot.y), 3.0);
+        }
+        EXPECT_EQ(rng_walk.state(), rng_reference.state());
+        // The executor takes random goal 5: counted as a random goal.
+        CycleFeedback feedback;
+        feedback.step = 1;
+        feedback.num_goals = 64;
+        feedback.executed = 5;
+        feedback.examined = {"not_navigable", "not_navigable", "unreachable", "stall",
+                             "not_navigable", ""};
+        feedback.executed_goal = random_only[5];
+        walk->onCycle(feedback);
+        JsonValue cycle;
+        std::string error;
+        ASSERT_TRUE(parseJson(walk->cycleJson(), cycle, &error)) << error;
+        EXPECT_DOUBLE_EQ(cycle.find("goals")->number, 0.0);  // frontier goals
+        EXPECT_DOUBLE_EQ(cycle.find("after_random")->find("random_goals")->number, 64.0);
+        EXPECT_EQ(cycle.find("after_random")->find("executed")->string, "random");
+        EXPECT_DOUBLE_EQ(cycle.find("target_memory")->find("targets")->number, 0.0);
+
+        // New frontiers appear: the frontier goals come back, first in the
+        // plan, the same ones after=stop plans; the random walk follows.
+        const std::vector<Goal> frontier_stop = stop->plan(open.input(robot, &rng_stop));
+        const std::vector<Goal> mixed = walk->plan(open.input(robot, &rng_walk));
+        ASSERT_FALSE(frontier_stop.empty()) << name;
+        ASSERT_EQ(mixed.size(), frontier_stop.size() + 64u) << name;
+        for (std::size_t i = 0; i < mixed.size(); ++i) {
+            if (i < frontier_stop.size()) {
+                EXPECT_EQ(mixed[i].type, "frontier");
+                EXPECT_DOUBLE_EQ(mixed[i].x, frontier_stop[i].x);
+                EXPECT_DOUBLE_EQ(mixed[i].y, frontier_stop[i].y);
+                EXPECT_DOUBLE_EQ(mixed[i].yaw, frontier_stop[i].yaw);
+            } else {
+                EXPECT_EQ(mixed[i].type, "random");
+            }
+        }
+        // The executor takes the first frontier goal: a frontier goal.
+        feedback = CycleFeedback();
+        feedback.step = 2;
+        feedback.num_goals = static_cast<int>(mixed.size());
+        feedback.executed = 0;
+        feedback.examined = {""};
+        feedback.executed_goal = mixed[0];
+        walk->onCycle(feedback);
+        ASSERT_TRUE(parseJson(walk->cycleJson(), cycle, &error)) << error;
+        EXPECT_EQ(cycle.find("after_random")->find("executed")->string, "frontier");
+        EXPECT_DOUBLE_EQ(cycle.find("target_memory")->find("targets")->number, 1.0);
+        // Every frontier goal refused: the first random goal that qualifies.
+        const std::vector<Goal> again = walk->plan(open.input(robot, &rng_walk));
+        feedback = CycleFeedback();
+        feedback.step = 3;
+        feedback.num_goals = static_cast<int>(again.size());
+        feedback.executed = static_cast<int>(again.size()) - 64;  // the first random goal
+        feedback.examined.assign(again.size() - 64, "unreachable");
+        feedback.examined.push_back("");
+        walk->onCycle(feedback);
+        ASSERT_TRUE(parseJson(walk->cycleJson(), cycle, &error)) << error;
+        EXPECT_EQ(cycle.find("after_random")->find("executed")->string, "random");
+
+        // The parameters count the goals of each kind.
+        JsonValue doc;
+        ASSERT_TRUE(parseJson(walk->describeJson(), doc, &error)) << error;
+        EXPECT_EQ(doc.find("after")->string, "random");
+        EXPECT_DOUBLE_EQ(doc.find("after_random")->find("radius")->number, 3.0);
+        EXPECT_DOUBLE_EQ(doc.find("after_random")->find("candidates")->number, 64.0);
+        EXPECT_DOUBLE_EQ(doc.find("goals_executed")->find("frontier")->number, 1.0);
+        EXPECT_DOUBLE_EQ(doc.find("goals_executed")->find("random")->number, 2.0);
+        EXPECT_DOUBLE_EQ(doc.find("plans")->number, 3.0);
+        EXPECT_DOUBLE_EQ(doc.find("plans_without_frontier_goal")->number, 1.0);
+        // after=stop: the cycle line of before, no key about the random walk.
+        stop->onCycle(CycleFeedback());
+        ASSERT_TRUE(parseJson(stop->cycleJson(), cycle, &error)) << error;
+        EXPECT_TRUE(cycle.find("after_random") == nullptr);
+        ASSERT_TRUE(parseJson(stop->describeJson(), doc, &error)) << error;
+        EXPECT_EQ(doc.find("after")->string, "stop");
+        EXPECT_TRUE(doc.find("after_random") == nullptr);
+    }
+}
+
+// In the closed test room a frontier baseline soon has no frontier left. With
+// after=stop the episode ends there ("no_goal"); with after=random it goes on
+// with random goals until the time budget ends, and never stops with no_goal.
+TEST(HelixTimeBaselines, NoNoGoalStopWithAfterRandom) {
+    const TimeFixture fx;
+    LayersConfig layers_config;
+    std::string error;
+    ASSERT_TRUE(layersConfigFrom(fx.config, layers_config, &error)) << error;
+    const RobotPose start = makeRobot(-0.8, 0.2, 0.3);
+    for (const char* name : {"nearest_frontier", "fuel_style"}) {
+        TimeRun runs[3];
+        std::string described[3];
+        // after=stop with time to spare, then after=random (twice) with a
+        // budget 30 s past the end of the after=stop episode.
+        double budget = 600.0;
+        for (int mode = 0; mode < 3; ++mode) {
+            const std::unique_ptr<Policy> policy = makeBaseline(
+                name, fx.config,
+                mode == 0 ? std::map<std::string, std::string>{}
+                          : std::map<std::string, std::string>{{"after", "random"}});
+            ASSERT_TRUE(policy != nullptr);
+            SimLayers layers(layers_config, 31, &fx.room);
+            runs[mode] = runEpisode(fx, fx.executor(budget, 4), *policy, start, 1, 2, 0, &layers);
+            described[mode] = policy->describeJson();
+            if (mode == 0) {
+                ASSERT_EQ(runs[0].stats.stop_reason, "no_goal") << name;
+                budget = runs[0].stats.sim_time + 30.0;
+            }
+        }
+        const TimeRun& stop = runs[0];
+        const TimeRun& walk = runs[1];
+        std::printf("  %s: after=stop %s after %d steps, %.1f s; after=random %s after %d "
+                    "steps, %.1f s, goals",
+                    name, stop.stats.stop_reason.c_str(), stop.stats.steps, stop.stats.sim_time,
+                    walk.stats.stop_reason.c_str(), walk.stats.steps, walk.stats.sim_time);
+        for (const auto& kv : walk.stats.executed_by_type) {
+            std::printf(" %s %d", kv.first.c_str(), kv.second);
+        }
+        std::printf(", fallbacks %d\n", walk.stats.fallback_rotations);
+        // after=stop runs out of frontiers before the budget.
+        EXPECT_EQ(stop.stats.stop_reason, "no_goal") << name;
+        EXPECT_LT(stop.stats.sim_time, budget) << name;
+        EXPECT_GT(stop.stats.empty_plans, 0) << name;
+        // after=random flies until the budget ends.
+        EXPECT_EQ(walk.stats.stop_reason, "budget_time") << name;
+        EXPECT_DOUBLE_EQ(walk.stats.sim_time, budget) << name;
+        EXPECT_EQ(walk.stats.empty_plans, 0) << name;
+        EXPECT_GT(walk.stats.steps, stop.stats.steps - stop.stats.fallback_rotations) << name;
+        ASSERT_EQ(walk.stats.executed_by_type.count("random"), 1u) << name;
+        EXPECT_GE(walk.stats.executed_by_type.at("random"), 1) << name;
+        EXPECT_GE(walk.result.c_s, stop.result.c_s) << name;
+        // It keeps every frontier goal of after=stop (and may find more
+        // frontiers on the random walk).
+        EXPECT_GE(walk.stats.executed_by_type.at("frontier"), stop.stats.goals_executed) << name;
+        // Up to the step where after=stop first has no frontier goal the two
+        // episodes are the same flight.
+        std::size_t same = 0;
+        while (same < stop.cycles.size() && same < walk.cycles.size() &&
+               stop.cycles[same].executed >= 0) {
+            EXPECT_EQ(walk.cycles[same].type, "frontier") << name << " step " << same + 1;
+            EXPECT_DOUBLE_EQ(walk.cycles[same].pose_after.x, stop.cycles[same].pose_after.x);
+            EXPECT_DOUBLE_EQ(walk.cycles[same].pose_after.y, stop.cycles[same].pose_after.y);
+            EXPECT_DOUBLE_EQ(walk.cycles[same].pose_after.yaw, stop.cycles[same].pose_after.yaw);
+            ++same;
+        }
+        ASSERT_LT(same, walk.cycles.size()) << name;
+        EXPECT_EQ(walk.cycles[same].type, "random") << name;  // where after=stop rotates in place
+        // The counters of the policy agree with the executor's.
+        JsonValue doc;
+        ASSERT_TRUE(parseJson(described[1], doc, &error)) << error;
+        const int frontier = walk.stats.executed_by_type.count("frontier") != 0
+                                 ? walk.stats.executed_by_type.at("frontier")
+                                 : 0;
+        EXPECT_DOUBLE_EQ(doc.find("goals_executed")->find("frontier")->number, frontier);
+        EXPECT_DOUBLE_EQ(doc.find("goals_executed")->find("random")->number,
+                         walk.stats.executed_by_type.at("random"));
+        EXPECT_DOUBLE_EQ(doc.find("plans")->number, walk.stats.steps);
+        // Deterministic: the same episode twice.
+        EXPECT_EQ(runs[1].cycle_lines, runs[2].cycle_lines) << name;
+        EXPECT_EQ(runs[1].step_lines, runs[2].step_lines) << name;
+        EXPECT_EQ(runs[1].result_json, runs[2].result_json) << name;
+        EXPECT_EQ(described[1], described[2]) << name;
+    }
 }
 
 int main(int argc, char** argv) {
