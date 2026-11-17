@@ -2533,6 +2533,36 @@ TEST(HelixPlannerLattice, OptimisticLatticeAndHitWeight) {
     }
 }
 
+TEST(HelixPlannerLattice, AViewpointThatWasUsedAddsLessNovelty) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.lattice_novelty = 0.2;
+    HelixPlanner planner(config);
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_FALSE(goals.empty());
+    const HelixCandidate top = goals.front();
+    EXPECT_EQ(planner.viewpointVisits(top.pose), 0);
+    // Not used yet: the full bonus is in the total.
+    HelixPlannerConfig plain = config;
+    plain.lattice_novelty = 0.0;
+    HelixPlanner without(plain);
+    const auto base = without.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    for (const auto& b : base) {
+        if (b.pose.isApprox(top.pose)) {
+            EXPECT_NEAR(top.terms.total, b.terms.total + 0.2, 1e-12);
+        }
+    }
+    planner.noteGoalAttempt(top);  // the camera went there
+    EXPECT_EQ(planner.viewpointVisits(top.pose), 1);
+    for (const auto& g : planner.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0)) {
+        if (g.pose.isApprox(top.pose)) {
+            EXPECT_NEAR(g.terms.total, top.terms.total - 0.1, 1e-12);  // 0.2 -> 0.1
+        }
+    }
+    planner.reset();
+    EXPECT_EQ(planner.viewpointVisits(top.pose), 0);
+}
+
 TEST(HelixPlannerLattice, UnknownSpaceThatWasLookedAtCountsLess) {
     const Scene s = fullScene();
     HelixPlannerConfig config = latticeConfig();

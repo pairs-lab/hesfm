@@ -67,6 +67,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <tuple>
 #include <vector>
 
 namespace hesfm {
@@ -171,6 +172,12 @@ struct HelixPlannerConfig {
     /// against the unknown rays' part in a lattice goal: below 1 the planner
     /// first goes where space is still unknown.
     double lattice_hit_weight = 1.0;
+    /// Viewpoint novelty: a lattice viewpoint (position cell and heading
+    /// bin) the camera has not been at yet adds lattice_novelty to the gain;
+    /// after k visits it adds lattice_novelty / 2^k. When the map promises
+    /// about the same gain everywhere, the planner then visits the
+    /// viewpoints it has not used instead of circling. 0 = off.
+    double lattice_novelty = 0.0;
     /// Baseline: rank the valid lattice viewpoints in a pseudo-random order
     /// (a function of setLatticeSeed() and the viewpoint) instead of by
     /// gain. The same viewpoints, no gain model.
@@ -236,6 +243,9 @@ struct HelixCandidate {
     /// Regions of unknown space the frames of this goal look into (filled
     /// when the unknown-space memory is on).
     std::vector<Eigen::Vector3d> unknown_points;
+    /// Poses of the frames on the way to a lattice goal and at it (filled
+    /// when lattice_novelty is on): the viewpoints the camera will have used.
+    std::vector<Eigen::Isometry3d> path_poses;
 };
 
 /// Greedy spatial cluster.
@@ -422,6 +432,9 @@ public:
     void setLatticeSeed(uint64_t seed) { lattice_seed_ = seed; }
     /// Looks into unknown space so far (off unless unknown_decay < 1).
     const HelixUnknownMemory& unknownMemory() const { return unknown_; }
+    /// Visits of the lattice viewpoint (position cell, heading bin) of
+    /// @p pose so far (lattice_novelty).
+    int viewpointVisits(const Eigen::Isometry3d& pose) const;
 
     /**
      * @brief Scored lattice goals (enable_lattice), best first: every valid
@@ -718,6 +731,9 @@ private:
     HelixTargetMemory targets_;
     HelixUnknownMemory unknown_;
     uint64_t lattice_seed_ = 0;
+    /// (position cell x, y, heading bin) -> visits (lattice_novelty).
+    std::map<std::tuple<int, int, int>, int> viewpoint_visits_;
+    std::tuple<int, int, int> viewpointKey(const Eigen::Isometry3d& pose) const;
 };
 
 }  // namespace hesfm

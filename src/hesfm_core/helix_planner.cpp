@@ -237,13 +237,42 @@ void HelixPlanner::reset() {
     lc_ = LcState();
     targets_.reset();
     unknown_.clear();
+    viewpoint_visits_.clear();
+}
+
+std::tuple<int, int, int> HelixPlanner::viewpointKey(const Eigen::Isometry3d& pose) const {
+    const double cell = config_.lattice_spacing > 0.0 ? config_.lattice_spacing : 0.5;
+    const int bins = std::max(1, config_.lattice_yaws);
+    const double turn = (yawOf(pose) + M_PI) / (2.0 * M_PI);  // [0, 1]
+    int bin = static_cast<int>(std::floor(turn * bins + 0.5)) % bins;  // nearest lattice heading
+    if (bin < 0) {
+        bin += bins;
+    }
+    return std::make_tuple(static_cast<int>(std::floor(pose.translation().x() / cell)),
+                           static_cast<int>(std::floor(pose.translation().y() / cell)), bin);
+}
+
+int HelixPlanner::viewpointVisits(const Eigen::Isometry3d& pose) const {
+    const auto it = viewpoint_visits_.find(viewpointKey(pose));
+    return it == viewpoint_visits_.end() ? 0 : it->second;
 }
 
 void HelixPlanner::noteGoalAttempt(const HelixCandidate& candidate) {
     // The camera looked into these regions of unknown space (any goal type).
     unknown_.note(candidate.unknown_points);
     if (candidate.lattice) {
-        return;  // a lattice goal has no target to count
+        // A lattice goal has no target to count; its viewpoints are used.
+        if (config_.lattice_novelty > 0.0) {
+            std::set<std::tuple<int, int, int>> used;
+            for (const Eigen::Isometry3d& pose : candidate.path_poses) {
+                used.insert(viewpointKey(pose));
+            }
+            used.insert(viewpointKey(candidate.pose));
+            for (const auto& key : used) {
+                ++viewpoint_visits_[key];
+            }
+        }
+        return;
     }
     if (candidate.type == HelixGoalType::SEMANTIC_UNCERTAINTY ||
         candidate.type == HelixGoalType::FRONTIER) {
@@ -784,6 +813,10 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                      ? HelixGoalType::FRONTIER
                      : HelixGoalType::SEMANTIC_UNCERTAINTY;
         c.terms.total -= w.w_ig * (c.terms.ig - (unknown_part + hit_part));
+        if (config_.lattice_novelty > 0.0) {
+            c.terms.total +=
+                config_.lattice_novelty * std::pow(0.5, static_cast<double>(viewpointVisits(c.pose)));
+        }
         c.score = rankScore(c);
         return termsFinite(c.terms) && std::isfinite(c.score);
     };
@@ -920,6 +953,9 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         }
         if (unknown_.enabled()) {
             c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose);
+        }
+        if (config_.lattice_novelty > 0.0) {
+            c.path_poses = utility_.pathFrames(robot_pose, c.pose);
         }
         c.group = static_cast<int>(refined.size());
         HelixTierStats& tier = st.tier(c.type);
