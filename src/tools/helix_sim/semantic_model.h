@@ -20,6 +20,14 @@
  *                direction (helix_sim/bank.h). The headline input. It never
  *                reads a ground-truth label; a pixel with no stored view
  *                gets a vacuous alpha (all ones).
+ *   M2v "bank"   the same model on a multi-look bank (bank format version 2,
+ *                up to 16 real looks per vertex from all frames): a simulated
+ *                look gets the stored look nearest in view space (angle
+ *                between the view directions [deg] + 45 per octave of range
+ *                ratio), so a second look from another side or range brings
+ *                new evidence. The version is read from the bank header; no
+ *                option selects it. The result's semantic_model block names
+ *                the stage ("M2" or "M2v") and the looks used.
  *
  * A frame for the mapper (MapperFrame) holds only the pixels that have both a
  * valid noisy depth return and a semantic point. Its layout is the .hbf frame
@@ -91,9 +99,9 @@ private:
 };
 
 struct SemanticModelConfig {
-    std::string model = "oracle";  ///< "oracle" (M0) or "bank" (M2)
+    std::string model = "oracle";  ///< "oracle" (M0) or "bank" (M2, M2v)
     double oracle_vacuity = 0.1;
-    std::string bank_path;         ///< <scan>.bank, model "bank" only
+    std::string bank_path;         ///< <scan>.bank of either version, model "bank" only
 };
 
 /// Model factory. Returns nullptr and fills `error` for an unknown model or
