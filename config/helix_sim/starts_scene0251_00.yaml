@@ -1,0 +1,17 @@
+# HELIX simulator start poses (axis-aligned ScanNet frame, metres, radians).
+# FROZEN: written once by `helix_sim_benchmark prepare`; every planner starts here.
+scan: scene0251_00
+seed: 20261113
+scan_seed: 9265069637579342983
+resolution: 0.050
+z_flight: 1.200
+clearance: 0.300
+navigable_mode: seeded
+num_trajectory_cells: 137
+min_separation: 1.464
+starts:
+  - {id: 0, x: -0.025, y: -1.975, z: 1.200, yaw: -2.855976, how: trajectory_seeded, clearance: 1.600}
+  - {id: 1, x: 0.425, y: 3.525, z: 1.200, yaw: 0.515159, how: trajectory_fps, clearance: 0.495}
+  - {id: 2, x: -0.375, y: 0.825, z: 1.200, yaw: 0.172235, how: trajectory_fps, clearance: 1.200}
+  - {id: 3, x: -1.775, y: -2.675, z: 1.200, yaw: 1.659646, how: trajectory_fps, clearance: 0.403}
+  - {id: 4, x: 0.625, y: 2.075, z: 1.200, yaw: 3.115625, how: trajectory_fps, clearance: 0.515}
