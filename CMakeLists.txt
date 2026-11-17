@@ -630,6 +630,15 @@ if(CATKIN_ENABLE_TESTING)
     HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   )
 
+  ## HELIX teleport simulator: multi-look evidence bank (bank format version 2)
+  catkin_add_gtest(test_helix_bank2 test/test_helix_bank2.cpp)
+  target_link_libraries(test_helix_bank2
+    hesfm_helix_sim
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
   ## Python tests
   catkin_add_nosetests(test/test_hesfm.py)
 endif()

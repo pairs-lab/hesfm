@@ -1,13 +1,18 @@
 """Tests for the HELIX simulator's real-evidence bank (helix_sim_bank.py).
 
-Needs no GPU, no checkpoint and no ScanNet data.  Two groups:
+Needs no GPU, no checkpoint and no ScanNet data.  Groups:
 
-* the file contract: a synthetic bank is written and read back by a reference
-  reader that is written here from the format description alone (explicit byte
-  offsets, no code shared with the writer), covering the header, the array
-  offsets, slot compaction, the nearest-view-per-sector policy, the top-T
-  ordering and the residual;
-* the geometry: projection and depth-consistency filter on a synthetic plane.
+* the file contract of version 1 (the sector bank): a synthetic bank is written
+  and read back by a reference reader that is written here from the format
+  description alone (explicit byte offsets, no code shared with the writer),
+  covering the header, the array offsets, slot compaction, the
+  nearest-view-per-sector policy, the top-T ordering and the residual;
+* the geometry: projection and depth-consistency filter on a synthetic plane;
+* version 2 (the multi-look bank): the view distance, the farthest-point
+  selection (hand-made known answer, tie rules, a naive reference), the file
+  contract, the two-pass build on synthetic frames, the check statistics, the
+  device choice, and the fixture that the C++ reader test
+  (test/test_helix_bank2.cpp) reads.
 """
 
 from __future__ import annotations
@@ -485,6 +490,637 @@ def test_axis_alignment_moves_vertices_and_camera_together():
     assert np.allclose(r0, r1) and np.allclose(d0 @ align[:3, :3].T, d1)
 
 
+# ---------------------------------------------------------------------------
+# version 2: view space
+# ---------------------------------------------------------------------------
+
+def test_view_distance_known_values():
+    x, y = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    assert hb.view_distance(x, 2.0, x, 2.0) == 0.0
+    assert abs(hb.view_distance(x, 1.0, y, 1.0) - 90.0) < 1e-12
+    assert abs(hb.view_distance(x, 1.0, -x, 1.0) - 180.0) < 1e-12
+    # One octave of range counts like 45 deg, in either order.
+    assert abs(hb.view_distance(x, 1.0, x, 2.0) - 45.0) < 1e-12
+    assert abs(hb.view_distance(x, 2.0, x, 1.0) - 45.0) < 1e-12
+    assert abs(hb.view_distance(x, 0.5, x, 2.0) - 90.0) < 1e-12
+    # Both terms add up: 60 deg and half the range.
+    assert abs(hb.view_distance(_dir(0.0), 3.0, _dir(60.0), 1.5) - 105.0) < 1e-9
+    # A range below 1 mm counts as 1 mm.
+    assert hb.view_distance(x, 0.0, x, 1e-3) == 0.0
+    assert abs(hb.view_distance(x, 1e-9, x, 1.024) - 450.0) < 1e-9
+    # Broadcasting: one look against many.
+    dirs = np.stack([_dir(a) for a in (0.0, 30.0, 90.0)])
+    d = hb.view_distance(dirs, np.array([1.0, 2.0, 4.0]), _dir(0.0), 1.0)
+    assert np.allclose(d, [0.0, 75.0, 180.0])
+    assert hb.VIEW_RANGE_WEIGHT_DEG == 45.0 and hb.K_LOOKS == 16
+
+
+def _naive_fps(dirs, rng, k):
+    """Farthest-point order with plain Python loops (the rule, restated)."""
+    m = len(rng)
+    first = min(range(m), key=lambda i: (rng[i], i))
+    chosen = [first]
+    while len(chosen) < min(k, m):
+        best, best_d = None, None
+        for i in range(m):
+            if i in chosen:
+                continue
+            d = min(float(hb.view_distance(dirs[i], rng[i], dirs[c], rng[c]))
+                    for c in chosen)
+            if best_d is None or d > best_d:           # ties: the lowest index
+                best, best_d = i, d
+        chosen.append(best)
+    return chosen
+
+
+def test_fps_known_answer_on_a_hand_made_set():
+    # Six looks in the horizontal plane: azimuth [deg], range [m].
+    az = [0.0, 10.0, 20.0, 90.0, 20.0, 180.0]
+    rng = np.array([2.0, 2.0, 1.0, 2.0, 4.0, 1.0])
+    dirs = np.stack([_dir(a) for a in az])
+    # Start: the smallest range is 1.0 at looks 2 and 5 -> the earlier one, 2.
+    # From look 2 (20 deg, 1 m): 0 -> 20 + 45 = 65, 1 -> 10 + 45 = 55,
+    #   3 -> 70 + 45 = 115, 4 -> 0 + 90 = 90, 5 -> 160 + 0 = 160: take 5.
+    # Nearest of {2, 5}: 0 -> 65, 1 -> 55, 3 -> min(115, 135) = 115,
+    #   4 -> min(90, 250) = 90: take 3.
+    # Nearest of {2, 5, 3}: 0 -> min(65, 90) = 65, 1 -> min(55, 80) = 55,
+    #   4 -> min(90, 115) = 90: take 4.
+    # Nearest of {2, 5, 3, 4}: 0 -> min(65, 20 + 45) = 65, 1 -> 55: take 0, then 1.
+    assert hb.fps_order(dirs, rng, 16).tolist() == [2, 5, 3, 4, 0, 1]
+    assert hb.fps_order(dirs, rng, 4).tolist() == [2, 5, 3, 4]
+    assert hb.fps_order(dirs, rng, 1).tolist() == [2]
+    assert _naive_fps(dirs, rng, 16) == [2, 5, 3, 4, 0, 1]
+    # One look, and no look at all.
+    assert hb.fps_order(dirs[:1], rng[:1], 16).tolist() == [0]
+    assert hb.fps_order(np.zeros((0, 3)), np.zeros(0), 16).tolist() == []
+
+
+def test_fps_tie_rules():
+    # Equal ranges: the earlier look starts.  Looks 1 and 2 are mirror images
+    # (30 deg either side of look 0): an exact tie, the earlier one wins.
+    dirs = np.stack([_dir(0.0), _dir(30.0), _dir(-30.0)])
+    rng = np.array([1.5, 1.5, 1.5])
+    assert hb.fps_order(dirs, rng, 3).tolist() == [0, 1, 2]
+    assert hb.fps_order(dirs[[0, 2, 1]], rng, 3).tolist() == [0, 1, 2]
+    # An exact copy of a chosen look has distance 0: it comes last, and a
+    # chosen look is never taken twice.
+    dirs = np.stack([_dir(0.0), _dir(0.0), _dir(50.0), _dir(0.0)])
+    rng = np.array([1.0, 1.0, 1.0, 1.0])
+    assert hb.fps_order(dirs, rng, 4).tolist() == [0, 2, 1, 3]
+    # The nearest look starts even when it is the last frame.
+    rng = np.array([3.0, 2.0, 2.5, 0.7])
+    assert hb.fps_order(dirs, rng, 2).tolist()[0] == 3
+
+
+def test_fps_batch_matches_a_naive_reference():
+    rs = np.random.RandomState(4)
+    b, m, k = 60, 23, 16
+    count = rs.randint(1, m + 1, b)
+    count[:3] = [1, m, k]                           # edge rows
+    dirs = rs.randn(b, m, 3)
+    dirs /= np.linalg.norm(dirs, axis=2, keepdims=True)
+    rng = rs.uniform(0.4, 6.0, (b, m))
+    out = hb.fps_order_batch(dirs, rng, count, k)
+    assert out.shape == (b, k) and out.dtype == np.int32
+    for i in range(b):
+        want = _naive_fps(dirs[i, :count[i]], rng[i, :count[i]], k)
+        assert out[i, :len(want)].tolist() == want, i
+        assert (out[i, len(want):] == -1).all()
+        # The padding of a row never changes its result.
+        assert hb.fps_order(dirs[i, :count[i]], rng[i, :count[i]], k).tolist() == want
+
+
+# ---------------------------------------------------------------------------
+# version 2: file contract
+# ---------------------------------------------------------------------------
+
+def _reference_read_v2(path):
+    """Version-2 layout from the format description, byte by byte."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    assert raw[0:4] == b"HXBK"
+    version, n, c, k, t = struct.unpack_from("<5I", raw, 4)
+    assert version == 2
+    off = 24
+    out = {"version": version, "N": n, "C": c, "K": k, "T": t}
+    for name, dtype, per_vertex in (("count", np.uint8, 1), ("dir", np.int8, k * 3),
+                                    ("range_mm", "<u2", k), ("cls", np.uint8, k * t),
+                                    ("alpha", "<f4", k * t), ("resid", "<f4", k),
+                                    ("frame", "<u4", k)):
+        out[name] = np.frombuffer(raw, dtype, n * per_vertex, off)
+        off += n * per_vertex * np.dtype(dtype).itemsize
+    assert off == len(raw), f"{len(raw) - off} trailing bytes"
+    return out
+
+
+def _fixture_arrays():
+    """The synthetic version-2 bank that the C++ reader test reads.
+
+    Integer formulas only, restated in test/test_helix_bank2.cpp (fixtureLook):
+    vertex i, slot j < count[i], top class t.
+    """
+    n, k, t = 3, 16, 4
+    count = np.array([16, 5, 0], dtype=np.uint8)
+    arrays = {"count": count,
+              "dir": np.zeros((n, k, 3), np.int8),
+              "range_mm": np.zeros((n, k), np.uint16),
+              "cls": np.zeros((n, k, t), np.uint8),
+              "alpha": np.zeros((n, k, t), np.float32),
+              "resid": np.zeros((n, k), np.float32),
+              "frame": np.zeros((n, k), np.uint32)}
+    for i in range(n):
+        for j in range(int(count[i])):
+            arrays["dir"][i, j] = [(37 * j + 11 * i) % 201 - 100,
+                                   (53 * j + 29 * i + 7) % 201 - 100,
+                                   (71 * j + 5 * i + 60) % 201 - 100]
+            arrays["range_mm"][i, j] = 400 + 137 * j + 1000 * i
+            arrays["resid"][i, j] = 33.0 + 0.125 * j + i
+            arrays["frame"][i, j] = 70000 * i + 17 * j + 3
+            for c in range(t):
+                arrays["cls"][i, j, c] = (5 * i + 3 * j + 7 * c) % 37
+                arrays["alpha"][i, j, c] = 20.5 - 2.25 * c + 0.5 * j + i
+    return arrays
+
+
+def _write_v2(arrays):
+    d = tempfile.mkdtemp(prefix="hxbk2_test_")
+    path = os.path.join(d, "scene.bank")
+    hb.write_bank(path, arrays, C, hb.VERSION_MULTI_LOOK)
+    return d, path
+
+
+def test_v2_header_and_array_offsets():
+    arrays = _fixture_arrays()
+    n, k, t = 3, 16, 4
+    d, path = _write_v2(arrays)
+    with open(path, "rb") as f:
+        raw = f.read()
+    assert struct.unpack_from("<4s5I", raw, 0) == (b"HXBK", 2, n, 37, k, t)
+    # 24-byte header, then 1 + 16 * (3 + 2 + 4 + 16 + 4 + 4) = 529 bytes per vertex.
+    assert len(raw) == 24 + n * 529
+    assert hb.bank_file_size(n, k, t, 2) == len(raw)
+    assert hb.bank_file_size(78769, 16, 4, 2) == 24 + 529 * 78769
+    assert hb.bank_file_size(n) == 24 + n * 233               # version 1 default
+    o_count = 24
+    o_dir = o_count + n
+    o_rng = o_dir + n * k * 3
+    o_cls = o_rng + n * k * 2
+    o_alpha = o_cls + n * k * t
+    o_resid = o_alpha + n * k * t * 4
+    o_frame = o_resid + n * k * 4
+    assert o_frame + n * k * 4 == len(raw)
+    i, j = 1, 4                                               # vertex 1, slot 4
+    v = i * k + j
+    assert raw[o_count:o_count + n] == bytes([16, 5, 0])
+    assert struct.unpack_from("<3b", raw, o_dir + v * 3) == (
+        (37 * j + 11 * i) % 201 - 100, (53 * j + 29 * i + 7) % 201 - 100,
+        (71 * j + 5 * i + 60) % 201 - 100)
+    assert struct.unpack_from("<H", raw, o_rng + v * 2)[0] == 400 + 137 * j + 1000
+    assert list(raw[o_cls + v * t:o_cls + v * t + t]) == [
+        (5 + 3 * j + 7 * c) % 37 for c in range(t)]
+    assert struct.unpack_from("<4f", raw, o_alpha + v * t * 4) == tuple(
+        20.5 - 2.25 * c + 0.5 * j + 1 for c in range(t))
+    assert struct.unpack_from("<f", raw, o_resid + v * 4)[0] == 33.0 + 0.125 * j + 1
+    assert struct.unpack_from("<I", raw, o_frame + v * 4)[0] == 70000 + 17 * j + 3
+    assert os.listdir(d) == ["scene.bank"]
+
+
+def test_v2_reader_round_trip_and_version_detection():
+    arrays = _fixture_arrays()
+    _, path = _write_v2(arrays)
+    got, ref = hb.read_bank(path), _reference_read_v2(path)
+    assert (got["version"], got["N"], got["C"], got["K"], got["T"]) == (2, 3, 37, 16, 4)
+    for key in ("count", "dir", "range_mm", "cls", "alpha", "resid", "frame"):
+        assert np.array_equal(got[key], arrays[key]), key
+        assert np.array_equal(got[key].ravel(), ref[key]), key
+    assert got["frame"].dtype == np.dtype("<u4") and got["frame"][2].max() == 0
+    # A version-1 file has no frame array and reads as version 1.
+    acc = hb.BankAccumulator(2, C)
+    _offer(acc, 0, 30.0, 1.0, _alpha_row([(3, 9.0)]))
+    _, path1 = _write(acc)
+    one = hb.read_bank(path1)
+    assert one["version"] == 1 and one["K"] == 8 and "frame" not in one
+    # The writer takes K from the arrays (1..64 for version 2).
+    small = {k_: (v if k_ == "count" else v[:, :4]) for k_, v in arrays.items()}
+    small["count"] = np.minimum(arrays["count"], 4).astype(np.uint8)
+    _, path4 = _write_v2(small)
+    four = hb.read_bank(path4)
+    assert four["K"] == 4 and os.path.getsize(path4) == 24 + 3 * (1 + 33 * 4)
+    assert np.array_equal(four["frame"], arrays["frame"][:, :4])
+
+
+def test_v1_bytes_are_what_the_format_says():
+    """The version-1 writer still produces the round-1 layout, bit for bit."""
+    acc = hb.BankAccumulator(2, C)
+    _offer(acc, 1, 100.0, 2.5, _alpha_row([(7, 9.0), (2, 3.0)]))
+    arrays = acc.finalize()
+    _, path = _write(acc)
+    want = struct.pack("<4s5I", b"HXBK", 1, 2, 37, 8, 4)
+    for name, dtype in (("count", "u1"), ("dir", "i1"), ("range_mm", "<u2"),
+                        ("cls", "u1"), ("alpha", "<f4"), ("resid", "<f4")):
+        want += np.ascontiguousarray(arrays[name], dtype=dtype).tobytes()
+    with open(path, "rb") as f:
+        assert f.read() == want
+    assert "frame" not in arrays
+
+
+def test_read_bank_rejects_damaged_v2_files():
+    d, path = _write_v2(_fixture_arrays())
+    with open(path, "rb") as f:
+        raw = f.read()
+    cases = (("version3", raw[:4] + struct.pack("<I", 3) + raw[8:]),
+             ("as_version1", raw[:4] + struct.pack("<I", 1) + raw[8:]),
+             ("k0", raw[:16] + struct.pack("<I", 0) + raw[20:]),
+             ("k65", raw[:16] + struct.pack("<I", 65) + raw[20:]),
+             ("truncated", raw[:-4]), ("longer", raw + b"\0"))
+    for name, blob in cases:
+        bad = os.path.join(d, name + ".bank")
+        with open(bad, "wb") as f:
+            f.write(blob)
+        try:
+            hb.read_bank(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"a damaged version-2 bank ({name}) was accepted")
+    for version, k in ((3, 16), (2, 65), (2, 0)):
+        arrays = _fixture_arrays()
+        if k != 16:
+            arrays = {k_: (v if k_ == "count" else np.zeros(
+                (3, k) + v.shape[2:], v.dtype)) for k_, v in arrays.items()}
+            arrays["count"] = np.zeros(3, np.uint8)
+        try:
+            hb.write_bank(os.path.join(d, "w.bank"), arrays, C, version)
+        except ValueError:
+            continue
+        raise AssertionError(f"write_bank took version {version} K {k}")
+
+
+# ---------------------------------------------------------------------------
+# version 2: the two-pass build on synthetic frames
+# ---------------------------------------------------------------------------
+
+def _look_at(eye):
+    eye = np.asarray(eye, float)
+    z = -eye / np.linalg.norm(eye)                     # towards the origin
+    x = np.cross(z, [0.0, 0.0, 1.0])
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    pose = np.eye(4)
+    pose[:3, :3] = np.stack([x, y, z], axis=1)
+    pose[:3, 3] = eye
+    return pose
+
+
+def _floor_depth(pose):
+    """Analytic depth map of the plane z = 0 for the depth intrinsics."""
+    vv, uu = np.mgrid[0:DEPTH_HW[0], 0:DEPTH_HW[1]].astype(float)
+    rays = np.stack([(uu - K_DEPTH[0, 2]) / K_DEPTH[0, 0],
+                     (vv - K_DEPTH[1, 2]) / K_DEPTH[1, 1],
+                     np.ones_like(uu)], axis=-1)
+    rw = rays @ pose[:3, :3].T
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = -pose[2, 3] / rw[..., 2]
+    return np.where(np.isfinite(s) & (s > 0), s, 0.0).astype(np.float32)
+
+
+def _floor_scene():
+    """A small floor patch and three cameras: frame id -> pose.
+
+    Frame 5 looks from the +x side, frame 9 from the -y side at the same
+    distance, frame 3 from the +x side again but twice as far.
+    """
+    gx, gy = np.meshgrid(np.linspace(-0.3, 0.3, 7), np.linspace(-0.3, 0.3, 7))
+    verts = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1)
+    poses = {3: _look_at([3.0, 0.0, 3.0]), 5: _look_at([1.5, 0.0, 1.5]),
+             9: _look_at([0.0, -1.5, 1.5])}
+    return verts, poses
+
+
+def _frame_alpha(frame, u, v):
+    """Fake network: the class tells the frame, the value tells the pixel."""
+    a = np.ones((u.size, C), np.float32)
+    a[:, frame] = 100.0 + (u % 64) + (v % 64) / 64.0
+    return a
+
+
+def _build_v2(verts, poses, k, batch_looks=hb.FPS_BATCH_LOOKS, drop=()):
+    """collect -> select -> store, as build_scan_v2 does it."""
+    col = hb.LookCollector(verts.shape[0])
+    for frame in sorted(poses):
+        seen = hb.collect_frame(col, frame, verts, poses[frame], K_COLOR, K_DEPTH,
+                                _floor_depth(poses[frame]), COLOR_WH, 0.05)
+        assert seen == verts.shape[0], (frame, seen)
+    sel = col.select(verts, C, k, batch_looks=batch_looks)
+    calls = []
+    for frame, vertices, slots in sel.frame_groups():
+        calls.append(frame)
+        if frame in drop:
+            continue
+        hb.store_frame(sel, col, frame, vertices, slots,
+                       lambda u, v, _f=frame: _frame_alpha(_f, u, v))
+    return col, sel, calls
+
+
+def test_two_pass_build_end_to_end():
+    verts, poses = _floor_scene()
+    n = verts.shape[0]
+    col, sel, calls = _build_v2(verts, poses, 3)
+    assert col.frames == [3, 5, 9] and col.num_looks == 3 * n
+    assert calls == [3, 5, 9]                          # one network run per frame
+    assert sel.real_count.tolist() == [3] * n
+    d, path = _write_v2(sel.finalize())
+    r = hb.read_bank(path)
+    assert (r["version"], r["K"]) == (2, 3) and r["count"].tolist() == [3] * n
+
+    # The vertex at the origin: frames 5 and 9 are equally near (the earlier
+    # one starts), frame 9 is 60 deg away from frame 5 and frame 3 only one
+    # octave (45), so the order is 5, 9, 3.
+    centre = n // 2
+    assert np.allclose(verts[centre], 0.0)
+    assert r["frame"][centre].tolist() == [5, 9, 3]
+    assert r["cls"][centre, :, 0].tolist() == [5, 9, 3]
+    near = int(round(np.hypot(1.5, 1.5) * 1000))
+    far = int(round(np.hypot(3.0, 3.0) * 1000))
+    assert r["range_mm"][centre].tolist() == [near, near, far]
+    s = np.sqrt(0.5)
+    for slot, want in enumerate(([-s, 0, -s], [0, s, -s], [-s, 0, -s])):
+        assert np.array_equal(r["dir"][centre, slot],
+                              np.rint(np.array(want) * 127).astype(np.int8))
+
+    # Every stored look: direction and range of ITS frame, alpha read at the
+    # pixel where that frame sees the vertex, slot 0 the nearest look.
+    for frame, pose in poses.items():
+        idx, u, v = hb.project_vertices(verts, pose, K_COLOR, K_DEPTH,
+                                        _floor_depth(pose), COLOR_WH, 0.05)
+        assert np.array_equal(idx, np.arange(n))
+        dirs, rng = hb.view_dirs(verts, pose[:3, 3])
+        vi, si = np.nonzero(r["frame"] == frame)
+        assert vi.size == n                            # every vertex keeps it
+        assert np.array_equal(r["cls"][vi, si, 0], np.full(n, frame))
+        assert np.array_equal(r["alpha"][vi, si, 0],
+                              (100.0 + (u[vi] % 64) + (v[vi] % 64) / 64.0
+                               ).astype(np.float32))
+        assert np.array_equal(r["resid"][vi, si], np.full(n, 33.0, np.float32))
+        assert np.array_equal(r["range_mm"][vi, si],
+                              np.rint(rng[vi] * 1000).astype(np.uint16))
+        assert np.array_equal(r["dir"][vi, si],
+                              np.rint(dirs[vi] * 127).astype(np.int8))
+    assert (r["range_mm"][:, 0] == r["range_mm"].min(axis=1)).all()
+
+    # K = 2 keeps the first two looks of the same order; K = 1 the nearest.
+    _, sel2, _ = _build_v2(verts, poses, 2)
+    two = sel2.finalize()
+    assert np.array_equal(two["frame"], r["frame"][:, :2])
+    assert np.array_equal(two["alpha"], r["alpha"][:, :2])
+    _, sel1, calls1 = _build_v2(verts, poses, 1)
+    assert np.array_equal(sel1.finalize()["frame"], r["frame"][:, :1])
+    assert set(calls1) <= {5, 9}                       # frame 3 is never nearest
+
+    # The selection is the documented rule on every vertex.
+    for vertex in range(n):
+        looks = [hb.view_dirs(verts[vertex][None, :], poses[f][:3, 3])
+                 for f in (3, 5, 9)]
+        order = _naive_fps(np.stack([d_[0] for d_, _ in looks]),
+                           np.array([r_[0] for _, r_ in looks]), 3)
+        assert r["frame"][vertex].tolist() == [(3, 5, 9)[o] for o in order], vertex
+
+
+def test_two_pass_build_is_deterministic():
+    verts, poses = _floor_scene()
+    blobs = []
+    for batch in (hb.FPS_BATCH_LOOKS, hb.FPS_BATCH_LOOKS, 7, 1):
+        _, sel, _ = _build_v2(verts, poses, 16, batch_looks=batch)
+        _, path = _write_v2(sel.finalize())
+        with open(path, "rb") as f:
+            blobs.append(f.read())
+    # Same bytes on a rebuild, and for any batch size of the selection.
+    assert blobs[0] == blobs[1] == blobs[2] == blobs[3]
+    r = hb.read_bank(path)
+    assert r["K"] == 16 and r["count"].tolist() == [3] * verts.shape[0]
+    filled = np.arange(16)[None, :] < r["count"][:, None]
+    for key in ("dir", "range_mm", "cls", "alpha", "resid", "frame"):
+        assert not r[key][~filled].any(), key          # unused slots are zero
+
+
+def test_frame_without_colour_loses_its_looks():
+    verts, poses = _floor_scene()
+    n = verts.shape[0]
+    _, full, _ = _build_v2(verts, poses, 3)
+    _, sel, calls = _build_v2(verts, poses, 3, drop=(9,))
+    assert calls == [3, 5, 9]
+    a, b = full.finalize(), sel.finalize()
+    assert b["count"].tolist() == [2] * n
+    centre = n // 2
+    assert a["frame"][centre].tolist() == [5, 9, 3]
+    assert b["frame"][centre].tolist() == [5, 3, 0]    # the others move up
+    assert b["cls"][centre, :, 0].tolist() == [5, 3, 0]
+    for key in ("dir", "range_mm", "cls", "alpha", "resid", "frame"):
+        assert not b[key][:, 2].any(), key
+    keep = a["frame"] != 9
+    assert np.array_equal(b["alpha"][:, :2].reshape(n, -1),
+                          a["alpha"][keep].reshape(n, -1))
+
+
+def test_collector_input_rules():
+    col = hb.LookCollector(10)
+    col.add(4, [0, 0, 1], np.array([1, 3]), np.array([10, 11]), np.array([20, 21]))
+    col.add(6, [0, 0, 1], np.array([], dtype=np.int64), np.array([]), np.array([]))
+    assert col.frames == [4] and col.num_looks == 2    # an empty frame is no frame
+    u, v = col.pixels_of(4, np.array([3]))
+    assert (u.tolist(), v.tolist()) == ([11], [21])
+    for args in ((4, [1, 2]), (3, [1, 2]),             # frames must ascend
+                 (7, [2, 1]), (7, [2, 2])):            # vertices ascending, unique
+        try:
+            col.add(args[0], [0, 0, 1], np.array(args[1]), np.array([1, 2]),
+                    np.array([1, 2]))
+        except ValueError:
+            continue
+        raise AssertionError(f"LookCollector.add accepted {args}")
+    for frame, vertices in ((5, [1]), (4, [2]), (4, [9])):
+        try:
+            col.pixels_of(frame, np.array(vertices))
+        except KeyError:
+            continue
+        raise AssertionError(f"pixels_of answered {frame} {vertices}")
+    try:
+        col.select(np.zeros((10, 3)), C, 65)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("K = 65 was accepted")
+    assert hb.LookCollector(4).select(np.zeros((4, 3)), C).count.tolist() == [0] * 4
+
+
+# ---------------------------------------------------------------------------
+# version 2: check statistics, device, command line
+# ---------------------------------------------------------------------------
+
+def _bank_dict(count, k=16):
+    n = len(count)
+    return {"version": 2, "N": n, "C": C, "K": k, "T": 4,
+            "count": np.asarray(count, np.uint8),
+            "dir": np.zeros((n, k, 3), np.int8),
+            "range_mm": np.zeros((n, k), np.uint16),
+            "cls": np.zeros((n, k, 4), np.uint8),
+            "alpha": np.zeros((n, k, 4), np.float32),
+            "resid": np.zeros((n, k), np.float32),
+            "frame": np.zeros((n, k), np.uint32)}
+
+
+def _set_look(bank, vertex, slot, top_class, top_alpha, range_mm=1000,
+              direction=(127, 0, 0)):
+    others = [c for c in range(C) if c != top_class][:3]
+    bank["cls"][vertex, slot] = [top_class] + others
+    bank["alpha"][vertex, slot] = [top_alpha, 1.0, 1.0, 1.0]
+    bank["resid"][vertex, slot] = 33.0                 # 33 classes at alpha 1
+    bank["range_mm"][vertex, slot] = range_mm
+    bank["dir"][vertex, slot] = direction
+
+
+def test_multi_look_accuracy_known_answer():
+    bank = _bank_dict([8, 8, 3, 8, 9])
+    gt = np.array([5, 2, 5, 255, 4])
+    # Vertex 0: the nearest look is wrong and weak, the seven others agree.
+    _set_look(bank, 0, 0, 7, 2.0, range_mm=900)
+    for slot in range(1, 8):
+        _set_look(bank, 0, slot, 5, 3.0, range_mm=1000 + slot)
+    # Vertex 1: the nearest look is right and strong, the others wrong and weak.
+    _set_look(bank, 1, 0, 2, 50.0, range_mm=500)
+    for slot in range(1, 8):
+        _set_look(bank, 1, slot, 9, 2.0, range_mm=600 + slot)
+    # Vertex 2 has too few looks, vertex 3 no label: both are left out.
+    for slot in range(3):
+        _set_look(bank, 2, slot, 5, 9.0)
+    for slot in range(8):
+        _set_look(bank, 3, slot, 1, 9.0)
+    # Vertex 4: nine looks, right only from the fifth on, each stronger; the
+    # nearest look is slot 6, not slot 0.
+    for slot in range(9):
+        _set_look(bank, 4, slot, 4 if slot >= 4 else 6, 2.0 + slot,
+                  range_mm=2000 - 100 * slot if slot <= 6 else 3000)
+    res = hb.multi_look_accuracy(bank, gt)
+    assert res["min_looks"] == 8 and res["vertices"] == 3
+    assert abs(res["nearest_look"] - 2.0 / 3.0) < 1e-12        # vertices 1 and 4
+    assert abs(res["look_mean"] - (7 + 1 + 5) / 25.0) < 1e-12
+    # Evidence = alpha - 1.  Vertex 0: 1 on class 7 against 2 per look on 5.
+    # Vertex 1: 49 on class 2 against 1 per look on 9.  Vertex 4: class 6 gets
+    # 1 + 2 + 3 + 4 = 10 from the first four looks, class 4 gets 5, 6, 7, 8
+    # from the next four (26 after eight looks) and 9 more from the ninth.
+    assert abs(res["fused_2"] - 2.0 / 3.0) < 1e-12
+    assert abs(res["fused_4"] - 2.0 / 3.0) < 1e-12
+    assert res["fused_8"] == 1.0 and res["fused_all"] == 1.0
+    # Nobody qualifies: every value is None.
+    none = hb.multi_look_accuracy(bank, gt, min_looks=10)
+    assert none["vertices"] == 0 and none["fused_all"] is None
+    # A k above the looks a bank can hold is reported as None.
+    wide = hb.multi_look_accuracy(bank, gt, min_looks=8, ks=(2, 32))
+    assert wide["fused_32"] is None and wide["fused_2"] is not None
+
+
+def test_look_spread_known_answer():
+    bank = _bank_dict([2, 3, 1, 0])
+    # Vertex 0: 90 deg apart, 1 m and 2 m: 90 + 45 = 135 either way.
+    _set_look(bank, 0, 0, 1, 5.0, range_mm=1000, direction=(127, 0, 0))
+    _set_look(bank, 0, 1, 1, 5.0, range_mm=2000, direction=(0, 127, 0))
+    # Vertex 1: one direction, ranges 1, 2 and 4 m: 45, 45, 90.
+    for slot, mm in enumerate((1000, 2000, 4000)):
+        _set_look(bank, 1, slot, 1, 5.0, range_mm=mm, direction=(0, 0, -127))
+    _set_look(bank, 2, 0, 1, 5.0)                      # a single look: no spread
+    res = hb.look_spread(bank, chunk=1)
+    assert res["vertices"] == 2
+    assert np.allclose([res["diameter_d"]["p10"], res["diameter_d"]["p90"]],
+                       [90.0 + 4.5, 135.0 - 4.5])
+    assert abs(res["diameter_d"]["median"] - 112.5) < 1e-9
+    # Nearest other look: 135 at vertex 0, (45 + 45 + 45) / 3 at vertex 1.
+    assert abs(res["nearest_look_d"]["median"] - 90.0) < 1e-9
+    assert abs(res["angle_max_deg"]["median"] - 45.0) < 1e-9   # 90 and 0
+    assert abs(res["range_ratio_max"]["median"] - 3.0) < 1e-9  # 2 and 4
+    empty = hb.look_spread(_bank_dict([1, 0]))
+    assert empty["vertices"] == 0 and empty["diameter_d"] is None
+
+
+def test_pick_device():
+    assert hb.pick_device("cuda:0", 3.0, None) == ("cuda:0", "as requested")
+    assert hb.pick_device("cpu", 3.0, 9000)[0] == "cpu"
+    assert hb.pick_device("auto", 3.0, 3072)[0] == "cuda:0"    # exactly 3 GiB
+    assert hb.pick_device("auto", 3.0, 3071)[0] == "cpu"
+    assert hb.pick_device("auto", 3.0, 0)[0] == "cpu"
+    device, why = hb.pick_device("auto", 3.0, None)
+    assert device == "cpu" and "unknown" in why
+    assert hb.pick_device("auto", 0.5, 600)[0] == "cuda:0"
+
+
+def test_command_line_defaults_per_format():
+    saved = os.environ.pop("HELIX_SIM_BANK", None)
+    try:
+        two = hb.parse_args(["--scenes", "s"])
+        assert (two.format, two.frame_step, two.looks, two.device) == (2, 1, 16, "auto")
+        assert two.bank_dir.endswith(os.path.join("helix_sim", "bank2"))
+        one = hb.parse_args(["--scenes", "s", "--format", "1"])
+        assert (one.format, one.frame_step) == (1, 10)
+        assert one.bank_dir.endswith(os.path.join("helix_sim", "bank"))
+        given = hb.parse_args(["--scenes", "s", "--frame-step", "4", "--bank-dir",
+                               "/x/y", "--looks", "8", "--device", "cpu"])
+        assert (given.frame_step, given.bank_dir, given.looks, given.device) == (
+            4, "/x/y", 8, "cpu")
+        os.environ["HELIX_SIM_BANK"] = "/some/where"
+        assert hb.parse_args(["--scenes", "s"]).bank_dir == "/some/where"
+        assert hb.parse_args(["--scenes", "s", "--format", "1"]).bank_dir == "/some/where"
+    finally:
+        os.environ.pop("HELIX_SIM_BANK", None)
+        if saved is not None:
+            os.environ["HELIX_SIM_BANK"] = saved
+
+
+def test_build_never_overwrites_a_bank_of_the_other_format():
+    d, path = _write_v2(_fixture_arrays())
+    os.rename(path, os.path.join(d, "sceneX.bank"))
+    acc = hb.BankAccumulator(2, C)
+    _offer(acc, 0, 30.0, 1.0, _alpha_row([]))
+    hb.write_bank(os.path.join(d, "sceneY.bank"), acc.finalize(), C)
+    before = {name: open(os.path.join(d, name), "rb").read()
+              for name in ("sceneX.bank", "sceneY.bank")}
+    ckpt = os.path.join(d, "fake.pth")                 # only its hash is taken
+    with open(ckpt, "wb") as f:
+        f.write(b"not a checkpoint")
+    # Refused before any model is built, with and without --force.
+    for fmt, scan in (("1", "sceneX"), ("2", "sceneY")):
+        for force in ([], ["--force"]):
+            rc = hb.main(["--format", fmt, "--scenes", scan, "--bank-dir", d,
+                          "--checkpoint", ckpt] + force)
+            assert rc == 3, (fmt, scan, force)
+    for name, blob in before.items():
+        with open(os.path.join(d, name), "rb") as f:
+            assert f.read() == blob, name
+
+
+def test_cpp_fixture_matches_the_python_writer():
+    """test/test_helix_bank2.cpp embeds the bytes of this very bank: the C++
+    reader test is a round trip from the Python writer."""
+    _, path = _write_v2(_fixture_arrays())
+    with open(path, "rb") as f:
+        mine = f.read().hex()
+    cpp = os.path.join(os.path.dirname(_SCRIPTS), "test", "test_helix_bank2.cpp")
+    if not os.path.isfile(cpp):
+        print("  (no test/test_helix_bank2.cpp next to scripts/: not compared)")
+        return
+    with open(cpp, "r") as f:
+        text = f.read()
+    begin = text.index("// BEGIN PYTHON FIXTURE")
+    end = text.index("// END PYTHON FIXTURE")
+    embedded = "".join(part for line in text[begin:end].splitlines()
+                       for part in line.split('"')[1::2])
+    assert embedded == mine, "regenerate the fixture in test/test_helix_bank2.cpp"
+
+
+def fixture_hex_lines(width: int = 96):
+    """The C++ string pieces of the fixture (for regenerating the test)."""
+    _, path = _write_v2(_fixture_arrays())
+    with open(path, "rb") as f:
+        text = f.read().hex()
+    return ['    "%s"' % text[i:i + width] for i in range(0, len(text), width)]
+
+
 def _main() -> int:
     fns = [(n, f) for n, f in sorted(globals().items())
            if n.startswith("test_") and callable(f)]
@@ -502,4 +1138,7 @@ def _main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--print-fixture"]:
+        print("\n".join(fixture_hex_lines()))
+        sys.exit(0)
     sys.exit(_main())
