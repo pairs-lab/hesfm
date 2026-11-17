@@ -2491,6 +2491,48 @@ TEST(HelixPlannerLattice, RandomOrderIsABaselineOverTheSameViewpoints) {
     EXPECT_FALSE(sameList(a, again.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0)));
 }
 
+TEST(HelixPlannerLattice, OptimisticLatticeAndHitWeight) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.lattice_refine = 1000;
+    HelixPlanner known_only(config);
+    HelixPlanStats known_stats;
+    const auto known = known_only.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &known_stats);
+    for (const auto& g : known) {
+        EXPECT_TRUE(s.occ.isFree(g.pose.translation()));
+    }
+    // With unknown viewpoints allowed the lattice grows into unknown space
+    // (through the door), never into an occupied voxel.
+    config.utility.allow_unknown_viewpoint = true;
+    HelixPlanner optimistic(config);
+    HelixPlanStats stats;
+    const auto goals = optimistic.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    EXPECT_GT(stats.num_lattice_positions, known_stats.num_lattice_positions);
+    int in_unknown = 0;
+    for (const auto& g : goals) {
+        EXPECT_FALSE(s.occ.isOccupied(g.pose.translation()));
+        in_unknown += s.occ.isUnknown(g.pose.translation()) ? 1 : 0;
+    }
+    EXPECT_GT(in_unknown, 0);
+
+    // The hit weight scales the hit cells' part of the gain only.
+    HelixPlannerConfig weighted = latticeConfig();
+    weighted.lattice_refine = 1000;
+    weighted.lattice_hit_weight = 0.25;
+    HelixPlanner low(weighted);
+    const HelixWeights& w = weighted.utility.weights;
+    for (const auto& g : low.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)) {
+        const double hit = g.terms.ig - g.terms.ig_unknown;
+        EXPECT_NEAR(g.terms.total,
+                    w.w_ig * (g.terms.ig_unknown + 0.25 * hit) + w.w_sn * g.terms.sn +
+                        w.w_tr * g.terms.tr + w.w_ur * g.terms.ur - w.w_mc * g.terms.mc -
+                        w.w_risk * g.terms.risk - w.w_3d * g.terms.c3d,
+                    1e-12);
+        EXPECT_EQ(g.type, g.terms.ig_unknown >= 0.25 * hit ? Type::FRONTIER
+                                                           : Type::SEMANTIC_UNCERTAINTY);
+    }
+}
+
 TEST(HelixPlannerLattice, UnknownSpaceThatWasLookedAtCountsLess) {
     const Scene s = fullScene();
     HelixPlannerConfig config = latticeConfig();

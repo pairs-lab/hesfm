@@ -778,7 +778,8 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     // switched off its part of the gain is left out.
     const auto finish = [&](HelixCandidate& c) {
         const double unknown_part = config_.enable_p4 ? c.terms.ig_unknown : 0.0;
-        const double hit_part = config_.enable_p3 ? (c.terms.ig - c.terms.ig_unknown) : 0.0;
+        const double hit_part =
+            config_.enable_p3 ? config_.lattice_hit_weight * (c.terms.ig - c.terms.ig_unknown) : 0.0;
         c.type = (!config_.enable_p3 || (config_.enable_p4 && unknown_part >= hit_part))
                      ? HelixGoalType::FRONTIER
                      : HelixGoalType::SEMANTIC_UNCERTAINTY;
@@ -805,6 +806,38 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         position.z() = z;
         robot_on_grid = robot_on_grid || (position - robot_pose.translation()).norm() < 0.5 * res;
         positions.push_back(position);
+    }
+    if (utility_.config().allow_unknown_viewpoint && !positions.empty()) {
+        // Optimistic: grid positions in unknown space within 1 m (in x and
+        // y) of a known-free grid position.
+        std::set<std::pair<int, int>> known;
+        for (const Eigen::Vector3d& p : positions) {
+            const HelixOccupancy::Key key = occ->keyOf(p);
+            known.insert({key.x, key.y});
+        }
+        const int reach = std::max(1, static_cast<int>(std::lround(1.0 / (step * res))));
+        std::set<std::pair<int, int>> added;
+        for (const auto& cell : known) {
+            for (int dx = -reach; dx <= reach; ++dx) {
+                for (int dy = -reach; dy <= reach; ++dy) {
+                    const std::pair<int, int> at(cell.first + dx * step, cell.second + dy * step);
+                    if (known.count(at) != 0 || added.count(at) != 0) {
+                        continue;
+                    }
+                    HelixOccupancy::Key key;
+                    key.x = at.first;
+                    key.y = at.second;
+                    key.z = layer;
+                    if (occ->state(key) != HelixOccState::UNKNOWN) {
+                        continue;
+                    }
+                    added.insert(at);
+                    Eigen::Vector3d position = occ->centerOf(key);
+                    position.z() = z;
+                    positions.push_back(position);
+                }
+            }
+        }
     }
     if (!robot_on_grid) {
         positions.push_back(robot_pose.translation());

@@ -274,6 +274,9 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "rate_utility") ok = parseValue(value, p.rate_utility);
     else if (key == "enable_lattice") ok = parseValue(value, p.enable_lattice);
     else if (key == "lattice_random") ok = parseValue(value, p.lattice_random);
+    else if (key == "lattice_hit_weight") {
+        ok = parseValue(value, p.lattice_hit_weight) && p.lattice_hit_weight >= 0.0;
+    }
     else if (key == "lattice_spacing") {
         ok = parseValue(value, p.lattice_spacing) && p.lattice_spacing > 0.0;
     }
@@ -444,7 +447,8 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"lattice\": {\"enabled\": " << (p.enable_lattice ? "true" : "false")
       << ", \"spacing\": " << fixed(p.lattice_spacing, 3)
       << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine
-      << ", \"random\": " << (p.lattice_random ? "true" : "false") << "}"
+      << ", \"random\": " << (p.lattice_random ? "true" : "false")
+      << ", \"hit_weight\": " << fixed(p.lattice_hit_weight, 4) << "}"
       << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)
       << ", \"unknown_memory_cell\": " << fixed(p.unknown_memory_cell, 3)
       << ", \"max_distance\": " << fixed(u.max_distance, 3)

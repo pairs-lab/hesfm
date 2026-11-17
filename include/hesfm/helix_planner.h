@@ -156,13 +156,21 @@ struct HelixPlannerConfig {
     /// the hit cells give the semantic-uncertainty part of IG and the unknown
     /// rays the frontier part; a goal is named after the larger part. With
     /// enable_p3 (enable_p4) off that part of IG is left out. Needs a
-    /// free-space layer; without one the rings are used.
+    /// free-space layer; without one the rings are used. With
+    /// utility.allow_unknown_viewpoint the lattice also holds the positions
+    /// in unknown space within 1 m of the known-free ones (an optimistic
+    /// planner: whoever executes the goal must refuse what cannot be
+    /// reached, and blockGoalTarget() then removes the position).
     bool enable_lattice = false;
     double lattice_spacing = 0.5;  ///< [m]
     int lattice_yaws = 8;          ///< headings per position
     /// The best lattice_refine candidates of a first pass (frame at the
     /// viewpoint only) are scored again with the frames along the move.
     int lattice_refine = 40;
+    /// Weight of the hit cells' part of IG (the semantic-uncertainty part)
+    /// against the unknown rays' part in a lattice goal: below 1 the planner
+    /// first goes where space is still unknown.
+    double lattice_hit_weight = 1.0;
     /// Baseline: rank the valid lattice viewpoints in a pseudo-random order
     /// (a function of setLatticeSeed() and the viewpoint) instead of by
     /// gain. The same viewpoints, no gain model.
