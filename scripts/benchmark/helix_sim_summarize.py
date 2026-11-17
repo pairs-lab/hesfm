@@ -14,7 +14,14 @@ Reads every result JSON under one or more roots (the layout written by
 2. when two policies share (scan, start, seed): the paired difference
    ``policy - reference`` of Cov.Rate, Cov.Rate without zero-path frames,
    EpAUC, final C_s, the time-axis AUC and the pooled mIoU, with a 95 %
-   interval.
+   interval;
+3. for results of the mission-time protocol (they carry
+   ``final.cov_time_auc``): the two primary metrics of experiment 2, (A) the
+   final pooled mIoU and (B) the coverage AUC over simulated time, per group
+   and as paired rows with Holm-adjusted p-values, and the map-quality
+   checkpoints (``final.quality_at_time``) as columns;
+4. with ``--clock-sweep``: the coverage-time AUC of the saved episodes
+   rescored under other clocks.
 
 Conventions
 -----------
@@ -79,6 +86,40 @@ Conventions
   room; the statistic is the mean over the drawn starts (for the pooled mIoU
   the confusion matrices of the drawn starts are re-summed). The interval is
   the 2.5-97.5 percentile range. Seeded. It under-covers with few rooms.
+* Mission-time protocol. ``budget_time`` is a completed stop. CovTimeAUC =
+  ``final.cov_time_auc``, the tool's (1/T) integral of C_s over the simulated
+  time 0..T with T = the time budget of the result (``final.time_range_s``);
+  it is the time AUC above when ``--time-horizon`` equals T. time s, turn rad
+  and motions are ``executor.sim_time``, ``executor.turn`` and
+  ``executor.motions``; acc obs is the mean of ``final.acc_observed``.
+* Quality checkpoints: for every checkpoint time t of ``final.quality_at_time``
+  the pooled mIoU of the maps at t (the confusion matrices of the checkpoint
+  summed over the episodes, unobserved = wrong, and observed only), the mean
+  accuracy on observed voxels, the mean vacuity (k: an unobserved voxel counts
+  1) and the mean C_s at t (``final.c_s_at_time``).
+* Holm (``--ci t`` only). Every paired row gets a two-sided p-value: the
+  paired t test on the per-room mean differences (t = mean of the room means /
+  its standard error, df = rooms - 1); for the pooled mIoU, t = the pooled
+  difference / its jackknife standard error over rooms, df = rooms - 1 (the
+  test that matches its interval). For each primary metric (miou_pooled,
+  cov_time_auc) the rows that compare against the same reference group form
+  one family, and their p-values are Holm-adjusted: sorted ascending, p(i)
+  times (m - i + 1), made monotone, capped at 1. ``--holm POLICY[:TAG] ...``
+  restricts the families to these comparisons (the baseline comparisons a
+  protocol names); the output states every family.
+* ``--clock-sweep [NAME:OVERHEAD_S:SPEED:YAW_RATE[:PLAN] ...]`` rescores the
+  saved episodes under other clocks: the time of a frame becomes motions x
+  OVERHEAD_S + path / SPEED + turn / YAW_RATE + planning cycles x PLAN, from
+  the step and cycle logs (a frame's ``noise_key[0]`` is its planning step;
+  motions = the turns of the start panorama, the executed goals and the
+  fallback rotations). PLAN is seconds per planning cycle (default 0) or the
+  word ``measured``: the episode's median measured planning time. The AUC is
+  taken over 0..T of each result. The episodes are NOT flown again: they were
+  flown and cut under the protocol clock, only their time axis changes.
+  Without a list: none:0:2.32:2.35 still:2.92:3.92:1.16 first:0:0.5:0.6
+  planning:2.12:2.32:2.35:measured. The column ``protocol`` of the sweep is
+  the same rescoring with each result's own clock: it must reproduce
+  CovTimeAUC, and the largest difference to the logged frame times is printed.
 * The reference of a pair: ``--reference POLICY[:TAG]``. With a TAG (empty =
   untagged) every group is paired with POLICY of that grid label. Without
   one: POLICY with the group's own label if it exists (and is not the group
@@ -108,6 +149,8 @@ Usage
         [--reference helix_full[:TAG]] [--ci t|bootstrap] [--bootstrap 2000]
         [--seed 0] [--common-units] [--time-horizon 120]
         [--group-key dotted.path ...] [--episode-table]
+        [--holm POLICY[:TAG] ...]
+        [--clock-sweep [NAME:OVERHEAD_S:SPEED:YAW_RATE[:PLAN] ...]]
 """
 
 from __future__ import annotations
@@ -127,20 +170,33 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pool_folds import iou_from  # noqa: E402
 
 MANIFEST_NAME = "grid_manifest.tsv"
-BUDGET_STOPS = ("budget_path", "budget_steps", "trajectory_end")
+BUDGET_STOPS = ("budget_path", "budget_time", "budget_steps", "trajectory_end")
 # Stops of a completed episode: a budget, the end of a replay, or nothing left
 # to explore.
 COMPLETED_STOPS = BUDGET_STOPS + ("no_goal",)
-PAIR_METRICS = ("cov_rate", "cov_rate_no_zero_path", "ep_auc", "c_s", "time_auc")
+PAIR_METRICS = ("cov_rate", "cov_rate_no_zero_path", "ep_auc", "c_s", "time_auc",
+                "cov_time_auc")
 POOLED_METRIC = "miou_pooled"
+# The two primary metrics of experiment 2 (the mission-time protocol): (A) the
+# final pooled mIoU and (B) the coverage AUC over simulated time. Their paired
+# rows get Holm-adjusted p-values.
+PRIMARY_METRICS = (POOLED_METRIC, "cov_time_auc")
 DEFAULT_TIME_HORIZON = 120.0
+# --clock-sweep without a list (amendment R1): no per-motion term; the clock
+# until the UAV is also still; the clock of the first protocol; the protocol
+# clock with the measured planning time charged.
+DEFAULT_CLOCK_SWEEP = ("none:0:2.32:2.35", "still:2.92:3.92:1.16", "first:0:0.5:0.6",
+                       "planning:2.12:2.32:2.35:measured")
+SWEEP_PREFIX = "sweep:"
 # Per-episode numbers of the shared layers that get a group mean.
 LAYER_METRICS = ("ate", "final_drift", "landmarks", "max_landmark_var", "lc_events",
                  "robot_corrections", "fallbacks", "plan_ms_median", "drift_at_5",
                  "drift_at_10", "drift_at_20", "lm_one_to_one", "instances_seen")
 # Per-episode numbers of the protocol amendments that get a group mean.
 EXTRA_METRICS = ("floor", "time_auc", "ap_vacuity", "misclass_rate", "cov_rate_no_zero_path",
-                 "zero_path_c_s_gain")
+                 "zero_path_c_s_gain",
+                 # the mission-time protocol (absent in results written before it)
+                 "cov_time_auc", "sim_time", "turn_rad", "motions", "acc_observed")
 # The protocol switches of a result: (name, dotted path, value when absent =
 # the behaviour before the switch existed, or None when unknown). Results that
 # differ in one of them are never grouped or paired together.
@@ -151,7 +207,17 @@ PROTOCOL_KEYS = (
     ("no_goal", "executor_config.no_goal_stop", False),
     ("max_range", "layers.free_space.carve_max_range", False),
     ("no_return", "layers.free_space.carve_no_return", None),
+    # The time budget and the clock (absent = the first protocol: no time
+    # budget, no per-motion overhead, 0.5 m/s, 0.6 rad/s, 2 s per plan).
+    ("T", "budget.time_s", 0.0),
+    ("overhead", "executor_config.goal_overhead", 0.0),
+    ("v", "executor_config.speed", 0.5),
+    ("w", "executor_config.yaw_rate", 0.6),
+    ("plan", "executor_config.plan_time", 2.0),
 )
+# How many of them the label always prints; the rest (the time budget and the
+# clock) only when they are not the first protocol's.
+PROTOCOL_KEYS_ALWAYS = 6
 
 # Extra grouping keys looked for in a result: (column name, dotted path).
 DEFAULT_GROUP_KEYS = (
@@ -284,6 +350,143 @@ def time_axis_auc(result_path: str, horizon: float = DEFAULT_TIME_HORIZON) -> Op
     return curve_average(times, values, horizon, 0.0)
 
 
+def parse_clock_spec(text: str) -> Dict[str, Any]:
+    """``name:overhead_s:speed:yaw_rate[:plan]`` -> a clock. ``plan`` is the
+    charge per planning cycle [s] (default 0) or ``measured``. Raises
+    ValueError for anything else."""
+    parts = text.split(":")
+    if len(parts) not in (4, 5) or not parts[0]:
+        raise ValueError(f"clock spec {text!r}: want name:overhead_s:speed:yaw_rate[:plan]")
+    try:
+        overhead, speed, yaw_rate = (float(x) for x in parts[1:4])
+        plan: Any = 0.0
+        if len(parts) == 5:
+            plan = "measured" if parts[4] == "measured" else float(parts[4])
+    except ValueError:
+        raise ValueError(f"clock spec {text!r}: overhead_s, speed, yaw_rate and plan are "
+                         "numbers (plan may be the word measured)") from None
+    numbers = [overhead, speed, yaw_rate] + ([plan] if plan != "measured" else [])
+    if not all(math.isfinite(x) for x in numbers) or overhead < 0.0 or not speed > 0.0 or \
+            not yaw_rate > 0.0 or (plan != "measured" and plan < 0.0):
+        raise ValueError(f"clock spec {text!r}: want overhead_s >= 0, speed > 0, "
+                         "yaw_rate > 0, plan >= 0")
+    return {"name": parts[0], "overhead": overhead, "speed": speed, "yaw_rate": yaw_rate,
+            "plan": plan}
+
+
+def clock_label(clock: Dict[str, Any]) -> str:
+    plan = clock["plan"]
+    plan_text = "measured" if plan == "measured" else f"{plan:g} s"
+    return (f"{clock['overhead']:g} s per motion + path / {clock['speed']:g} m/s + turn / "
+            f"{clock['yaw_rate']:g} rad/s + {plan_text} per planning cycle")
+
+
+def _read_jsonl(path: str) -> Optional[List[Dict[str, Any]]]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        return None
+
+
+def frame_axes(frames: Sequence[Dict[str, Any]], cycles: Sequence[Dict[str, Any]]
+               ) -> Tuple[List[float], List[float], List[int], List[int]]:
+    """Per frame of a step log: the path [m], the turn [rad], the motions and
+    the planning cycles that are on the clock when the frame is taken. A
+    frame's ``noise_key[0]`` is its planning step (0 = the start panorama);
+    inside a step the turn grows with the arc as the executor turns (a step
+    that moves 0 m turns before its frame). The panorama of N > 1 frames is N
+    motions that turn 2 pi in all: frame k has k of them behind it, the turn
+    back to the start yaw is charged before the first planning step."""
+    by_step = {int(c["step"]): c for c in cycles}
+    order = sorted(by_step)
+    panorama = sum(1 for f in frames if f.get("type") == "panorama")
+    pano_turn = 2.0 * math.pi if panorama > 1 else 0.0
+    pano_motions = panorama if panorama > 1 else 0
+    turn_before: Dict[int, float] = {}
+    path_before: Dict[int, float] = {}
+    index: Dict[int, int] = {}
+    turned, path_end = pano_turn, 0.0
+    for i, step in enumerate(order):
+        turn_before[step], path_before[step], index[step] = turned, path_end, i
+        turned += abs(float(by_step[step].get("turn", 0.0)))
+        path_end = float(by_step[step].get("path_length", path_end))
+    path, turn, motions, planned = [], [], [], []
+    k = 0
+    for f in frames:
+        if f.get("type") == "panorama":
+            path.append(0.0)
+            turn.append(k * (2.0 * math.pi / panorama) if panorama > 1 else 0.0)
+            motions.append(k if panorama > 1 else 0)
+            planned.append(0)
+            k += 1
+            continue
+        step = int(f["noise_key"][0])
+        cycle = by_step.get(step)
+        if cycle is None:  # the start frame without a panorama
+            path.append(float(f.get("path_length", 0.0)))
+            turn.append(0.0)
+            motions.append(0)
+            planned.append(0)
+            continue
+        move = float(cycle.get("move_length", 0.0))
+        arc = float(f["path_length"]) - path_before[step]
+        share = min(max(arc / move, 0.0), 1.0) if move > 1e-9 else 1.0
+        path.append(float(f["path_length"]))
+        turn.append(turn_before[step] + share * abs(float(cycle.get("turn", 0.0))))
+        motions.append(pano_motions + index[step] + 1)
+        planned.append(index[step] + 1)
+    return path, turn, motions, planned
+
+
+def clock_times(axes: Tuple[Sequence[float], Sequence[float], Sequence[int], Sequence[int]],
+                overhead: float, speed: float, yaw_rate: float, plan: float) -> List[float]:
+    """Simulated time of every frame under a clock."""
+    path, turn, motions, planned = axes
+    return [m * overhead + p / speed + t / yaw_rate + n * plan
+            for p, t, m, n in zip(path, turn, motions, planned)]
+
+
+def clock_sweep_of(result_path: str, clocks: Sequence[Dict[str, Any]], horizon: float,
+                   own_clock: Dict[str, float], plan_ms_median: Optional[float]
+                   ) -> Optional[Dict[str, Any]]:
+    """The coverage-time AUC of one saved episode under each clock, from its
+    step and cycle logs: {SWEEP_PREFIX + name: AUC}, plus "sweep:protocol"
+    (the same rescoring with the episode's own clock, a check) and
+    "sweep_time_error" (the largest difference between that rescoring and the
+    logged frame times [s]). None without the logs. A ``measured`` planning
+    charge needs the measured planning times; without them that clock is
+    None."""
+    if not result_path.endswith(".json"):
+        return None
+    stem = result_path[:-len(".json")]
+    frames = _read_jsonl(stem + ".steps.jsonl")
+    cycles = _read_jsonl(stem + ".cycles.jsonl")
+    if not frames or cycles is None:
+        return None
+    try:
+        axes = frame_axes(frames, cycles)
+        c_s = [float(f["c_s"]) for f in frames]
+        logged = [float(f["sim_time"]) for f in frames]
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    own = clock_times(axes, own_clock["overhead"], own_clock["speed"], own_clock["yaw_rate"],
+                      own_clock["plan"])
+    out: Dict[str, Any] = {
+        SWEEP_PREFIX + "protocol": curve_average(own, c_s, horizon, 0.0),
+        "sweep_time_error": max(abs(a - b) for a, b in zip(own, logged)),
+        "sweep_frames": len(frames),
+    }
+    for clock in clocks:
+        plan = clock["plan"]
+        if plan == "measured":
+            plan = None if plan_ms_median is None else plan_ms_median / 1000.0
+        out[SWEEP_PREFIX + clock["name"]] = None if plan is None else curve_average(
+            clock_times(axes, clock["overhead"], clock["speed"], clock["yaw_rate"], plan),
+            c_s, horizon, 0.0)
+    return out
+
+
 def at_robot_rejections(doc: Dict[str, Any]) -> Optional[int]:
     """Candidates a HELIX planner dropped as the robot's own pose, over all
     tiers and planning steps; None for a policy or a result without them."""
@@ -399,6 +602,20 @@ def episode_of(doc: Dict[str, Any], path: str,
         "zero_path_c_s_gain": final.get("zero_path_c_s_gain"),
         "zero_path_frames": final.get("zero_path_frames"),
         "protocol": protocol_of(doc),
+        # the mission-time protocol (absent in results written before it)
+        "cov_time_auc": final.get("cov_time_auc"),
+        "time_range": final.get("time_range_s"),
+        "c_s_at_time": final.get("c_s_at_time") or {},
+        "quality": final.get("quality_at_time") or [],
+        "sim_time": _get(doc, "executor.sim_time", final.get("sim_time")),
+        "turn_rad": _get(doc, "executor.turn"),
+        "motions": _get(doc, "executor.motions"),
+        "acc_observed": final.get("acc_observed"),
+        "budget_time_s": _get(doc, "budget.time_s"),
+        "clock": {"overhead": _get(doc, "executor_config.goal_overhead", 0.0),
+                  "speed": _get(doc, "executor_config.speed", 0.5),
+                  "yaw_rate": _get(doc, "executor_config.yaw_rate", 0.6),
+                  "plan": _get(doc, "executor_config.plan_time", 2.0)},
     }
 
 
@@ -415,7 +632,11 @@ def protocol_label(protocol: Tuple) -> str:
         if isinstance(value, float) and value == int(value):
             return str(int(value))
         return "?" if value is None else str(value)
-    return ",".join(f"{name}={text(v)}" for (name, _, _), v in zip(PROTOCOL_KEYS, protocol))
+    shown = list(zip(PROTOCOL_KEYS, protocol))
+    # The time budget and the clock: only when they are not the first protocol's.
+    if all(value == default for (_, _, default), value in shown[PROTOCOL_KEYS_ALWAYS:]):
+        shown = shown[:PROTOCOL_KEYS_ALWAYS]
+    return ",".join(f"{name}={text(v)}" for (name, _, _), v in shown)
 
 
 def read_manifests(roots: Sequence[str]) -> List[Dict[str, str]]:
@@ -562,6 +783,54 @@ def pooled_miou(episodes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+def quality_times(episodes: Sequence[Dict[str, Any]]) -> List[float]:
+    """The checkpoint times of ``final.quality_at_time`` in the episodes, sorted."""
+    return sorted({float(q["t"]) for ep in episodes for q in ep.get("quality", [])
+                   if isinstance(q, dict) and isinstance(q.get("t"), (int, float))})
+
+
+def quality_key(t: float, name: str) -> str:
+    """Column of a checkpoint number, e.g. ``q30_miou_pooled``."""
+    return f"q{t:g}_{name}"
+
+
+def quality_columns(times: Sequence[float]) -> List[str]:
+    return [quality_key(t, name) for t in times
+            for name in ("n", "miou_pooled", "miou_pooled_observed", "acc_observed_mean",
+                         "vacuity_mean", "c_s_mean")]
+
+
+def quality_of_group(episodes: Sequence[Dict[str, Any]], times: Sequence[float]
+                     ) -> Dict[str, Any]:
+    """The checkpoint columns of one group: at every time the pooled mIoU of
+    the maps at the checkpoint (confusion matrices summed over the episodes),
+    the mean accuracy on observed voxels, the mean vacuity and the mean C_s
+    of the coverage curve at that time."""
+    row: Dict[str, Any] = {}
+    for t in times:
+        at: List[Dict[str, Any]] = []
+        acc, vacuity, c_s = [], [], []
+        for ep in episodes:
+            for q in ep.get("quality", []):
+                if isinstance(q, dict) and q.get("t") is not None and float(q["t"]) == t:
+                    at.append({"path": ep["path"], "confusion": q.get("confusion"),
+                               "unobserved_gt": q.get("unobserved_gt"),
+                               "miou_classes": ep.get("miou_classes")})
+                    acc.append(q.get("acc_observed"))
+                    vacuity.append(q.get("mean_vacuity"))
+                    break
+            # The curve at t, as the tool wrote it (keys with one decimal).
+            c_s.append((ep.get("c_s_at_time") or {}).get(f"{t:.1f}"))
+        pooled = pooled_miou(at)
+        row[quality_key(t, "n")] = pooled["episodes_pooled"]
+        row[quality_key(t, "miou_pooled")] = pooled["miou"]
+        row[quality_key(t, "miou_pooled_observed")] = pooled["miou_observed"]
+        row[quality_key(t, "acc_observed_mean")] = mean_std(acc)[0]
+        row[quality_key(t, "vacuity_mean")] = mean_std(vacuity)[0]
+        row[quality_key(t, "c_s_mean")] = mean_std(c_s)[0]
+    return row
+
+
 def _tag_of(key: Tuple, extras: Sequence[str]) -> str:
     """The grid label of a group key, "-" when untagged or without a tag column."""
     if "tag" not in extras:
@@ -579,6 +848,8 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
     groups: Dict[Tuple, List[Dict[str, Any]]] = {}
     for ep in episodes:
         groups.setdefault(group_key(ep, extras), []).append(ep)
+    times = quality_times(episodes)
+    sweep_names = sorted({k for ep in episodes for k in ep if k.startswith(SWEEP_PREFIX)})
     missing_count: Dict[Tuple, int] = {}
     for row in missing:
         policy, model = row.get("policy", "?"), row.get("semantic", "?")
@@ -599,7 +870,7 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
         row["n"] = len(eps)
         row["rooms"] = len({e["room"] for e in eps})
         for metric in (("cov_rate", "ep_auc", "c_s", "path_m", "steps", "wall_s") +
-                       LAYER_METRICS + EXTRA_METRICS):
+                       LAYER_METRICS + EXTRA_METRICS + tuple(sweep_names)):
             mean, std, count = mean_std([e.get(metric) for e in eps])
             row[metric + "_mean"] = mean
             row[metric + "_std"] = std
@@ -616,6 +887,8 @@ def summarize_groups(episodes: Sequence[Dict[str, Any]],
         row["miou_pooled_observed"] = pooled["miou_observed"]
         row["acc_pooled"] = pooled["acc"]
         row["miou_classes"] = pooled["classes"]
+        row["budget_time"] = sum(1 for e in eps if e["stop"] == "budget_time")
+        row.update(quality_of_group(eps, times))
         rows.append(row)
     return rows
 
@@ -728,6 +1001,108 @@ def jackknife_t_interval(point: float, leave_one_out: Sequence[float],
     se = math.sqrt((x.size - 1) / x.size * float(np.sum((x - x.mean()) ** 2)))
     half = t_quantile(0.5 + 0.5 * level, x.size - 1) * se
     return point - half, point + half
+
+
+def t_test_p(t: float, df: float) -> float:
+    """Two-sided p-value of a Student t statistic (nan when undefined)."""
+    if df is None or df < 1 or t is None or math.isnan(t):
+        return float("nan")
+    if math.isinf(t):
+        return 0.0
+    return min(1.0, max(0.0, 2.0 * (1.0 - t_cdf(abs(t), df))))
+
+
+def paired_t_test(room_values: Sequence[float]) -> Tuple[float, float]:
+    """(t, two-sided p) of the paired t test on per-room mean differences:
+    t = mean / (sample std / sqrt(rooms)), df = rooms - 1. (nan, nan) with
+    fewer than 2 rooms; all rooms equal: (+-inf, 0) for a non-zero mean and
+    (nan, nan) for zero."""
+    x = np.asarray(list(room_values), dtype=np.float64)
+    if x.size < 2:
+        return float("nan"), float("nan")
+    mean, se = float(x.mean()), float(x.std(ddof=1)) / math.sqrt(x.size)
+    if se == 0.0:
+        if mean == 0.0:
+            return float("nan"), float("nan")
+        return math.copysign(float("inf"), mean), 0.0
+    t = mean / se
+    return t, t_test_p(t, x.size - 1)
+
+
+def jackknife_t_test(point: float, leave_one_out: Sequence[float]) -> Tuple[float, float]:
+    """(t, two-sided p) of ``point`` against zero with the jackknife standard
+    error of the leave-one-room-out values, df = rooms - 1: the test whose
+    95 % acceptance region is ``jackknife_t_interval``."""
+    x = np.asarray(list(leave_one_out), dtype=np.float64)
+    if x.size < 2:
+        return float("nan"), float("nan")
+    se = math.sqrt((x.size - 1) / x.size * float(np.sum((x - x.mean()) ** 2)))
+    if se == 0.0:
+        if point == 0.0:
+            return float("nan"), float("nan")
+        return math.copysign(float("inf"), point), 0.0
+    t = point / se
+    return t, t_test_p(t, x.size - 1)
+
+
+def holm(p_values: Sequence[float]) -> List[float]:
+    """Holm-adjusted p-values, in the order given: with the p-values sorted
+    ascending, p(i) (m - i + 1), i = 1 .. m, made non-decreasing and capped
+    at 1."""
+    m = len(p_values)
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [0.0] * m
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * p_values[i]))
+        adjusted[i] = running
+    return adjusted
+
+
+def comparison_name(row: Dict[str, Any], extras: Sequence[str]) -> str:
+    """``policy[:tag]`` of a paired row."""
+    tag = row.get("tag") if "tag" in extras else None
+    return row["policy"] + (f":{tag}" if tag not in (None, "-") else "")
+
+
+def holm_adjust(pairs: List[Dict[str, Any]], extras: Sequence[str],
+                metrics: Sequence[str] = PRIMARY_METRICS,
+                only: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    """Holm-adjust the p-values of the paired rows of each metric in
+    ``metrics``, per family = the rows that compare against the same
+    reference group (reference policy and label, model, the other extra
+    columns). ``only`` (``policy`` or ``policy:tag`` names) restricts the
+    families to these comparisons. Sets ``p_holm``, ``holm_m`` and
+    ``holm_family`` on the rows of a family; returns one record per family:
+    metric, reference, the comparisons, m."""
+    wanted = None if not only else set(only)
+    families: Dict[Tuple, List[Dict[str, Any]]] = {}
+    for row in pairs:
+        if row["metric"] not in metrics:
+            continue
+        p = row.get("p_value")
+        if p is None or (isinstance(p, float) and math.isnan(p)):
+            continue
+        name = comparison_name(row, extras)
+        if wanted is not None and name not in wanted and row["policy"] not in wanted:
+            continue
+        block = tuple(str(row.get(k, "-")) for k in extras if k != "tag")
+        key = (row["metric"], row["reference"], row.get("reference_tag", "-"), row["model"]) + block
+        families.setdefault(key, []).append(row)
+    records = []
+    for key in sorted(families, key=str):
+        rows = families[key]
+        adjusted = holm([float(r["p_value"]) for r in rows])
+        reference = key[1] + (f":{key[2]}" if key[2] not in (None, "-") else "")
+        label = f"{key[0]} vs {reference}"
+        for row, p in zip(rows, adjusted):
+            row["p_holm"] = p
+            row["holm_m"] = len(rows)
+            row["holm_family"] = label
+        records.append({"metric": key[0], "reference": reference, "model": key[3],
+                        "block": key[4:], "m": len(rows),
+                        "comparisons": [comparison_name(r, extras) for r in rows]})
+    return records
 
 
 def hierarchical_bootstrap(values_by_room: Dict[str, Dict[Any, float]], replicates: int,
@@ -886,20 +1261,24 @@ def paired_differences(episodes: Sequence[Dict[str, Any]], reference: str = "hel
             for (scan, start, s), d in diffs.items():
                 by_room.setdefault(room_of(scan), []).append(d)
                 by_start.setdefault(room_of(scan), {}).setdefault((scan, start), []).append(d)
+            t_stat, p_value = None, None
             if ci == "bootstrap":
                 values = {room: {st: float(np.mean(v)) for st, v in starts.items()}
                           for room, starts in by_start.items()}
                 mean, lo, hi = hierarchical_bootstrap(values, replicates, seed)
             else:
                 mean = float(np.mean(list(diffs.values())))
-                lo, hi = t_interval([float(np.mean(v)) for v in by_room.values()])
+                room_means = [float(np.mean(v)) for v in by_room.values()]
+                lo, hi = t_interval(room_means)
+                t_stat, p_value = paired_t_test(room_means)
             rows.append(_pair_row(
                 key, ref_key, extras, metric, pairs=len(diffs), rooms=len(by_room),
                 starts=sum(len(v) for v in by_start.values()), diff_mean=mean, ci_lo=lo,
                 ci_hi=hi, replicates=replicates if ci == "bootstrap" else None,
                 seed=seed if ci == "bootstrap" else None, ci_method=ci,
                 df=len(by_room) - 1 if ci == "t" and len(by_room) >= 2 else None,
-                wins=sum(1 for d in diffs.values() if d > 0)))
+                wins=sum(1 for d in diffs.values() if d > 0), t_stat=t_stat,
+                p_value=p_value))
         if pooled:
             row = _pooled_pair(key, ref_key, extras, mine, theirs, shared, ci, replicates, seed)
             if row is not None:
@@ -926,17 +1305,21 @@ def _pooled_pair(key, ref_key, extras, mine, theirs, shared, ci, replicates, see
         scan, start, _ = unit
         rooms.setdefault(room_of(scan), []).append(unit)
         starts.setdefault(room_of(scan), {}).setdefault((scan, start), []).append(unit)
+    t_stat, p_value = None, None
     if ci == "bootstrap":
         lo, hi = hierarchical_bootstrap_pooled(starts, difference, replicates, seed)
     else:
         # Centred on the pooled difference (verifier V3): the jackknife over rooms.
-        lo, hi = jackknife_t_interval(
-            point, [difference([u for u in units if room_of(u[0]) != room]) for room in rooms])
+        leave_one_out = [difference([u for u in units if room_of(u[0]) != room])
+                         for room in rooms] if len(rooms) >= 2 else []
+        lo, hi = jackknife_t_interval(point, leave_one_out)
+        t_stat, p_value = jackknife_t_test(point, leave_one_out)
     return _pair_row(key, ref_key, extras, POOLED_METRIC, pairs=len(units), rooms=len(rooms),
                      starts=sum(len(v) for v in starts.values()), diff_mean=point, ci_lo=lo,
                      ci_hi=hi, replicates=replicates if ci == "bootstrap" else None,
                      seed=seed if ci == "bootstrap" else None, ci_method=ci,
-                     df=len(rooms) - 1 if ci == "t" and len(rooms) >= 2 else None, wins=None)
+                     df=len(rooms) - 1 if ci == "t" and len(rooms) >= 2 else None, wins=None,
+                     t_stat=t_stat, p_value=p_value)
 
 
 # -----------------------------------------------------------------------------
@@ -986,6 +1369,63 @@ def format_groups(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
                      _pm(r, "floor"), _pm(r, "zero_path_c_s_gain"), _pm(r, "time_auc"),
                      _pm(r, "ap_vacuity"), _num(r["misclass_rate_mean"]), _pm(r, "wall_s", 1)])
     return format_aligned(header, body)
+
+
+def format_time_protocol(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
+    """The primary metrics of the mission-time protocol and its clock numbers
+    (groups whose results carry ``final.cov_time_auc``)."""
+    header = (["policy", "model"] + list(extras) +
+              ["N", "rooms", "mIoU pooled (A)", "CovTimeAUC (B)", "C_s end", "acc obs",
+               "time s", "path m", "turn rad", "motions", "steps", "budget_time", "no_goal",
+               "stuck"])
+    body = []
+    for r in rows:
+        if not r.get("cov_time_auc_n"):
+            continue
+        body.append([r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras] +
+                    [str(r["n"]), str(r["rooms"]), _num(r["miou_pooled"]),
+                     _pm(r, "cov_time_auc"), _pm(r, "c_s"), _pm(r, "acc_observed"),
+                     _pm(r, "sim_time", 1), _pm(r, "path_m", 2), _pm(r, "turn_rad", 1),
+                     _pm(r, "motions", 1), _pm(r, "steps", 1), str(r.get("budget_time", 0)),
+                     str(r["no_goal"]), str(r["stuck"])])
+    return format_aligned(header, body) if body else ""
+
+
+def format_quality(rows: Sequence[Dict[str, Any]], extras: Sequence[str],
+                   times: Sequence[float]) -> str:
+    """The quality checkpoints as columns: per checkpoint time the pooled
+    mIoU (unobserved = wrong), the mean accuracy on observed voxels, the mean
+    vacuity and the mean C_s."""
+    header = ["policy", "model"] + list(extras) + ["N"]
+    for t in times:
+        header += [f"mIoU@{t:g}s", f"acc obs@{t:g}s", f"vacuity@{t:g}s", f"C_s@{t:g}s"]
+    body = []
+    for r in rows:
+        if not any(r.get(quality_key(t, "n")) for t in times):
+            continue
+        line = [r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras] + [str(r["n"])]
+        for t in times:
+            line += [_num(r.get(quality_key(t, "miou_pooled"))),
+                     _num(r.get(quality_key(t, "acc_observed_mean"))),
+                     _num(r.get(quality_key(t, "vacuity_mean"))),
+                     _num(r.get(quality_key(t, "c_s_mean")))]
+        body.append(line)
+    return format_aligned(header, body) if body else ""
+
+
+def format_sweep(rows: Sequence[Dict[str, Any]], extras: Sequence[str],
+                 names: Sequence[str]) -> str:
+    """Coverage-time AUC per group under each clock of the sweep."""
+    header = (["policy", "model"] + list(extras) + ["N", "CovTimeAUC (tool)"] +
+              [name for name in names])
+    body = []
+    for r in rows:
+        if not any(r.get(SWEEP_PREFIX + name + "_n") for name in names):
+            continue
+        body.append([r["policy"], r["model"]] + [str(r.get(k, "-")) for k in extras] +
+                    [str(r["n"]), _pm(r, "cov_time_auc")] +
+                    [_pm(r, SWEEP_PREFIX + name) for name in names])
+    return format_aligned(header, body) if body else ""
 
 
 def format_layers(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
@@ -1070,16 +1510,25 @@ def _interval(r: Dict[str, Any]) -> str:
     return f"[{lo:+.4f}, {hi:+.4f}]"
 
 
+def _p(value: Any) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "-"
+    return f"{value:.4f}" if value >= 0.0001 else f"{value:.1e}"
+
+
 def format_pairs(rows: Sequence[Dict[str, Any]], extras: Sequence[str]) -> str:
     header = (["policy", "reference", "ref tag", "model"] + list(extras) +
-              ["metric", "pairs", "rooms", "starts", "wins", "diff", "95% CI", "ci"])
+              ["metric", "pairs", "rooms", "starts", "wins", "diff", "95% CI", "ci", "p",
+               "p Holm", "m"])
     body = []
     for r in rows:
         body.append([r["policy"], r["reference"], r.get("reference_tag", "-"), r["model"]] +
                     [str(r.get(k, "-")) for k in extras] +
                     [r["metric"], str(r["pairs"]), str(r["rooms"]), str(r["starts"]),
                      "-" if r.get("wins") is None else str(r["wins"]),
-                     f"{r['diff_mean']:+.4f}", _interval(r), r.get("ci_method", "-")])
+                     f"{r['diff_mean']:+.4f}", _interval(r), r.get("ci_method", "-"),
+                     _p(r.get("p_value")), _p(r.get("p_holm")),
+                     "-" if r.get("holm_m") is None else str(r["holm_m"])])
     return format_aligned(header, body)
 
 
@@ -1096,7 +1545,11 @@ GROUP_CSV = ("n", "rooms", "cov_rate_mean", "cov_rate_std", "ep_auc_mean", "ep_a
              "instances_seen_mean",
              # free turns, and the episodes behind the drift@L means
              "cov_rate_no_zero_path_mean", "cov_rate_no_zero_path_std",
-             "zero_path_c_s_gain_mean", "drift_at_5_n", "drift_at_10_n", "drift_at_20_n")
+             "zero_path_c_s_gain_mean", "drift_at_5_n", "drift_at_10_n", "drift_at_20_n",
+             # the mission-time protocol
+             "cov_time_auc_mean", "cov_time_auc_std", "cov_time_auc_n", "sim_time_mean",
+             "sim_time_std", "turn_rad_mean", "turn_rad_std", "motions_mean", "motions_std",
+             "acc_observed_mean", "acc_observed_std", "budget_time")
 EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov_rate", "ep_auc",
                "c_s", "path_m", "steps", "frames", "stop", "stuck", "failed", "exit_code",
                "miou_episode", "wall_s", "fallbacks", "ate", "final_drift", "landmarks",
@@ -1110,9 +1563,14 @@ EPISODE_CSV = ("scan", "room", "split", "start", "seed", "policy", "model", "cov
                "lm_one_to_one", "lm_one_to_one_error", "instances_seen", "carve_max_range",
                "rays_beyond_range", "rays_no_hit", "not_navigable", "git_hash",
                # free turns
-               "cov_rate_no_zero_path", "zero_path_c_s_gain", "zero_path_frames")
+               "cov_rate_no_zero_path", "zero_path_c_s_gain", "zero_path_frames",
+               # the mission-time protocol
+               "cov_time_auc", "time_range", "sim_time", "turn_rad", "motions", "acc_observed",
+               "budget_time_s")
 PAIR_CSV = ("metric", "pairs", "rooms", "starts", "diff_mean", "ci_lo", "ci_hi", "replicates",
-            "seed", "ci_method", "df", "wins", "reference_tag")
+            "seed", "ci_method", "df", "wins", "reference_tag",
+            # the paired test and the Holm adjustment of the primary metrics
+            "t_stat", "p_value", "p_holm", "holm_m", "holm_family")
 
 
 def _csv_value(value: Any) -> Any:
@@ -1160,9 +1618,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--episode-table", action="store_true",
                     help="also print one row per episode: goals by type, rejections, "
                          "landmarks, drift and timing")
+    ap.add_argument("--holm", nargs="*", default=None, metavar="POLICY[:TAG]",
+                    help="restrict the Holm families of the primary metrics (miou_pooled, "
+                         "cov_time_auc) to these comparisons; default: every comparison "
+                         "against the same reference group")
+    ap.add_argument("--clock-sweep", nargs="*", default=None,
+                    metavar="NAME:OVERHEAD_S:SPEED:YAW_RATE[:PLAN]",
+                    help="rescore the coverage-time AUC of the saved episodes under these "
+                         "clocks (PLAN = seconds per planning cycle or 'measured'); without "
+                         "a list: " + " ".join(DEFAULT_CLOCK_SWEEP))
     args = ap.parse_args(argv)
     if not args.time_horizon > 0.0:
         ap.error("--time-horizon must be > 0")
+    clocks: List[Dict[str, Any]] = []
+    if args.clock_sweep is not None:
+        try:
+            clocks = [parse_clock_spec(text) for text in
+                      (args.clock_sweep or DEFAULT_CLOCK_SWEEP)]
+        except ValueError as e:
+            ap.error(str(e))
+        names = [c["name"] for c in clocks]
+        if len(set(names)) != len(names) or "protocol" in names:
+            ap.error("--clock-sweep: the clock names must differ, and 'protocol' is taken")
 
     group_keys = list(DEFAULT_GROUP_KEYS) + [(k.split(".")[-1], k) for k in args.group_key]
     episodes, paths, warnings = load_episodes(args.roots, group_keys, args.time_horizon)
@@ -1174,6 +1651,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("error: no helix_sim_benchmark result under " + ", ".join(args.roots),
               file=sys.stderr)
         return 1
+
+    if clocks:
+        for ep in episodes:
+            ep.update(clock_sweep_of(ep["path"], clocks,
+                                     ep.get("time_range") or args.time_horizon, ep["clock"],
+                                     ep.get("plan_ms_median")) or {})
 
     loaded = len(episodes)
     if args.common_units:
@@ -1213,6 +1696,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if any(r["policy"] == "random" for r in groups):
         print("random = oracle-feasible random (amendment A12): its goals are drawn around the "
               "true pose and filtered on the ground-truth navigable grid")
+    time_table = format_time_protocol(groups, extras)
+    if time_table:
+        print("\nmission-time protocol: the primary metrics of experiment 2 are (A) the final "
+              "pooled mIoU (unobserved = wrong) and (B) CovTimeAUC = (1/T) integral of C_s over "
+              "the simulated time 0..T (the tool's final.cov_time_auc); acc obs = accuracy on "
+              "observed voxels; time, path, turn, motions and steps are per episode (motions = "
+              "the turns of the start panorama, the executed goals and the fallback "
+              "rotations); budget_time = episodes the time budget ended; higher is better "
+              "for A, B, C_s and acc obs")
+        sys.stdout.write(time_table)
+    times = quality_times(episodes)
+    quality_table = format_quality(groups, extras, times)
+    if quality_table:
+        print("\nquality checkpoints (the map after the first frame at or after t, the final "
+              "map when the episode ended before): mIoU = pooled over the episodes, "
+              "unobserved = wrong; acc obs = mean accuracy on observed voxels; vacuity = "
+              "mean map vacuity, an unobserved voxel counts 1 (lower is better); C_s = mean "
+              "of the coverage curve at t")
+        sys.stdout.write(quality_table)
     layers = format_layers(groups, extras)
     if layers:
         print("\nshared layers, mean +- sample std over episodes (ATE_sim and drift@L m: lower "
@@ -1247,6 +1749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  {e['stop']}: {e['path']}")
 
     pairs = paired_differences(episodes, args.reference, args.bootstrap, args.seed, args.ci)
+    families = holm_adjust(pairs, extras, PRIMARY_METRICS, args.holm)
     if pairs:
         if args.ci == "t":
             print("\npaired differences policy - reference over shared (scan, start, seed); "
@@ -1259,6 +1762,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"\npaired differences policy - reference, hierarchical bootstrap "
                   f"(rooms, then starts; {args.bootstrap} replicates, seed {args.seed})")
         sys.stdout.write(format_pairs(pairs, extras))
+        if args.ci == "t":
+            print("p = two-sided paired t test on the per-room mean differences (df = rooms - "
+                  "1); for miou_pooled, t = the pooled difference / its jackknife standard "
+                  "error over rooms. p Holm = Holm-adjusted over the m comparisons of its "
+                  "family, for the primary metrics " + ", ".join(PRIMARY_METRICS) + " only")
+            for fam in families:
+                block = "".join(f", {k}={v}" for k, v in
+                                zip([k for k in extras if k != "tag"], fam["block"]))
+                print(f"Holm family: {fam['metric']} against {fam['reference']} "
+                      f"(model {fam['model']}{block}), m = {fam['m']}: "
+                      + ", ".join(fam["comparisons"]))
+            if not families:
+                print("Holm: no family (a p-value needs at least 2 rooms)")
+        else:
+            print("no p-values and no Holm adjustment with --ci bootstrap")
         if any(r["rooms"] < 2 for r in pairs):
             if args.ci == "t":
                 print("note: with one room there is no interval (n/a)")
@@ -1267,8 +1785,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print("\nno paired differences: fewer than two policies share (scan, start, seed)")
 
+    sweep_pairs: List[Dict[str, Any]] = []
+    if clocks:
+        names = ["protocol"] + [c["name"] for c in clocks]
+        print("\nclock sweep: the saved episodes are RESCORED, not flown again. They were "
+              "flown and cut under the protocol clock; only the time axis of their frames "
+              "changes: time = motions x overhead + path / speed + turn / yaw rate + "
+              "planning cycles x plan, from the step and cycle logs. AUC of C_s over 0..T "
+              "(T = the time range of each result, else --time-horizon), the curve held "
+              "after the last frame. mean +- sample std over episodes")
+        print("  protocol: each result's own clock (a check: it must reproduce CovTimeAUC)")
+        for c in clocks:
+            print(f"  {c['name']}: {clock_label(c)}")
+        table = format_sweep(groups, extras, names)
+        if table:
+            sys.stdout.write(table)
+        errors = [e["sweep_time_error"] for e in episodes if e.get("sweep_time_error") is not None]
+        frames = sum(e.get("sweep_frames", 0) for e in episodes)
+        if errors:
+            auc_gap = [abs(e[SWEEP_PREFIX + "protocol"] - e["cov_time_auc"]) for e in episodes
+                       if e.get(SWEEP_PREFIX + "protocol") is not None
+                       and e.get("cov_time_auc") is not None]
+            print(f"check: frame times rescored with the protocol clock differ from the logged "
+                  f"sim_time by at most {max(errors):.4f} s ({len(errors)} episodes, {frames} "
+                  f"frames)" + (f"; AUC differs from CovTimeAUC by at most {max(auc_gap):.6f}"
+                                if auc_gap else ""))
+        without = [e["path"] for e in episodes if e.get("sweep_time_error") is None]
+        if without:
+            print(f"WARNING: {len(without)} episode(s) have no step or cycle log and are not "
+                  f"in the sweep")
+        sweep_pairs = paired_differences(episodes, args.reference, args.bootstrap, args.seed,
+                                         args.ci, metrics=[SWEEP_PREFIX + n for n in names],
+                                         pooled=False)
+        if sweep_pairs:
+            print("paired differences policy - reference of the rescored AUC (the same "
+                  "pairing and interval as above)")
+            sys.stdout.write(format_pairs(sweep_pairs, extras))
+
     if args.csv:
-        write_csv(args.csv, ["policy", "model"] + extras + list(GROUP_CSV), groups)
+        sweep_columns = [SWEEP_PREFIX + n + suffix for n in
+                         (["protocol"] + [c["name"] for c in clocks] if clocks else [])
+                         for suffix in ("_mean", "_std")]
+        write_csv(args.csv, ["policy", "model"] + extras + list(GROUP_CSV) +
+                  quality_columns(times) + sweep_columns, groups)
     if args.episodes_csv:
         flat = []
         for e in sorted(episodes, key=lambda e: (group_key(e, extras), e["scan"], e["start"],
@@ -1279,7 +1838,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         write_csv(args.episodes_csv, list(EPISODE_CSV[:7]) + extras + list(EPISODE_CSV[7:]), flat)
     if args.pairs_csv:
         write_csv(args.pairs_csv, ["policy", "reference", "model"] + extras + list(PAIR_CSV),
-                  pairs)
+                  pairs + sweep_pairs)
     return 0
 
 

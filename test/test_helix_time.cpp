@@ -763,7 +763,7 @@ TEST(HelixTimeMetrics, CoverageTimeAucAgainstAHandComputation) {
     for (double value : run.result.c_s_at_time) {
         EXPECT_DOUBLE_EQ(value, run.result.c_s);
     }
-    // An episode that ends early is held up to T: stuck after 3 rotations.
+    // An episode that ends early is held up to T: no goal, 3 rotations.
     ScriptedPolicy idle;
     const TimeRun early = runEpisode(fx, fx.executor(40.0), idle, makeRobot(0.0, 0.0, 0.0));
     ASSERT_EQ(early.stats.stop_reason, "no_goal");

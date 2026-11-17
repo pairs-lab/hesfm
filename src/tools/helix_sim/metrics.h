@@ -132,7 +132,8 @@ MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query,
                                bool labelled_only = false);
 
 // =============================================================================
-// Curves over path length
+// Curves over path length (and, with the same rule, over simulated time:
+// EpisodeResult::cov_time_auc and c_s_at_time)
 // =============================================================================
 
 /// (1/budget) * integral over [0, budget] of the piecewise-linear curve

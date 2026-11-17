@@ -951,6 +951,471 @@ printf '{"tool": "helix_sim_benchmark", "method": "%s", "scan": "%s", "start_ind
 """
 
 
+# -----------------------------------------------------------------------------
+# The mission-time protocol: primary metrics, Holm, checkpoints, clock sweep
+# -----------------------------------------------------------------------------
+
+TIME_CLOCK = {"goal_overhead": 2.12, "speed": 2.32, "yaw_rate": 2.35, "plan_time": 0.0}
+
+
+def time_doc(scan="scene0019_00", start=0, seed=1, policy="random", auc=0.7,
+             confusion=(5, 1, 0, 4), unobserved=(0, 0), quality=None, tag=None,
+             clock=None, budget_time=120.0, stop="budget_time", sim_time=120.0,
+             turn=30.0, motions=20, acc_observed=0.9):
+    """A result of the mission-time protocol (C = 2 classes)."""
+    doc = result_doc(scan=scan, start=start, seed=seed, policy=policy, model="bank",
+                     stop=stop, confusion=confusion, unobserved=unobserved)
+    doc["budget"] = {"stop_reason": stop, "path_length_m": 0.0, "max_steps": 400,
+                     "time_s": budget_time}
+    doc["executor_config"] = dict(clock or TIME_CLOCK, start_panorama_frames=4,
+                                  no_goal_stop=True)
+    doc["executor"].update({"sim_time": sim_time, "turn": turn, "motions": motions})
+    doc["final"].update({"cov_time_auc": auc, "time_range_s": budget_time,
+                         "acc_observed": acc_observed,
+                         "c_s_at_time": {"30.0": 0.5, "60.0": 0.6, "90.0": 0.7, "120.0": 0.8},
+                         "quality_at_time": quality or []})
+    if tag is not None:
+        doc["tag"] = tag
+    return doc
+
+
+def checkpoint(t, confusion, unobserved, acc_observed, vacuity):
+    return {"t": t, "frame": 1, "frame_time": t, "at_end": False, "confusion": list(confusion),
+            "unobserved_gt": list(unobserved), "acc_observed": acc_observed,
+            "mean_vacuity": vacuity}
+
+
+class TimeProtocol(unittest.TestCase):
+    def test_holm_by_hand(self):
+        # Sorted: 0.005, 0.01, 0.03, 0.04 -> x4, x3, x2, x1 = 0.02, 0.03, 0.06, 0.04
+        # -> made monotone: 0.02, 0.03, 0.06, 0.06.
+        got = hs.holm([0.01, 0.04, 0.03, 0.005])
+        for a, b in zip(got, [0.03, 0.06, 0.06, 0.02]):
+            self.assertAlmostEqual(a, b, places=12)
+        # Capped at 1; one comparison is not adjusted; ties share a value.
+        for a, b in zip(hs.holm([0.5, 0.6, 0.9]), [1.0, 1.0, 1.0]):
+            self.assertAlmostEqual(a, b, places=12)
+        self.assertEqual(hs.holm([0.03]), [0.03])
+        for a, b in zip(hs.holm([0.02, 0.02]), [0.04, 0.04]):
+            self.assertAlmostEqual(a, b, places=12)
+        self.assertEqual(hs.holm([]), [])
+
+    def test_paired_t_test_by_hand(self):
+        # Room means 0.02, 0.05, 0.03: mean 1/30, sample std 0.0152753, standard
+        # error 0.00881917, t = 3.77964, df = 2. The t CDF with 2 degrees of
+        # freedom is 1/2 + t / (2 sqrt(t^2 + 2)): p = 0.063414.
+        t, p = hs.paired_t_test([0.02, 0.05, 0.03])
+        self.assertAlmostEqual(t, 3.77964, places=4)
+        closed = 2.0 * (1.0 - (0.5 + t / (2.0 * math.sqrt(t * t + 2.0))))
+        self.assertAlmostEqual(closed, 0.063414, places=5)
+        self.assertAlmostEqual(p, closed, places=9)
+        # The sign of the difference does not change p.
+        t_neg, p_neg = hs.paired_t_test([-0.02, -0.05, -0.03])
+        self.assertAlmostEqual(t_neg, -t)
+        self.assertAlmostEqual(p_neg, p)
+        # Two rooms: df = 1, CDF 1/2 + atan(t) / pi. Values 0.1 and 0.3: t = 2.
+        t2, p2 = hs.paired_t_test([0.1, 0.3])
+        self.assertAlmostEqual(t2, 2.0)
+        self.assertAlmostEqual(p2, 2.0 * (0.5 - math.atan(2.0) / math.pi), places=9)
+        # p < 0.05 exactly when the 95 % t interval excludes zero.
+        for values in ([0.02, 0.05, 0.03], [0.10, 0.11, 0.12], [0.1, -0.1, 0.05, 0.2]):
+            lo, hi = hs.t_interval(values)
+            _, pv = hs.paired_t_test(values)
+            self.assertEqual(pv < 0.05, lo > 0.0 or hi < 0.0, values)
+        # No test with one room; identical rooms: a sure difference, or none.
+        self.assertTrue(all(math.isnan(x) for x in hs.paired_t_test([0.3])))
+        self.assertEqual(hs.paired_t_test([0.25, 0.25, 0.25]), (float("inf"), 0.0))
+        self.assertTrue(all(math.isnan(x) for x in hs.paired_t_test([0.0, 0.0])))
+
+    def _three_room_grid(self, root):
+        """helix_full and three baselines on 3 rooms x 2 seeds. CovTimeAUC
+        of a baseline minus helix_full per room: nf +0.02, +0.05, +0.03;
+        fs -0.10, -0.11, -0.12; random +0.01, -0.01, +0.02."""
+        rooms = ("scene0019_00", "scene0426_00", "scene0549_00")
+        gains = {"nearest_frontier": (0.02, 0.05, 0.03), "fuel_style": (-0.10, -0.11, -0.12),
+                 "random": (0.01, -0.01, 0.02)}
+        for r, scan in enumerate(rooms):
+            for seed in (1, 2):
+                base = 0.60 + 0.05 * r + 0.01 * seed
+                write_result(root, time_doc(scan=scan, seed=seed, policy="helix_full", auc=base,
+                                            confusion=(8, 2, 1, 9)))
+                for policy, gain in gains.items():
+                    # nearest_frontier maps one more voxel right in room r.
+                    conf = (9 + r, 1, 1, 9) if policy == "nearest_frontier" else (6, 4, 3, 7)
+                    write_result(root, time_doc(scan=scan, seed=seed, policy=policy,
+                                                auc=base + gain[r], confusion=conf))
+        return gains
+
+    def test_primary_metrics_get_holm_adjusted_p_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            gains = self._three_room_grid(root)
+            episodes, _, _ = hs.load_episodes([root])
+            self.assertEqual(len(episodes), 24)
+            extras = hs.extra_columns(episodes)
+            pairs = hs.paired_differences(episodes, "helix_full")
+            families = hs.holm_adjust(pairs, extras)
+            auc = {r["policy"]: r for r in pairs if r["metric"] == "cov_time_auc"}
+            self.assertEqual(set(auc), set(gains))
+            # (B): the paired t test on the three room means, by hand.
+            want_p = {}
+            for policy, gain in gains.items():
+                self.assertAlmostEqual(auc[policy]["diff_mean"], sum(gain) / 3.0)
+                mean = sum(gain) / 3.0
+                sd = math.sqrt(sum((g - mean) ** 2 for g in gain) / 2.0)
+                t = mean / (sd / math.sqrt(3.0))
+                want_p[policy] = 2.0 * (1.0 - (0.5 + abs(t) / (2.0 * math.sqrt(t * t + 2.0))))
+                self.assertAlmostEqual(auc[policy]["t_stat"], t, places=6)
+                self.assertAlmostEqual(auc[policy]["p_value"], want_p[policy], places=9)
+                self.assertEqual(auc[policy]["df"], 2)
+            self.assertAlmostEqual(want_p["nearest_frontier"], 0.063414, places=5)
+            # Holm over the three comparisons, by hand: the smallest x3, the
+            # next x2, the largest x1, made monotone.
+            order = sorted(want_p, key=want_p.get)
+            self.assertEqual(order, ["fuel_style", "nearest_frontier", "random"])
+            h1 = 3.0 * want_p[order[0]]
+            h2 = max(h1, 2.0 * want_p[order[1]])
+            h3 = max(h2, 1.0 * want_p[order[2]])
+            for policy, want in zip(order, (h1, h2, h3)):
+                self.assertAlmostEqual(auc[policy]["p_holm"], want, places=9)
+                self.assertEqual(auc[policy]["holm_m"], 3)
+                self.assertEqual(auc[policy]["holm_family"], "cov_time_auc vs helix_full")
+            self.assertLess(auc["fuel_style"]["p_holm"], 0.05)
+            self.assertGreater(auc["nearest_frontier"]["p_holm"], 0.05)
+            # (A): the pooled mIoU pair, its p from the jackknife t statistic; it
+            # agrees with the interval, and it is Holm-adjusted in its own family.
+            miou = {r["policy"]: r for r in pairs if r["metric"] == "miou_pooled"}
+            for policy, row in miou.items():
+                self.assertEqual(row["holm_m"], 3)
+                self.assertEqual(row["holm_family"], "miou_pooled vs helix_full")
+                if not math.isnan(row["p_value"]):
+                    self.assertEqual(row["p_value"] < 0.05,
+                                     row["ci_lo"] > 0.0 or row["ci_hi"] < 0.0, policy)
+                self.assertGreaterEqual(row["p_holm"], row["p_value"])
+            half = 0.5 * (miou["nearest_frontier"]["ci_hi"] - miou["nearest_frontier"]["ci_lo"])
+            se = half / hs.t_quantile(0.975, 2)
+            self.assertAlmostEqual(miou["nearest_frontier"]["t_stat"],
+                                   miou["nearest_frontier"]["diff_mean"] / se, places=6)
+            # Only the two primary metrics get an adjusted p; the others keep p.
+            other = [r for r in pairs if r["metric"] == "cov_rate"]
+            self.assertTrue(other and all("p_holm" not in r for r in other))
+            self.assertTrue(all(r.get("p_value") is not None for r in other))
+            self.assertEqual(sorted((f["metric"], f["m"]) for f in families),
+                             [("cov_time_auc", 3), ("miou_pooled", 3)])
+            self.assertEqual(families[0]["comparisons"],
+                             ["fuel_style", "nearest_frontier", "random"])
+
+            # --holm restricts the family: two comparisons, m = 2.
+            pairs2 = hs.paired_differences(episodes, "helix_full")
+            hs.holm_adjust(pairs2, extras, only=["nearest_frontier", "fuel_style"])
+            auc2 = {r["policy"]: r for r in pairs2 if r["metric"] == "cov_time_auc"}
+            self.assertAlmostEqual(auc2["fuel_style"]["p_holm"], 2.0 * want_p["fuel_style"])
+            self.assertAlmostEqual(auc2["nearest_frontier"]["p_holm"],
+                                   max(2.0 * want_p["fuel_style"], want_p["nearest_frontier"]))
+            self.assertEqual(auc2["nearest_frontier"]["holm_m"], 2)
+            self.assertNotIn("p_holm", auc2["random"])
+
+            # main: the table of the primary metrics, the family, the CSV columns.
+            pairs_csv = os.path.join(root, "pairs.csv")
+            groups_csv = os.path.join(root, "groups.csv")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--pairs-csv", pairs_csv, "--csv", groups_csv]), 0)
+            text = out.getvalue()
+            self.assertIn("mIoU pooled (A)", text)
+            self.assertIn("CovTimeAUC (B)", text)
+            self.assertIn("Holm family: cov_time_auc against helix_full (model bank), m = 3: "
+                          "fuel_style, nearest_frontier, random", text)
+            self.assertIn("Holm family: miou_pooled against helix_full (model bank), m = 3", text)
+            self.assertIn("p Holm", text)
+            with open(pairs_csv) as f:
+                rows = list(csv.DictReader(f))
+            row = [r for r in rows if r["metric"] == "cov_time_auc"
+                   and r["policy"] == "nearest_frontier"][0]
+            self.assertEqual(row["p_value"], "%.6f" % want_p["nearest_frontier"])
+            self.assertEqual(row["p_holm"], "%.6f" % auc["nearest_frontier"]["p_holm"])
+            self.assertEqual(row["holm_m"], "3")
+            self.assertEqual(row["holm_family"], "cov_time_auc vs helix_full")
+            with open(groups_csv) as f:
+                groups = {r["policy"]: r for r in csv.DictReader(f)}
+            self.assertEqual(groups["helix_full"]["cov_time_auc_mean"], "0.665000")
+            self.assertEqual(groups["helix_full"]["budget_time"], "6")
+            # With one family restricted on the command line.
+            out = io.StringIO()
+            with redirect_stdout(out):
+                hs.main([root, "--holm", "nearest_frontier", "fuel_style"])
+            self.assertIn("m = 2: fuel_style, nearest_frontier", out.getvalue())
+            # The bootstrap interval has no p-value.
+            out = io.StringIO()
+            with redirect_stdout(out):
+                hs.main([root, "--ci", "bootstrap", "--bootstrap", "50"])
+            self.assertIn("no p-values and no Holm adjustment", out.getvalue())
+
+    def test_time_protocol_columns_and_quality_checkpoints(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Two episodes of one group, C = 2. Checkpoint at 30 s: confusions
+            # [[2,0],[1,1]] with 3 and 2 voxels unobserved, and [[1,1],[0,2]]
+            # with 1 and 4. Summed: [[3,1],[1,3]], unobserved 4 and 6.
+            #   class 0: tp 3, fp 1, fn 1 + 4 -> IoU 3/9; class 1: tp 3, fp 1,
+            #   fn 1 + 6 -> IoU 3/11; pooled mIoU = (1/3 + 3/11) / 2 = 0.30303.
+            #   observed only: 3/5 for both classes -> 0.6.
+            q1 = [checkpoint(30.0, (2, 0, 1, 1), (3, 2), 0.75, 0.60),
+                  checkpoint(60.0, (5, 0, 0, 5), (0, 0), 1.00, 0.40)]
+            q2 = [checkpoint(30.0, (1, 1, 0, 2), (1, 4), 0.75, 0.50),
+                  checkpoint(60.0, (4, 1, 1, 4), (0, 0), 0.80, 0.30)]
+            write_result(root, time_doc(seed=1, auc=0.60, quality=q1, sim_time=120.0,
+                                        turn=20.0, motions=18, acc_observed=0.9))
+            write_result(root, time_doc(seed=2, auc=0.70, quality=q2, sim_time=100.0,
+                                        turn=30.0, motions=22, acc_observed=0.8,
+                                        stop="no_goal"))
+            # An older result of the first protocol in the same root: no time keys.
+            write_result(root, result_doc(policy="helix_full", model="bank"))
+            episodes, _, warnings = hs.load_episodes([root])
+            self.assertTrue(any("2 protocol versions" in w for w in warnings))
+            rows = {r["policy"]: r for r in hs.summarize_groups(episodes)}
+            r = rows["random"]
+            self.assertEqual((r["n"], r["failed"], r["no_goal"], r["budget_time"]), (2, 0, 1, 1))
+            self.assertAlmostEqual(r["cov_time_auc_mean"], 0.65)
+            self.assertAlmostEqual(r["sim_time_mean"], 110.0)
+            self.assertAlmostEqual(r["turn_rad_mean"], 25.0)
+            self.assertAlmostEqual(r["motions_mean"], 20.0)
+            self.assertAlmostEqual(r["acc_observed_mean"], 0.85)
+            self.assertEqual(hs.quality_times(episodes), [30.0, 60.0])
+            self.assertEqual(r["q30_n"], 2)
+            self.assertAlmostEqual(r["q30_miou_pooled"], 0.5 * (3.0 / 9.0 + 3.0 / 11.0))
+            self.assertAlmostEqual(r["q30_miou_pooled_observed"], 0.6)
+            self.assertAlmostEqual(r["q30_acc_observed_mean"], 0.75)
+            self.assertAlmostEqual(r["q30_vacuity_mean"], 0.55)
+            self.assertAlmostEqual(r["q30_c_s_mean"], 0.5)
+            # 60 s: [[9,1],[1,9]] -> IoU 9/11 for both classes.
+            self.assertAlmostEqual(r["q60_miou_pooled"], 9.0 / 11.0)
+            self.assertAlmostEqual(r["q60_acc_observed_mean"], 0.9)
+            self.assertAlmostEqual(r["q60_vacuity_mean"], 0.35)
+            self.assertAlmostEqual(r["q60_c_s_mean"], 0.6)
+            # The older result has none of it and stays in its own protocol.
+            old = rows["helix_full"]
+            self.assertEqual(old["cov_time_auc_n"], 0)
+            self.assertEqual(old["q30_n"], 0)
+            self.assertTrue(math.isnan(old["q30_miou_pooled"]))
+            labels = {r["policy"]: r["protocol"] for r in rows.values()}
+            self.assertEqual(labels["helix_full"],
+                             "pano=1,steps=?,B=?,no_goal=off,max_range=off,no_return=?")
+            self.assertEqual(labels["random"],
+                             "pano=4,steps=400,B=0,no_goal=on,max_range=off,no_return=?,"
+                             "T=120,overhead=2.12,v=2.32,w=2.35,plan=0")
+            # A result of the first protocol written by the new tool (time budget
+            # 0, no overhead, the old clock) is the same protocol as an older one.
+            new_first = result_doc(policy="helix_full", model="bank", seed=2)
+            new_first["budget"].update({"time_s": 0.0})
+            new_first["executor_config"] = {"goal_overhead": 0.0, "speed": 0.5, "yaw_rate": 0.6,
+                                            "plan_time": 2.0}
+            old_first = result_doc(policy="helix_full", model="bank")
+            self.assertEqual(hs.protocol_of(new_first), hs.protocol_of(old_first))
+            # Another clock is another protocol.
+            other = time_doc(clock=dict(TIME_CLOCK, yaw_rate=1.0))
+            self.assertNotEqual(hs.protocol_of(other), hs.protocol_of(time_doc()))
+            self.assertNotEqual(hs.protocol_label(hs.protocol_of(other)),
+                                hs.protocol_label(hs.protocol_of(time_doc())))
+
+            groups_csv = os.path.join(root, "g.csv")
+            episodes_csv = os.path.join(root, "e.csv")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(hs.main([root, "--csv", groups_csv, "--episodes-csv",
+                                          episodes_csv]), 0)
+            text = out.getvalue()
+            self.assertIn("mission-time protocol", text)
+            self.assertIn("quality checkpoints", text)
+            for column in ("mIoU@30s", "acc obs@30s", "vacuity@30s", "C_s@30s", "mIoU@60s"):
+                self.assertIn(column, text)
+            self.assertIn("0.3030", text)                  # pooled mIoU at 30 s
+            self.assertIn("0.6500 +- 0.0707", text)        # CovTimeAUC
+            self.assertNotIn("budget_time:", text)         # not an episode that ended early
+            with open(groups_csv) as f:
+                csv_rows = {r["policy"]: r for r in csv.DictReader(f)}
+            self.assertEqual(csv_rows["random"]["q30_miou_pooled"], "0.303030")
+            self.assertEqual(csv_rows["random"]["q60_vacuity_mean"], "0.350000")
+            self.assertEqual(csv_rows["random"]["cov_time_auc_mean"], "0.650000")
+            self.assertEqual(csv_rows["random"]["turn_rad_mean"], "25.000000")
+            self.assertEqual(csv_rows["helix_full"]["q30_miou_pooled"], "")
+            with open(episodes_csv) as f:
+                ep_rows = [r for r in csv.DictReader(f) if r["policy"] == "random"]
+            self.assertEqual(sorted(r["cov_time_auc"] for r in ep_rows),
+                             ["0.600000", "0.700000"])
+            self.assertEqual({r["time_range"] for r in ep_rows}, {"120.000000"})
+
+    def _write_logged_episode(self, root, policy="random", seed=1, c_s=None, plan_ms=(500.0, 1500.0)):
+        """A hand-made episode with logs, flown under the clock 2 s per motion,
+        1 m/s, 1 rad/s, planning free, T = 40 s: a start panorama of 4 frames,
+        a goal of 2 m with a 1 rad turn (frames at 1 m and 2 m), then a
+        fallback rotation of pi/2. Returns (result path, frame times, C_s)."""
+        q = math.pi / 2.0
+        sector = 2.0 + q                       # one turn of the panorama
+        after = 4.0 * sector                   # 14.2832 s
+        times = [0.0, sector, 2.0 * sector, 3.0 * sector,
+                 after + 2.0 + 1.0 + 0.5,      # 1 m of the move, half its turn
+                 after + 2.0 + 2.0 + 1.0,      # the goal
+                 after + 5.0 + 2.0 + q]        # the fallback rotation
+        c_s = list(c_s or (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7))
+        paths = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0]
+        keys = [[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 1], [2, 0]]
+        auc = float(np.trapz(c_s + [c_s[-1]], times + [40.0]) / 40.0)
+        doc = time_doc(policy=policy, seed=seed, auc=auc, budget_time=40.0, sim_time=times[-1],
+                       clock={"goal_overhead": 2.0, "speed": 1.0, "yaw_rate": 1.0,
+                              "plan_time": 0.0}, stop="no_goal")
+        name = write_result(root, doc)
+        stem = os.path.join(root, name, name.replace("__", "_"))
+        with open(stem + ".steps.jsonl", "w") as f:
+            for i in range(7):
+                rec = {"step": i, "noise_key": keys[i], "path_length": round(paths[i], 4),
+                       "sim_time": round(times[i], 4), "c_s": c_s[i]}
+                if i < 4:
+                    rec["type"] = "panorama"
+                f.write(json.dumps(rec) + "\n")
+        with open(stem + ".cycles.jsonl", "w") as f:
+            f.write(json.dumps({"step": 1, "type": "frontier", "move_length": 2.0, "turn": 1.0,
+                                "path_length": 2.0, "sim_time": round(times[5], 4),
+                                "volatile": {"ms": {"plan": plan_ms[0]}}}) + "\n")
+            f.write(json.dumps({"step": 2, "type": "fallback_rotation", "move_length": 0.0,
+                                "turn": round(q, 5), "path_length": 2.0,
+                                "sim_time": round(times[6], 4),
+                                "volatile": {"ms": {"plan": plan_ms[1]}}}) + "\n")
+        return stem + ".json", times, c_s
+
+    def test_clock_sweep_on_a_synthetic_episode(self):
+        # ---- the clock specs ----
+        spec = hs.parse_clock_spec("still:2.92:3.92:1.16")
+        self.assertEqual(spec, {"name": "still", "overhead": 2.92, "speed": 3.92,
+                                "yaw_rate": 1.16, "plan": 0.0})
+        self.assertEqual(hs.parse_clock_spec("p:2.12:2.32:2.35:measured")["plan"], "measured")
+        self.assertEqual(hs.parse_clock_spec("p:0:0.5:0.6:2")["plan"], 2.0)
+        for bad in ("", "a", "a:1:2", "a:1:2:3:4:5", ":0:1:1", "a:x:1:1", "a:0:0:1", "a:0:1:0",
+                    "a:-1:1:1", "a:0:1:1:-2", "a:0:1:1:fast", "a:0:inf:1"):
+            with self.assertRaises(ValueError, msg=bad):
+                hs.parse_clock_spec(bad)
+        self.assertEqual([hs.parse_clock_spec(t)["name"] for t in hs.DEFAULT_CLOCK_SWEEP],
+                         ["none", "still", "first", "planning"])
+
+        with tempfile.TemporaryDirectory() as root:
+            path, times, c_s = self._write_logged_episode(root)
+            q = math.pi / 2.0
+            # ---- the axes of the frames ----
+            stem = path[:-len(".json")]
+            frames = hs._read_jsonl(stem + ".steps.jsonl")
+            cycles = hs._read_jsonl(stem + ".cycles.jsonl")
+            p, turn, motions, planned = hs.frame_axes(frames, cycles)
+            self.assertEqual(p, [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0])
+            for a, b in zip(turn, [0.0, q, 2 * q, 3 * q, 4 * q + 0.5, 4 * q + 1.0,
+                                   4 * q + 1.0 + q]):
+                self.assertAlmostEqual(a, b, places=4)
+            # The turn back of the panorama is the 4th motion: charged before step 1.
+            self.assertEqual(motions, [0, 1, 2, 3, 5, 5, 6])
+            self.assertEqual(planned, [0, 0, 0, 0, 1, 1, 2])
+            # The protocol clock gives back the logged times.
+            own = hs.clock_times((p, turn, motions, planned), 2.0, 1.0, 1.0, 0.0)
+            for a, b in zip(own, times):
+                self.assertAlmostEqual(a, b, places=3)
+
+            # ---- three clocks, by hand ----
+            def auc_of(frame_times, horizon=40.0):
+                """Trapezoid through the frames, cut or held at the horizon."""
+                xs, ys = [], []
+                for x, y in zip(frame_times, c_s):
+                    if x >= horizon:
+                        y0, x0 = ys[-1], xs[-1]
+                        ys.append(y0 + (y - y0) * (horizon - x0) / (x - x0))
+                        xs.append(horizon)
+                        break
+                    xs.append(x)
+                    ys.append(y)
+                if xs[-1] < horizon:
+                    xs.append(horizon)
+                    ys.append(ys[-1])
+                return float(np.trapz(ys, xs) / horizon)
+
+            # first: no overhead, 0.5 m/s, 0.6 rad/s.
+            first = [0.0, q / 0.6, 2 * q / 0.6, 3 * q / 0.6,
+                     4 * q / 0.6 + 1.0 / 0.5 + 0.5 / 0.6,
+                     4 * q / 0.6 + 2.0 / 0.5 + 1.0 / 0.6,
+                     4 * q / 0.6 + 2.0 / 0.5 + (1.0 + q) / 0.6]
+            # slow: 5 s per motion, 0.5 m/s, 0.25 rad/s, 3 s per planning cycle:
+            # the last frames fall behind the 40 s horizon.
+            slow = [0.0, 5 + q / 0.25, 10 + 2 * q / 0.25, 15 + 3 * q / 0.25,
+                    25 + 1.0 / 0.5 + (4 * q + 0.5) / 0.25 + 3.0,
+                    25 + 2.0 / 0.5 + (4 * q + 1.0) / 0.25 + 3.0,
+                    30 + 2.0 / 0.5 + (5 * q + 1.0) / 0.25 + 6.0]
+            self.assertGreater(slow[4], 40.0)
+            # measured: the protocol clock plus the median planning time, 1 s per cycle.
+            measured = [t + n * 1.0 for t, n in zip(times, [0, 0, 0, 0, 1, 1, 2])]
+            clocks = [hs.parse_clock_spec("first:0:0.5:0.6"),
+                      hs.parse_clock_spec("slow:5:0.5:0.25:3"),
+                      hs.parse_clock_spec("planning:2:1:1:measured")]
+            own_clock = {"overhead": 2.0, "speed": 1.0, "yaw_rate": 1.0, "plan": 0.0}
+            self.assertAlmostEqual(hs.median_plan_ms(path), 1000.0)
+            got = hs.clock_sweep_of(path, clocks, 40.0, own_clock, 1000.0)
+            self.assertAlmostEqual(got["sweep:protocol"], auc_of(times), places=4)
+            self.assertAlmostEqual(got["sweep:first"], auc_of(first), places=4)
+            self.assertAlmostEqual(got["sweep:slow"], auc_of(slow), places=4)
+            self.assertAlmostEqual(got["sweep:planning"], auc_of(measured), places=4)
+            self.assertLess(got["sweep_time_error"], 1e-3)
+            self.assertEqual(got["sweep_frames"], 7)
+            # The hand value of the protocol clock: 21.008 / 40.
+            self.assertAlmostEqual(auc_of(times), 0.52520, places=4)
+            # A slower clock covers less of the 40 s, a faster one more.
+            self.assertLess(got["sweep:slow"], got["sweep:protocol"])
+            self.assertGreater(got["sweep:first"], got["sweep:slow"])
+            # Without measured planning times that clock has no value.
+            none = hs.clock_sweep_of(path, clocks, 40.0, own_clock, None)
+            self.assertIsNone(none["sweep:planning"])
+            self.assertIsNone(hs.clock_sweep_of(os.path.join(root, "no_such.json"), clocks, 40.0,
+                                                own_clock, None))
+
+            # ---- main: a second policy, the tables, the pairs, the check ----
+            self._write_logged_episode(root, policy="helix_full",
+                                       c_s=(0.1, 0.2, 0.3, 0.4, 0.45, 0.5, 0.9))
+            groups_csv = os.path.join(root, "g.csv")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--clock-sweep", "first:0:0.5:0.6",
+                                          "slow:5:0.5:0.25:3", "planning:2:1:1:measured",
+                                          "--csv", groups_csv]), 0)
+            text = out.getvalue()
+            self.assertIn("clock sweep: the saved episodes are RESCORED, not flown again", text)
+            self.assertIn("flown and cut under the protocol clock", text)
+            self.assertIn("first: 0 s per motion + path / 0.5 m/s + turn / 0.6 rad/s + 0 s per "
+                          "planning cycle", text)
+            self.assertIn("planning: 2 s per motion + path / 1 m/s + turn / 1 rad/s + measured "
+                          "per planning cycle", text)
+            self.assertIn("check: frame times rescored with the protocol clock differ from the "
+                          "logged sim_time by at most 0.000", text)
+            self.assertIn("AUC differs from CovTimeAUC by at most 0.000", text)
+            self.assertIn("sweep:slow", text)              # the paired rows of the sweep
+            with open(groups_csv) as f:
+                rows = {r["policy"]: r for r in csv.DictReader(f)}
+            self.assertEqual(rows["random"]["sweep:first_mean"], "%.6f" % got["sweep:first"])
+            self.assertEqual(rows["random"]["sweep:protocol_mean"],
+                             "%.6f" % got["sweep:protocol"])
+            # The default list.
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(hs.main([root, "--clock-sweep"]), 0)
+            for name in ("none: 0 s per motion + path / 2.32 m/s + turn / 2.35 rad/s",
+                         "still: 2.92 s per motion + path / 3.92 m/s + turn / 1.16 rad/s",
+                         "first: 0 s per motion + path / 0.5 m/s + turn / 0.6 rad/s",
+                         "planning: 2.12 s per motion + path / 2.32 m/s + turn / 2.35 rad/s + "
+                         "measured per planning cycle"):
+                self.assertIn(name, out.getvalue())
+            # Without the option nothing of it is printed.
+            out = io.StringIO()
+            with redirect_stdout(out):
+                hs.main([root])
+            self.assertNotIn("clock sweep", out.getvalue())
+            # A bad spec is a usage error.
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                hs.main([root, "--clock-sweep", "bad"])
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                hs.main([root, "--clock-sweep", "protocol:0:1:1"])
+
+
 class GridDriver(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
