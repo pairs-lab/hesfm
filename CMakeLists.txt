@@ -660,3 +660,20 @@ else()
   message(STATUS "  CUDA:           Not found")
 endif()
 message(STATUS "")
+
+#==============================================================================
+# HELIX teleport simulator: mission-time protocol tests
+#==============================================================================
+
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(test_helix_time test/test_helix_time.cpp)
+  target_link_libraries(test_helix_time
+    hesfm_helix_sim
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+  target_compile_definitions(test_helix_time PRIVATE
+    HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+endif()

@@ -1,0 +1,693 @@
+/**
+ * @file test_helix_time.cpp
+ * @brief Unit tests of the mission-time protocol of the HELIX teleport
+ *        simulator: the measured clock (per-motion overhead), the time
+ *        budget and its cut, the time-axis metrics, the quality checkpoints
+ *        and the baseline modes ranking=time and after=random.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include <gtest/gtest.h>
+
+#include "helix_sim/baselines.h"
+#include "helix_sim/bvh.h"
+#include "helix_sim/camera.h"
+#include "helix_sim/episode.h"
+#include "helix_sim/executor.h"
+#include "helix_sim/json_min.h"
+#include "helix_sim/mapper_adapter.h"
+#include "helix_sim/metrics.h"
+#include "helix_sim/navgrid.h"
+#include "helix_sim/policies.h"
+#include "helix_sim/prepare.h"
+#include "helix_sim/scene.h"
+#include "helix_sim/semantic_model.h"
+#include "helix_sim/sim_config.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace helix_sim;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kDeg = kPi / 180.0;
+
+// The measured clock of the time protocol (config/helix_sim_scannet_time.yaml).
+constexpr double kOverhead = 2.12;
+constexpr double kSpeed = 2.32;
+constexpr double kYawRate = 2.35;
+
+std::string sourcePath(const std::string& relative) {
+    return std::string(HELIX_SIM_SOURCE_DIR) + "/" + relative;
+}
+
+/// Axis-aligned room [lo, hi]: 6 quads, normals into the room. Labels: floor
+/// 1, ceiling 21, walls 0.
+Scene makeRoom(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi) {
+    Scene scene;
+    scene.name = "room";
+    auto quad = [&](const Eigen::Vector3f& a, const Eigen::Vector3f& b, const Eigen::Vector3f& c,
+                    const Eigen::Vector3f& d, uint8_t label) {
+        const int32_t base = static_cast<int32_t>(scene.vertices.size());
+        scene.vertices.push_back(a);
+        scene.vertices.push_back(b);
+        scene.vertices.push_back(c);
+        scene.vertices.push_back(d);
+        for (int k = 0; k < 4; ++k) {
+            scene.vertex_sun37.push_back(label);
+            scene.vertex_nyu40.push_back(static_cast<uint16_t>(label + 1));
+            scene.vertex_instance.push_back(base / 4);
+            scene.colors.push_back({200, 200, 200});
+        }
+        scene.faces.push_back({base, base + 1, base + 2});
+        scene.faces.push_back({base, base + 2, base + 3});
+    };
+    const float x0 = lo.x(), y0 = lo.y(), z0 = lo.z(), x1 = hi.x(), y1 = hi.y(), z1 = hi.z();
+    using V = Eigen::Vector3f;
+    quad(V(x0, y0, z0), V(x1, y0, z0), V(x1, y1, z0), V(x0, y1, z0), 1);
+    quad(V(x0, y0, z1), V(x0, y1, z1), V(x1, y1, z1), V(x1, y0, z1), 21);
+    quad(V(x0, y0, z0), V(x0, y1, z0), V(x0, y1, z1), V(x0, y0, z1), 0);
+    quad(V(x1, y0, z0), V(x1, y0, z1), V(x1, y1, z1), V(x1, y1, z0), 0);
+    quad(V(x0, y0, z0), V(x0, y0, z1), V(x1, y0, z1), V(x1, y0, z0), 0);
+    quad(V(x0, y1, z0), V(x1, y1, z0), V(x1, y1, z1), V(x0, y1, z1), 0);
+    scene.computeBounds();
+    return scene;
+}
+
+Goal makeGoal(double x, double y, double yaw, const std::string& type = "test") {
+    Goal g;
+    g.x = x;
+    g.y = y;
+    g.z = 1.2;
+    g.yaw = yaw;
+    g.type = type;
+    return g;
+}
+
+RobotPose makeRobot(double x, double y, double yaw) {
+    RobotPose p;
+    p.x = x;
+    p.y = y;
+    p.z = 1.2;
+    p.yaw = yaw;
+    return p;
+}
+
+/// Goals of step 1, 2, ... (the last list repeats); records its inputs.
+class ScriptedPolicy : public Policy {
+public:
+    std::vector<std::vector<Goal>> script;
+    std::vector<PolicyInput> inputs;
+
+    std::vector<Goal> plan(const PolicyInput& input) override {
+        inputs.push_back(input);
+        if (script.empty()) {
+            return {};
+        }
+        return script[std::min(inputs.size() - 1, script.size() - 1)];
+    }
+    std::string name() const override { return "scripted"; }
+};
+
+std::string withoutVolatile(const std::string& line) {
+    const std::size_t at = line.find(", \"volatile\"");
+    return at == std::string::npos ? line : line.substr(0, at) + "}";
+}
+
+/// A closed 4 x 3 x 2.5 m room, an all-navigable grid over x in [-1.5, 1.5),
+/// y in [-1, 1), a small camera, the protocol mapper.
+struct TimeFixture {
+    Scene room;
+    Bvh bvh;
+    VoxelSet voxels;
+    SimConfig config;
+    MapperSettings settings;
+    MapBounds bounds;
+    NavGrid grid;
+
+    TimeFixture() {
+        room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+        bvh.build(room.vertices, room.faces);
+        std::vector<SurfaceSample> samples;
+        sampleSurface(room, 0.02, 11, samples);
+        buildGtVoxels(samples, 0.05, 0.9, voxels);
+        for (auto& v : voxels.voxels) {
+            v.flags |= kVoxelObservable;
+        }
+        std::string error;
+        EXPECT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet_time.yaml"), config, &error))
+            << error;
+        config.camera.width = 53;  // an eighth of the protocol camera: fast
+        config.camera.height = 30;
+        EXPECT_TRUE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+                                       config.mapper_overrides, kNumSun37, settings, &error))
+            << error;
+        bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                    config.bounds_z_min, config.bounds_z_max, 0.05);
+        grid.resolution = 0.05;
+        grid.ix0 = -30;
+        grid.iy0 = -20;
+        grid.resize(60, 40);
+        std::fill(grid.navigable.begin(), grid.navigable.end(), static_cast<uint8_t>(1));
+    }
+
+    /// The executor of the time protocol with a budget of `budget_time`
+    /// seconds and `panorama` start frames.
+    ExecutorConfig executor(double budget_time, int panorama = 1) const {
+        ExecutorConfig exec = executorConfigFrom(config);
+        exec.wall_clock_cap_s = 0.0;
+        exec.budget_time = budget_time;
+        exec.start_panorama_frames = panorama;
+        return exec;
+    }
+};
+
+struct TimeRun {
+    ExecutorStats stats;
+    EpisodeResult result;
+    std::vector<CycleRecord> cycles;
+    std::vector<std::string> cycle_lines;  ///< without "volatile"
+    std::vector<std::string> step_lines;   ///< without "volatile"
+    std::vector<StepRecord> frames;
+    std::string result_json;
+};
+
+TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& policy,
+                   const RobotPose& start, uint64_t noise_seed = 1, uint64_t policy_seed = 2,
+                   const SimConfig* config = nullptr) {
+    TimeRun out;
+    OracleModel model(0.1);
+    const SimConfig& cfg = config != nullptr ? *config : fx.config;
+    const Renderer renderer(fx.room, fx.bvh, cfg.camera);
+    Episode episode(cfg, fx.settings, fx.room, fx.voxels, model, fx.bounds, noise_seed);
+    Executor executor(exec, fx.grid, episode, renderer, policy, SimRng(policy_seed));
+    out.stats = executor.run(start);
+    out.result = episode.finish();
+    out.cycles = executor.cycles();
+    for (const CycleRecord& c : out.cycles) {
+        out.cycle_lines.push_back(withoutVolatile(cycleJson(c)));
+    }
+    out.frames = episode.steps();
+    for (const StepRecord& s : out.frames) {
+        out.step_lines.push_back(withoutVolatile(stepJson(s)));
+    }
+    out.result_json = resultJson(out.result);
+    return out;
+}
+
+ExecutorConfig measuredClock() {
+    ExecutorConfig c;
+    c.goal_overhead = kOverhead;
+    c.speed = kSpeed;
+    c.yaw_rate = kYawRate;
+    c.plan_time = 0.0;
+    c.budget_path = 0.0;
+    return c;
+}
+
+}  // namespace
+
+// =============================================================================
+// Clock
+// =============================================================================
+
+TEST(HelixTimeClock, DefaultsAreTheClockOfTheFirstProtocol) {
+    const ExecutorConfig d;
+    EXPECT_DOUBLE_EQ(d.goal_overhead, 0.0);
+    EXPECT_DOUBLE_EQ(d.budget_time, 0.0);
+    EXPECT_DOUBLE_EQ(d.speed, 0.5);
+    EXPECT_DOUBLE_EQ(d.yaw_rate, 0.6);
+    EXPECT_DOUBLE_EQ(d.plan_time, 2.0);
+    // Bit for bit the old sum, not only close to it.
+    for (double path : {0.0, 0.3, 1.7, 19.99}) {
+        for (double turn : {0.0, 0.1, 1.3962634, kPi}) {
+            EXPECT_EQ(stepDuration(path, turn, d), 2.0 + path / 0.5 + turn / 0.6);
+            EXPECT_EQ(motionDuration(path, turn, d), 0.0 + path / 0.5 + turn / 0.6);
+        }
+    }
+    // The built-in simulator configuration gives the same executor.
+    const ExecutorConfig from = executorConfigFrom(defaultSimConfig());
+    EXPECT_DOUBLE_EQ(from.goal_overhead, 0.0);
+    EXPECT_DOUBLE_EQ(from.budget_time, 0.0);
+    EXPECT_DOUBLE_EQ(from.speed, 0.5);
+    EXPECT_DOUBLE_EQ(from.yaw_rate, 0.6);
+    EXPECT_DOUBLE_EQ(from.plan_time, 2.0);
+    EXPECT_DOUBLE_EQ(from.budget_path, 20.0);
+    EXPECT_EQ(from.budget_steps, 200);
+    // Without a time limit a motion is what it was: no cut, the goal yaw.
+    const std::vector<Eigen::Vector2d> way = {{0.0, 0.0}, {1.2, 0.0}};
+    const MotionPlan plan = planMotion(makeRobot(0.0, 0.0, 0.0), way, kPi / 2.0, 20.0, d);
+    ASSERT_EQ(plan.frames.size(), 3u);
+    EXPECT_FALSE(plan.truncated);
+    EXPECT_EQ(plan.cut, MotionCut::NONE);
+    EXPECT_EQ(plan.duration, 2.0 + 1.2 / 0.5 + (kPi / 2.0) / 0.6);
+    EXPECT_EQ(plan.frames[0].time, 2.0 + 0.5 / 0.5 + ((0.5 / 1.2) * (kPi / 2.0)) / 0.6);
+}
+
+TEST(HelixTimeClock, TimeProtocolFileChangesOnlyBudgetClockAndMetrics) {
+    SimConfig first, second;
+    std::string error;
+    ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet.yaml"), first, &error)) << error;
+    ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet_time.yaml"), second, &error))
+        << error;
+    // The first protocol: no time budget, the old clock.
+    EXPECT_DOUBLE_EQ(first.budget_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(first.budget_path_m, 20.0);
+    EXPECT_EQ(first.budget_steps, 200);
+    EXPECT_DOUBLE_EQ(first.goal_overhead_s, 0.0);
+    EXPECT_DOUBLE_EQ(first.speed_m_s, 0.5);
+    EXPECT_DOUBLE_EQ(first.yaw_rate_rad_s, 0.6);
+    EXPECT_DOUBLE_EQ(first.plan_time_s, 2.0);
+    EXPECT_DOUBLE_EQ(first.pathRange(), 20.0);
+    EXPECT_DOUBLE_EQ(first.timeRange(), 120.0);  // the horizon of cov_time_auc
+    // The second protocol (amendment R1).
+    EXPECT_DOUBLE_EQ(second.budget_time_s, 120.0);
+    EXPECT_DOUBLE_EQ(second.budget_path_m, 0.0);
+    EXPECT_EQ(second.budget_steps, 400);
+    EXPECT_DOUBLE_EQ(second.goal_overhead_s, 2.12);
+    EXPECT_DOUBLE_EQ(second.speed_m_s, 2.32);
+    EXPECT_DOUBLE_EQ(second.yaw_rate_rad_s, 2.35);
+    EXPECT_DOUBLE_EQ(second.plan_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(second.pathRange(), 20.0);
+    EXPECT_DOUBLE_EQ(second.timeRange(), 120.0);
+    EXPECT_EQ(second.start_panorama_frames, 4);
+    EXPECT_EQ(second.coverage_times, (std::vector<double>{30.0, 60.0, 90.0, 120.0}));
+    EXPECT_EQ(second.quality_checkpoints, 4);
+    EXPECT_NE(first.hash, second.hash);
+    const ExecutorConfig exec = executorConfigFrom(second);
+    EXPECT_DOUBLE_EQ(exec.budget_time, 120.0);
+    EXPECT_DOUBLE_EQ(exec.budget_path, 0.0);
+    EXPECT_DOUBLE_EQ(exec.goal_overhead, 2.12);
+    EXPECT_DOUBLE_EQ(exec.speed, 2.32);
+    EXPECT_DOUBLE_EQ(exec.yaw_rate, 2.35);
+    EXPECT_DOUBLE_EQ(exec.plan_time, 0.0);
+    // Everything else is the first protocol: undo the changes and compare.
+    SimConfig undone = second;
+    undone.budget_time_s = first.budget_time_s;
+    undone.budget_path_m = first.budget_path_m;
+    undone.budget_steps = first.budget_steps;
+    undone.goal_overhead_s = first.goal_overhead_s;
+    undone.speed_m_s = first.speed_m_s;
+    undone.yaw_rate_rad_s = first.yaw_rate_rad_s;
+    undone.plan_time_s = first.plan_time_s;
+    EXPECT_EQ(undone.camera.width, first.camera.width);
+    EXPECT_EQ(undone.camera.height, first.camera.height);
+    EXPECT_DOUBLE_EQ(undone.camera.range_max, first.camera.range_max);
+    EXPECT_DOUBLE_EQ(undone.camera.mount_pitch_deg, first.camera.mount_pitch_deg);
+    EXPECT_DOUBLE_EQ(undone.noise.sigma_quadratic, first.noise.sigma_quadratic);
+    EXPECT_EQ(undone.semantic.model, first.semantic.model);
+    EXPECT_DOUBLE_EQ(undone.frame_spacing_m, first.frame_spacing_m);
+    EXPECT_EQ(undone.no_goal_stop, first.no_goal_stop);
+    EXPECT_EQ(undone.scored_classes, first.scored_classes);
+    EXPECT_EQ(undone.coverage_lengths, first.coverage_lengths);
+    EXPECT_EQ(undone.val_rooms, first.val_rooms);
+    EXPECT_EQ(undone.mapper_overrides, first.mapper_overrides);
+    EXPECT_EQ(undone.helix_overrides, first.helix_overrides);
+    EXPECT_EQ(undone.objects_overrides, first.objects_overrides);
+    EXPECT_DOUBLE_EQ(undone.drift_q_xy, first.drift_q_xy);
+    EXPECT_EQ(undone.objects_enabled, first.objects_enabled);
+    EXPECT_EQ(undone.free_space_carve_max_range, first.free_space_carve_max_range);
+    EXPECT_EQ(executorConfigJson(executorConfigFrom(undone)),
+              executorConfigJson(executorConfigFrom(first)));
+
+    // A broken time protocol is refused.
+    SimConfig bad = second;
+    bad.path_range_m = 0.0;  // no path budget and no integration range
+    EXPECT_FALSE(checkBudgetsAndClock(bad).empty());
+    bad = second;
+    bad.speed_m_s = 0.0;
+    EXPECT_FALSE(checkBudgetsAndClock(bad).empty());
+    bad = second;
+    bad.goal_overhead_s = -1.0;
+    EXPECT_FALSE(checkBudgetsAndClock(bad).empty());
+    bad = second;
+    bad.budget_time_s = -5.0;
+    EXPECT_FALSE(checkBudgetsAndClock(bad).empty());
+    EXPECT_TRUE(checkBudgetsAndClock(second).empty());
+    EXPECT_TRUE(checkBudgetsAndClock(first).empty());
+}
+
+// Amendment R1: one motion costs overhead + path / speed + |turn| / yaw rate;
+// the overhead is spent before the robot moves; planning is free.
+TEST(HelixTimeClock, OverheadIsSpentBeforeAGoalAndAFallbackRotation) {
+    const ExecutorConfig c = measuredClock();
+    EXPECT_NEAR(motionDuration(1.0, 0.5, c), 2.12 + 1.0 / 2.32 + 0.5 / 2.35, 1e-12);
+    // plan_time 0: a planning step costs its motion and nothing else.
+    EXPECT_DOUBLE_EQ(stepDuration(1.0, 0.5, c), motionDuration(1.0, 0.5, c));
+    ExecutorConfig charged = c;
+    charged.plan_time = 1.5;
+    EXPECT_NEAR(stepDuration(1.0, 0.5, charged), 1.5 + motionDuration(1.0, 0.5, c), 1e-12);
+
+    // A goal: 1.2 m east with a 90 deg turn; frames at 0.5, 1.0 and 1.2 m.
+    const std::vector<Eigen::Vector2d> way = {{0.0, 0.0}, {1.2, 0.0}};
+    const MotionPlan goal = planMotion(makeRobot(0.0, 0.0, 0.0), way, kPi / 2.0,
+                                       std::numeric_limits<double>::infinity(), c);
+    ASSERT_EQ(goal.frames.size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        const double arc = i < 2 ? 0.5 * (i + 1) : 1.2;
+        const double turned = (arc / 1.2) * (kPi / 2.0);
+        EXPECT_NEAR(goal.frames[i].arc, arc, 1e-12);
+        EXPECT_NEAR(goal.frames[i].time, 2.12 + arc / 2.32 + turned / 2.35, 1e-12) << i;
+    }
+    EXPECT_NEAR(goal.duration, 2.12 + 1.2 / 2.32 + (kPi / 2.0) / 2.35, 1e-12);
+    EXPECT_FALSE(goal.truncated);
+
+    // A fallback rotation of 90 deg: one frame after overhead + turn.
+    const MotionPlan turn = planRotation(makeRobot(0.0, 0.0, 0.1), kPi / 2.0, c);
+    ASSERT_EQ(turn.frames.size(), 1u);
+    EXPECT_NEAR(turn.frames[0].time, 2.12 + (kPi / 2.0) / 2.35, 1e-12);
+    EXPECT_NEAR(turn.duration, 2.12 + (kPi / 2.0) / 2.35, 1e-12);
+    EXPECT_NEAR(turn.frames[0].yaw, 0.1 + kPi / 2.0, 1e-12);
+    EXPECT_NEAR(turn.turn, kPi / 2.0, 1e-12);
+}
+
+// =============================================================================
+// Time budget: the cut of one motion
+// =============================================================================
+
+TEST(HelixTimeBudget, AMoveIsCutWhereTheClockReachesTheBudget) {
+    const ExecutorConfig c = measuredClock();
+    // 2 m east with a 180 deg turn: 2.12 + 2 / 2.32 + pi / 2.35 = 4.319 s.
+    const std::vector<Eigen::Vector2d> way = {{0.0, 0.0}, {2.0, 0.0}};
+    const double full = 2.12 + 2.0 / 2.32 + kPi / 2.35;
+    const RobotPose from = makeRobot(0.0, 0.0, 0.0);
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // Enough time: the whole move.
+    MotionPlan plan = planMotion(from, way, kPi, inf, c, full + 0.5);
+    EXPECT_FALSE(plan.truncated);
+    EXPECT_NEAR(plan.length, 2.0, 1e-12);
+    EXPECT_NEAR(plan.duration, full, 1e-12);
+
+    // 3.5 s left: 1.38 s of motion. The clock runs 1 / 2.32 + pi / (2 * 2.35)
+    // seconds per metre, so the robot stops after 1.38 / 1.0995 = 1.2552 m.
+    const double per_metre = 1.0 / 2.32 + kPi / (2.0 * 2.35);
+    const double reach = (3.5 - 2.12) / per_metre;
+    plan = planMotion(from, way, kPi, inf, c, 3.5);
+    EXPECT_TRUE(plan.truncated);
+    EXPECT_EQ(plan.cut, MotionCut::TIME);
+    EXPECT_NEAR(plan.length, reach, 1e-9);
+    EXPECT_NEAR(plan.length, 1.25516, 1e-4);  // the hand value
+    EXPECT_NEAR(plan.turn, (reach / 2.0) * kPi, 1e-9);
+    EXPECT_DOUBLE_EQ(plan.duration, 3.5);
+    ASSERT_EQ(plan.frames.size(), 3u);  // 0.5 m, 1.0 m and the cut
+    EXPECT_NEAR(plan.frames[0].arc, 0.5, 1e-12);
+    EXPECT_NEAR(plan.frames[1].arc, 1.0, 1e-12);
+    EXPECT_NEAR(plan.frames[1].time, 2.12 + 1.0 * per_metre, 1e-9);
+    EXPECT_NEAR(plan.frames[2].arc, reach, 1e-9);
+    EXPECT_NEAR(plan.frames[2].x, reach, 1e-9);
+    EXPECT_NEAR(plan.frames[2].yaw, (reach / 2.0) * kPi, 1e-9);  // the yaw it has there
+    EXPECT_DOUBLE_EQ(plan.frames[2].time, 3.5);
+    for (const MotionFrame& f : plan.frames) {
+        EXPECT_LE(f.time, 3.5);
+    }
+
+    // The path budget and the time budget together: the earlier one cuts.
+    plan = planMotion(from, way, kPi, 0.8, c, 3.5);
+    EXPECT_EQ(plan.cut, MotionCut::PATH);
+    EXPECT_NEAR(plan.length, 0.8, 1e-12);
+    plan = planMotion(from, way, kPi, 1.9, c, 3.5);
+    EXPECT_EQ(plan.cut, MotionCut::TIME);
+    EXPECT_NEAR(plan.length, reach, 1e-9);
+
+    // A planning charge is spent before the move as well.
+    ExecutorConfig charged = c;
+    charged.plan_time = 0.5;
+    plan = planMotion(from, way, kPi, inf, charged, 3.5);
+    EXPECT_NEAR(plan.length, (3.5 - 2.12 - 0.5) / per_metre, 1e-9);
+}
+
+TEST(HelixTimeBudget, APureTurnIsCutProportionally) {
+    const ExecutorConfig c = measuredClock();
+    const RobotPose from = makeRobot(0.3, -0.2, 0.5);
+    const double inf = std::numeric_limits<double>::infinity();
+    // A goal on the spot that turns 2 rad: 2.12 + 2 / 2.35 = 2.971 s.
+    const std::vector<Eigen::Vector2d> spot = {{0.3, -0.2}};
+    MotionPlan plan = planMotion(from, spot, 2.5, inf, c, 5.0);
+    EXPECT_FALSE(plan.truncated);
+    ASSERT_EQ(plan.frames.size(), 1u);
+    EXPECT_NEAR(plan.frames[0].yaw, 2.5, 1e-12);
+    EXPECT_NEAR(plan.duration, 2.12 + 2.0 / 2.35, 1e-12);
+
+    // 2.6 s left: 0.48 s of turning = 1.128 rad of the 2 rad.
+    plan = planMotion(from, spot, 2.5, inf, c, 2.6);
+    EXPECT_TRUE(plan.truncated);
+    EXPECT_EQ(plan.cut, MotionCut::TIME);
+    ASSERT_EQ(plan.frames.size(), 1u);
+    EXPECT_NEAR(plan.turn, 0.48 * 2.35, 1e-9);
+    EXPECT_NEAR(plan.frames[0].yaw, 0.5 + 0.48 * 2.35, 1e-9);
+    EXPECT_DOUBLE_EQ(plan.frames[0].time, 2.6);
+    EXPECT_DOUBLE_EQ(plan.duration, 2.6);
+    EXPECT_DOUBLE_EQ(plan.length, 0.0);
+    EXPECT_NEAR(plan.frames[0].x, 0.3, 1e-12);
+
+    // The same for a turn to the right and for a fallback rotation.
+    plan = planMotion(from, spot, -1.5, inf, c, 2.6);
+    EXPECT_NEAR(plan.frames[0].yaw, 0.5 - 0.48 * 2.35, 1e-9);
+    MotionPlan turn = planRotation(from, kPi / 2.0, c, 2.6);
+    EXPECT_TRUE(turn.truncated);
+    EXPECT_EQ(turn.cut, MotionCut::TIME);
+    ASSERT_EQ(turn.frames.size(), 1u);
+    EXPECT_NEAR(turn.turn, 0.48 * 2.35, 1e-9);
+    EXPECT_NEAR(turn.frames[0].yaw, 0.5 + 0.48 * 2.35, 1e-9);
+    EXPECT_DOUBLE_EQ(turn.duration, 2.6);
+    turn = planRotation(from, -kPi / 2.0, c, 2.6);
+    EXPECT_NEAR(turn.frames[0].yaw, 0.5 - 0.48 * 2.35, 1e-9);
+    // Enough time: the whole rotation.
+    turn = planRotation(from, kPi / 2.0, c, 2.12 + (kPi / 2.0) / 2.35 + 1e-6);
+    EXPECT_FALSE(turn.truncated);
+    EXPECT_NEAR(turn.turn, kPi / 2.0, 1e-12);
+}
+
+TEST(HelixTimeBudget, ACutInsideTheOverheadGivesNoMotionAndNoFrame) {
+    const ExecutorConfig c = measuredClock();
+    const RobotPose from = makeRobot(0.0, 0.0, 0.0);
+    const std::vector<Eigen::Vector2d> way = {{0.0, 0.0}, {2.0, 0.0}};
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double left : {0.0, 0.7, 2.12}) {
+        const MotionPlan move = planMotion(from, way, kPi, inf, c, left);
+        EXPECT_TRUE(move.frames.empty()) << left;
+        EXPECT_TRUE(move.truncated);
+        EXPECT_EQ(move.cut, MotionCut::TIME);
+        EXPECT_DOUBLE_EQ(move.length, 0.0);
+        EXPECT_DOUBLE_EQ(move.turn, 0.0);
+        EXPECT_DOUBLE_EQ(move.duration, left);  // the clock still runs to the budget
+        const MotionPlan turn = planRotation(from, kPi / 2.0, c, left);
+        EXPECT_TRUE(turn.frames.empty()) << left;
+        EXPECT_EQ(turn.cut, MotionCut::TIME);
+        EXPECT_DOUBLE_EQ(turn.duration, left);
+    }
+    // Just past the overhead the robot moves.
+    const MotionPlan move = planMotion(from, way, kPi, inf, c, 2.12 + 0.01);
+    ASSERT_EQ(move.frames.size(), 1u);
+    EXPECT_GT(move.length, 0.0);
+    // With a planning charge the dead time is plan_time + overhead.
+    ExecutorConfig charged = c;
+    charged.plan_time = 1.0;
+    EXPECT_TRUE(planMotion(from, way, kPi, inf, charged, 3.0).frames.empty());
+    EXPECT_FALSE(planMotion(from, way, kPi, inf, charged, 3.2).frames.empty());
+}
+
+// =============================================================================
+// Time budget: the episode
+// =============================================================================
+
+TEST(HelixTimeBudget, EpisodeIsCutInsideAMove) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    const Goal east = makeGoal(1.0, 0.0, kPi / 2.0, "a");
+    const Goal west = makeGoal(-1.0, 0.0, -kPi / 2.0, "b");
+    policy.script = {{east}, {west}, {east}, {west}};
+    // Moves: 1 m east + 90 deg (3.2195 s), 2 m west + 180 deg (4.3189 s), then
+    // 2 m east + 180 deg of which 10 - 7.5384 - 2.12 = 0.3416 s are flown.
+    const double t1 = kOverhead + 1.0 / kSpeed + (kPi / 2.0) / kYawRate;
+    const double t2 = kOverhead + 2.0 / kSpeed + kPi / kYawRate;
+    const double per_metre = 1.0 / kSpeed + kPi / (2.0 * kYawRate);
+    const double reach = (10.0 - t1 - t2 - kOverhead) / per_metre;
+    ASSERT_NEAR(reach, 0.3107, 1e-3);  // the hand value
+    const TimeRun run = runEpisode(fx, fx.executor(10.0), policy, makeRobot(0.0, 0.0, 0.0));
+
+    EXPECT_EQ(run.stats.stop_reason, "budget_time");
+    EXPECT_FALSE(run.stats.stuck);
+    EXPECT_EQ(run.stats.steps, 3);
+    EXPECT_EQ(run.stats.goals_executed, 3);
+    EXPECT_EQ(run.stats.truncated_moves, 1);
+    EXPECT_EQ(run.stats.motions, 3);
+    EXPECT_DOUBLE_EQ(run.stats.sim_time, 10.0);
+    EXPECT_NEAR(run.stats.path_length, 3.0 + reach, 1e-9);
+    EXPECT_NEAR(run.stats.turn, 1.5 * kPi + (reach / 2.0) * kPi, 1e-9);
+    EXPECT_NEAR(run.stats.end.x, -1.0 + reach, 1e-9);
+    EXPECT_NEAR(run.stats.end.yaw, -kPi / 2.0 + (reach / 2.0) * kPi, 1e-9);
+    // Frames: start; 0.5, 1.0; 0.5 .. 2.0; the cut (0.31 m: no 0.5 m frame).
+    ASSERT_EQ(run.frames.size(), 8u);
+    EXPECT_DOUBLE_EQ(run.frames[0].sim_time, 0.0);
+    EXPECT_NEAR(run.frames[1].sim_time, kOverhead + 0.5 / kSpeed + (kPi / 4.0) / kYawRate, 1e-9);
+    EXPECT_NEAR(run.frames[2].sim_time, t1, 1e-9);
+    EXPECT_NEAR(run.frames[6].sim_time, t1 + t2, 1e-9);
+    EXPECT_DOUBLE_EQ(run.frames[7].sim_time, 10.0);
+    EXPECT_NEAR(run.frames[7].path_length, 3.0 + reach, 1e-9);
+    for (const StepRecord& f : run.frames) {
+        EXPECT_LE(f.sim_time, 10.0);
+    }
+    EXPECT_DOUBLE_EQ(run.result.sim_time, 10.0);
+    // The cycle log names the cut; an uncut step does not carry the key.
+    ASSERT_EQ(run.cycles.size(), 3u);
+    EXPECT_EQ(run.cycles[2].cut, MotionCut::TIME);
+    EXPECT_TRUE(run.cycles[2].truncated);
+    EXPECT_NE(run.cycle_lines[2].find("\"cut_by\": \"time\""), std::string::npos);
+    EXPECT_EQ(run.cycle_lines[1].find("cut_by"), std::string::npos);
+    EXPECT_DOUBLE_EQ(run.cycles[2].sim_time, 10.0);
+    // What the policy was told about the budgets.
+    ASSERT_EQ(policy.inputs.size(), 3u);
+    EXPECT_TRUE(std::isinf(policy.inputs[0].remaining_path));
+    EXPECT_DOUBLE_EQ(policy.inputs[0].remaining_time, 10.0);
+    EXPECT_NEAR(policy.inputs[2].remaining_time, 10.0 - t1 - t2, 1e-9);
+    // The result names the stop and counts turn and motions.
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(executorStatsJson(run.stats), doc, &error)) << error;
+    EXPECT_EQ(doc.find("stop_reason")->string, "budget_time");
+    EXPECT_DOUBLE_EQ(doc.find("motions")->number, 3.0);
+    EXPECT_NEAR(doc.find("turn")->number, run.stats.turn, 1e-5);
+    ASSERT_TRUE(parseJson(executorConfigJson(fx.executor(10.0)), doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("budget_time")->number, 10.0);
+    EXPECT_DOUBLE_EQ(doc.find("goal_overhead")->number, 2.12);
+    EXPECT_DOUBLE_EQ(doc.find("budget_path")->number, 0.0);
+}
+
+TEST(HelixTimeBudget, AStepInsideTheOverheadIsNotTaken) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    policy.script = {{makeGoal(1.0, 0.0, kPi / 2.0, "a")}, {makeGoal(-1.0, 0.0, -kPi / 2.0, "b")}};
+    const double t1 = kOverhead + 1.0 / kSpeed + (kPi / 2.0) / kYawRate;
+    const double t2 = kOverhead + 2.0 / kSpeed + kPi / kYawRate;
+    ASSERT_LT(8.0 - t1 - t2, kOverhead);  // 0.46 s left after two moves
+    const TimeRun run = runEpisode(fx, fx.executor(8.0), policy, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(run.stats.stop_reason, "budget_time");
+    EXPECT_EQ(run.stats.steps, 2);            // the third step is not taken:
+    EXPECT_EQ(policy.inputs.size(), 2u);      // no plan,
+    EXPECT_EQ(run.stats.motions, 2);          // no motion,
+    EXPECT_EQ(run.frames.size(), 7u);         // no frame
+    EXPECT_EQ(run.stats.truncated_moves, 0);
+    EXPECT_DOUBLE_EQ(run.stats.sim_time, 8.0);  // the clock runs to the budget
+    EXPECT_NEAR(run.frames.back().sim_time, t1 + t2, 1e-9);
+    EXPECT_NEAR(run.stats.path_length, 3.0, 1e-9);
+    EXPECT_NEAR(run.stats.end.x, -1.0, 1e-9);
+}
+
+TEST(HelixTimeBudget, AFallbackRotationIsCutAndTheBudgetNamesTheStop) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;  // no goal: 90 deg fallback rotations
+    const double turn = kOverhead + (kPi / 2.0) / kYawRate;  // 2.7884 s each
+    // Two full rotations, then 8 - 5.5769 - 2.12 = 0.3031 s of the third.
+    const TimeRun run = runEpisode(fx, fx.executor(8.0), policy, makeRobot(0.0, 0.0, 0.0));
+    const double part = (8.0 - 2.0 * turn - kOverhead) * kYawRate;
+    ASSERT_NEAR(part, 0.3031 * kYawRate, 1e-3);  // the hand value
+    EXPECT_EQ(run.stats.stop_reason, "budget_time");  // not "stuck": the budget ended first
+    EXPECT_FALSE(run.stats.stuck);
+    EXPECT_EQ(run.stats.steps, 3);
+    EXPECT_EQ(run.stats.fallback_rotations, 3);
+    EXPECT_EQ(run.stats.motions, 3);
+    ASSERT_EQ(run.frames.size(), 4u);
+    EXPECT_NEAR(run.frames[1].sim_time, turn, 1e-9);
+    EXPECT_NEAR(run.frames[2].sim_time, 2.0 * turn, 1e-9);
+    EXPECT_DOUBLE_EQ(run.frames[3].sim_time, 8.0);
+    EXPECT_DOUBLE_EQ(run.stats.sim_time, 8.0);
+    EXPECT_NEAR(run.stats.turn, kPi + part, 1e-9);
+    EXPECT_NEAR(run.stats.end.yaw, wrapAngle(kPi + part), 1e-9);
+    EXPECT_DOUBLE_EQ(run.stats.path_length, 0.0);
+    // With time for three whole rotations the stop window ends the episode
+    // as before (the protocol tells "no_goal" from "stuck").
+    ScriptedPolicy again;
+    const TimeRun idle = runEpisode(fx, fx.executor(60.0), again, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(idle.stats.stop_reason, "no_goal");
+    EXPECT_NEAR(idle.stats.sim_time, 3.0 * turn, 1e-9);
+    EXPECT_EQ(idle.stats.motions, 3);
+}
+
+TEST(HelixTimeBudget, StartPanoramaIsChargedAsFourMotions) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    policy.script = {{makeGoal(1.0, 0.0, 0.0, "a")}, {makeGoal(-1.0, 0.0, 0.0, "a")}};
+    const double sector = kOverhead + (kPi / 2.0) / kYawRate;  // one turn of the panorama
+    const TimeRun run = runEpisode(fx, fx.executor(120.0, 4), policy, makeRobot(0.0, 0.0, 0.3));
+    EXPECT_EQ(run.stats.panorama_frames, 4);
+    EXPECT_NEAR(run.stats.panorama_sim_time, 4.0 * sector, 1e-9);
+    EXPECT_NEAR(run.stats.panorama_sim_time, 11.154, 1e-3);  // the hand value
+    ASSERT_GE(run.frames.size(), 5u);
+    for (int k = 0; k < 4; ++k) {
+        EXPECT_EQ(run.frames[k].type, "panorama");
+        EXPECT_NEAR(run.frames[k].sim_time, k * sector, 1e-9) << k;
+        EXPECT_NEAR(wrapAngle(run.frames[k].yaw - (0.3 + k * kPi / 2.0)), 0.0, 1e-6) << k;
+    }
+    // The first move starts after the turn back to the start yaw.
+    EXPECT_NEAR(run.frames[4].sim_time, 4.0 * sector + kOverhead + 0.5 / kSpeed +
+                                            0.5 * 0.3 / kYawRate, 1e-9);
+    EXPECT_EQ(run.stats.stop_reason, "budget_time");
+    EXPECT_DOUBLE_EQ(run.stats.sim_time, 120.0);
+    // Motions: the 4 turns of the panorama and one per planning step.
+    EXPECT_EQ(run.stats.motions, 4 + run.stats.steps);
+    double turned = 2.0 * kPi;
+    for (const CycleRecord& c : run.cycles) {
+        turned += c.turn;
+    }
+    EXPECT_NEAR(run.stats.turn, turned, 1e-9);
+
+    // A budget that ends inside the panorama ends it there: the frames whose
+    // turn is complete, no planning step.
+    ScriptedPolicy unused;
+    const TimeRun cut = runEpisode(fx, fx.executor(2.0 * sector + 2.3, 4), unused,
+                                   makeRobot(0.0, 0.0, 0.3));
+    EXPECT_EQ(cut.stats.stop_reason, "budget_time");
+    EXPECT_EQ(cut.stats.steps, 0);
+    EXPECT_TRUE(unused.inputs.empty());
+    EXPECT_EQ(cut.stats.panorama_frames, 3);
+    EXPECT_EQ(cut.frames.size(), 3u);
+    EXPECT_DOUBLE_EQ(cut.stats.sim_time, 2.0 * sector + 2.3);
+    EXPECT_EQ(cut.stats.motions, 3);  // the third turn had started
+    EXPECT_NEAR(cut.stats.turn, kPi + (2.3 - kOverhead) * kYawRate, 1e-9);
+}
+
+// The path budget is optional: 0 switches it off, and an episode of the
+// first protocol is what it was (the path budget cuts the move).
+TEST(HelixTimeBudget, PathBudgetZeroIsOffAndThePathBudgetStillCuts) {
+    const TimeFixture fx;
+    ExecutorConfig exec;  // the first protocol's executor
+    exec.wall_clock_cap_s = 0.0;
+    exec.budget_path = 0.0;
+    exec.budget_steps = 6;
+    ScriptedPolicy policy;
+    const Goal east = makeGoal(1.0, 0.0, 0.0, "a");
+    const Goal west = makeGoal(-1.0, 0.0, 0.0, "a");
+    policy.script = {{east}, {west}, {east}, {west}, {east}, {west}};
+    const TimeRun open = runEpisode(fx, exec, policy, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(open.stats.stop_reason, "budget_steps");
+    EXPECT_EQ(open.stats.steps, 6);
+    EXPECT_NEAR(open.stats.path_length, 1.0 + 5 * 2.0, 1e-9);
+    EXPECT_EQ(open.stats.truncated_moves, 0);
+
+    exec.budget_path = 4.2;
+    ScriptedPolicy second;
+    second.script = policy.script;
+    const TimeRun cut = runEpisode(fx, exec, second, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(cut.stats.stop_reason, "budget_path");
+    EXPECT_NEAR(cut.stats.path_length, 4.2, 1e-9);
+    ASSERT_EQ(cut.cycles.size(), 3u);
+    EXPECT_EQ(cut.cycles[2].cut, MotionCut::PATH);
+    EXPECT_EQ(cut.cycle_lines[2].find("cut_by"), std::string::npos);  // the old line
+    EXPECT_NEAR(cut.stats.sim_time,
+                3 * 2.0 + 4.2 / 0.5 + (0.0) / 0.6, 1e-9);  // plan_time 2 s, 0.5 m/s
+    EXPECT_NEAR(second.inputs[1].remaining_path, 3.2, 1e-9);
+    EXPECT_TRUE(std::isinf(second.inputs[1].remaining_time));
+}
+
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

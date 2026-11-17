@@ -486,7 +486,7 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
 EpisodeResult Episode::finish() {
     EpisodeResult r;
     r.frames = static_cast<int>(steps_.size());
-    r.budget = config_.budget_path_m;
+    r.budget = config_.pathRange();
     r.num_observable = coverage_.numObservable();
     r.num_hit = coverage_.numHit();
     r.hits_outside_gt = coverage_.numHitsOutsideGt();

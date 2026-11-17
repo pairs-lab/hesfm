@@ -9,6 +9,14 @@
  * semantic input model, the budgets and the scored classes. The defaults of
  * SimConfig are the pre-registered protocol; the YAML documents them and is
  * hashed into every result.
+ *
+ * config/helix_sim_scannet_time.yaml is the second protocol (experiment 2):
+ * the same file with a mission-time budget instead of the path budget
+ * (budget.time_s, budget.path_length_m 0), the clock measured on the lab UAV
+ * flight stack (motion.goal_overhead_s, speed_m_s, yaw_rate_rad_s), planning
+ * free on the clock (motion.plan_time_s 0) and the path-axis integration
+ * range kept (metrics.path_range_m). Every key it adds has a default that is
+ * the first protocol, so the first file gives the results it always gave.
  */
 
 #ifndef HESFM_HELIX_SIM_SIM_CONFIG_H
@@ -51,11 +59,26 @@ struct SimConfig {
     SemanticModelConfig semantic;
 
     // ---- budgets and motion ----
-    double budget_path_m = 20.0;      ///< path length budget and integration range B
+    /// Path length budget [m]; 0 = none (then path_range_m must be set). Also
+    /// the integration range B of Cov.Rate and EpAUC unless path_range_m is.
+    double budget_path_m = 20.0;
+    /// Mission-time budget [s of simulated time]; 0 = none. The clock is the
+    /// executor's (executor.h): the start panorama is on it, and the step
+    /// that would pass the budget is cut where the clock reaches it.
+    double budget_time_s = 0.0;
     /// Planner steps (not used by the human replay). 200: the path budget,
     /// not the step count, ends a normal episode (protocol amendment A6).
     int budget_steps = 200;
     double frame_spacing_m = 0.5;     ///< frames along a planned path
+
+    // ---- clock of planned episodes (executor.h) ----
+    /// One motion (an executed goal, a fallback rotation, one turn of the
+    /// start panorama) costs goal_overhead_s + path / speed_m_s +
+    /// |turn| / yaw_rate_rad_s; a planning step adds plan_time_s.
+    double goal_overhead_s = 0.0;     ///< [s] per motion, spent before the robot moves
+    double speed_m_s = 0.5;           ///< [m/s] flying
+    double yaw_rate_rad_s = 0.6;      ///< [rad/s] turning
+    double plan_time_s = 2.0;         ///< [s] charged per planning step
 
     // ---- start and stop rules of planned episodes (executor.h) ----
     /// Frames of the in-place 360 deg scan at the start pose before the first
@@ -68,6 +91,15 @@ struct SimConfig {
     // ---- metrics ----
     std::vector<int> scored_classes;        ///< sun37 ids of the scored protocol classes
     std::vector<double> coverage_lengths;   ///< report C_s at these path lengths [m]
+    /// Integration range B of Cov.Rate and EpAUC [m]; 0 = budget_path_m.
+    double path_range_m = 0.0;
+    /// T of the coverage AUC over simulated time (cov_time_auc) and of the
+    /// quality checkpoints when there is no time budget.
+    double time_horizon_s = 120.0;
+    std::vector<double> coverage_times;     ///< report C_s at these simulated times [s]
+    /// Map-quality checkpoints at the simulated times T j / n, j = 1 .. n
+    /// (4: T/4, T/2, 3T/4, T); 0 = none. They only read the map.
+    int quality_checkpoints = 4;
 
     // ---- human replay ----
     double replay_frame_rate_hz = 30.0;     ///< ScanNet sensor rate (simulated time)
@@ -120,10 +152,20 @@ struct SimConfig {
 
     /// q_psi [rad^2/m] of the simulated drift.
     double driftQPsi() const { return drift_q_psi_per_q_xy * drift_q_xy; }
+    /// Integration range B of Cov.Rate and EpAUC [m].
+    double pathRange() const { return path_range_m > 0.0 ? path_range_m : budget_path_m; }
+    /// T of cov_time_auc and of the quality checkpoints [s]: the time budget,
+    /// else time_horizon_s.
+    double timeRange() const { return budget_time_s > 0.0 ? budget_time_s : time_horizon_s; }
 };
 
 /// Built-in protocol defaults (what config/helix_sim_scannet.yaml spells out).
 SimConfig defaultSimConfig();
+
+/// Empty if the budgets, the clock and the time metrics of `config` are valid,
+/// else what is wrong. loadSimConfig() calls it; a caller that changes these
+/// values afterwards (command-line overrides) calls it again.
+std::string checkBudgetsAndClock(const SimConfig& config);
 
 /// Load a simulator YAML. An unknown key is an error (a typo must not pass
 /// silently). `base_config_path` and `hash` are filled.

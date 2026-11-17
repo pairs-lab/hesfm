@@ -1,0 +1,221 @@
+# =============================================================================
+# HELIX teleport simulator -- ScanNet protocol 2: mission-time budget
+# =============================================================================
+#
+# Read by helix_sim_benchmark (--config). This is config/helix_sim_scannet.yaml
+# (the first protocol) with four changes, all in the sections "budget",
+# "motion" and "metrics"; a unit test checks that nothing else differs:
+#   1. a mission-time budget of 120 s of simulated time ends an episode;
+#   2. there is no path budget (the step cap is 400);
+#   3. the clock is the one measured on the lab UAV flight stack (82 goto
+#      flights): one motion costs 2.12 s + path / 2.32 m/s + |turn| / 2.35
+#      rad/s. A motion is an executed goal, a fallback rotation or one turn of
+#      the start panorama (4 frames = 4 motions);
+#   4. planning is free on the clock.
+# The file and the mapper base config are hashed into every result
+# ("provenance.config_hash").
+#
+# Frames: the axis-aligned (gravity-up) ScanNet frame of <scan>.txt.
+# Classes: C = 37 (sun37 = nyu40 ids 1..37 minus one).
+# An unknown key is an error.
+# =============================================================================
+
+# Simulated depth + semantics camera (= D455 848x480 / 4, HELIX frustum).
+camera:
+  width: 212
+  height: 120
+  hfov_deg: 87.0
+  vfov_deg: 58.0
+  range_min: 0.4          # [m] along the ray
+  range_max: 4.5          # [m] along the ray
+  mount_pitch_deg: 20.0   # boresight tilt, positive = down (planned episodes)
+
+# Depth noise: sigma_z = sigma_base + sigma_quadratic * z^2, random dropout,
+# and dropout above the incidence limit. Seeded by (seed, step, frame, pixel).
+noise:
+  enabled: true
+  sigma_base: 0.002
+  sigma_quadratic: 0.005
+  dropout_probability: 0.01
+  max_incidence_deg: 75.0
+
+platform:
+  z_flight: 1.2           # [m] fixed flight height of planned episodes
+
+# HESFM mapper. The base file is resolved against this file's directory. The
+# overrides use the key names of `hesfm_benchmark --set`, so the same list
+# configures the stock benchmark binary (see `helix_sim_benchmark dump-hbf`).
+mapper:
+  base_config: benchmark_scannet.yaml
+  overrides:
+    # Evidential source only: the four-source DST product collapses the map
+    # vacuity to about zero, which leaves a vacuity-driven planner blind.
+    - uncertainty.use_evidential=true
+    - uncertainty.use_coherence=false
+    - uncertainty.use_geometric=false
+    - uncertainty.use_temporal=false
+    # Same decay as the HELIX observation model (gamma).
+    - map.evidential_ema_decay=0.9
+    # Functional layer on, sun37 class sets. Traversable = floor, floor_mat.
+    # Obstacles = every other class (all solid for a flying camera).
+    - functional.enable=true
+    - functional.traversable_classes=[1,19]
+    - functional.obstacle_classes=[0,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36]
+  # Map volume: a box around the start pose, snapped to the voxel lattice.
+  # No ground truth is used to size it.
+  bounds:
+    margin_xy: 12.0       # [m] half side in x and y
+    z_min: -1.0           # [m]
+    z_max: 4.0            # [m]
+
+# Semantic input model. oracle = M0 (a ceiling only): all evidence on the
+# ground-truth class with vacuity kappa, S = C / kappa. Pixels whose ground
+# truth is ignore give no semantic point.
+semantic:
+  model: oracle
+  oracle_vacuity: 0.1
+
+# Episode budget. time_s is the mission time: simulated seconds on the clock
+# of "motion", the start panorama included. The step that would pass it is
+# cut where the clock reaches it (a move at that point of its path, a pure
+# turn at the yaw it has reached); a step that starts with no more than the
+# per-motion overhead left is not taken. It is also the range T of
+# final.cov_time_auc and of the quality checkpoints (command line:
+# --budget-time-s). path_length_m 0 = no path budget (command line:
+# --budget-m). max_steps is a cap that a normal episode does not reach
+# (command line: --max-steps).
+budget:
+  time_s: 120.0
+  path_length_m: 0.0
+  max_steps: 400
+
+# Start and stop rules of planned episodes (not of the human replay).
+episode:
+  # In-place 360 deg scan at the start pose before the first planning step:
+  # the start frame, then start_panorama_frames - 1 frames at the yaw offsets
+  # 360 k / N deg, all at path length 0, then a turn back to the start yaw
+  # (no frame). The turns cost simulated time at the executor's yaw rate; the
+  # scan is not a planning step. Every method starts from the same scan, so a
+  # turn on the spot early in an episode earns no free coverage. The step log
+  # tags these frames "type": "panorama". 1 = the start frame only (it was 1;
+  # command line: --start-panorama N).
+  start_panorama_frames: 4
+  # Stop with "no_goal" when the policy offered no goal in each of the last
+  # max_fallbacks (3) planning steps: the method has nothing left to explore.
+  # "stuck" stays for goals offered and all refused. false = both are "stuck"
+  # (it was; command line: --no-goal-stop on|off).
+  no_goal_stop: true
+
+# Clock: one motion costs goal_overhead_s + path / speed_m_s + |turn| /
+# yaw_rate_rad_s; a planning step adds plan_time_s. The overhead is spent
+# before the robot moves. Command line: --goal-overhead-s, --speed,
+# --yaw-rate, --plan-time-s.
+motion:
+  frame_spacing_m: 0.5    # frames along a planned path and at the goal
+  goal_overhead_s: 2.12   # [s] per motion (measured: take a goal, accelerate, settle)
+  speed_m_s: 2.32         # [m/s]
+  yaw_rate_rad_s: 2.35    # [rad/s]
+  plan_time_s: 0.0        # planning is free
+
+metrics:
+  # The 19 scored protocol classes (ScanNet-20 minus otherfurniture), sun37 ids.
+  scored_classes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 23, 27, 32, 33, 35]
+  coverage_lengths_m: [5.0, 10.0, 20.0]
+  # Integration range of the path-axis Cov.Rate and EpAUC (the primary metric
+  # of the first protocol, a secondary one here): its path budget.
+  path_range_m: 20.0
+  coverage_times_s: [30.0, 60.0, 90.0, 120.0]   # final.c_s_at_time
+  # Map-quality checkpoints (final.quality_at_time) at T j / 4, j = 1 .. 4.
+  quality_checkpoints: 4
+
+replay:
+  frame_rate_hz: 30.0     # ScanNet sensor rate, gives the simulated time of a replay
+
+split:
+  val_rooms: ["0019", "0426", "0549"]   # every other room is TEST
+
+# -----------------------------------------------------------------------------
+# Shared layers: every method (HELIX, ablations, baselines) gets the same
+# ones. They are built from the rendered frames only, never from ground truth.
+# -----------------------------------------------------------------------------
+sim:
+  # Simulated odometry. The pose estimate drifts away from the true pose as a
+  # seeded random walk per metre travelled. The dense map and the free-space
+  # layer use the TRUE pose (the protocol isolates planning); the object layer
+  # uses the ESTIMATED pose. Protocol levels of q_xy: 0, 0.0125, 0.025
+  # (command line: --drift-q-xy).
+  drift:
+    q_xy: 0.0125            # [m^2/m] variance per axis per metre travelled
+    q_psi_per_q_xy: 0.03    # yaw: q_psi [rad^2/m] = this * q_xy (3e-4 at q_xy 0.01)
+  # Free space: ray-carved occupancy, one update per rendered frame from the
+  # noisy returns. A pixel without a depth return integrates nothing: a real
+  # depth camera reports invalid depth there and a mapper does not carve it.
+  # (true carves such a pixel free out to camera.range_max, which reaches
+  # beyond the open ScanNet mesh. Command line: --carve-no-return on|off.)
+  # carve_max_range: a pixel whose first surface lies BEYOND camera.range_max
+  # is a max-range ray: free space out to range_max, no depth and no point for
+  # the mapper (as the library and the live node treat it). A ray that leaves
+  # the mesh still carves nothing. The rays are then traced without a range
+  # limit to tell the two apart. false = both carve nothing (it was; command
+  # line: --carve-max-range on|off).
+  free_space:
+    resolution: 0.1         # [m]
+    carve_no_return: false
+    carve_max_range: true
+  # Target memory, the same for every method that plans on clusters (HELIX
+  # tiers 3 and 4, nearest_frontier, fuel_style). A goal that was executed, or
+  # refused as a stall, is one attempt at its target; a target is blocked after
+  # max_attempts attempts. A target whose goal was refused as not navigable is
+  # blocked at once. The cluster of a blocked target is skipped. The values
+  # become the planner keys target_memory_radius and target_max_attempts.
+  target_memory:
+    radius: 0.5             # [m] cluster centroids this close are one target
+    max_attempts: 2         # 0 switches the memory off
+  # Object layer: the library of the live node (config/helix_objects.yaml)
+  # with the sun37 class table. The class of a point is the arg max of the
+  # semantic model's alpha, its vacuity is C / S. The map's q_xy and q_psi_s
+  # are set to the simulated drift (floor 1e-4 and 3e-6 when the drift is 0).
+  objects:
+    enabled: true           # command line: --objects on|off
+    base_config: helix_objects.yaml
+    overrides:
+      loop_closure_mode: correct_robot   # a loop closure corrects the pose estimate
+      # Correct only when the drift variance accumulated since the landmark's
+      # last sighting is above the loop-closure threshold (= tau_lc). Below it
+      # the innovation is mostly the view-dependent shift of the detection
+      # centroid, which the placeholder measurement noise does not model:
+      # correcting on every re-observation (0.0) raised ATE_sim 2 to 4 times
+      # on the validation room.
+      correct_robot_min_drift_var: 0.25
+      num_classes: 37
+      # cabinet bed chair sofa table door window bookshelf picture counter desk
+      # shelves dresser fridge tv whiteboard night_stand toilet sink bathtub
+      object_classes: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 23, 24, 29, 31, 32, 33, 35]
+      structural_classes: [0, 1, 21]     # wall, floor, ceiling
+      merge_groups: [[6, 13]]            # table + desk are one object
+      cuboid_classes: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 23, 24, 29, 31, 32, 33, 35]
+      cylinder_classes: []
+      q_z: 0.0              # the simulated drift is planar ...
+      q_psi_r: 0.0          # ... and grows with distance only
+
+# -----------------------------------------------------------------------------
+# HELIX planner (the policies helix_full, abl_*, helix_surface, entropy_ig and
+# the frontier baselines, which share its clustering and viewpoint validity).
+# Order: config/helix_params.yaml, then the forced keys below, then
+# "--set helix.<key>=<value>" from the command line. The tier switches, the
+# landmarks and the free-space layer are set by the method name.
+# -----------------------------------------------------------------------------
+helix:
+  params: helix_params.yaml
+  forced:
+    map_resolution: 0.05
+    obs_decay: 0.9                    # = map.evidential_ema_decay above
+    sensor_range: 4.5                 # = camera.range_max
+    sensor_fov_h: 1.5184364492        # 87 deg = camera.hfov_deg
+    sensor_fov_v: 1.0122909662        # 58 deg = camera.vfov_deg
+    mount_pitch_down: 0.3490658504    # 20 deg = camera.mount_pitch_deg
+    body_collision: any_cell
+    use_occupancy: true
+    # phi_c for the 37 sun37 classes (wall 0, floor 1, table 6, door 7, window 8,
+    # desk 13, ceiling 21, paper 25, person 30; every other class 0.5).
+    task_relevance: [0.2, 0.7, 0.5, 0.5, 0.5, 0.5, 0.6, 0.8, 0.4, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.2, 0.5, 0.5, 0.5, 0.3, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]

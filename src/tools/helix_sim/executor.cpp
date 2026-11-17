@@ -21,6 +21,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kArcEps = 1e-6;  ///< [m] a frame this close to the end is the end frame
+constexpr double kTimeEps = 1e-9; ///< [s] a budget this close to its end has ended
 
 double msSince(const Clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -86,7 +87,12 @@ Eigen::Vector2d pointAtArc(const std::vector<Eigen::Vector2d>& waypoints, double
 ExecutorConfig executorConfigFrom(const SimConfig& config) {
     ExecutorConfig e;
     e.budget_path = config.budget_path_m;
+    e.budget_time = config.budget_time_s;
     e.budget_steps = config.budget_steps;
+    e.goal_overhead = config.goal_overhead_s;
+    e.speed = config.speed_m_s;
+    e.yaw_rate = config.yaw_rate_rad_s;
+    e.plan_time = config.plan_time_s;
     e.frame_spacing = config.frame_spacing_m;
     e.z_flight = config.z_flight;
     e.start_panorama_frames = config.start_panorama_frames;
@@ -105,7 +111,9 @@ std::string executorConfigJson(const ExecutorConfig& c) {
       << ", \"speed\": " << fixed(c.speed, 3)
       << ", \"yaw_rate\": " << fixed(c.yaw_rate, 3)
       << ", \"plan_time\": " << fixed(c.plan_time, 3)
+      << ", \"goal_overhead\": " << fixed(c.goal_overhead, 3)
       << ", \"budget_path\": " << fixed(c.budget_path, 3)
+      << ", \"budget_time\": " << fixed(c.budget_time, 3)
       << ", \"budget_steps\": " << c.budget_steps
       << ", \"wall_clock_cap_s\": " << fixed(c.wall_clock_cap_s, 1)
       << ", \"z_flight\": " << fixed(c.z_flight, 3)
@@ -232,12 +240,38 @@ GoalSelection selectGoal(const NavGrid& grid, const RobotPose& robot,
 // Motion and clock
 // =============================================================================
 
-double stepDuration(double path_length, double abs_turn, const ExecutorConfig& config) {
-    return config.plan_time + path_length / config.speed + abs_turn / config.yaw_rate;
+double motionDuration(double path_length, double abs_turn, const ExecutorConfig& config) {
+    return config.goal_overhead + path_length / config.speed + abs_turn / config.yaw_rate;
 }
 
+double stepDuration(double path_length, double abs_turn, const ExecutorConfig& config) {
+    // plan_time + motionDuration(), summed in this order: with no overhead it
+    // is bit for bit the clock of the first protocol.
+    return (config.plan_time + config.goal_overhead) + path_length / config.speed +
+           abs_turn / config.yaw_rate;
+}
+
+namespace {
+
+/// A motion that the time budget ends before the robot moves: no frame.
+MotionPlan noMotion(double max_time) {
+    MotionPlan plan;
+    plan.truncated = true;
+    plan.cut = MotionCut::TIME;
+    plan.duration = std::max(max_time, 0.0);
+    return plan;
+}
+
+}  // namespace
+
 MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
-                      double goal_yaw, double max_length, const ExecutorConfig& config) {
+                      double goal_yaw, double max_length, const ExecutorConfig& config,
+                      double max_time) {
+    // Spent before the robot moves.
+    const double before = config.plan_time + config.goal_overhead;
+    if (max_time <= before + kTimeEps) {
+        return noMotion(max_time);
+    }
     MotionPlan plan;
     const double full = pathLength(waypoints);
     const double dyaw = wrapAngle(goal_yaw - from.yaw);
@@ -245,9 +279,26 @@ MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>&
     if (max_length < full - kArcEps) {
         end = std::max(max_length, 0.0);
         plan.truncated = true;
+        plan.cut = MotionCut::PATH;
+    }
+    // Share of a pure turn that is done: all of it unless the time budget cuts it.
+    double turn_share = 1.0;
+    if (full > 0.0) {
+        // The clock is linear in the arc: where does it reach max_time?
+        const double per_metre = 1.0 / config.speed + std::fabs(dyaw) / (full * config.yaw_rate);
+        const double reach = (max_time - before) / per_metre;
+        if (reach < end - kArcEps) {
+            end = std::max(reach, 0.0);
+            plan.truncated = true;
+            plan.cut = MotionCut::TIME;
+        }
+    } else if (max_time - before < std::fabs(dyaw) / config.yaw_rate - kTimeEps) {
+        turn_share = (max_time - before) * config.yaw_rate / std::fabs(dyaw);
+        plan.truncated = true;
+        plan.cut = MotionCut::TIME;
     }
     // Share of the turn done at arc s: linear in s; a pure turn happens at once.
-    auto share = [&](double s) { return full > 0.0 ? s / full : 1.0; };
+    auto share = [&](double s) { return full > 0.0 ? s / full : turn_share; };
     auto frameAt = [&](double s) {
         MotionFrame f;
         const Eigen::Vector2d p =
@@ -276,23 +327,40 @@ MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>&
             last.y = waypoints.back().y();
         }
     }
-    plan.frames.push_back(last);
     plan.length = end;
     plan.turn = share(end) * std::fabs(dyaw);
     plan.duration = stepDuration(plan.length, plan.turn, config);
+    if (plan.cut == MotionCut::TIME) {
+        last.time = max_time;  // exactly where the budget ends
+        plan.duration = max_time;
+    }
+    plan.frames.push_back(last);
     return plan;
 }
 
-MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config) {
+MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config,
+                        double max_time) {
+    const double before = config.plan_time + config.goal_overhead;
+    if (max_time <= before + kTimeEps) {
+        return noMotion(max_time);
+    }
     MotionPlan plan;
+    double done = turn;
+    if (max_time - before < std::fabs(turn) / config.yaw_rate - kTimeEps) {
+        const double reached = (max_time - before) * config.yaw_rate;
+        done = turn >= 0.0 ? reached : -reached;
+        plan.truncated = true;
+        plan.cut = MotionCut::TIME;
+    }
     MotionFrame f;
     f.x = from.x;
     f.y = from.y;
-    f.yaw = wrapAngle(from.yaw + turn);
+    f.yaw = wrapAngle(from.yaw + done);
     f.arc = 0.0;
-    f.time = stepDuration(0.0, std::fabs(turn), config);
+    f.time = plan.cut == MotionCut::TIME ? max_time
+                                         : stepDuration(0.0, std::fabs(turn), config);
     plan.frames.push_back(f);
-    plan.turn = std::fabs(turn);
+    plan.turn = std::fabs(done);
     plan.duration = f.time;
     return plan;
 }
@@ -321,8 +389,11 @@ std::string cycleJson(const CycleRecord& r) {
       << ", \"planned_length\": " << fixed(r.planned_length, 4)
       << ", \"move_length\": " << fixed(r.move_length, 4)
       << ", \"turn\": " << fixed(r.turn, 5)
-      << ", \"truncated\": " << (r.truncated ? "true" : "false")
-      << ", \"frames\": " << r.frames << ", \"pose_after\": " << poseJson(r.pose_after)
+      << ", \"truncated\": " << (r.truncated ? "true" : "false");
+    if (r.cut == MotionCut::TIME) {
+        o << ", \"cut_by\": \"time\"";  // written only for a cut by the time budget
+    }
+    o << ", \"frames\": " << r.frames << ", \"pose_after\": " << poseJson(r.pose_after)
       << ", \"path_length\": " << fixed(r.path_length, 4)
       << ", \"sim_time\": " << fixed(r.sim_time, 4)
       << ", \"c_s\": " << fixed(r.c_s, 6) << ", \"c_m\": " << fixed(r.c_m, 6)
@@ -350,6 +421,7 @@ std::string executorStatsJson(const ExecutorStats& s) {
       << ", \"steps\": " << s.steps << ", \"frames\": " << s.frames
       << ", \"path_length\": " << fixed(s.path_length, 4)
       << ", \"sim_time\": " << fixed(s.sim_time, 4)
+      << ", \"turn\": " << fixed(s.turn, 5) << ", \"motions\": " << s.motions
       << ",\n    \"goals_offered\": " << s.goals_offered
       << ", \"goals_examined\": " << s.goals_examined
       << ", \"goals_executed\": " << s.goals_executed << ", \"moves\": " << s.moves
@@ -424,7 +496,15 @@ ExecutorStats Executor::run(const RobotPose& start) {
     RobotPose pose = stats.start;
     double path = 0.0;
     double sim_time = 0.0;
+    double turned = 0.0;
+    int motions = 0;
     int consecutive_fallbacks = 0;
+    const bool path_budget = config_.budget_path > 0.0;
+    const bool time_budget = config_.budget_time > 0.0;
+    // A frame is never stamped after the end of the time budget.
+    const auto stamp = [&](double at_time) {
+        return time_budget ? std::min(at_time, config_.budget_time) : at_time;
+    };
     // The fallbacks since the last executed goal (the stop window): was a goal
     // in them refused for anything but a stall?
     bool window_refused_not_stall = false;
@@ -443,35 +523,64 @@ ExecutorStats Executor::run(const RobotPose& start) {
     };
 
     // ---- step 0: one frame at the start pose, and the rest of the start
-    // panorama on the spot: yaw offsets 360 k / N, path length 0, the turns
-    // on the clock, then back to the start yaw without a frame ----
+    // panorama on the spot: yaw offsets 360 k / N, path length 0, then back
+    // to the start yaw without a frame. Each of the N turns is one motion on
+    // the clock. A time budget that ends inside the panorama ends it there
+    // (the turn it cuts gives no frame) ----
     const int panorama = std::max(config_.start_panorama_frames, 1);
     const double sector = 2.0 * kPi / panorama;
+    // Clock after k turns of the panorama.
+    const auto panoramaTime = [&](int k) {
+        return k * config_.goal_overhead + (k * sector) / config_.yaw_rate;
+    };
+    bool panorama_cut = false;
     if (panorama > 1) {
         episode_.setNextFrameType("panorama");
     }
     observeAt(pose, path, sim_time, 0, 0);
-    for (int k = 1; k < panorama; ++k) {
-        RobotPose at = pose;
-        at.yaw = wrapAngle(stats.start.yaw + k * sector);
-        sim_time = (k * sector) / config_.yaw_rate;
-        episode_.setNextFrameType("panorama");
-        observeAt(at, path, sim_time, 0, k);
+    int panorama_frames = 1;
+    for (int k = 1; k <= panorama && panorama > 1; ++k) {
+        if (time_budget && panoramaTime(k) > config_.budget_time + kTimeEps) {
+            // The budget ends inside turn k: the part of it that was turned.
+            const double left = config_.budget_time - sim_time - config_.goal_overhead;
+            if (left > 0.0) {
+                turned += left * config_.yaw_rate;
+                ++motions;
+            }
+            sim_time = config_.budget_time;
+            panorama_cut = true;
+            break;
+        }
+        sim_time = panoramaTime(k);
+        turned += sector;
+        ++motions;
+        if (k < panorama) {  // the last turn goes back to the start yaw: no frame
+            RobotPose at = pose;
+            at.yaw = wrapAngle(stats.start.yaw + k * sector);
+            episode_.setNextFrameType("panorama");
+            observeAt(at, path, sim_time, 0, k);
+            ++panorama_frames;
+        }
     }
-    if (panorama > 1) {
-        sim_time = (panorama * sector) / config_.yaw_rate;  // the turn back to the start yaw
-    }
-    stats.frames = panorama;
-    stats.panorama_frames = panorama;
+    stats.frames = panorama_frames;
+    stats.panorama_frames = panorama_frames;
     stats.panorama_c_s = episode_.steps().back().c_s;
     stats.panorama_c_m = episode_.steps().back().c_m;
     stats.panorama_k = episode_.steps().back().k;
     stats.panorama_sim_time = sim_time;
-    stats.stop_reason = "budget_steps";
+    stats.stop_reason = panorama_cut ? "budget_time" : "budget_steps";
 
-    for (int step = 1; step <= config_.budget_steps; ++step) {
-        if (path >= config_.budget_path - kArcEps) {
+    for (int step = 1; step <= config_.budget_steps && !panorama_cut; ++step) {
+        if (path_budget && path >= config_.budget_path - kArcEps) {
             stats.stop_reason = "budget_path";
+            break;
+        }
+        if (time_budget &&
+            config_.budget_time - sim_time <= config_.plan_time + config_.goal_overhead + kTimeEps) {
+            // The budget ends before the robot could move: the step is not
+            // taken (no plan, no motion, no frame).
+            sim_time = config_.budget_time;
+            stats.stop_reason = "budget_time";
             break;
         }
         if (config_.wall_clock_cap_s > 0.0 &&
@@ -497,7 +606,10 @@ ExecutorStats Executor::run(const RobotPose& start) {
         input.pose = pose;
         input.sim_time = sim_time;
         input.path_length = path;
-        input.remaining_path = config_.budget_path - path;
+        input.remaining_path = path_budget ? config_.budget_path - path
+                                           : std::numeric_limits<double>::infinity();
+        input.remaining_time = time_budget ? config_.budget_time - sim_time
+                                           : std::numeric_limits<double>::infinity();
         input.step = step;
         input.remaining_steps = config_.budget_steps - step + 1;
         input.rng = &rng_;
@@ -517,10 +629,11 @@ ExecutorStats Executor::run(const RobotPose& start) {
         rec.not_navigable_cause = sel.not_navigable_cause;
 
         // ---- move ----
+        const double max_time = time_budget ? config_.budget_time - sim_time : kNoTimeLimit;
         MotionPlan motion;
         if (sel.index >= 0) {
-            motion = planMotion(pose, sel.path.waypoints, sel.goal.yaw, config_.budget_path - path,
-                                config_);
+            motion = planMotion(pose, sel.path.waypoints, sel.goal.yaw, input.remaining_path,
+                                config_, max_time);
             rec.type = sel.goal.type;
             rec.score = sel.goal.score;
             rec.requested = goals[static_cast<std::size_t>(sel.index)];
@@ -529,7 +642,8 @@ ExecutorStats Executor::run(const RobotPose& start) {
             rec.planned_length = sel.path.length;
             consecutive_fallbacks = 0;
         } else {
-            motion = planRotation(pose, config_.fallback_turn_deg * kPi / 180.0, config_);
+            motion = planRotation(pose, config_.fallback_turn_deg * kPi / 180.0, config_,
+                                  max_time);
             rec.type = "fallback_rotation";
             ++consecutive_fallbacks;
         }
@@ -555,20 +669,26 @@ ExecutorStats Executor::run(const RobotPose& start) {
             if (zero_path) {
                 episode_.setNextFrameZeroPath();
             }
-            observeAt(at, path + f.arc, sim_time + f.time, step, static_cast<int64_t>(i));
+            observeAt(at, path + f.arc, stamp(sim_time + f.time), step, static_cast<int64_t>(i));
         }
         rec.ms_frames = msSince(t0);
-        const MotionFrame& last = motion.frames.back();
-        pose.x = last.x;
-        pose.y = last.y;
-        pose.yaw = last.yaw;
+        if (!motion.frames.empty()) {  // always: the step starts with time to move
+            const MotionFrame& last = motion.frames.back();
+            pose.x = last.x;
+            pose.y = last.y;
+            pose.yaw = last.yaw;
+            ++motions;
+        }
         path += motion.length;
-        sim_time += motion.duration;
+        turned += motion.turn;
+        sim_time = motion.cut == MotionCut::TIME ? config_.budget_time
+                                                 : stamp(sim_time + motion.duration);
 
         // ---- bookkeeping ----
         rec.move_length = motion.length;
         rec.turn = motion.turn;
         rec.truncated = motion.truncated;
+        rec.cut = motion.cut;
         rec.frames = static_cast<int>(motion.frames.size());
         rec.pose_after = pose;
         rec.path_length = path;
@@ -632,6 +752,10 @@ ExecutorStats Executor::run(const RobotPose& start) {
             cycle_log_.flush();
         }
 
+        if (motion.cut == MotionCut::TIME) {
+            stats.stop_reason = "budget_time";  // the budget ended inside this motion
+            break;
+        }
         if (sel.index < 0 && consecutive_fallbacks >= config_.max_fallbacks) {
             if (config_.no_goal_stop && goals.empty() && !window_refused_not_stall) {
                 // The policy has nothing left to explore (e.g. every cluster
@@ -645,14 +769,20 @@ ExecutorStats Executor::run(const RobotPose& start) {
             }
             break;
         }
-        if (path >= config_.budget_path - kArcEps) {
+        if (path_budget && path >= config_.budget_path - kArcEps) {
             stats.stop_reason = "budget_path";
+            break;
+        }
+        if (time_budget && sim_time >= config_.budget_time - kTimeEps) {
+            stats.stop_reason = "budget_time";
             break;
         }
     }
 
     stats.path_length = path;
     stats.sim_time = sim_time;
+    stats.turn = turned;
+    stats.motions = motions;
     stats.end = pose;
     stats.mean_move_length = stats.goals_executed > 0 ? path / stats.goals_executed : 0.0;
     stats.wall_seconds = std::chrono::duration<double>(Clock::now() - wall0).count();

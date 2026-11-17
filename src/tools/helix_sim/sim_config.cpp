@@ -137,6 +137,32 @@ bool readKeyValues(const YAML::Node& node, const std::string& section, KeyValueL
 
 }  // namespace
 
+std::string checkBudgetsAndClock(const SimConfig& config) {
+    if (!(config.budget_path_m >= 0.0) || !(config.budget_time_s >= 0.0) ||
+        config.budget_steps < 0) {
+        return "a budget is negative (budget.path_length_m, budget.time_s, budget.max_steps)";
+    }
+    if (!(config.path_range_m >= 0.0) || !(config.pathRange() > 0.0)) {
+        return "no path budget (budget.path_length_m 0) needs metrics.path_range_m > 0, the "
+               "integration range of Cov.Rate and EpAUC";
+    }
+    if (!(config.goal_overhead_s >= 0.0) || !(config.speed_m_s > 0.0) ||
+        !(config.yaw_rate_rad_s > 0.0) || !(config.plan_time_s >= 0.0)) {
+        return "invalid clock (motion.goal_overhead_s >= 0, speed_m_s > 0, yaw_rate_rad_s > 0, "
+               "plan_time_s >= 0)";
+    }
+    if (!(config.time_horizon_s > 0.0) || config.quality_checkpoints < 0 ||
+        config.quality_checkpoints > 64) {
+        return "invalid metrics.time_horizon_s (> 0) or metrics.quality_checkpoints (0 .. 64)";
+    }
+    for (double t : config.coverage_times) {
+        if (!(t > 0.0)) {
+            return "metrics.coverage_times_s must be > 0";
+        }
+    }
+    return "";
+}
+
 SimConfig defaultSimConfig() {
     SimConfig c;
     // Object layer in the sun37 class space. Structural: wall, floor,
@@ -191,6 +217,7 @@ SimConfig defaultSimConfig() {
     };
     c.scored_classes = protocolClasses();
     c.coverage_lengths = {5.0, 10.0, 20.0};
+    c.coverage_times = {30.0, 60.0, 90.0, 120.0};
     c.val_rooms = {"0019", "0426", "0549"};
     return c;
 }
@@ -284,11 +311,12 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
             read(n, "oracle_vacuity", config.semantic.oracle_vacuity);
         }
         if (const YAML::Node n = root["budget"]) {
-            if (!checkKeys(n, "budget", {"path_length_m", "max_steps"}, err)) {
+            if (!checkKeys(n, "budget", {"path_length_m", "max_steps", "time_s"}, err)) {
                 return fail(err);
             }
             read(n, "path_length_m", config.budget_path_m);
             read(n, "max_steps", config.budget_steps);
+            read(n, "time_s", config.budget_time_s);
         }
         if (const YAML::Node n = root["episode"]) {
             if (!checkKeys(n, "episode", {"start_panorama_frames", "no_goal_stop"}, err)) {
@@ -298,17 +326,31 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
             read(n, "no_goal_stop", config.no_goal_stop);
         }
         if (const YAML::Node n = root["motion"]) {
-            if (!checkKeys(n, "motion", {"frame_spacing_m"}, err)) {
+            if (!checkKeys(n, "motion",
+                           {"frame_spacing_m", "goal_overhead_s", "speed_m_s", "yaw_rate_rad_s",
+                            "plan_time_s"},
+                           err)) {
                 return fail(err);
             }
             read(n, "frame_spacing_m", config.frame_spacing_m);
+            read(n, "goal_overhead_s", config.goal_overhead_s);
+            read(n, "speed_m_s", config.speed_m_s);
+            read(n, "yaw_rate_rad_s", config.yaw_rate_rad_s);
+            read(n, "plan_time_s", config.plan_time_s);
         }
         if (const YAML::Node n = root["metrics"]) {
-            if (!checkKeys(n, "metrics", {"scored_classes", "coverage_lengths_m"}, err)) {
+            if (!checkKeys(n, "metrics",
+                           {"scored_classes", "coverage_lengths_m", "path_range_m",
+                            "time_horizon_s", "coverage_times_s", "quality_checkpoints"},
+                           err)) {
                 return fail(err);
             }
             read(n, "scored_classes", config.scored_classes);
             read(n, "coverage_lengths_m", config.coverage_lengths);
+            read(n, "path_range_m", config.path_range_m);
+            read(n, "time_horizon_s", config.time_horizon_s);
+            read(n, "coverage_times_s", config.coverage_times);
+            read(n, "quality_checkpoints", config.quality_checkpoints);
         }
         if (const YAML::Node n = root["replay"]) {
             if (!checkKeys(n, "replay", {"frame_rate_hz"}, err)) {
@@ -378,13 +420,17 @@ bool loadSimConfig(const std::string& path, SimConfig& config, std::string* erro
         return fail(e.what());
     }
     if (config.camera.width <= 0 || config.camera.height <= 0 ||
-        !(config.camera.range_max > config.camera.range_min) || !(config.budget_path_m > 0.0) ||
+        !(config.camera.range_max > config.camera.range_min) || !(config.budget_path_m >= 0.0) ||
         !(config.bounds_margin_xy > 0.0) || !(config.bounds_z_max > config.bounds_z_min) ||
         !(config.replay_frame_rate_hz > 0.0) || !(config.drift_q_xy >= 0.0) ||
         !(config.drift_q_psi_per_q_xy >= 0.0) || !(config.free_space_resolution > 0.0) ||
         !(config.target_memory_radius >= 0.0) || config.target_memory_max_attempts < 0 ||
         config.budget_steps < 0 || config.start_panorama_frames < 1) {
         return fail("invalid value");
+    }
+    const std::string budget_error = checkBudgetsAndClock(config);
+    if (!budget_error.empty()) {
+        return fail(budget_error);
     }
     for (int c : config.scored_classes) {
         if (c < 0 || c >= kNumSun37) {

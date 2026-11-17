@@ -8,9 +8,10 @@
  * Start of an episode: one frame at the start pose. With a start panorama of
  * N > 1 frames, N - 1 more frames follow on the spot at the yaw offsets
  * 360 k / N deg (k = 1 .. N-1), all at path length 0, then the robot turns
- * back to the start yaw without a frame. The turns cost |turn| / yaw_rate of
- * simulated time each; the panorama is not a planning step (no plan_time, no
- * step of the budget). Its frames carry StepRecord::type "panorama".
+ * back to the start yaw without a frame. Each of these N turns is one motion:
+ * it costs goal_overhead + |turn| / yaw_rate of simulated time; the panorama
+ * is not a planning step (no plan_time, no step of the budget). Its frames
+ * carry StepRecord::type "panorama".
  *
  * One planning step
  *   1. the policy returns ranked goals from the current map view;
@@ -20,7 +21,8 @@
  *        (iii) is not a stall (path >= min_move or turn >= min_turn);
  *   3. it moves along the smoothed path, rendering a frame every
  *      frame_spacing with interpolated yaw and one at the goal with the goal
- *      yaw. A move that would pass the path budget is cut at the budget.
+ *      yaw. A move that would pass the path budget is cut at the budget, and
+ *      so is a move that would pass the time budget (see the clock below).
  *   4. no goal qualifies: rotate fallback_turn in place (one frame). After
  *      max_fallbacks consecutive such steps (the stop window) the episode
  *      ends: "no_goal" (with no_goal_stop set) when the last plan offered no
@@ -33,7 +35,23 @@
  * is free on the path axis, so EpisodeResult::cov_rate_no_zero_path leaves it
  * out. The start panorama is not a step: its frames count.
  *
- * Clock: every step costs plan_time + path / speed + |dyaw| / yaw_rate.
+ * Clock. One motion (an executed goal, a fallback rotation, one turn of the
+ * start panorama) costs goal_overhead + path / speed + |dyaw| / yaw_rate; a
+ * planning step costs plan_time on top of its motion. plan_time and the
+ * overhead are spent before the robot moves: a frame along a move is stamped
+ * plan_time + goal_overhead + arc / speed + turned / yaw_rate after the start
+ * of its step. The defaults (overhead 0, 0.5 m/s, 0.6 rad/s, plan_time 2 s)
+ * are the clock of the first protocol.
+ *
+ * Budgets. The path budget (budget_path > 0) cuts the move that would pass it
+ * and ends the episode ("budget_path"). The mission-time budget (budget_time
+ * > 0, simulated seconds, the start panorama included) ends it with
+ * "budget_time": a step that starts with no more than plan_time +
+ * goal_overhead left is not taken (no plan, no motion, no frame: the budget
+ * ends before the robot could move); otherwise the motion is cut where the
+ * clock reaches the budget, a move at that arc with the yaw it has there, a
+ * pure turn at the yaw it has reached, and the last frame is taken there. The
+ * step budget is a cap ("budget_steps").
  *
  * The navigable grid is ground truth. It is used here and nowhere else: a
  * policy never sees it, only which of its goals were rejected and why.
@@ -47,6 +65,7 @@
 
 #include <array>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -70,7 +89,11 @@ struct ExecutorConfig {
     double speed = 0.5;              ///< [m/s]
     double yaw_rate = 0.6;           ///< [rad/s]
     double plan_time = 2.0;          ///< [s] per planning step
-    double budget_path = 20.0;       ///< [m]
+    /// [s] per motion (an executed goal, a fallback rotation, one turn of the
+    /// start panorama), spent before the robot moves.
+    double goal_overhead = 0.0;
+    double budget_path = 20.0;       ///< [m], <= 0 = no path budget
+    double budget_time = 0.0;        ///< [s] of simulated time, <= 0 = no time budget
     int budget_steps = 30;           ///< planning steps
     /// Real seconds, <= 0 = no cap. A safety net only: far above the wall
     /// time of an episode of the protocol (it was 600 s).
@@ -80,7 +103,7 @@ struct ExecutorConfig {
     bool no_goal_stop = false;       ///< tell "no_goal" from "stuck" (rule: step 4 above)
 };
 
-/// The protocol executor for a simulator configuration (budgets, frame
+/// The protocol executor for a simulator configuration (budgets, clock, frame
 /// spacing and flight height come from `config`).
 ExecutorConfig executorConfigFrom(const SimConfig& config);
 
@@ -148,25 +171,50 @@ struct MotionFrame {
     double time = 0.0;   ///< [s] from the start of the planning step
 };
 
-struct MotionPlan {
-    std::vector<MotionFrame> frames;  ///< the last one is where the robot stops
-    double length = 0.0;     ///< [m] executed (after the budget cut)
-    double turn = 0.0;       ///< |yaw change| executed [rad]
-    double duration = 0.0;   ///< [s] plan_time + length / speed + turn / yaw_rate
-    bool truncated = false;  ///< cut by `max_length`
+/// What cut a motion short.
+enum class MotionCut : int {
+    NONE = 0,
+    PATH = 1,  ///< the path budget (`max_length`)
+    TIME = 2,  ///< the time budget (`max_time`)
 };
 
-/// Clock cost of one planning step.
+struct MotionPlan {
+    /// The last one is where the robot stops. Empty: the time budget ended
+    /// before the robot could move (inside plan_time + goal_overhead).
+    std::vector<MotionFrame> frames;
+    double length = 0.0;     ///< [m] executed (after the budget cut)
+    double turn = 0.0;       ///< |yaw change| executed [rad]
+    /// [s] plan_time + goal_overhead + length / speed + turn / yaw_rate; the
+    /// time that was left (`max_time`) when the time budget cut the motion.
+    double duration = 0.0;
+    bool truncated = false;  ///< cut by `max_length` or by `max_time`
+    MotionCut cut = MotionCut::NONE;
+};
+
+/// Clock cost of one motion: goal_overhead + path / speed + |turn| / yaw_rate.
+double motionDuration(double path_length, double abs_turn, const ExecutorConfig& config);
+
+/// Clock cost of one planning step: plan_time + its motion.
 double stepDuration(double path_length, double abs_turn, const ExecutorConfig& config);
+
+/// No time budget: the default of `max_time` below.
+constexpr double kNoTimeLimit = std::numeric_limits<double>::infinity();
 
 /// Frames of a move along `waypoints` (the first one is the robot position)
 /// that ends with `goal_yaw`. The yaw turns the shortest way, linearly in the
-/// arc length. At most `max_length` metres are executed.
+/// arc length (a pure turn: linearly in time). At most `max_length` metres
+/// are executed, and the motion ends where MotionFrame::time reaches
+/// `max_time` [s], the time left at the start of the step: the last frame is
+/// taken there; no frame at all when `max_time` ends inside plan_time +
+/// goal_overhead.
 MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
-                      double goal_yaw, double max_length, const ExecutorConfig& config);
+                      double goal_yaw, double max_length, const ExecutorConfig& config,
+                      double max_time = kNoTimeLimit);
 
-/// One frame after turning `turn` radians in place.
-MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config);
+/// One frame after turning `turn` radians in place; cut by `max_time` as a
+/// pure turn of planMotion().
+MotionPlan planRotation(const RobotPose& from, double turn, const ExecutorConfig& config,
+                        double max_time = kNoTimeLimit);
 
 // =============================================================================
 // Records
@@ -190,7 +238,8 @@ struct CycleRecord {
     double planned_length = 0.0; ///< [m] full path to the goal
     double move_length = 0.0;    ///< [m] executed
     double turn = 0.0;           ///< [rad] executed, absolute
-    bool truncated = false;
+    bool truncated = false;      ///< the motion was cut by a budget
+    MotionCut cut = MotionCut::NONE;  ///< which one ("cut_by": "time" in the log)
     int frames = 0;
     double path_length = 0.0;    ///< cumulative, after the step
     double sim_time = 0.0;       ///< cumulative, after the step
@@ -215,13 +264,19 @@ std::string cycleJson(const CycleRecord& record);
 
 struct ExecutorStats {
     std::string policy;
-    /// budget_path, budget_steps, no_goal, stuck, wall_clock
+    /// budget_path, budget_time, budget_steps, no_goal, stuck, wall_clock
     std::string stop_reason;
     bool stuck = false;          ///< stop_reason == "stuck"
     int steps = 0;               ///< planning steps taken
     int frames = 0;              ///< frames rendered, the start frame included
     double path_length = 0.0;    ///< [m]
     double sim_time = 0.0;       ///< [s]
+    /// [rad] every |yaw change| executed: the turns of the start panorama
+    /// (the turn back included), of the goals and of the fallback rotations.
+    double turn = 0.0;
+    /// Motions on the clock: the turns of the start panorama, the executed
+    /// goals and the fallback rotations (each one costs goal_overhead).
+    int motions = 0;
     int goals_offered = 0;
     int goals_examined = 0;
     int goals_executed = 0;
@@ -232,7 +287,7 @@ struct ExecutorStats {
     int fallback_rotations = 0;
     int max_consecutive_fallbacks = 0;
     int empty_plans = 0;         ///< planning steps where the policy gave no goal
-    int truncated_moves = 0;     ///< moves cut by the path budget (0 or 1)
+    int truncated_moves = 0;     ///< executed goals cut by a budget (0 or 1)
     std::map<std::string, int> executed_by_type;   ///< sorted by type
     std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
     std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};
@@ -285,9 +340,9 @@ public:
     void setPlanningLayers(PlanningLayers* layers) { layers_ = layers; }
 
     /// Run one episode from `start` (one frame at the start pose, the rest of
-    /// the start panorama, then planning steps until a budget, the
-    /// wall-clock cap, "no_goal" or "stuck"). Episode::finish() is left to
-    /// the caller.
+    /// the start panorama, then planning steps until a budget (path, time,
+    /// steps), the wall-clock cap, "no_goal" or "stuck"). Episode::finish()
+    /// is left to the caller.
     ExecutorStats run(const RobotPose& start);
 
     const std::vector<CycleRecord>& cycles() const { return cycles_; }

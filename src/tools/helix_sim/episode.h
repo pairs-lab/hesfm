@@ -42,6 +42,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -197,7 +198,10 @@ struct PolicyInput {
     RobotPose pose;
     double sim_time = 0.0;                     ///< [s]
     double path_length = 0.0;                  ///< [m] travelled so far
-    double remaining_path = 0.0;               ///< [m] left in the budget
+    /// [m] left in the path budget; infinity when there is none.
+    double remaining_path = 0.0;
+    /// [s] left in the mission-time budget; infinity when there is none.
+    double remaining_time = std::numeric_limits<double>::infinity();
     int step = 0;                              ///< planning step, from 1
     int remaining_steps = 0;                   ///< including this one
     SimRng* rng = nullptr;                     ///< seeded stream of the episode
@@ -216,7 +220,7 @@ struct CycleFeedback {
     std::vector<std::string> examined;
     Goal executed_goal;         ///< after the snap
     double path_length = 0.0;   ///< [m] moved in this step
-    bool truncated = false;     ///< the move was cut by the path budget
+    bool truncated = false;     ///< the move was cut by a budget (path or time)
     RobotPose pose;             ///< pose after the step
 };
 
