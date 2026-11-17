@@ -285,6 +285,12 @@ public:
      */
     std::vector<Key> frontierKeys(double z_min, double z_max) const;
 
+    /**
+     * @brief FREE voxels whose centre z lies in [z_min, z_max].
+     * @return keys sorted by (x, y, z).
+     */
+    std::vector<Key> freeKeys(double z_min, double z_max) const;
+
     /// Centres of frontierKeys(), in the same order.
     std::vector<Eigen::Vector3d> frontierVoxels(double z_min, double z_max) const;
 

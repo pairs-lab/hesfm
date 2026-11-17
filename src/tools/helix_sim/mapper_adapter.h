@@ -196,6 +196,10 @@ public:
     /// Frames that updated the cell with this view key (0: never).
     uint16_t frameCount(const MapSnapshot::Key& key) const;
 
+    /// View bins (hesfm::helixViewBin) from which frames updated the cell
+    /// with this view key; 0: never. The planner's HelixCell::view_mask.
+    uint32_t viewMask(const MapSnapshot::Key& key) const;
+
     const hesfm::SemanticMap& map() const;
     hesfm::HESFMPipeline& pipeline() { return *pipeline_; }
 
@@ -221,6 +225,8 @@ private:
     int num_frames_ = 0;
     /// Frames that updated each cell, keyed like the map view.
     std::unordered_map<MapSnapshot::Key, uint16_t, MapSnapshot::KeyHash> frame_counts_;
+    /// View bins that saw each cell, keyed like the map view.
+    std::unordered_map<MapSnapshot::Key, uint32_t, MapSnapshot::KeyHash> view_masks_;
 };
 
 }  // namespace helix_sim

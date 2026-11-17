@@ -556,15 +556,25 @@ InsertStats MapperAdapter::insert(const MapperFrame& frame) {
     // One more frame for every cell this update touched. The mapper's own
     // observation_count counts kernel updates (several per frame), so the
     // frames are counted here, from the map's dirty set.
+    // The same cells also record the side they were seen from: the view bin
+    // of the look from this frame's sensor position (hesfm::helixViewBin).
     const double resolution = settings_.config.map.resolution;
+    const Eigen::Vector3d sensor(origin.x(), origin.y(), origin.z());
     for (const hesfm::SemanticMap::CellView& v : pipeline.getMap().popDirtyViews()) {
-        uint16_t& frames = frame_counts_[hesfm::helixVoxelKeyOf(
-            Eigen::Vector3d(v.x, v.y, v.z), resolution)];
+        const Eigen::Vector3d centre(v.x, v.y, v.z);
+        const MapSnapshot::Key key = hesfm::helixVoxelKeyOf(centre, resolution);
+        uint16_t& frames = frame_counts_[key];
         if (frames < std::numeric_limits<uint16_t>::max()) {
             ++frames;
         }
+        view_masks_[key] |= (1u << hesfm::helixViewBin(sensor, centre));
     }
     return stats;
+}
+
+uint32_t MapperAdapter::viewMask(const MapSnapshot::Key& key) const {
+    const auto it = view_masks_.find(key);
+    return it == view_masks_.end() ? 0u : it->second;
 }
 
 uint16_t MapperAdapter::frameCount(const MapSnapshot::Key& key) const {
@@ -656,6 +666,7 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
             cell.entropy = entropy->second;  // for the entropy baselines
         }
         cell.num_obs = frameCount(key);  // frames, not the mapper's kernel updates
+        cell.view_mask = viewMask(key);  // the sides those frames saw it from
         ++out.num_obs_hist[bin(cell.num_obs)];
         out.num_obs_max = std::max<long long>(out.num_obs_max, cell.num_obs);
         out.num_obs_sum += cell.num_obs;

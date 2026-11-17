@@ -112,7 +112,8 @@ std::string termsJson(const hesfm::HelixTerms& t) {
     return "{\"ig\": " + fixed(t.ig, 6) + ", \"sn\": " + fixed(t.sn, 6) + ", \"tr\": " +
            fixed(t.tr, 6) + ", \"ur\": " + fixed(t.ur, 6) + ", \"mc\": " + fixed(t.mc, 6) +
            ", \"risk\": " + fixed(t.risk, 6) + ", \"c3d\": " + fixed(t.c3d, 6) +
-           ", \"total\": " + fixed(t.total, 6) + "}";
+           ", \"total\": " + fixed(t.total, 6) + ", \"ig_unknown\": " + fixed(t.ig_unknown, 6) +
+           ", \"time\": " + fixed(t.time, 4) + ", \"frames\": " + std::to_string(t.frames) + "}";
 }
 
 std::string listJson(const std::vector<double>& values, int digits) {
@@ -253,6 +254,35 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
         ok = parseValue(value, u.repeat_decay) && u.repeat_decay > 0.0 && u.repeat_decay <= 1.0;
     }
     else if (key == "ig_counts_unknown") ok = parseValue(value, u.ig_counts_unknown);
+    // ---- time-budget extensions (hesfm/helix_utility.h, helix_planner.h) ----
+    else if (key == "view_aware") ok = parseValue(value, u.view_aware);
+    else if (key == "view_decay") {
+        ok = parseValue(value, u.view_decay) && u.view_decay > 0.0 && u.view_decay <= 1.0;
+    }
+    else if (key == "path_frame_spacing") {
+        ok = parseValue(value, u.path_frame_spacing) && u.path_frame_spacing >= 0.0;
+    }
+    else if (key == "union_cell") ok = parseValue(value, u.union_cell) && u.union_cell > 0.0;
+    else if (key == "clock_overhead") {
+        ok = parseValue(value, u.clock_overhead) && u.clock_overhead >= 0.0;
+    }
+    else if (key == "clock_speed") ok = parseValue(value, u.clock_speed);
+    else if (key == "clock_yaw_rate") ok = parseValue(value, u.clock_yaw_rate);
+    else if (key == "rate_utility") ok = parseValue(value, p.rate_utility);
+    else if (key == "enable_lattice") ok = parseValue(value, p.enable_lattice);
+    else if (key == "lattice_spacing") {
+        ok = parseValue(value, p.lattice_spacing) && p.lattice_spacing > 0.0;
+    }
+    else if (key == "lattice_yaws") ok = parseValue(value, p.lattice_yaws) && p.lattice_yaws >= 1;
+    else if (key == "lattice_refine") {
+        ok = parseValue(value, p.lattice_refine) && p.lattice_refine >= 1;
+    }
+    else if (key == "unknown_decay") {
+        ok = parseValue(value, p.unknown_decay) && p.unknown_decay > 0.0 && p.unknown_decay <= 1.0;
+    }
+    else if (key == "unknown_memory_cell") {
+        ok = parseValue(value, p.unknown_memory_cell) && p.unknown_memory_cell > 0.0;
+    }
     else if (key == "vacuity_min") ok = parseValue(value, u.vacuity_min);
     else if (key == "max_distance") ok = parseValue(value, u.max_distance);
     else if (key == "lambda_yaw") ok = parseValue(value, u.lambda_yaw);
@@ -398,6 +428,19 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"vacuity_min\": " << fixed(u.vacuity_min, 4)
       << ", \"repeat_decay\": " << fixed(u.repeat_decay, 6)
       << ", \"ig_counts_unknown\": " << (u.ig_counts_unknown ? "true" : "false")
+      << ", \"view_aware\": " << (u.view_aware ? "true" : "false")
+      << ", \"view_decay\": " << fixed(u.view_decay, 6)
+      << ", \"path_frame_spacing\": " << fixed(u.path_frame_spacing, 3)
+      << ", \"union_cell\": " << fixed(u.union_cell, 3)
+      << ", \"clock\": {\"overhead\": " << fixed(u.clock_overhead, 3)
+      << ", \"speed\": " << fixed(u.clock_speed, 3)
+      << ", \"yaw_rate\": " << fixed(u.clock_yaw_rate, 3) << "}"
+      << ", \"rate_utility\": " << (p.rate_utility ? "true" : "false")
+      << ", \"lattice\": {\"enabled\": " << (p.enable_lattice ? "true" : "false")
+      << ", \"spacing\": " << fixed(p.lattice_spacing, 3)
+      << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine << "}"
+      << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)
+      << ", \"unknown_memory_cell\": " << fixed(p.unknown_memory_cell, 3)
       << ", \"max_distance\": " << fixed(u.max_distance, 3)
       << ", \"lambda_yaw\": " << fixed(u.lambda_yaw, 4)
       << ", \"clearance_radius\": " << fixed(u.clearance_radius, 3)
@@ -601,6 +644,11 @@ std::string HelixPolicy::cycleJson() const {
       << ", \"vacuity_seeds\": " << stats_.num_high_vacuity_cells
       << ", \"vacuity_clusters\": " << stats_.num_vacuity_clusters
       << ", \"mean_cell_vacuity\": " << fixed(stats_.mean_cell_vacuity, 6)
+      << ", \"lattice\": {\"used\": " << (stats_.lattice_used ? "true" : "false")
+      << ", \"positions\": " << stats_.num_lattice_positions
+      << ", \"blocked\": " << stats_.num_lattice_blocked
+      << ", \"refined\": " << stats_.num_lattice_refined
+      << ", \"unknown_regions\": " << planner_.unknownMemory().size() << "}"
       << ", \"blocked_clusters\": {\"semantic_uncertainty\": "
       << stats_.num_vacuity_clusters_blocked << ", \"frontier\": "
       << stats_.num_frontier_clusters_blocked << "}"

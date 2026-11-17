@@ -144,6 +144,29 @@ struct HelixPlannerConfig {
     /// better-ranked one is dropped. dedup_dist < 0 disables the filter.
     double dedup_dist = 0.25;
     double dedup_yaw = 0.3490658503988659;  ///< 20 deg
+
+    // ── time-budget extensions (off by default: the planner above) ──────────
+    /// Rank by gain per second. score = (U(v) + type prior) / T(v) with the
+    /// motion time T(v) of utility.clock_*; a numerator <= 0 is not divided,
+    /// so such a candidate stays below every candidate with a gain.
+    bool rate_utility = false;
+    /// Viewpoint lattice instead of the P3 and P4 rings. Viewpoints are the
+    /// known-free voxels at the robot altitude on a grid of lattice_spacing
+    /// [m], each with lattice_yaws headings. One utility scores them all:
+    /// the hit cells give the semantic-uncertainty part of IG and the unknown
+    /// rays the frontier part; a goal is named after the larger part. With
+    /// enable_p3 (enable_p4) off that part of IG is left out. Needs a
+    /// free-space layer; without one the rings are used.
+    bool enable_lattice = false;
+    double lattice_spacing = 0.5;  ///< [m]
+    int lattice_yaws = 8;          ///< headings per position
+    /// The best lattice_refine candidates of a first pass (frame at the
+    /// viewpoint only) are scored again with the frames along the move.
+    int lattice_refine = 40;
+    /// Unknown-space memory (HelixUnknownMemory): an unknown ray counts with
+    /// unknown_decay^looks of its region. 1 = off.
+    double unknown_decay = 1.0;
+    double unknown_memory_cell = 0.4;  ///< [m] edge of a region
 };
 
 // =============================================================================
@@ -196,6 +219,11 @@ struct HelixCandidate {
     /// A preferred viewpoint that passes the gates is selected whatever its
     /// score (the direct P1 viewpoint; the ring is only its fallback).
     bool preferred = false;
+    /// A lattice viewpoint (enable_lattice): its target is its own position.
+    bool lattice = false;
+    /// Regions of unknown space the frames of this goal look into (filled
+    /// when the unknown-space memory is on).
+    std::vector<Eigen::Vector3d> unknown_points;
 };
 
 /// Greedy spatial cluster.
@@ -315,6 +343,10 @@ struct HelixPlanStats {
     size_t num_vacuity_clusters = 0;    ///< vacuity clusters kept
     size_t num_frontier_clusters_blocked = 0;  ///< frontier clusters skipped by the target memory
     size_t num_vacuity_clusters_blocked = 0;   ///< vacuity clusters skipped by the target memory
+    bool lattice_used = false;                 ///< the viewpoint lattice replaced the rings
+    size_t num_lattice_positions = 0;          ///< lattice positions that passed the gates
+    size_t num_lattice_blocked = 0;            ///< lattice positions skipped by the target memory
+    size_t num_lattice_refined = 0;            ///< candidates scored with the frames along the move
     double total_map_vacuity = 0.0;     ///< HelixMapView::totalVacuity()
     double mean_cell_vacuity = 1.0;     ///< total / number of cells (1 for an empty map)
 
@@ -364,13 +396,39 @@ public:
 
     /// The robot stood at the viewpoint of @p candidate (it reached the
     /// goal): one more attempt at its target. P3 and P4 goals only; a P1 or
-    /// P2 goal is ignored.
+    /// P2 goal is ignored. A lattice goal has no target to count; with the
+    /// unknown-space memory on, the unknown regions its frames looked into
+    /// get one more look (any goal type).
     void noteGoalAttempt(const HelixCandidate& candidate);
     /// The goal of @p candidate cannot be reached: its target is blocked at
-    /// once. P3 and P4 goals only.
+    /// once. P3 and P4 goals only (for a lattice goal: its position).
     void blockGoalTarget(const HelixCandidate& candidate);
     /// The remembered P3 and P4 targets.
     const HelixTargetMemory& targetMemory() const { return targets_; }
+    /// Looks into unknown space so far (off unless unknown_decay < 1).
+    const HelixUnknownMemory& unknownMemory() const { return unknown_; }
+
+    /**
+     * @brief Scored lattice goals (enable_lattice), best first: every valid
+     *        lattice viewpoint is scored with the frame at the viewpoint,
+     *        the best lattice_refine again with the frames along the move.
+     *        Empty without a free-space layer or with P3 and P4 both off.
+     */
+    std::vector<HelixCandidate> latticeGoals(const HelixMapView& map,
+                                             const HelixOccupancy* occ,
+                                             const Eigen::Isometry3d& robot_pose,
+                                             HelixPlanStats* stats = nullptr) const;
+
+    /// Ranking score of a scored candidate: terms.total + type prior, per
+    /// second of motion with rate_utility.
+    double rankScore(const HelixCandidate& candidate) const;
+
+    /// Centres of the regions of unknown space that the frames of the move
+    /// robot -> viewpoint look into (the input of the unknown-space memory).
+    std::vector<Eigen::Vector3d> unknownPointsOf(const HelixMapView& map,
+                                                 const HelixOccupancy* occ,
+                                                 const Eigen::Isometry3d& robot_pose,
+                                                 const Eigen::Isometry3d& viewpoint) const;
 
     /**
      * @brief One planning cycle: generate, score, gate, rank, de-duplicate,
@@ -643,6 +701,7 @@ private:
     HelixUtility utility_;
     LcState lc_;
     HelixTargetMemory targets_;
+    HelixUnknownMemory unknown_;
 };
 
 }  // namespace hesfm

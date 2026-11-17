@@ -209,6 +209,22 @@ float HelixOccupancy::logOdds(const Key& key) const {
     return (it != voxels_.end()) ? it->second : 0.0f;
 }
 
+std::vector<HelixOccupancy::Key> HelixOccupancy::freeKeys(double z_min, double z_max) const {
+    std::vector<Key> keys;
+    for (const auto& entry : voxels_) {
+        if (entry.second > config_.occupied_threshold) {
+            continue;  // OCCUPIED
+        }
+        const double z = (entry.first.z + 0.5) * config_.resolution;
+        if (z < z_min || z > z_max) {
+            continue;
+        }
+        keys.push_back(entry.first);
+    }
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
 std::vector<HelixOccupancy::Key> HelixOccupancy::frontierKeys(double z_min,
                                                               double z_max) const {
     static const int offsets[6][3] = {

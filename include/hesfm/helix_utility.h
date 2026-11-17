@@ -40,6 +40,30 @@
  * as vacuity 1 in IG (HelixUtilityConfig::ig_counts_unknown): unobserved
  * space is fully ignorant. repeat_decay = 1 and ig_counts_unknown = false
  * give the gains without both rules.
+ *
+ * Extensions for missions with a time budget (all off by default; with them
+ * off every result is what it was):
+ *  - View-aware discount (view_aware). A map cell also carries the set of
+ *    view bins it was seen from (HelixCell::view_mask; a bin is a 45 deg
+ *    sector of the horizontal viewing direction and a range band). A ray
+ *    that would look at the cell from a bin it was already seen from keeps
+ *    the weight gamma_o^n. From a new bin the weight is gamma_v^m, m = the
+ *    number of bins that saw the cell: a look from a new side brings new
+ *    evidence, a repeated look does not.
+ *  - Frames along the move (path_frame_spacing). A camera also takes frames
+ *    on the way to a viewpoint. IG is then taken over the frames of the
+ *    straight move (one every path_frame_spacing metres with interpolated
+ *    yaw, and the one at the viewpoint). Surface and unknown space are
+ *    counted once per cube of edge union_cell, with the best weight any
+ *    frame gives it, so a wall seen by five frames is not five walls. This
+ *    IG can pass 1.
+ *  - Unknown-space memory (HelixUnknownMemory). Unknown space that stays
+ *    unknown after the camera looked at it (a hole of the scene, a window)
+ *    counts less each time: an unknown ray has the weight gamma_u^a, a = the
+ *    number of earlier looks into its region.
+ *  - Motion time T(v) = clock_overhead + distance / clock_speed +
+ *    |yaw change| / clock_yaw_rate (HelixTerms::time), so that a planner can
+ *    rank by gain per second (HelixPlanner, rate_utility).
  */
 
 #ifndef HESFM_HELIX_UTILITY_H
@@ -53,6 +77,7 @@
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hesfm {
@@ -72,7 +97,42 @@ struct HelixCell {
                               ///< (not used by HelixUtility; for entropy baselines)
     uint16_t num_obs  = 0;    ///< frames that updated the cell (saturating);
                               ///< 0 = not counted: no repeat discount
+    uint32_t view_mask = 0;   ///< bit b set: a frame saw the cell from view bin b
+                              ///< (helixViewBin); 0 = not tracked
 };
+
+/// View bins of a look at a surface point: kHelixViewAzimuths sectors of the
+/// horizontal viewing direction x kHelixViewRanges range bands
+/// ([0, 1) m, [1, 2) m, 2 m and more: about one octave each).
+constexpr int kHelixViewAzimuths = 8;
+constexpr int kHelixViewRanges = 3;
+constexpr int kHelixNumViewBins = kHelixViewAzimuths * kHelixViewRanges;
+
+/// View bin in [0, kHelixNumViewBins) of a look from @p sensor at @p point.
+/// A non-finite input gives bin 0.
+inline int helixViewBin(const Eigen::Vector3d& sensor, const Eigen::Vector3d& point) {
+    const Eigen::Vector3d d = point - sensor;
+    const double range = d.norm();
+    if (!std::isfinite(range)) {
+        return 0;
+    }
+    const double two_pi = 6.283185307179586476925286766559;
+    const double turn = (std::atan2(d.y(), d.x()) + 0.5 * two_pi) / two_pi;  // [0, 1]
+    int sector = static_cast<int>(std::floor(turn * kHelixViewAzimuths));
+    if (sector < 0) sector = 0;
+    if (sector >= kHelixViewAzimuths) sector = kHelixViewAzimuths - 1;
+    const int band = (range < 1.0) ? 0 : ((range < 2.0) ? 1 : 2);
+    return band * kHelixViewAzimuths + sector;
+}
+
+/// Number of view bins set in a view mask.
+inline int helixViewCount(uint32_t mask) {
+    int n = 0;
+    for (; mask != 0u; mask &= mask - 1u) {
+        ++n;
+    }
+    return n;
+}
 
 /// Repeat discount rho = repeat_decay^num_obs of a cell seen in num_obs
 /// frames. Exactly 1 for num_obs = 0 and for a decay outside (0, 1).
@@ -154,6 +214,86 @@ private:
 };
 
 // =============================================================================
+// HelixUnknownMemory — unknown space the camera already looked into
+// =============================================================================
+
+/**
+ * @brief Counts the looks into each region of unknown space.
+ *
+ * A region is a cube of edge `cell` [m] on a grid with origin 0. note() adds
+ * one look to every distinct region of a list of points (the voxels where
+ * the rays of one executed move entered unknown space). weight(p) is
+ * decay^looks of the region of p, so unknown space that stays unknown after
+ * it was looked at counts less each time. decay = 1 (or outside (0, 1])
+ * switches the memory off: weight() is 1.
+ */
+class HelixUnknownMemory {
+public:
+    explicit HelixUnknownMemory(double cell = 0.4, double decay = 1.0)
+        : cell_(cell > 0.0 ? cell : 0.4),
+          decay_((decay > 0.0 && decay <= 1.0) ? decay : 1.0) {}
+
+    void configure(double cell, double decay) {
+        const double new_cell = cell > 0.0 ? cell : 0.4;
+        if (new_cell != cell_) {
+            looks_.clear();
+        }
+        cell_ = new_cell;
+        decay_ = (decay > 0.0 && decay <= 1.0) ? decay : 1.0;
+    }
+
+    HelixVoxelKey keyOf(const Eigen::Vector3d& point) const {
+        return helixVoxelKeyOf(point, cell_);
+    }
+
+    /// One more look for every distinct region of @p points.
+    void note(const std::vector<Eigen::Vector3d>& points) {
+        if (!enabled()) {
+            return;
+        }
+        std::unordered_set<HelixVoxelKey, HelixVoxelKeyHash> seen;
+        for (const Eigen::Vector3d& p : points) {
+            if (!p.allFinite()) {
+                continue;
+            }
+            const HelixVoxelKey key = keyOf(p);
+            if (seen.insert(key).second) {
+                uint16_t& n = looks_[key];
+                if (n < 65535) {
+                    ++n;
+                }
+            }
+        }
+    }
+
+    /// Looks into the region of @p point so far.
+    int looks(const Eigen::Vector3d& point) const {
+        const auto it = looks_.find(keyOf(point));
+        return it == looks_.end() ? 0 : static_cast<int>(it->second);
+    }
+
+    /// decay^looks(point); 1 when the memory is off.
+    double weight(const Eigen::Vector3d& point) const {
+        if (!enabled()) {
+            return 1.0;
+        }
+        const int n = looks(point);
+        return n == 0 ? 1.0 : std::pow(decay_, static_cast<double>(n));
+    }
+
+    bool enabled() const { return decay_ < 1.0; }
+    double cell() const { return cell_; }
+    double decay() const { return decay_; }
+    void clear() { looks_.clear(); }
+    size_t size() const { return looks_.size(); }
+
+private:
+    double cell_;
+    double decay_;
+    std::unordered_map<HelixVoxelKey, uint16_t, HelixVoxelKeyHash> looks_;
+};
+
+// =============================================================================
 // Configuration
 // =============================================================================
 
@@ -213,6 +353,26 @@ struct HelixUtilityConfig {
     /// cells only.
     bool ig_counts_unknown = true;
 
+    // ── extensions for time-budget missions (off by default) ────────────────
+    /// View-aware discount: a hit cell already seen from the view bin of the
+    /// ray keeps gamma_o^n; a cell seen only from other bins counts with
+    /// view_decay^m (m = bins that saw it). Cells with view_mask 0 (not
+    /// tracked) keep gamma_o^n.
+    bool view_aware = false;
+    double view_decay = 0.85;  ///< gamma_v in (0, 1]; stored as 1 when outside
+    /// Frames along the straight move to the viewpoint, one every this many
+    /// metres [m], besides the frame at the viewpoint. 0: that frame only.
+    double path_frame_spacing = 0.0;
+    /// Edge [m] of the cubes in which the frames of a move are merged.
+    double union_cell = 0.2;
+    /// Motion time T(v) = clock_overhead + distance / clock_speed +
+    /// |yaw change| / clock_yaw_rate [s] (HelixTerms::time). The defaults
+    /// are a fit to goto flights of an x500 quadrotor under the lab's flight
+    /// stack in simulation. A speed or yaw rate <= 0 leaves that part out.
+    double clock_overhead = 2.12;  ///< [s] per motion
+    double clock_speed = 2.32;     ///< [m/s]
+    double clock_yaw_rate = 2.35;  ///< [rad/s]
+
     // Motion cost
     double max_distance        = 10.0; ///< distance normalization d_max [m]
     double lambda_yaw          = 0.2;  ///< yaw-change weight inside MC
@@ -246,6 +406,23 @@ struct HelixTerms {
     double risk = 0.0;  ///< collision risk            (subtracted)
     double c3d  = 0.0;  ///< 3D costmap value          (subtracted)
     double total = 0.0; ///< U(v), the weighted combination
+    double ig_unknown = 0.0;  ///< the part of ig that comes from unknown rays
+    double time = 0.0;  ///< motion time T(v) of the move robot -> viewpoint [s]
+    int frames = 1;     ///< frames the IG was taken over (1: the viewpoint only)
+};
+
+/// Optional inputs of HelixUtility::evaluate().
+struct HelixEvalOptions {
+    /// false: IG from the frame at the viewpoint only, whatever
+    /// path_frame_spacing says (a cheap first pass).
+    bool path_frames = true;
+    /// Looks into unknown space so far; nullptr: every unknown ray counts 1.
+    const HelixUnknownMemory* unknown_memory = nullptr;
+    /// Risk and C3D of the viewpoint position when the caller already has
+    /// them (they do not depend on the yaw); otherwise they are computed.
+    bool have_point_costs = false;
+    double risk = 0.0;
+    double c3d = 0.0;
 };
 
 class HelixUtility {
@@ -254,6 +431,7 @@ public:
     struct RayHit {
         HelixMapView::Key key;
         HelixCell cell;
+        int view_bin = 0;  ///< helixViewBin(sensor position, centre of the cell)
     };
     /**
      * Every ray falls in exactly one class:
@@ -275,6 +453,9 @@ public:
         int num_blocked = 0;        ///< ended at an occupied voxel with no HESFM cell
         int num_free    = 0;        ///< reached max range through known-free space
         std::vector<RayHit> hits;   ///< first observed voxel per ray (<= 1 per ray)
+        /// Free-space layer only: the map voxel where each unknown ray
+        /// entered unknown space (one per unknown ray, in ray order).
+        std::vector<HelixMapView::Key> unknown_keys;
     };
 
     HelixUtility();
@@ -298,6 +479,52 @@ public:
                         const Eigen::Isometry3d& viewpoint,
                         const Eigen::Isometry3d& robot_pose,
                         const HelixOccupancy* occupancy = nullptr) const;
+
+    /// evaluate() with options: a first pass without the frames along the
+    /// move, the unknown-space memory, or point costs the caller computed.
+    HelixTerms evaluate(const HelixMapView& map,
+                        const Eigen::Isometry3d& viewpoint,
+                        const Eigen::Isometry3d& robot_pose,
+                        const HelixOccupancy* occupancy,
+                        const HelixEvalOptions& options) const;
+
+    /**
+     * @brief Body poses of the frames a camera takes on the straight move
+     *        from @p robot_pose to @p viewpoint: one every
+     *        config().path_frame_spacing metres (strictly before the end,
+     *        yaw interpolated along the shortest turn), then the viewpoint.
+     *        With path_frame_spacing <= 0 the viewpoint only.
+     */
+    std::vector<Eigen::Isometry3d> pathFrames(const Eigen::Isometry3d& robot_pose,
+                                              const Eigen::Isometry3d& viewpoint) const;
+
+    /// T(v) = clock_overhead + distance / clock_speed + |yaw change| /
+    /// clock_yaw_rate for the move robot -> viewpoint [s].
+    double motionTime(const Eigen::Isometry3d& viewpoint,
+                      const Eigen::Isometry3d& robot_pose) const;
+
+    /// Weight of a hit cell in IG: the view-aware discount when view_aware
+    /// is set and the cell has a view mask, else repeatDiscount(cell).
+    double hitWeight(const RayHit& hit) const;
+
+    /**
+     * @brief IG over the frames of a move. Space is cut into cubes of edge
+     *        config().union_cell. IG = (1/N) [ sum over the cubes with a hit
+     *        of the best kappa x hitWeight of their hits + sum over the cubes
+     *        where a ray entered unknown space of their memory weight ],
+     *        N = rays of one frame. Each cube counts once however many rays
+     *        and frames reach it.
+     *
+     * Unknown rays without a voxel (no free-space layer) count one each, for
+     * the last frame only. @p unknown_part, if given, receives the part of
+     * the result that comes from unknown rays; @p unknown_points the centres
+     * of the cubes with unknown space (sorted).
+     */
+    double informationGain(const std::vector<RayStats>& frames,
+                           const HelixMapView& map,
+                           const HelixUnknownMemory* unknown_memory = nullptr,
+                           double* unknown_part = nullptr,
+                           std::vector<Eigen::Vector3d>* unknown_points = nullptr) const;
 
     /**
      * @brief Cast all frustum rays from the sensor mounted at @p viewpoint.
@@ -329,8 +556,17 @@ public:
 
     /// IG(v) = (1/N) [ sum over hits of kappa_j rho_j + #unknown rays ] —
     /// visible epistemic mass; an unknown ray has vacuity 1. Without
-    /// ig_counts_unknown the unknown rays are left out.
+    /// ig_counts_unknown the unknown rays are left out. rho_j is
+    /// hitWeight(), the repeat discount unless view_aware is set.
     double informationGain(const RayStats& rays) const;
+
+    /// The same with the unknown-space memory: an unknown ray counts with
+    /// the memory weight of the voxel where it entered unknown space.
+    /// @p unknown_part, if given, receives the part from unknown rays.
+    double informationGain(const RayStats& rays,
+                           const HelixMapView& map,
+                           const HelixUnknownMemory* unknown_memory,
+                           double* unknown_part = nullptr) const;
 
     /// SN(v) = (1/N) [ #unknown rays + sum over hits of rho_j (1 - f_class) ]
     /// where f_c is the map-wide frequency of class c. Clamped to [0,1].

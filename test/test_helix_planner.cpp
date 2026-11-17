@@ -2321,6 +2321,169 @@ TEST(HelixPlannerCycle, LegacyConfigIsThePlannerBeforeTheHoverFixes) {
 
 // =============================================================================
 
+// =============================================================================
+// Time-budget extensions: viewpoint lattice, gain per second, unknown-space
+// memory
+// =============================================================================
+
+HelixPlannerConfig latticeConfig() {
+    HelixPlannerConfig c = openConfig();
+    c.enable_p1 = false;
+    c.enable_p2 = false;
+    c.enable_lattice = true;
+    c.lattice_spacing = 0.5;
+    c.lattice_yaws = 8;
+    c.lattice_refine = 30;
+    return c;
+}
+
+TEST(HelixPlannerLattice, OffByDefaultAndGoalsStandOnTheFreeGrid) {
+    EXPECT_FALSE(HelixPlannerConfig().enable_lattice);
+    EXPECT_FALSE(HelixPlannerConfig().rate_utility);
+    EXPECT_DOUBLE_EQ(HelixPlannerConfig().unknown_decay, 1.0);
+
+    const Scene s = fullScene();
+    HelixPlanner planner(latticeConfig());
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    EXPECT_TRUE(stats.lattice_used);
+    EXPECT_GT(stats.num_lattice_positions, 4u);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_LE(goals.size(), 30u);
+    const int step = static_cast<int>(std::lround(0.5 / s.occ.config().resolution));
+    for (size_t i = 0; i < goals.size(); ++i) {
+        const auto& g = goals[i];
+        EXPECT_TRUE(g.lattice);
+        const HelixVoxelKey k = s.occ.keyOf(g.pose.translation());
+        EXPECT_EQ(((k.x % step) + step) % step, 0);
+        EXPECT_EQ(((k.y % step) + step) % step, 0);
+        EXPECT_DOUBLE_EQ(g.pose.translation().z(), kRobotZ);
+        EXPECT_TRUE(planner.utility().viewpointValid(s.view, &s.occ, g.pose.translation()));
+        EXPECT_DOUBLE_EQ(g.score, planner.rankScore(g));
+        // A goal is named after the larger part of its gain.
+        const double unknown = g.terms.ig_unknown;
+        const double hit = g.terms.ig - g.terms.ig_unknown;
+        EXPECT_EQ(g.type, unknown >= hit ? Type::FRONTIER : Type::SEMANTIC_UNCERTAINTY);
+        if (i > 0) {
+            EXPECT_GE(goals[i - 1].score, g.score);
+        }
+    }
+    // Twice the same call gives the same list.
+    HelixPlanner again(latticeConfig());
+    EXPECT_TRUE(sameList(goals, again.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+
+    // Without a free-space layer the rings are used.
+    HelixPlanStats legacy;
+    planner.plan(s.view, nullptr, s.robot, s.landmarks, 1.0, &legacy);
+    EXPECT_FALSE(legacy.lattice_used);
+}
+
+TEST(HelixPlannerLattice, ATierSwitchedOffLeavesItsPartOfTheGainOut) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.enable_p3 = false;  // frontier part only
+    HelixPlanner frontier_only(config);
+    const auto f = frontier_only.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_FALSE(f.empty());
+    const HelixWeights& w = config.utility.weights;
+    for (const auto& g : f) {
+        EXPECT_EQ(g.type, Type::FRONTIER);
+        EXPECT_NEAR(g.terms.total,
+                    w.w_ig * g.terms.ig_unknown + w.w_sn * g.terms.sn + w.w_tr * g.terms.tr +
+                        w.w_ur * g.terms.ur - w.w_mc * g.terms.mc - w.w_risk * g.terms.risk -
+                        w.w_3d * g.terms.c3d,
+                    1e-12);
+    }
+    config.enable_p3 = true;
+    config.enable_p4 = false;  // semantic-uncertainty part only
+    HelixPlanner uncertainty_only(config);
+    for (const auto& g : uncertainty_only.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)) {
+        EXPECT_EQ(g.type, Type::SEMANTIC_UNCERTAINTY);
+    }
+    config.enable_p3 = false;  // both off: no lattice goal
+    HelixPlanner none(config);
+    EXPECT_TRUE(none.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0).empty());
+}
+
+TEST(HelixPlannerLattice, RateDividesAGainByTheMotionTime) {
+    const Scene s = fullScene();
+    for (bool lattice : {true, false}) {
+        HelixPlannerConfig config = lattice ? latticeConfig() : openConfig();
+        config.rate_utility = true;
+        config.utility.clock_overhead = 2.0;
+        config.utility.clock_speed = 2.0;
+        config.utility.clock_yaw_rate = 2.0;
+        HelixPlanner planner(config);
+        const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+        ASSERT_FALSE(goals.empty());
+        int divided = 0;
+        for (const auto& g : goals) {
+            EXPECT_NEAR(g.terms.time, planner.utility().motionTime(g.pose, s.robot), 1e-12);
+            EXPECT_GE(g.terms.time, 2.0);
+            const double numerator = g.terms.total + planner.typeBonus(g.type);
+            if (numerator > 0.0) {
+                EXPECT_DOUBLE_EQ(g.score, numerator / g.terms.time);
+                ++divided;
+            } else {
+                EXPECT_DOUBLE_EQ(g.score, numerator);
+            }
+        }
+        EXPECT_GT(divided, 0) << "lattice " << lattice;
+    }
+}
+
+TEST(HelixPlannerLattice, FramesAlongTheMoveAreUsedForTheBestCandidates) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.utility.path_frame_spacing = 0.5;
+    HelixPlanner planner(config);
+    HelixPlanStats stats;
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_FALSE(goals.empty());
+    EXPECT_EQ(stats.num_lattice_refined, goals.size());
+    bool several = false;
+    for (const auto& g : goals) {
+        const double length = (g.pose.translation() - s.robot.translation()).norm();
+        EXPECT_EQ(g.terms.frames,
+                  static_cast<int>(planner.utility().pathFrames(s.robot, g.pose).size()));
+        several = several || g.terms.frames > 1;
+        if (length <= 0.5) {
+            EXPECT_EQ(g.terms.frames, 1);
+        }
+    }
+    EXPECT_TRUE(several);
+}
+
+TEST(HelixPlannerLattice, UnknownSpaceThatWasLookedAtCountsLess) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.enable_p3 = false;
+    config.unknown_decay = 0.5;
+    HelixPlanner planner(config);
+    const auto goals = planner.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_FALSE(goals.empty());
+    const HelixCandidate top = goals.front();
+    ASSERT_GT(top.terms.ig_unknown, 0.0);
+    ASSERT_FALSE(top.unknown_points.empty());
+    EXPECT_EQ(planner.unknownMemory().size(), 0u);
+
+    planner.noteGoalAttempt(top);  // the camera went there; the space stayed unknown
+    EXPECT_GT(planner.unknownMemory().size(), 0u);
+    HelixEvalOptions options;
+    options.unknown_memory = &planner.unknownMemory();
+    const HelixTerms after = planner.utility().evaluate(s.view, top.pose, s.robot, &s.occ, options);
+    EXPECT_NEAR(after.ig_unknown, 0.5 * top.terms.ig_unknown, 1e-12);
+    // A lattice goal has no target to count; a refused one blocks its position.
+    EXPECT_EQ(planner.targetMemory().size(), 0u);
+    planner.blockGoalTarget(top);
+    EXPECT_TRUE(planner.targetMemory().blocked(top.pose.translation()));
+    for (const auto& g : planner.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0)) {
+        EXPECT_GT((g.pose.translation() - top.pose.translation()).norm(), 0.25);
+    }
+    planner.reset();
+    EXPECT_EQ(planner.unknownMemory().size(), 0u);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

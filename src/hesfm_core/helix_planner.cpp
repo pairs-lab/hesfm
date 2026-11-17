@@ -51,6 +51,12 @@ inline bool termsFinite(const HelixTerms& t) {
            std::isfinite(t.c3d) && std::isfinite(t.total);
 }
 
+/// Non-negative remainder of a / b for b > 0.
+inline int floorMod(int a, int b) {
+    const int r = a % b;
+    return r < 0 ? r + b : r;
+}
+
 /// Floor division (the key of the coarse cell containing a fine cell).
 inline int floorDiv(int a, int b) {
     int q = a / b;
@@ -203,20 +209,28 @@ HelixPlanner::HelixPlanner() : HelixPlanner(HelixPlannerConfig()) {}
 HelixPlanner::HelixPlanner(const HelixPlannerConfig& config)
     : config_(config),
       utility_(config.utility),
-      targets_(config.target_memory_radius, config.target_max_attempts) {}
+      targets_(config.target_memory_radius, config.target_max_attempts),
+      unknown_(config.unknown_memory_cell, config.unknown_decay) {}
 
 void HelixPlanner::setConfig(const HelixPlannerConfig& config) {
     config_ = config;
     utility_.setConfig(config.utility);
     targets_.configure(config.target_memory_radius, config.target_max_attempts);
+    unknown_.configure(config.unknown_memory_cell, config.unknown_decay);
 }
 
 void HelixPlanner::reset() {
     lc_ = LcState();
     targets_.reset();
+    unknown_.clear();
 }
 
 void HelixPlanner::noteGoalAttempt(const HelixCandidate& candidate) {
+    // The camera looked into these regions of unknown space (any goal type).
+    unknown_.note(candidate.unknown_points);
+    if (candidate.lattice) {
+        return;  // a lattice goal has no target to count
+    }
     if (candidate.type == HelixGoalType::SEMANTIC_UNCERTAINTY ||
         candidate.type == HelixGoalType::FRONTIER) {
         targets_.note(candidate.target);
@@ -228,6 +242,14 @@ void HelixPlanner::blockGoalTarget(const HelixCandidate& candidate) {
         candidate.type == HelixGoalType::FRONTIER) {
         targets_.block(candidate.target);
     }
+}
+
+double HelixPlanner::rankScore(const HelixCandidate& candidate) const {
+    const double numerator = candidate.terms.total + typeBonus(candidate.type);
+    if (config_.rate_utility && numerator > 0.0 && candidate.terms.time > 0.0) {
+        return numerator / candidate.terms.time;
+    }
+    return numerator;
 }
 
 int HelixPlanner::activeLoopClosureLandmark() const {
@@ -705,6 +727,149 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
 }
 
 // =============================================================================
+// Viewpoint lattice
+// =============================================================================
+
+std::vector<Eigen::Vector3d> HelixPlanner::unknownPointsOf(const HelixMapView& map,
+                                                           const HelixOccupancy* occ,
+                                                           const Eigen::Isometry3d& robot_pose,
+                                                           const Eigen::Isometry3d& viewpoint) const {
+    std::vector<HelixUtility::RayStats> frames;
+    for (const Eigen::Isometry3d& pose : utility_.pathFrames(robot_pose, viewpoint)) {
+        frames.push_back(utility_.castRays(map, pose, occ));
+    }
+    std::vector<Eigen::Vector3d> points;
+    utility_.informationGain(frames, map, &unknown_, nullptr, &points);
+    return points;
+}
+
+std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
+                                                       const HelixOccupancy* occ,
+                                                       const Eigen::Isometry3d& robot_pose,
+                                                       HelixPlanStats* stats) const {
+    HelixPlanStats local;
+    HelixPlanStats& st = (stats != nullptr) ? *stats : local;
+    std::vector<HelixCandidate> out;
+    if (occ == nullptr || !(config_.enable_p3 || config_.enable_p4) || !poseFinite(robot_pose)) {
+        return out;
+    }
+    const double z = robot_pose.translation().z();
+    const double res = occ->config().resolution;
+    const int step = std::max(1, static_cast<int>(std::lround(config_.lattice_spacing / res)));
+    const int yaws = std::max(1, config_.lattice_yaws);
+    const HelixWeights& w = utility_.config().weights;
+    HelixTierStats& frontier_stats = st.tier(HelixGoalType::FRONTIER);
+
+    // A lattice goal is named after the larger part of its gain; with a tier
+    // switched off its part of the gain is left out.
+    const auto finish = [&](HelixCandidate& c) {
+        const double unknown_part = config_.enable_p4 ? c.terms.ig_unknown : 0.0;
+        const double hit_part = config_.enable_p3 ? (c.terms.ig - c.terms.ig_unknown) : 0.0;
+        c.type = (!config_.enable_p3 || (config_.enable_p4 && unknown_part >= hit_part))
+                     ? HelixGoalType::FRONTIER
+                     : HelixGoalType::SEMANTIC_UNCERTAINTY;
+        c.terms.total -= w.w_ig * (c.terms.ig - (unknown_part + hit_part));
+        c.score = rankScore(c);
+        return termsFinite(c.terms) && std::isfinite(c.score);
+    };
+
+    HelixEvalOptions first_pass;
+    first_pass.path_frames = false;
+    first_pass.unknown_memory = unknown_.enabled() ? &unknown_ : nullptr;
+    first_pass.have_point_costs = true;
+
+    // Free voxels of the layer that holds the robot altitude, on the grid.
+    const int layer = occ->keyOf(robot_pose.translation()).z;
+    for (const HelixOccupancy::Key& key : occ->freeKeys(z - res, z + res)) {
+        if (key.z != layer || floorMod(key.x, step) != 0 || floorMod(key.y, step) != 0) {
+            continue;
+        }
+        Eigen::Vector3d position = occ->centerOf(key);
+        position.z() = z;
+        if (targets_.blocked(position)) {
+            ++st.num_lattice_blocked;
+            continue;
+        }
+        if (!utility_.viewpointValid(map, occ, position)) {
+            frontier_stats.generated += yaws;
+            frontier_stats.rejected_invalid += yaws;
+            continue;
+        }
+        first_pass.risk =
+            utility_.collisionRisk(map, position, robot_pose.translation(), occ);
+        if (!(first_pass.risk <= config_.risk_gate)) {
+            frontier_stats.generated += yaws;
+            frontier_stats.rejected_risk += yaws;
+            continue;
+        }
+        first_pass.c3d = utility_.costmap3D(map, position, occ);
+        ++st.num_lattice_positions;
+
+        const double dist = (position - robot_pose.translation()).norm();
+        for (int k = 0; k < yaws; ++k) {
+            HelixCandidate c;
+            c.lattice = true;
+            c.target = position;
+            c.pose = poseFromYaw(position, -M_PI + (2.0 * M_PI * k) / yaws);
+            if (config_.min_goal_dist > 0.0 && dist < config_.min_goal_dist &&
+                std::fabs(wrapAngle(yawOf(c.pose) - yawOf(robot_pose))) < config_.min_goal_yaw) {
+                ++frontier_stats.generated;
+                ++frontier_stats.rejected_at_robot;
+                continue;
+            }
+            c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, first_pass);
+            if (!finish(c)) {
+                ++frontier_stats.generated;
+                ++frontier_stats.rejected_nonfinite;
+                continue;
+            }
+            out.push_back(c);
+        }
+    }
+    std::sort(out.begin(), out.end(), rankedBefore);
+
+    // Second pass on the best ones: the frames along the move.
+    const size_t keep = static_cast<size_t>(std::max(config_.lattice_refine, 1));
+    if (out.size() > keep) {
+        for (size_t i = keep; i < out.size(); ++i) {
+            HelixTierStats& tier = st.tier(out[i].type);
+            ++tier.generated;
+            ++tier.valid;
+        }
+        out.resize(keep);
+    }
+    const bool refine = utility_.config().path_frame_spacing > 0.0;
+    std::vector<HelixCandidate> refined;
+    refined.reserve(out.size());
+    for (HelixCandidate& c : out) {
+        if (refine) {
+            HelixEvalOptions second_pass = first_pass;
+            second_pass.path_frames = true;
+            second_pass.risk = c.terms.risk;
+            second_pass.c3d = c.terms.c3d;
+            c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, second_pass);
+            ++st.num_lattice_refined;
+            if (!finish(c)) {
+                ++frontier_stats.generated;
+                ++frontier_stats.rejected_nonfinite;
+                continue;
+            }
+        }
+        if (unknown_.enabled()) {
+            c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose);
+        }
+        c.group = static_cast<int>(refined.size());
+        HelixTierStats& tier = st.tier(c.type);
+        ++tier.generated;
+        ++tier.valid;
+        ++tier.proposed;
+        refined.push_back(c);
+    }
+    std::sort(refined.begin(), refined.end(), rankedBefore);
+    return refined;
+}
+
+// =============================================================================
 // Scoring and selection
 // =============================================================================
 
@@ -739,15 +904,24 @@ bool HelixPlanner::scoreCandidate(const HelixMapView& map,
         return reject(HelixReject::INVALID_VIEWPOINT);
     }
 
-    candidate.terms = utility_.evaluate(map, candidate.pose, robot_pose, occ);
+    if (unknown_.enabled()) {
+        HelixEvalOptions options;
+        options.unknown_memory = &unknown_;
+        candidate.terms = utility_.evaluate(map, candidate.pose, robot_pose, occ, options);
+    } else {
+        candidate.terms = utility_.evaluate(map, candidate.pose, robot_pose, occ);
+    }
     if (!termsFinite(candidate.terms)) {
         return reject(HelixReject::NON_FINITE);
     }
     if (!(candidate.terms.risk <= config_.risk_gate)) {
         return reject(HelixReject::RISK_GATE);
     }
+    if (unknown_.enabled()) {
+        candidate.unknown_points = unknownPointsOf(map, occ, robot_pose, candidate.pose);
+    }
 
-    candidate.score = candidate.terms.total + typeBonus(candidate.type);
+    candidate.score = rankScore(candidate);
     if (!std::isfinite(candidate.score)) {
         return reject(HelixReject::NON_FINITE);
     }
@@ -1026,9 +1200,19 @@ std::vector<HelixCandidate> HelixPlanner::planImpl(const HelixMapView& map,
     }
     st.ms_p2 = elapsedMs(t);
 
+    // ── viewpoint lattice instead of the P3 and P4 rings ─────────────────
+    const bool lattice = config_.enable_lattice && occ != nullptr &&
+                         (config_.enable_p3 || config_.enable_p4);
+    st.lattice_used = lattice;
+    if (lattice) {
+        t = Clock::now();
+        append(latticeGoals(map, occ, robot_pose, &st));
+        st.ms_p4 = elapsedMs(t);
+    }
+
     // ── P3: semantic uncertainty ─────────────────────────────────────────
     t = Clock::now();
-    if (config_.enable_p3) {
+    if (config_.enable_p3 && !lattice) {
         append(selectBest(map, occ, robot_pose,
                           vacuityCandidates(map, robot_pose, &st),
                           &st.tier(HelixGoalType::SEMANTIC_UNCERTAINTY)));
@@ -1037,12 +1221,14 @@ std::vector<HelixCandidate> HelixPlanner::planImpl(const HelixMapView& map,
 
     // ── P4: frontier ─────────────────────────────────────────────────────
     t = Clock::now();
-    if (config_.enable_p4) {
+    if (config_.enable_p4 && !lattice) {
         append(selectBest(map, occ, robot_pose,
                           frontierCandidates(map, occ, robot_pose, &st),
                           &st.tier(HelixGoalType::FRONTIER)));
     }
-    st.ms_p4 = elapsedMs(t);
+    if (!lattice) {
+        st.ms_p4 = elapsedMs(t);
+    }
 
     // ── rank, preempt, de-duplicate, trim ────────────────────────────────
     t = Clock::now();

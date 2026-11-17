@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -60,6 +61,18 @@ HelixUtilityConfig sanitized(HelixUtilityConfig config) {
     }
     if (!(config.repeat_decay > 0.0) || !(config.repeat_decay <= 1.0)) {
         config.repeat_decay = 1.0;
+    }
+    if (!(config.view_decay > 0.0) || !(config.view_decay <= 1.0)) {
+        config.view_decay = 1.0;
+    }
+    if (!(config.path_frame_spacing > 0.0) || !std::isfinite(config.path_frame_spacing)) {
+        config.path_frame_spacing = 0.0;
+    }
+    if (!(config.union_cell > 0.0) || !std::isfinite(config.union_cell)) {
+        config.union_cell = 0.2;
+    }
+    if (!(config.clock_overhead >= 0.0) || !std::isfinite(config.clock_overhead)) {
+        config.clock_overhead = 0.0;
     }
     return config;
 }
@@ -296,6 +309,7 @@ HelixUtility::RayStats HelixUtility::castRays(const HelixMapView& map,
                     RayHit hit;
                     hit.key = key;
                     hit.cell = *cell;
+                    hit.view_bin = helixViewBin(origin, map.centerOf(key));
                     stats.hits.push_back(hit);
                     end = End::HIT;
                     return false;
@@ -303,6 +317,7 @@ HelixUtility::RayStats HelixUtility::castRays(const HelixMapView& map,
                 if (occupancy != nullptr) {
                     const HelixOccState state = occupancy->state(map.centerOf(key));
                     if (state == HelixOccState::UNKNOWN) {
+                        stats.unknown_keys.push_back(key);
                         end = End::UNKNOWN;
                         return false;
                     }
@@ -349,7 +364,7 @@ double HelixUtility::informationGain(const RayStats& rays) const {
 
     double vacuity_sum = 0.0;
     for (const auto& hit : rays.hits) {
-        vacuity_sum += static_cast<double>(hit.cell.vacuity) * repeatDiscount(hit.cell);
+        vacuity_sum += static_cast<double>(hit.cell.vacuity) * hitWeight(hit);
     }
     if (config_.ig_counts_unknown) {
         // Unobserved space has vacuity 1 by definition.
@@ -357,6 +372,151 @@ double HelixUtility::informationGain(const RayStats& rays) const {
     }
 
     return vacuity_sum / static_cast<double>(rays.num_rays);
+}
+
+double HelixUtility::hitWeight(const RayHit& hit) const {
+    if (!config_.view_aware || hit.cell.view_mask == 0u || hit.view_bin < 0 ||
+        hit.view_bin >= kHelixNumViewBins) {
+        return repeatDiscount(hit.cell);
+    }
+    if ((hit.cell.view_mask >> hit.view_bin) & 1u) {
+        return repeatDiscount(hit.cell);  // seen from this side before
+    }
+    if (!(config_.view_decay < 1.0)) {
+        return 1.0;
+    }
+    return std::pow(config_.view_decay,
+                    static_cast<double>(helixViewCount(hit.cell.view_mask)));
+}
+
+double HelixUtility::informationGain(const RayStats& rays,
+                                     const HelixMapView& map,
+                                     const HelixUnknownMemory* unknown_memory,
+                                     double* unknown_part) const {
+    if (unknown_part != nullptr) {
+        *unknown_part = 0.0;
+    }
+    if (rays.num_rays <= 0) {
+        return 0.0;
+    }
+    double hit_sum = 0.0;
+    for (const auto& hit : rays.hits) {
+        hit_sum += static_cast<double>(hit.cell.vacuity) * hitWeight(hit);
+    }
+    double unknown_sum = 0.0;
+    if (config_.ig_counts_unknown) {
+        const bool keyed = unknown_memory != nullptr && unknown_memory->enabled() &&
+                           static_cast<int>(rays.unknown_keys.size()) == rays.num_unknown;
+        if (keyed) {
+            for (const auto& key : rays.unknown_keys) {
+                unknown_sum += unknown_memory->weight(map.centerOf(key));
+            }
+        } else {
+            unknown_sum = static_cast<double>(rays.num_unknown);
+        }
+    }
+    const double n = static_cast<double>(rays.num_rays);
+    if (unknown_part != nullptr) {
+        *unknown_part = unknown_sum / n;
+    }
+    return (hit_sum + unknown_sum) / n;
+}
+
+double HelixUtility::informationGain(const std::vector<RayStats>& frames,
+                                     const HelixMapView& map,
+                                     const HelixUnknownMemory* unknown_memory,
+                                     double* unknown_part,
+                                     std::vector<Eigen::Vector3d>* unknown_points) const {
+    if (unknown_part != nullptr) {
+        *unknown_part = 0.0;
+    }
+    if (unknown_points != nullptr) {
+        unknown_points->clear();
+    }
+    if (frames.empty() || frames.back().num_rays <= 0) {
+        return 0.0;
+    }
+    const double cell = config_.union_cell;
+    // Ordered maps: the sums below must not depend on a hash order.
+    std::map<HelixVoxelKey, double> best_hit;   // cube -> best kappa x weight
+    std::set<HelixVoxelKey> unknown_cubes;
+    for (const RayStats& rays : frames) {
+        for (const auto& hit : rays.hits) {
+            const double value = static_cast<double>(hit.cell.vacuity) * hitWeight(hit);
+            const HelixVoxelKey cube = helixVoxelKeyOf(map.centerOf(hit.key), cell);
+            auto it = best_hit.find(cube);
+            if (it == best_hit.end()) {
+                best_hit.emplace(cube, value);
+            } else if (value > it->second) {
+                it->second = value;
+            }
+        }
+        for (const auto& key : rays.unknown_keys) {
+            unknown_cubes.insert(helixVoxelKeyOf(map.centerOf(key), cell));
+        }
+    }
+    double hit_sum = 0.0;
+    for (const auto& entry : best_hit) {
+        hit_sum += entry.second;
+    }
+    double unknown_sum = 0.0;
+    if (config_.ig_counts_unknown) {
+        for (const HelixVoxelKey& cube : unknown_cubes) {
+            const Eigen::Vector3d centre = helixVoxelCenter(cube, cell);
+            unknown_sum += (unknown_memory != nullptr) ? unknown_memory->weight(centre) : 1.0;
+            if (unknown_points != nullptr) {
+                unknown_points->push_back(centre);
+            }
+        }
+        // Rays that are unknown without a voxel (no free-space layer).
+        const RayStats& last = frames.back();
+        const int unkeyed = last.num_unknown - static_cast<int>(last.unknown_keys.size());
+        if (unkeyed > 0) {
+            unknown_sum += static_cast<double>(unkeyed);
+        }
+    }
+    const double n = static_cast<double>(frames.back().num_rays);
+    if (unknown_part != nullptr) {
+        *unknown_part = unknown_sum / n;
+    }
+    return (hit_sum + unknown_sum) / n;
+}
+
+std::vector<Eigen::Isometry3d> HelixUtility::pathFrames(const Eigen::Isometry3d& robot_pose,
+                                                        const Eigen::Isometry3d& viewpoint) const {
+    std::vector<Eigen::Isometry3d> frames;
+    const double spacing = config_.path_frame_spacing;
+    const Eigen::Vector3d a = robot_pose.translation();
+    const Eigen::Vector3d b = viewpoint.translation();
+    const double length = (b - a).norm();
+    if (spacing > 0.0 && std::isfinite(length) && length > spacing) {
+        const double yaw_a = yawOf(robot_pose);
+        const double dyaw = wrapAngle(yawOf(viewpoint) - yaw_a);
+        for (int k = 1; k * spacing < length - 1e-9; ++k) {
+            const double share = (k * spacing) / length;
+            Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+            pose.translation() = a + share * (b - a);
+            pose.linear() =
+                Eigen::AngleAxisd(yaw_a + share * dyaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+            frames.push_back(pose);
+        }
+    }
+    frames.push_back(viewpoint);
+    return frames;
+}
+
+double HelixUtility::motionTime(const Eigen::Isometry3d& viewpoint,
+                                const Eigen::Isometry3d& robot_pose) const {
+    const double distance = (viewpoint.translation() - robot_pose.translation()).norm();
+    const double dyaw = std::fabs(wrapAngle(yawOf(viewpoint) - yawOf(robot_pose)));
+    double t = config_.clock_overhead;
+    if (config_.clock_speed > 0.0) {
+        t += distance / config_.clock_speed;
+    }
+    if (config_.clock_yaw_rate > 0.0) {
+        t += dyaw / config_.clock_yaw_rate;
+    }
+    return t;
 }
 
 double HelixUtility::semanticNovelty(const RayStats& rays, const HelixMapView& map) const {
@@ -600,19 +760,53 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
                                   const Eigen::Isometry3d& viewpoint,
                                   const Eigen::Isometry3d& robot_pose,
                                   const HelixOccupancy* occupancy) const {
+    return evaluate(map, viewpoint, robot_pose, occupancy, HelixEvalOptions());
+}
+
+HelixTerms HelixUtility::evaluate(const HelixMapView& map,
+                                  const Eigen::Isometry3d& viewpoint,
+                                  const Eigen::Isometry3d& robot_pose,
+                                  const HelixOccupancy* occupancy,
+                                  const HelixEvalOptions& options) const {
     HelixTerms terms;
 
     // Single ray-cast pass shared by the four gain terms.
     const RayStats rays = castRays(map, viewpoint, occupancy);
 
-    terms.ig = informationGain(rays);
+    const bool with_path = options.path_frames && config_.path_frame_spacing > 0.0;
+    if (with_path) {
+        // IG over the frames of the move; the last frame is the viewpoint.
+        const std::vector<Eigen::Isometry3d> poses = pathFrames(robot_pose, viewpoint);
+        std::vector<RayStats> frames;
+        frames.reserve(poses.size());
+        for (size_t i = 0; i + 1 < poses.size(); ++i) {
+            frames.push_back(castRays(map, poses[i], occupancy));
+        }
+        frames.push_back(rays);
+        terms.frames = static_cast<int>(frames.size());
+        terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown);
+    } else if (options.unknown_memory != nullptr) {
+        terms.ig = informationGain(rays, map, options.unknown_memory, &terms.ig_unknown);
+    } else {
+        terms.ig = informationGain(rays);
+        if (config_.ig_counts_unknown && rays.num_rays > 0) {
+            terms.ig_unknown =
+                static_cast<double>(rays.num_unknown) / static_cast<double>(rays.num_rays);
+        }
+    }
     terms.sn = semanticNovelty(rays, map);
     terms.tr = taskRelevance(rays);
     terms.ur = uncertaintyReduction(rays, map);
     terms.mc = motionCost(viewpoint, robot_pose);
-    terms.risk = collisionRisk(map, viewpoint.translation(), robot_pose.translation(),
-                               occupancy);
-    terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
+    if (options.have_point_costs) {
+        terms.risk = options.risk;
+        terms.c3d = options.c3d;
+    } else {
+        terms.risk = collisionRisk(map, viewpoint.translation(), robot_pose.translation(),
+                                   occupancy);
+        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
+    }
+    terms.time = motionTime(viewpoint, robot_pose);
 
     const HelixWeights& w = config_.weights;
     terms.total = w.w_ig * terms.ig +

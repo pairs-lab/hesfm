@@ -1565,6 +1565,156 @@ TEST(HelixFrameCounter, KeysFollowTheMapLatticeNotTheOriginZeroGrid) {
     }
 }
 
+// =============================================================================
+// Time-budget extensions: view bins, view-aware discount, frames along the
+// move, unknown-space memory, motion time
+// =============================================================================
+
+TEST(HelixTimeBudget, ViewBinSectorAndBandByHand) {
+    const Eigen::Vector3d s(0.0, 0.0, 1.0);
+    // Looking along +x: sector 4 of 8; the range picks the band.
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(0.5, 0.0, 1.0)), 4);
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(1.5, 0.0, 1.0)), 8 + 4);
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(3.0, 0.0, 1.0)), 16 + 4);
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(0.0, 0.5, 1.0)), 6);    // +y
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(0.0, -0.5, 1.0)), 2);   // -y
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(-0.5, 0.0, 1.0)), 7);   // -x, the seam
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(-0.5, -1e-6, 1.0)), 0);
+    // Every bin is in range, and opposite sides never share one.
+    for (int k = 0; k < 64; ++k) {
+        const double a = -M_PI + (k + 0.5) * (2.0 * M_PI / 64.0);
+        for (double r : {0.5, 1.5, 3.0}) {
+            const Eigen::Vector3d p = s + r * Eigen::Vector3d(std::cos(a), std::sin(a), 0.0);
+            const Eigen::Vector3d q = s - r * Eigen::Vector3d(std::cos(a), std::sin(a), 0.0);
+            const int bin = helixViewBin(s, p);
+            EXPECT_GE(bin, 0);
+            EXPECT_LT(bin, kHelixNumViewBins);
+            EXPECT_NE(bin, helixViewBin(s, q));
+        }
+    }
+    EXPECT_EQ(helixViewBin(s, Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0, 0)), 0);
+    EXPECT_EQ(helixViewCount(0u), 0);
+    EXPECT_EQ(helixViewCount(0xBu), 3);
+    EXPECT_EQ(helixViewCount(0xFFFFFFu), kHelixNumViewBins);
+}
+
+TEST(HelixTimeBudget, HitWeightOfASeenSideAndOfANewSide) {
+    HelixUtilityConfig cfg;
+    cfg.repeat_decay = 0.5;
+    cfg.view_aware = true;
+    cfg.view_decay = 0.8;
+    const HelixUtility util(cfg);
+    HelixUtility::RayHit hit;
+    hit.cell = seenCell(1, 0.9f, 0.6f, 3);
+    hit.view_bin = 5;
+    EXPECT_DOUBLE_EQ(util.hitWeight(hit), 0.125);          // no view mask: gamma_o^3
+    hit.cell.view_mask = (1u << 5) | (1u << 9);
+    EXPECT_DOUBLE_EQ(util.hitWeight(hit), 0.125);          // seen from bin 5 before
+    hit.view_bin = 6;
+    EXPECT_NEAR(util.hitWeight(hit), 0.8 * 0.8, 1e-12);    // a new side; two bins saw it
+    hit.cell.view_mask = (1u << 5);
+    EXPECT_NEAR(util.hitWeight(hit), 0.8, 1e-12);
+
+    cfg.view_aware = false;                                // off: the repeat discount
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).hitWeight(hit), 0.125);
+    cfg.view_aware = true;
+    cfg.view_decay = 7.0;                                  // outside (0, 1]: stored as 1
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).config().view_decay, 1.0);
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).hitWeight(hit), 1.0);
+    // The defaults leave every extension off.
+    EXPECT_FALSE(HelixUtilityConfig().view_aware);
+    EXPECT_DOUBLE_EQ(HelixUtilityConfig().path_frame_spacing, 0.0);
+}
+
+TEST(HelixTimeBudget, PathFramesAndMotionTime) {
+    HelixUtilityConfig cfg;
+    cfg.path_frame_spacing = 0.5;
+    cfg.clock_overhead = 2.0;
+    cfg.clock_speed = 2.0;
+    cfg.clock_yaw_rate = 1.0;
+    const HelixUtility util(cfg);
+    const Eigen::Isometry3d robot = poseAt(0.0, 0.0, 1.0, 0.0);
+    const Eigen::Isometry3d goal = poseAt(1.2, 0.0, 1.0, M_PI / 2.0);
+    const auto frames = util.pathFrames(robot, goal);
+    ASSERT_EQ(frames.size(), 3u);  // at 0.5 m, at 1.0 m, and the viewpoint
+    const auto yaw = [](const Eigen::Isometry3d& p) {
+        const Eigen::Vector3d h = p.rotation() * Eigen::Vector3d::UnitX();
+        return std::atan2(h.y(), h.x());
+    };
+    EXPECT_NEAR(frames[0].translation().x(), 0.5, 1e-12);
+    EXPECT_NEAR(frames[1].translation().x(), 1.0, 1e-12);
+    EXPECT_NEAR(yaw(frames[0]), (0.5 / 1.2) * M_PI / 2.0, 1e-12);
+    EXPECT_NEAR(yaw(frames[1]), (1.0 / 1.2) * M_PI / 2.0, 1e-12);
+    EXPECT_TRUE(frames[2].isApprox(goal));
+    // A frame exactly at the end is the viewpoint itself, not a second frame.
+    EXPECT_EQ(util.pathFrames(robot, poseAt(1.0, 0.0, 1.0)).size(), 2u);
+    EXPECT_EQ(util.pathFrames(robot, poseAt(0.4, 0.0, 1.0)).size(), 1u);
+    // The turn goes the short way.
+    const auto back = util.pathFrames(poseAt(0, 0, 1, 3.0), poseAt(1.0, 0, 1, -3.0));
+    ASSERT_EQ(back.size(), 2u);
+    EXPECT_NEAR(std::fabs(yaw(back[0])), M_PI, 1e-9);  // half way from 3.0 to -3.0 through pi
+
+    EXPECT_NEAR(util.motionTime(goal, robot), 2.0 + 1.2 / 2.0 + (M_PI / 2.0) / 1.0, 1e-12);
+    cfg.path_frame_spacing = 0.0;
+    EXPECT_EQ(HelixUtility(cfg).pathFrames(robot, goal).size(), 1u);
+    cfg.clock_speed = 0.0;     // a part without a rate is left out
+    cfg.clock_yaw_rate = 0.0;
+    EXPECT_DOUBLE_EQ(HelixUtility(cfg).motionTime(goal, robot), 2.0);
+}
+
+TEST(HelixTimeBudget, FramesOfAMoveCountACubeOnce) {
+    HelixUtilityConfig cfg;
+    cfg.repeat_decay = 1.0;
+    cfg.union_cell = 0.2;
+    const HelixUtility util(cfg);
+    HelixMapView map(0.1);
+    map.finalize();
+    const auto hit = [](int x, int y, int z, float vacuity) {
+        HelixUtility::RayHit h;
+        h.key = key(x, y, z);
+        h.cell = seenCell(1, 0.9f, vacuity, 0);
+        return h;
+    };
+    HelixUtility::RayStats a, b;
+    a.num_rays = b.num_rays = 4;
+    a.hits = {hit(0, 0, 0, 0.5f), hit(5, 0, 0, 0.3f)};
+    b.hits = {hit(1, 1, 1, 0.9f)};                    // the cube of (0, 0, 0): the best counts
+    a.num_unknown = 2;
+    a.unknown_keys = {key(10, 0, 0), key(11, 0, 0)};  // one cube
+    b.num_unknown = 1;
+    b.unknown_keys = {key(20, 0, 0)};
+    double unknown_part = -1.0;
+    std::vector<Eigen::Vector3d> points;
+    const double ig = util.informationGain({a, b}, map, nullptr, &unknown_part, &points);
+    EXPECT_NEAR(ig, (0.9f + 0.3f + 2.0) / 4.0, 1e-6);
+    EXPECT_DOUBLE_EQ(unknown_part, 0.5);
+    ASSERT_EQ(points.size(), 2u);
+    EXPECT_NEAR(points[0].x(), 1.1, 1e-12);
+    EXPECT_NEAR(points[1].x(), 2.1, 1e-12);
+
+    // One earlier look into the first region halves its weight.
+    HelixUnknownMemory memory(0.4, 0.5);
+    EXPECT_TRUE(memory.enabled());
+    memory.note({points[0], points[0]});
+    EXPECT_EQ(memory.looks(points[0]), 1);
+    EXPECT_EQ(memory.looks(points[1]), 0);
+    EXPECT_DOUBLE_EQ(memory.weight(points[0]), 0.5);
+    const double ig2 = util.informationGain({a, b}, map, &memory, &unknown_part);
+    EXPECT_NEAR(ig2, (0.9f + 0.3f + 0.5 + 1.0) / 4.0, 1e-6);
+    EXPECT_DOUBLE_EQ(unknown_part, 1.5 / 4.0);
+    // One frame, per ray: both rays of the first region count 0.5.
+    EXPECT_NEAR(util.informationGain(a, map, &memory, &unknown_part),
+                (0.5f + 0.3f + 0.5 + 0.5) / 4.0, 1e-6);
+    EXPECT_DOUBLE_EQ(unknown_part, 0.25);
+    // Decay 1 is off: nothing is remembered, every weight is 1.
+    HelixUnknownMemory off(0.4, 1.0);
+    off.note({points[0]});
+    EXPECT_FALSE(off.enabled());
+    EXPECT_EQ(off.size(), 0u);
+    EXPECT_DOUBLE_EQ(off.weight(points[0]), 1.0);
+    EXPECT_DOUBLE_EQ(util.informationGain(a, map, &off), util.informationGain(a));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
