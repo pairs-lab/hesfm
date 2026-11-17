@@ -67,8 +67,46 @@ METHOD_STYLES = {
 }
 
 
-def method_style(policy: str, index: int):
-    """(colour, line style) of a method: fixed per policy, else by display index."""
+# Experiment 2 labels share policies (the time-aware planner and the round-1
+# planner are both helix_full), so its styles are keyed by the run label, with
+# the "T-" / "t-" prefix of the test and tuning grids; the longest matching
+# key wins.
+LABEL_STYLES = {
+    "h2": ("#0072B2", "-"),                       # the time-aware planner
+    "h2-ent": ("#D55E00", "--"),                  # its entropy signal
+    "h2-nt": ("#F0E442", (0, (1, 1))),            # without the landmark tiers
+    "h2-nu": ("#999999", (0, (2, 2))),            # without the uncertainty part
+    "h2-fp": ("#0072B2", (0, (1, 1))),            # frames along the path
+    "hx1": ("#56B4E9", (0, (3, 1, 1, 1, 1, 1))),  # the planner of experiment 1
+    "nf": ("#009E73", "-."),
+    "fs": ("#CC79A7", ":"),
+    "rnd": ("#E69F00", (0, (5, 1, 1, 1))),
+    "lr": ("#000000", (0, (6, 2))),               # random order over the lattice
+}
+
+
+def label_style(tag: str):
+    t = (tag or "").strip()
+    for prefix in ("T-", "t-"):
+        if t.startswith(prefix):
+            t = t[len(prefix):]
+            break
+    else:
+        return None
+    best = None
+    for key in LABEL_STYLES:
+        if t == key or t.startswith(key + "-") or (key == "lr" and t.startswith("lr")):
+            if best is None or len(key) > len(best):
+                best = key
+    return LABEL_STYLES[best] if best else None
+
+
+def method_style(policy: str, index: int, tag: str = ""):
+    """(colour, line style) of a method: by its experiment-2 label, else fixed per
+    policy, else by display index."""
+    by_label = label_style(tag)
+    if by_label is not None:
+        return by_label
     return METHOD_STYLES.get(policy, (OKABE_ITO[index % len(OKABE_ITO)],
                                       LINESTYLES[index % len(LINESTYLES)]))
 
@@ -465,7 +503,7 @@ def cmd_curves(args: argparse.Namespace) -> None:
     rows = []
     for i, m in enumerate(methods):
         mean, lo, hi, k, n = method_curves(args.root, m, grid, args.axis, args.model, args.drift)
-        color, style = method_style(m.policy, i)
+        color, style = method_style(m.policy, i, m.tag)
         ax.plot(grid, mean, color=color, linestyle=style,
                 label=tex_escape(m.label))
         if np.all(np.isfinite(lo)):
@@ -474,7 +512,7 @@ def cmd_curves(args: argparse.Namespace) -> None:
             rows.append([m.label, m.policy, m.tag, args.axis, f"{x:.4f}", f"{a:.6f}", f"{b:.6f}",
                          f"{c:.6f}", k, n])
     ax.set_xlim(0, horizon)
-    ax.set_xlabel("path length [m]" if args.axis == "path" else "simulated time [s]")
+    ax.set_xlabel(args.xlabel or ("path length [m]" if args.axis == "path" else "simulated time [s]"))
     ax.set_ylabel(r"surface coverage $C_s$")
     ax.grid(True, color="#DDDDDD", linewidth=0.4)
     ax.legend(frameon=False, loc="lower right", handlelength=2.2)
@@ -490,7 +528,56 @@ def cmd_curves(args: argparse.Namespace) -> None:
     print(f"wrote {stem}.pdf, .png, .csv")
 
 
+def cmd_pairs_time(args: argparse.Namespace) -> None:
+    """Paired differences to the reference under the mission-time protocol: (A) pooled
+    mIoU (jackknife interval) and (B) CovTimeAUC (t interval over rooms). A filled
+    marker decides: p_Holm < 0.05 for a family comparison, an interval that
+    excludes zero for any other row."""
+    methods = parse_methods(args.method)
+    ref = find_reference(methods, args.reference)
+    pairs = read_csv(args.pairs)
+    others = [m for m in methods if m is not ref]
+    plt = setup_matplotlib()
+    fig, axes = plt.subplots(1, 2, sharey=True, figsize=(COLUMN_IN, 0.27 * len(others) + 0.62))
+    rows = []
+    for ax, metric, title in ((axes[0], "miou_pooled", "(A) $\\Delta$mIoU"),
+                              (axes[1], "cov_time_auc", "(B) $\\Delta$CovTimeAUC")):
+        for j, m in enumerate(others):
+            y = len(others) - 1 - j
+            p = select_pair(pairs, m, ref, metric, args.model, args.drift)
+            if p is None:
+                continue
+            d, lo, hi, ph = _f(p, "diff_mean"), _f(p, "ci_lo"), _f(p, "ci_hi"), _f(p, "p_holm")
+            decided = (ph < 0.05) if ph is not None else (lo is not None and hi is not None and (lo > 0 or hi < 0))
+            color = method_style(m.policy, methods.index(m), m.tag)[0]
+            if lo is not None and hi is not None:
+                ax.plot([lo, hi], [y, y], color=color, linewidth=1.0)
+            ax.plot([d], [y], marker="o", color=color, markerfacecolor=color if decided else "white",
+                    markersize=4, linestyle="none")
+            rows.append([m.label, metric, d, lo, hi, "" if ph is None else ph, int(decided), p.get("rooms"), p.get("pairs")])
+        ax.axvline(0.0, color="#333333", linewidth=0.6)
+        ax.set_title(title, loc="left")
+        ax.grid(True, axis="x", color="#DDDDDD", linewidth=0.4)
+        ax.locator_params(axis="x", nbins=4)
+    axes[0].set_yticks(range(len(others)))
+    axes[0].set_yticklabels([tex_escape(m.label) for m in reversed(others)])
+    fig.text(0.99, 0.005, "method $-$ " + tex_escape(ref.label) + ", 95\\,\\% CI", ha="right", va="bottom")
+    fig.tight_layout(pad=0.3, w_pad=0.8, rect=(0, 0.06, 1, 1))
+    os.makedirs(args.out, exist_ok=True)
+    stem = os.path.join(args.out, f"{args.name}_pairs")
+    fig.savefig(stem + ".pdf")
+    fig.savefig(stem + ".png")
+    with open(stem + ".csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["label", "metric", "diff_mean", "ci_lo", "ci_hi", "p_holm", "decided", "rooms", "pairs"])
+        w.writerows(rows)
+    print(f"wrote {stem}.pdf, .png, .csv")
+
+
 def cmd_pairs(args: argparse.Namespace) -> None:
+    if getattr(args, "protocol", "path") == "time":
+        cmd_pairs_time(args)
+        return
     methods = parse_methods(args.method)
     ref = find_reference(methods, args.reference)
     pairs = read_csv(args.pairs)
@@ -505,7 +592,7 @@ def cmd_pairs(args: argparse.Namespace) -> None:
             if p is None:
                 continue
             d, lo, hi = _f(p, "diff_mean"), _f(p, "ci_lo"), _f(p, "ci_hi")
-            color = method_style(m.policy, methods.index(m))[0]
+            color = method_style(m.policy, methods.index(m), m.tag)[0]
             if lo is not None and hi is not None:
                 ax.plot([lo, hi], [y + off, y + off], color=color, linewidth=1.0)
             ax.plot([d], [y + off], marker="o" if filled else "s", color=color,
@@ -597,7 +684,7 @@ def cmd_trajectory(args: argparse.Namespace) -> None:
     rows = []
     for i, m in enumerate(methods):
         xs, ys, final = episode_track(args.root, m, args.scan, args.start, args.seed, args.model)
-        color, style = method_style(m.policy, i)
+        color, style = method_style(m.policy, i, m.tag)
         label = tex_escape(m.label)
         if final.get("c_s") is not None:
             label += f" ($C_s$ {float(final['c_s']):.2f})"
@@ -654,6 +741,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     c.add_argument("--step", type=float, default=0.05)
     c.add_argument("--height", type=float, default=2.1)
     c.add_argument("--drift", type=float, default=None)
+    c.add_argument("--xlabel", default=None, help="x-axis label (default by --axis)")
     c.set_defaults(func=cmd_curves)
 
     p = sub.add_parser("pairs")
@@ -661,6 +749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--pairs", required=True)
     p.add_argument("--reference", required=True)
     p.add_argument("--drift", default=None)
+    p.add_argument("--protocol", choices=("path", "time"), default="path")
     p.set_defaults(func=cmd_pairs)
 
     tr = sub.add_parser("trajectory", help="executed paths of one episode over the room's navigable grid")
