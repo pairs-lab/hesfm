@@ -273,6 +273,7 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "clock_yaw_rate") ok = parseValue(value, u.clock_yaw_rate);
     else if (key == "rate_utility") ok = parseValue(value, p.rate_utility);
     else if (key == "enable_lattice") ok = parseValue(value, p.enable_lattice);
+    else if (key == "lattice_random") ok = parseValue(value, p.lattice_random);
     else if (key == "lattice_spacing") {
         ok = parseValue(value, p.lattice_spacing) && p.lattice_spacing > 0.0;
     }
@@ -442,7 +443,8 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"rate_utility\": " << (p.rate_utility ? "true" : "false")
       << ", \"lattice\": {\"enabled\": " << (p.enable_lattice ? "true" : "false")
       << ", \"spacing\": " << fixed(p.lattice_spacing, 3)
-      << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine << "}"
+      << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine
+      << ", \"random\": " << (p.lattice_random ? "true" : "false") << "}"
       << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)
       << ", \"unknown_memory_cell\": " << fixed(p.unknown_memory_cell, 3)
       << ", \"max_distance\": " << fixed(u.max_distance, 3)
@@ -570,6 +572,11 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
     const Eigen::Isometry3d robot =
         makeBodyPose(input.pose.x, input.pose.y, input.pose.z, input.pose.yaw);
 
+    if (config_.planner.lattice_random && input.rng != nullptr) {
+        // The random-order baseline draws one value per plan from the
+        // episode's policy stream.
+        planner_.setLatticeSeed(input.rng->next());
+    }
     if (config_.method.entropy_signal) {
         const hesfm::HelixMapView view = entropySignalView(*input.map);
         candidates_ = planner_.plan(view, occupancy, robot, landmarks, input.sim_time, &stats_);

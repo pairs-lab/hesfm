@@ -18,6 +18,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2452,6 +2453,42 @@ TEST(HelixPlannerLattice, FramesAlongTheMoveAreUsedForTheBestCandidates) {
         }
     }
     EXPECT_TRUE(several);
+}
+
+TEST(HelixPlannerLattice, RandomOrderIsABaselineOverTheSameViewpoints) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.lattice_refine = 1000;  // keep every valid viewpoint
+    HelixPlanner by_gain(config);
+    const auto gain = by_gain.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    config.lattice_random = true;
+    HelixPlanner random(config);
+    random.setLatticeSeed(7);
+    const auto a = random.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    ASSERT_EQ(a.size(), gain.size());
+    // The same viewpoints in another order, scores in [0, 1), best first.
+    std::set<std::tuple<double, double, double>> set_gain, set_random;
+    for (const auto& g : gain) {
+        set_gain.insert(std::make_tuple(g.pose.translation().x(), g.pose.translation().y(), yawOf(g.pose)));
+    }
+    bool differs = false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        set_random.insert(std::make_tuple(a[i].pose.translation().x(), a[i].pose.translation().y(), yawOf(a[i].pose)));
+        EXPECT_GE(a[i].score, 0.0);
+        EXPECT_LT(a[i].score, 1.0);
+        if (i > 0) {
+            EXPECT_GE(a[i - 1].score, a[i].score);
+        }
+        differs = differs || !a[i].pose.isApprox(gain[i].pose);
+    }
+    EXPECT_EQ(set_gain, set_random);
+    EXPECT_TRUE(differs);
+    // The order is a function of the seed.
+    HelixPlanner again(config);
+    again.setLatticeSeed(7);
+    EXPECT_TRUE(sameList(a, again.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+    again.setLatticeSeed(8);
+    EXPECT_FALSE(sameList(a, again.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0)));
 }
 
 TEST(HelixPlannerLattice, UnknownSpaceThatWasLookedAtCountsLess) {

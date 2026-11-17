@@ -51,6 +51,20 @@ inline bool termsFinite(const HelixTerms& t) {
            std::isfinite(t.c3d) && std::isfinite(t.total);
 }
 
+/// A value in [0, 1) from a seed and three integers (splitmix64 steps).
+inline double unitHash(uint64_t seed, int a, int b, int c) {
+    uint64_t x = seed;
+    for (uint64_t v : {static_cast<uint64_t>(static_cast<int64_t>(a)),
+                       static_cast<uint64_t>(static_cast<int64_t>(b)),
+                       static_cast<uint64_t>(static_cast<int64_t>(c))}) {
+        x += v + 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        x ^= x >> 31;
+    }
+    return static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+}
+
 /// Non-negative remainder of a / b for b > 0.
 inline int floorMod(int a, int b) {
     const int r = a % b;
@@ -833,6 +847,10 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                 ++frontier_stats.rejected_nonfinite;
                 continue;
             }
+            if (config_.lattice_random) {
+                const HelixOccupancy::Key cell = occ->keyOf(position);
+                c.score = unitHash(lattice_seed_, cell.x, cell.y, k);
+            }
             out.push_back(c);
         }
     }
@@ -848,8 +866,9 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         }
         out.resize(keep);
     }
-    const bool refine = utility_.config().path_frame_spacing > 0.0 ||
-                        utility_.config().path_frame_period > 0.0;
+    const bool refine = !config_.lattice_random &&
+                        (utility_.config().path_frame_spacing > 0.0 ||
+                         utility_.config().path_frame_period > 0.0);
     std::vector<HelixCandidate> refined;
     refined.reserve(out.size());
     for (HelixCandidate& c : out) {

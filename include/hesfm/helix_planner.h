@@ -163,6 +163,10 @@ struct HelixPlannerConfig {
     /// The best lattice_refine candidates of a first pass (frame at the
     /// viewpoint only) are scored again with the frames along the move.
     int lattice_refine = 40;
+    /// Baseline: rank the valid lattice viewpoints in a pseudo-random order
+    /// (a function of setLatticeSeed() and the viewpoint) instead of by
+    /// gain. The same viewpoints, no gain model.
+    bool lattice_random = false;
     /// Unknown-space memory (HelixUnknownMemory): an unknown ray counts with
     /// unknown_decay^looks of its region. 1 = off.
     double unknown_decay = 1.0;
@@ -405,6 +409,9 @@ public:
     void blockGoalTarget(const HelixCandidate& candidate);
     /// The remembered P3 and P4 targets.
     const HelixTargetMemory& targetMemory() const { return targets_; }
+    /// Seed of the pseudo-random lattice order (lattice_random); set it
+    /// before each plan() to draw a new order.
+    void setLatticeSeed(uint64_t seed) { lattice_seed_ = seed; }
     /// Looks into unknown space so far (off unless unknown_decay < 1).
     const HelixUnknownMemory& unknownMemory() const { return unknown_; }
 
@@ -702,6 +709,7 @@ private:
     LcState lc_;
     HelixTargetMemory targets_;
     HelixUnknownMemory unknown_;
+    uint64_t lattice_seed_ = 0;
 };
 
 }  // namespace hesfm
