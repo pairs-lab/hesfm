@@ -178,14 +178,22 @@ struct TimeRun {
     std::string result_json;
 };
 
+/// One episode. The time range of the metrics is the executor's time budget
+/// (as in the tool, where both come from one configuration); `checkpoints`
+/// < 0 keeps the configuration's number of quality checkpoints.
 TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& policy,
                    const RobotPose& start, uint64_t noise_seed = 1, uint64_t policy_seed = 2,
-                   const SimConfig* config = nullptr) {
+                   int checkpoints = -1) {
     TimeRun out;
     OracleModel model(0.1);
-    const SimConfig& cfg = config != nullptr ? *config : fx.config;
+    SimConfig cfg = fx.config;
+    cfg.budget_time_s = exec.budget_time;
+    if (checkpoints >= 0) {
+        cfg.quality_checkpoints = checkpoints;
+    }
     const Renderer renderer(fx.room, fx.bvh, cfg.camera);
     Episode episode(cfg, fx.settings, fx.room, fx.voxels, model, fx.bounds, noise_seed);
+    episode.setQualityCheckpoints(qualityCheckpointTimes(cfg));
     Executor executor(exec, fx.grid, episode, renderer, policy, SimRng(policy_seed));
     out.stats = executor.run(start);
     out.result = episode.finish();
@@ -685,6 +693,214 @@ TEST(HelixTimeBudget, PathBudgetZeroIsOffAndThePathBudgetStillCuts) {
                 3 * 2.0 + 4.2 / 0.5 + (0.0) / 0.6, 1e-9);  // plan_time 2 s, 0.5 m/s
     EXPECT_NEAR(second.inputs[1].remaining_path, 3.2, 1e-9);
     EXPECT_TRUE(std::isinf(second.inputs[1].remaining_time));
+}
+
+// =============================================================================
+// Time-axis metrics
+// =============================================================================
+
+namespace {
+
+/// (1/T) integral over [0, T] of the piecewise-linear curve through the
+/// samples, held after the last one: written out here on its own, not with
+/// the simulator's function.
+double handTimeAuc(const std::vector<StepRecord>& frames, double T) {
+    double area = 0.0;
+    for (std::size_t i = 1; i < frames.size(); ++i) {
+        const double a = frames[i - 1].sim_time;
+        const double b = frames[i].sim_time;
+        if (a >= T || b <= a) {
+            continue;
+        }
+        const double end = std::min(b, T);
+        const double v_end =
+            frames[i - 1].c_s + (frames[i].c_s - frames[i - 1].c_s) * (end - a) / (b - a);
+        area += 0.5 * (frames[i - 1].c_s + v_end) * (end - a);
+    }
+    if (frames.back().sim_time < T) {
+        area += frames.back().c_s * (T - frames.back().sim_time);
+    }
+    return area / T;
+}
+
+}  // namespace
+
+TEST(HelixTimeMetrics, CoverageTimeAucAgainstAHandComputation) {
+    // The curve rule on three hand-made samples: C_s 0.2 at 0 s, 0.4 at 10 s,
+    // 0.8 at 30 s. Over 0..40 s: 3 + 12 + 8 = 23 -> 0.575. Over 0..20 s the
+    // second piece is cut at 0.6: 3 + 5 = 8 -> 0.4.
+    const std::vector<double> t = {0.0, 10.0, 30.0};
+    const std::vector<double> c = {0.2, 0.4, 0.8};
+    EXPECT_NEAR(pathAverage(t, c, 40.0, 0.0), 0.575, 1e-12);
+    EXPECT_NEAR(pathAverage(t, c, 20.0, 0.0), 0.4, 1e-12);
+    EXPECT_NEAR(pathAverage(t, c, 30.0, 0.0), 15.0 / 30.0, 1e-12);
+    EXPECT_NEAR(valueAtLength(t, c, 20.0, 0.0), 0.6, 1e-12);
+    EXPECT_NEAR(valueAtLength(t, c, 35.0, 0.0), 0.8, 1e-12);  // held after the end
+
+    // An episode: the result agrees with the hand rule on its own frames.
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    const Goal east = makeGoal(1.0, 0.0, kPi / 2.0, "a");
+    const Goal west = makeGoal(-1.0, 0.0, -kPi / 2.0, "b");
+    policy.script = {{east}, {west}, {east}, {west}, {east}, {west}};
+    const TimeRun run = runEpisode(fx, fx.executor(15.0), policy, makeRobot(0.0, 0.0, 0.0));
+    ASSERT_EQ(run.stats.stop_reason, "budget_time");
+    EXPECT_DOUBLE_EQ(run.result.time_range, 15.0);
+    EXPECT_NEAR(run.result.cov_time_auc, handTimeAuc(run.frames, 15.0), 1e-12);
+    EXPECT_GT(run.result.cov_time_auc, run.frames.front().c_s);
+    EXPECT_LT(run.result.cov_time_auc, run.frames.back().c_s);
+    // C_s at 30 .. 120 s: after the end of this 15 s episode, the last value.
+    ASSERT_EQ(run.result.c_s_at_time.size(), 4u);
+    for (double value : run.result.c_s_at_time) {
+        EXPECT_DOUBLE_EQ(value, run.result.c_s);
+    }
+    // An episode that ends early is held up to T: stuck after 3 rotations.
+    ScriptedPolicy idle;
+    const TimeRun early = runEpisode(fx, fx.executor(40.0), idle, makeRobot(0.0, 0.0, 0.0));
+    ASSERT_EQ(early.stats.stop_reason, "no_goal");
+    ASSERT_LT(early.result.sim_time, 9.0);
+    EXPECT_NEAR(early.result.cov_time_auc, handTimeAuc(early.frames, 40.0), 1e-12);
+    // The first protocol's range is the time horizon of the configuration.
+    SimConfig first = defaultSimConfig();
+    EXPECT_DOUBLE_EQ(first.timeRange(), 120.0);
+    first.time_horizon_s = 60.0;
+    EXPECT_DOUBLE_EQ(first.timeRange(), 60.0);
+    first.budget_time_s = 90.0;
+    EXPECT_DOUBLE_EQ(first.timeRange(), 90.0);
+
+    // The keys of the result.
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(run.result_json, doc, &error)) << error;
+    EXPECT_DOUBLE_EQ(doc.find("time_range_s")->number, 15.0);
+    EXPECT_NEAR(doc.find("cov_time_auc")->number, run.result.cov_time_auc, 1e-6);
+    ASSERT_TRUE(doc.find("c_s_at_time") != nullptr);
+    for (const char* key : {"30.0", "60.0", "90.0", "120.0"}) {
+        ASSERT_TRUE(doc.find("c_s_at_time")->find(key) != nullptr) << key;
+        EXPECT_NEAR(doc.find("c_s_at_time")->find(key)->number, run.result.c_s, 1e-6);
+    }
+    // Every old key is still there.
+    for (const char* key : {"frames", "path_length", "sim_time", "integration_range_m", "c_s",
+                            "c_m", "k", "cov_rate", "ep_auc", "cov_rate_no_zero_path", "c_s_at",
+                            "l80", "l90", "miou", "miou_observed", "acc", "acc_observed", "ece",
+                            "voxels", "snapshot_check"}) {
+        EXPECT_TRUE(doc.find(key) != nullptr) << key;
+    }
+    EXPECT_DOUBLE_EQ(doc.find("integration_range_m")->number, 20.0);  // metrics.path_range_m
+}
+
+TEST(HelixTimeMetrics, QualityCheckpointsEvaluateTheMapAtTheFirstFrameAtOrAfterT) {
+    const TimeFixture fx;
+    const Goal east = makeGoal(1.0, 0.0, kPi / 2.0, "a");
+    const Goal west = makeGoal(-1.0, 0.0, -kPi / 2.0, "b");
+    const std::vector<std::vector<Goal>> script = {{east}, {west}, {east}, {west}, {east}, {west}};
+    const double t1 = kOverhead + 1.0 / kSpeed + (kPi / 2.0) / kYawRate;  // 3.2195 s
+    const double t2 = kOverhead + 2.0 / kSpeed + kPi / kYawRate;          // 4.3189 s
+    ScriptedPolicy policy;
+    policy.script = script;
+    // T = 15 s: checkpoints at 3.75, 7.5, 11.25 and 15 s.
+    const TimeRun run = runEpisode(fx, fx.executor(15.0), policy, makeRobot(0.0, 0.0, 0.0));
+    const std::vector<QualityCheckpoint>& q = run.result.quality_at_time;
+    ASSERT_EQ(q.size(), 4u);
+    const double want_t[4] = {3.75, 7.5, 11.25, 15.0};
+    for (int j = 0; j < 4; ++j) {
+        EXPECT_DOUBLE_EQ(q[j].t, want_t[j]);
+        ASSERT_GE(q[j].frame, 1);
+        ASSERT_LT(q[j].frame, static_cast<int>(run.frames.size()));
+        // The first frame at or after t.
+        EXPECT_GE(run.frames[q[j].frame].sim_time, q[j].t - 1e-9) << j;
+        EXPECT_LT(run.frames[q[j].frame - 1].sim_time, q[j].t) << j;
+        EXPECT_DOUBLE_EQ(q[j].frame_time, run.frames[q[j].frame].sim_time);
+        EXPECT_FALSE(q[j].at_end);
+        // Coverage and vacuity are the ones of that frame.
+        EXPECT_DOUBLE_EQ(q[j].c_s, run.frames[q[j].frame].c_s);
+        EXPECT_DOUBLE_EQ(q[j].k, run.frames[q[j].frame].k);
+        EXPECT_DOUBLE_EQ(q[j].mean_observed_vacuity, run.frames[q[j].frame].mean_observed_vacuity);
+        EXPECT_EQ(q[j].eval_counts.queries, run.result.eval_counts.queries);
+        EXPECT_EQ(q[j].metrics_all.confusion.size(), static_cast<std::size_t>(kNumSun37 * kNumSun37));
+        if (j > 0) {
+            EXPECT_GE(q[j].frame, q[j - 1].frame);
+            EXPECT_GE(q[j].eval_counts.observed, q[j - 1].eval_counts.observed);  // the map grows
+        }
+    }
+    // 3.75 s falls into the second move: its first frame (0.5 m, 5.889 s).
+    EXPECT_EQ(q[0].frame, 3);
+    // 7.5 s: the goal frame of the second move at 7.538 s.
+    EXPECT_EQ(q[1].frame, 6);
+    EXPECT_NEAR(q[1].frame_time, t1 + t2, 1e-9);
+    // 15 s: the frame of the cut, the final map.
+    EXPECT_EQ(q[3].frame, static_cast<int>(run.frames.size()) - 1);
+    EXPECT_DOUBLE_EQ(q[3].frame_time, 15.0);
+    EXPECT_EQ(q[3].metrics_all.confusion, run.result.metrics_all.confusion);
+    EXPECT_DOUBLE_EQ(q[3].metrics_all.miou_excl, run.result.metrics_all.miou_excl);
+    EXPECT_DOUBLE_EQ(q[3].metrics_observed.acc, run.result.metrics_observed.acc);
+    EXPECT_EQ(run.result.quality_evaluations, 4);
+    EXPECT_LT(q[0].eval_counts.observed, q[3].eval_counts.observed);
+
+    // Independent check: an episode whose budget ends at the frame of the
+    // second checkpoint has that map as its final map.
+    ScriptedPolicy again;
+    again.script = script;
+    const TimeRun stop = runEpisode(fx, fx.executor(q[1].frame_time), again, makeRobot(0.0, 0.0, 0.0));
+    ASSERT_EQ(stop.stats.stop_reason, "budget_time");
+    ASSERT_EQ(stop.frames.size(), 7u);
+    EXPECT_EQ(stop.stats.truncated_moves, 0);  // it ends with the whole second move
+    EXPECT_EQ(stop.result.metrics_all.confusion, q[1].metrics_all.confusion);
+    EXPECT_EQ(stop.result.metrics_all.unobserved_gt, q[1].metrics_all.unobserved_gt);
+    EXPECT_DOUBLE_EQ(stop.result.metrics_all.miou_excl, q[1].metrics_all.miou_excl);
+    EXPECT_DOUBLE_EQ(stop.result.metrics_observed.miou_excl, q[1].metrics_observed.miou_excl);
+    EXPECT_DOUBLE_EQ(stop.result.metrics_observed.acc, q[1].metrics_observed.acc);
+    EXPECT_DOUBLE_EQ(stop.result.k, q[1].k);
+    EXPECT_EQ(stop.result.eval_counts.observed, q[1].eval_counts.observed);
+
+    // The checkpoints only read the map: nothing else changes without them.
+    ScriptedPolicy plain;
+    plain.script = script;
+    const TimeRun none = runEpisode(fx, fx.executor(15.0), plain, makeRobot(0.0, 0.0, 0.0), 1, 2, 0);
+    EXPECT_TRUE(none.result.quality_at_time.empty());
+    EXPECT_EQ(none.result.quality_evaluations, 0);
+    EXPECT_EQ(none.step_lines, run.step_lines);
+    EXPECT_EQ(none.cycle_lines, run.cycle_lines);
+    EXPECT_EQ(none.result.metrics_all.confusion, run.result.metrics_all.confusion);
+    EXPECT_DOUBLE_EQ(none.result.cov_time_auc, run.result.cov_time_auc);
+
+    // An episode that ends before a checkpoint: the final map, marked at_end.
+    ScriptedPolicy idle;
+    const TimeRun early = runEpisode(fx, fx.executor(40.0), idle, makeRobot(0.0, 0.0, 0.0));
+    ASSERT_EQ(early.stats.stop_reason, "no_goal");
+    ASSERT_EQ(early.result.quality_at_time.size(), 4u);
+    for (const QualityCheckpoint& c : early.result.quality_at_time) {
+        EXPECT_TRUE(c.at_end);
+        EXPECT_EQ(c.frame, static_cast<int>(early.frames.size()) - 1);
+        EXPECT_EQ(c.metrics_all.confusion, early.result.metrics_all.confusion);
+        EXPECT_DOUBLE_EQ(c.c_s, early.result.c_s);
+    }
+    EXPECT_EQ(early.result.quality_evaluations, 0);
+
+    // The result lists them with the layout the summarizer pools.
+    JsonValue doc;
+    std::string error;
+    ASSERT_TRUE(parseJson(run.result_json, doc, &error)) << error;
+    const JsonValue* list = doc.find("quality_at_time");
+    ASSERT_TRUE(list != nullptr);
+    ASSERT_EQ(list->size(), 4u);
+    ASSERT_TRUE(list->at(1) != nullptr);
+    const JsonValue& second = *list->at(1);
+    EXPECT_DOUBLE_EQ(second.find("t")->number, 7.5);
+    EXPECT_DOUBLE_EQ(second.find("frame")->number, 6.0);
+    EXPECT_NEAR(second.find("miou")->number, q[1].metrics_all.miou_excl, 1e-6);
+    EXPECT_NEAR(second.find("miou_observed")->number, q[1].metrics_observed.miou_excl, 1e-6);
+    EXPECT_NEAR(second.find("acc_observed")->number, q[1].metrics_observed.acc, 1e-6);
+    EXPECT_NEAR(second.find("mean_vacuity")->number, q[1].k, 1e-6);
+    EXPECT_EQ(second.find("confusion")->size(), static_cast<std::size_t>(kNumSun37 * kNumSun37));
+    EXPECT_EQ(second.find("unobserved_gt")->size(), static_cast<std::size_t>(kNumSun37));
+    // The times of a configuration.
+    SimConfig cfg = fx.config;
+    EXPECT_EQ(qualityCheckpointTimes(cfg), (std::vector<double>{30.0, 60.0, 90.0, 120.0}));
+    cfg.quality_checkpoints = 2;
+    EXPECT_EQ(qualityCheckpointTimes(cfg), (std::vector<double>{60.0, 120.0}));
+    cfg.quality_checkpoints = 0;
+    EXPECT_TRUE(qualityCheckpointTimes(cfg).empty());
 }
 
 int main(int argc, char** argv) {

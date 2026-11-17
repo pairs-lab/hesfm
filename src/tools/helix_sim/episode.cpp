@@ -27,6 +27,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr double kCheckpointEps = 1e-9;  ///< [s] a frame this close before a checkpoint is at it
+
 double msSince(const Clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
@@ -312,7 +314,40 @@ std::string resultJson(const EpisodeResult& r) {
       << ", \"hits_not_observable\": " << r.hits_not_observable << "}"
       << ",\n    \"snapshot_check\": {\"c_m\": " << fixed(r.c_m_snapshot, 6)
       << ", \"k\": " << fixed(r.k_snapshot, 6)
-      << ", \"matches_map\": " << (r.snapshot_matches ? "true" : "false") << "}}";
+      << ", \"matches_map\": " << (r.snapshot_matches ? "true" : "false") << "}"
+      // ---- the time axis ----
+      << ",\n    \"time_range_s\": " << fixed(r.time_range, 3)
+      << ", \"cov_time_auc\": " << fixed(r.cov_time_auc, 6) << ", \"c_s_at_time\": {";
+    for (std::size_t i = 0; i < r.coverage_times.size(); ++i) {
+        o << (i ? ", " : "") << "\"" << fixed(r.coverage_times[i], 1) << "\": "
+          << fixed(r.c_s_at_time[i], 6);
+    }
+    o << "},\n    \"quality_at_time\": [";
+    for (std::size_t i = 0; i < r.quality_at_time.size(); ++i) {
+        const QualityCheckpoint& q = r.quality_at_time[i];
+        o << (i ? ",\n      " : "\n      ") << "{\"t\": " << fixed(q.t, 3)
+          << ", \"frame\": " << q.frame << ", \"frame_time\": " << fixed(q.frame_time, 4)
+          << ", \"at_end\": " << (q.at_end ? "true" : "false")
+          << ", \"c_s\": " << fixed(q.c_s, 6) << ", \"c_m\": " << fixed(q.c_m, 6)
+          << ", \"miou\": " << fixed(q.metrics_all.miou_excl, 6)
+          << ", \"miou_observed\": " << fixed(q.metrics_observed.miou_excl, 6)
+          << ", \"miou_classes_present\": " << q.metrics_all.n_classes_averaged_excl
+          << ", \"acc\": " << fixed(q.metrics_all.acc, 6)
+          << ", \"acc_observed\": " << fixed(q.metrics_observed.acc, 6)
+          << ", \"mean_vacuity\": " << fixed(q.k, 6)
+          << ", \"mean_observed_vacuity\": " << fixed(q.mean_observed_vacuity, 6)
+          << ", \"scored\": " << q.eval_counts.queries
+          << ", \"scored_observed\": " << q.eval_counts.observed << ",\n       \"confusion\": [";
+        for (std::size_t j = 0; j < q.metrics_all.confusion.size(); ++j) {
+            o << (j ? ", " : "") << q.metrics_all.confusion[j];
+        }
+        o << "],\n       \"unobserved_gt\": [";
+        for (std::size_t j = 0; j < q.metrics_all.unobserved_gt.size(); ++j) {
+            o << (j ? ", " : "") << q.metrics_all.unobserved_gt[j];
+        }
+        o << "]}";
+    }
+    o << "]}";
     return o.str();
 }
 
@@ -326,7 +361,10 @@ std::string timingJson(const EpisodeResult& r) {
            ", \"metrics\": " + timingObject(r.ms_metrics) +
            ", \"observers\": " + timingObject(r.ms_observers) +
            ", \"per_frame_mean\": " + fixed(total, 3) +
-           ", \"final_eval\": " + fixed(r.ms_final_eval, 3) + "}";
+           ", \"final_eval\": " + fixed(r.ms_final_eval, 3) +
+           ", \"quality_checkpoints\": {\"evaluations\": " +
+           std::to_string(r.quality_evaluations) + ", \"total\": " +
+           fixed(r.ms_quality_checkpoints, 3) + "}}";
 }
 
 // =============================================================================
@@ -363,6 +401,39 @@ void Episode::addObserver(FrameObserver* observer) {
     if (observer != nullptr) {
         observers_.push_back(observer);
     }
+}
+
+void Episode::setQualityCheckpoints(const std::vector<double>& times) {
+    checkpoint_times_ = times;
+    std::sort(checkpoint_times_.begin(), checkpoint_times_.end());
+}
+
+std::vector<double> qualityCheckpointTimes(const SimConfig& config) {
+    std::vector<double> times;
+    const double range = config.timeRange();
+    for (int j = 1; j <= config.quality_checkpoints; ++j) {
+        times.push_back(j == config.quality_checkpoints
+                            ? range
+                            : range * j / config.quality_checkpoints);
+    }
+    return times;
+}
+
+void Episode::evaluateMap(VoxelEvalCounts& counts, EvalMetrics& all,
+                          EvalMetrics& observed) const {
+    const int C = model_.numClasses();
+    const std::set<int> scored(config_.scored_classes.begin(), config_.scored_classes.end());
+    std::set<int> excluded;
+    for (int c = 0; c < C; ++c) {
+        if (scored.count(c) == 0) {
+            excluded.insert(c);
+        }
+    }
+    EvalAccumulator acc(C);
+    counts = VoxelEvalCounts();
+    evaluateVoxels(voxels_, scored, semanticMapQuery(mapper_.map()), acc, &counts);
+    all = computeEvalMetrics(acc, true, excluded);
+    observed = computeEvalMetrics(acc, false, excluded);
 }
 
 void Episode::setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose) {
@@ -475,6 +546,30 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     rec.mean_observed_vacuity = mc.mean_observed_vacuity;
     rec.ms_metrics = msSince(t0);
 
+    // ---- quality checkpoints: the map after the first frame at or after t ----
+    if (checkpoints_.size() < checkpoint_times_.size() &&
+        sim_time >= checkpoint_times_[checkpoints_.size()] - kCheckpointEps) {
+        t0 = Clock::now();
+        QualityCheckpoint q;
+        q.frame = rec.step;
+        q.frame_time = sim_time;
+        q.c_s = rec.c_s;
+        q.c_m = rec.c_m;
+        q.k = rec.k;
+        q.mean_observed_vacuity = rec.mean_observed_vacuity;
+        evaluateMap(q.eval_counts, q.metrics_all, q.metrics_observed);
+        q.ms = msSince(t0);
+        ms_checkpoints_ += q.ms;
+        ++checkpoint_evaluations_;
+        // One frame can pass several checkpoints: they share the evaluation.
+        while (checkpoints_.size() < checkpoint_times_.size() &&
+               sim_time >= checkpoint_times_[checkpoints_.size()] - kCheckpointEps) {
+            q.t = checkpoint_times_[checkpoints_.size()];
+            checkpoints_.push_back(q);
+            q.ms = 0.0;
+        }
+    }
+
     steps_.push_back(rec);
     if (step_log_.is_open()) {
         step_log_ << stepJson(rec) << '\n';
@@ -495,12 +590,14 @@ EpisodeResult Episode::finish() {
     r.cells = mapper_.numCells();
 
     std::vector<double> length;
+    std::vector<double> time;
     std::vector<double> c_s;
     std::vector<double> c_s_no_zero_path;
     std::vector<double> k;
     long long zero_path_hits = 0;
     for (const StepRecord& s : steps_) {
         length.push_back(s.path_length);
+        time.push_back(s.sim_time);
         c_s.push_back(s.c_s);
         c_s_no_zero_path.push_back(s.c_s_no_zero_path);
         k.push_back(s.k);
@@ -535,21 +632,39 @@ EpisodeResult Episode::finish() {
     }
     r.l80 = firstLengthReaching(length, c_s, 0.8);
     r.l90 = firstLengthReaching(length, c_s, 0.9);
+    // The same curve rule on the time axis.
+    r.time_range = config_.timeRange();
+    r.cov_time_auc = pathAverage(time, c_s, r.time_range, 0.0);
+    r.coverage_times = config_.coverage_times;
+    for (double at : r.coverage_times) {
+        r.c_s_at_time.push_back(valueAtLength(time, c_s, at, 0.0));
+    }
 
     // ---- final semantic evaluation (hesfm_benchmark accumulator) ----
     const auto t0 = Clock::now();
-    const int C = model_.numClasses();
-    const std::set<int> scored(config_.scored_classes.begin(), config_.scored_classes.end());
-    std::set<int> excluded;
-    for (int c = 0; c < C; ++c) {
-        if (scored.count(c) == 0) {
-            excluded.insert(c);
+    evaluateMap(r.eval_counts, r.metrics_all, r.metrics_observed);
+    // The checkpoints no frame has reached: the final map.
+    r.quality_at_time = checkpoints_;
+    for (std::size_t i = checkpoints_.size(); i < checkpoint_times_.size(); ++i) {
+        QualityCheckpoint q;
+        q.t = checkpoint_times_[i];
+        q.at_end = true;
+        if (!steps_.empty()) {
+            const StepRecord& last = steps_.back();
+            q.frame = last.step;
+            q.frame_time = last.sim_time;
+            q.c_s = last.c_s;
+            q.c_m = last.c_m;
+            q.k = last.k;
+            q.mean_observed_vacuity = last.mean_observed_vacuity;
         }
+        q.eval_counts = r.eval_counts;
+        q.metrics_all = r.metrics_all;
+        q.metrics_observed = r.metrics_observed;
+        r.quality_at_time.push_back(q);
     }
-    EvalAccumulator acc(C);
-    evaluateVoxels(voxels_, scored, semanticMapQuery(mapper_.map()), acc, &r.eval_counts);
-    r.metrics_all = computeEvalMetrics(acc, true, excluded);
-    r.metrics_observed = computeEvalMetrics(acc, false, excluded);
+    r.ms_quality_checkpoints = ms_checkpoints_;
+    r.quality_evaluations = checkpoint_evaluations_;
 
     // ---- planner view against the map ----
     mapper_.snapshot(snapshot_);

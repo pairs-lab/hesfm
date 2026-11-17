@@ -1523,8 +1523,21 @@ int usageRun() {
         "                         the config)\n"
         "  --scannet-root <dir>   dataset root (default: $HELIX_SIM_SCANNET_ROOT)\n"
         "  --cache-root <dir>     cache written by `prepare` (default: $HELIX_SIM_CACHE_ROOT)\n"
-        "  --budget-m <m>         path budget (default: the config's)\n"
+        "  --budget-m <m>         path budget, 0 = none (default: the config's)\n"
+        "  --budget-time-s <s>    mission-time budget in simulated seconds, 0 = none (default:\n"
+        "                         the config's budget.time_s). The step that would pass it is\n"
+        "                         cut where the clock reaches it; stop reason \"budget_time\"\n"
         "  --max-steps <n>        planning-step budget (default: the config's)\n"
+        "  --goal-overhead-s <s>  clock: seconds per motion (an executed goal, a fallback\n"
+        "                         rotation, one turn of the start panorama), spent before the\n"
+        "                         robot moves (default: the config's motion.goal_overhead_s)\n"
+        "  --speed <m/s>          clock: flight speed (default: the config's motion.speed_m_s)\n"
+        "  --yaw-rate <rad/s>     clock: yaw rate (default: the config's motion.yaw_rate_rad_s)\n"
+        "  --plan-time-s <s>      clock: seconds charged per planning step (default: the\n"
+        "                         config's motion.plan_time_s)\n"
+        "  --time-horizon <s>     range T of final.cov_time_auc and of the quality checkpoints\n"
+        "                         when there is no time budget (default: the config's\n"
+        "                         metrics.time_horizon_s, 120)\n"
         "  --wall-cap-s <s>       wall-clock cap, 0 = none (1800)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
@@ -1582,6 +1595,23 @@ int runRun(Args& args) {
     const std::string cache_root = envOr(args, "cache-root", "HELIX_SIM_CACHE_ROOT");
     const double budget_arg = args.num("budget-m", -1.0);
     const long long steps_arg = args.integer("max-steps", -1);
+    // Budget and clock overrides: option, the text given, the value to set.
+    struct NumberOption {
+        const char* name;
+        std::string text;
+        double SimConfig::*target;
+    };
+    std::vector<NumberOption> clock_options = {
+        {"budget-time-s", "", &SimConfig::budget_time_s},
+        {"goal-overhead-s", "", &SimConfig::goal_overhead_s},
+        {"speed", "", &SimConfig::speed_m_s},
+        {"yaw-rate", "", &SimConfig::yaw_rate_rad_s},
+        {"plan-time-s", "", &SimConfig::plan_time_s},
+        {"time-horizon", "", &SimConfig::time_horizon_s},
+    };
+    for (NumberOption& option : clock_options) {
+        option.text = args.str(option.name);
+    }
     const double wall_cap = args.num("wall-cap-s", 1800.0);
     const bool no_noise = args.flag("no-noise");
     const std::string tag = args.str("tag");
@@ -1627,6 +1657,27 @@ int runRun(Args& args) {
     }
     if (steps_arg >= 0) {
         config.budget_steps = static_cast<int>(steps_arg);
+    }
+    for (const NumberOption& option : clock_options) {
+        if (!args.has(option.name)) {
+            continue;
+        }
+        char* end = nullptr;
+        const double value = std::strtod(option.text.c_str(), &end);
+        if (option.text.empty() || end == nullptr || *end != '\0' || !std::isfinite(value) ||
+            value < 0.0) {
+            std::fprintf(stderr, "error: --%s wants a number >= 0, got \"%s\"\n", option.name,
+                         option.text.c_str());
+            return 2;
+        }
+        config.*option.target = value;
+    }
+    {
+        const std::string budget_error = checkBudgetsAndClock(config);
+        if (!budget_error.empty()) {
+            std::fprintf(stderr, "error: %s\n", budget_error.c_str());
+            return 2;
+        }
     }
     // ---- shared layers and planner overrides ----
     if (!drift_arg.empty()) {
@@ -1870,6 +1921,7 @@ int runRun(Args& args) {
     }
 
     Episode episode(config, mapper, scene, voxels, *model, bounds, seed);
+    episode.setQualityCheckpoints(qualityCheckpointTimes(config));
     const uint64_t policy_seed = episodeSeed(scan, start_index, seed, "policy");
     const uint64_t drift_seed = episodeSeed(scan, start_index, seed, "drift");
     // The shared layers: every method gets the same ones.
@@ -1961,6 +2013,25 @@ int runRun(Args& args) {
         "ap_vacuity\", "
         "\"panorama\": \"coverage right after the start panorama, before the first planning "
         "step: the floor every method starts from\"}";
+    // The keys of the time axis (a block of its own: the block above is what
+    // it always was).
+    const std::string metric_notes_time =
+        "{\"clock\": \"one motion (an executed goal, a fallback rotation, one turn of the "
+        "start panorama) costs goal_overhead + path / speed + abs(turn) / yaw_rate, a planning "
+        "step adds plan_time (executor_config); sim_time of a frame is on this clock\", "
+        "\"time_range_s\": \"T: the mission-time budget, else the time horizon\", "
+        "\"cov_time_auc\": \"(1/T) integral of c_s over the simulated time 0..T: the "
+        "piecewise-linear curve through the frames (the rule of cov_rate), last value held\", "
+        "\"c_s_at_time\": \"that curve at the given simulated times [s]\", "
+        "\"quality_at_time\": \"the map after the first frame at or after t (at_end: no such "
+        "frame, the final map): miou and acc count an unobserved voxel as wrong, "
+        "miou_observed and acc_observed are over the observed voxels, mean_vacuity is k "
+        "(an unobserved voxel counts 1), mean_observed_vacuity is over the observed voxels; "
+        "confusion and unobserved_gt have the layout of aggregate.metrics, for pooling\", "
+        "\"executor.turn\": \"every abs(yaw change) executed [rad], the start panorama "
+        "included\", "
+        "\"executor.motions\": \"motions on the clock: the turns of the start panorama, the "
+        "executed goals and the fallback rotations\"}";
 
     // ---- result (written to a temporary name: a .json that exists is complete) ----
     const double wall_s =
@@ -2022,14 +2093,15 @@ int runRun(Args& args) {
         js << "  \"executor_config\": " << executorConfigJson(executor_config) << ",\n";
         std::snprintf(buf, sizeof(buf),
                       "  \"budget\": {\"path_length_m\": %.3f, \"max_steps\": %d, "
-                      "\"stop_reason\": \"%s\"},\n",
+                      "\"stop_reason\": \"%s\", \"time_s\": %.3f},\n",
                       executor_config.budget_path, executor_config.budget_steps,
-                      stats.stop_reason.c_str());
+                      stats.stop_reason.c_str(), executor_config.budget_time);
         js << buf;
         js << "  \"executor\": " << executorStatsJson(stats) << ",\n";
         js << "  \"panorama\": " << panoramaJson(stats) << ",\n";
         js << "  \"final\": " << resultJson(result) << ",\n";
         js << "  \"metric_notes\": " << metric_notes << ",\n";
+        js << "  \"metric_notes_time\": " << metric_notes_time << ",\n";
         js << "  \"aggregate\": {\"frames\": " << result.frames << ", \"cells\": " << result.cells
            << ",\n     \"metrics\": " << evalMetricsJson(result.metrics_all)
            << ",\n     \"metrics_observed\": " << evalMetricsJson(result.metrics_observed)
@@ -2072,6 +2144,10 @@ int runRun(Args& args) {
     std::printf("zero-path frames: %d, C_s gained on them %.4f, CovRate without them %.4f\n",
                 result.zero_path_frames, result.zero_path_c_s_gain,
                 result.cov_rate_no_zero_path);
+    std::printf("time axis: T %.1f s, CovTimeAUC %.4f, turn %.2f rad, motions %d, quality "
+                "checkpoints %d evaluation(s) %.0f ms\n",
+                result.time_range, result.cov_time_auc, stats.turn, stats.motions,
+                result.quality_evaluations, result.ms_quality_checkpoints);
     std::printf("layers: drift q_xy %.4f ATE %.4f m final error %.4f m landmarks %d "
                 "max var %.4f m2 loop closures %d corrections %d\n",
                 layers_config.drift.q_xy, layers.stats().ate(),

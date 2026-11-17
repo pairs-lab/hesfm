@@ -324,6 +324,24 @@ struct StageTiming {
     double total = 0.0;
 };
 
+/// The map quality at one simulated time (EpisodeResult::quality_at_time):
+/// the map as it is after the first frame at or after `t`, or the final map
+/// when the episode has no such frame (the curves are held after the end).
+struct QualityCheckpoint {
+    double t = 0.0;           ///< [s] the checkpoint
+    int frame = -1;           ///< frame the map was evaluated after (step log "step")
+    double frame_time = 0.0;  ///< [s] simulated time of that frame
+    bool at_end = false;      ///< no frame at or after t: the final map
+    double c_s = 0.0;
+    double c_m = 0.0;
+    double k = 1.0;           ///< mean vacuity over V_obs, an unobserved voxel counts 1
+    double mean_observed_vacuity = 0.0;
+    VoxelEvalCounts eval_counts;
+    EvalMetrics metrics_all;       ///< unobserved = wrong
+    EvalMetrics metrics_observed;  ///< observed queries only
+    double ms = 0.0;          ///< volatile: what the evaluation cost (0 for at_end)
+};
+
 struct EpisodeResult {
     int frames = 0;
     double path_length = 0.0;
@@ -351,6 +369,15 @@ struct EpisodeResult {
     std::vector<double> c_s_at;            ///< C_s at coverage_lengths
     double l80 = -1.0;          ///< path length where C_s reaches 0.8, -1 = never
     double l90 = -1.0;
+
+    // ---- the time axis (the primary axis of the mission-time protocol) ----
+    double time_range = 0.0;    ///< T [s]: the time budget, else the time horizon
+    /// (1/T) integral of C_s over the simulated time 0..T: the curve through
+    /// the frames (the rule of cov_rate), held after the last frame.
+    double cov_time_auc = 0.0;
+    std::vector<double> coverage_times;  ///< [s]
+    std::vector<double> c_s_at_time;     ///< C_s at coverage_times
+    std::vector<QualityCheckpoint> quality_at_time;
 
     std::size_t cells = 0;
     std::size_t observed_cells = 0;
@@ -381,6 +408,8 @@ struct EpisodeResult {
     // ---- volatile ----
     StageTiming ms_render, ms_semantic, ms_mapper, ms_snapshot, ms_metrics, ms_observers;
     double ms_final_eval = 0.0;
+    double ms_quality_checkpoints = 0.0;  ///< all map evaluations at the checkpoints
+    int quality_evaluations = 0;          ///< how many there were (one per frame that needs one)
 };
 
 /// The deterministic part of an EpisodeResult as a JSON object.
@@ -431,6 +460,11 @@ public:
     /// it adds to C_s but not to C_s without zero-path frames.
     void setNextFrameZeroPath() { next_zero_path_ = true; }
 
+    /// Evaluate the map at these simulated times [s], ascending (see
+    /// QualityCheckpoint). Call before the first frame. The evaluations only
+    /// read the map: no other result changes.
+    void setQualityCheckpoints(const std::vector<double>& times);
+
     /// True if a registered observer asks for the rays beyond range_max: every
     /// frame is then traced without a range limit.
     bool tracesBeyondRange() const;
@@ -470,7 +504,18 @@ private:
     Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
     std::string next_type_;
     bool next_zero_path_ = false;
+
+    /// The semantic evaluation of the map as it is now (the final one too).
+    void evaluateMap(VoxelEvalCounts& counts, EvalMetrics& all, EvalMetrics& observed) const;
+    std::vector<double> checkpoint_times_;
+    std::vector<QualityCheckpoint> checkpoints_;  ///< the ones a frame has reached
+    double ms_checkpoints_ = 0.0;
+    int checkpoint_evaluations_ = 0;
 };
+
+/// The checkpoint times T j / n, j = 1 .. n, of a configuration (empty for
+/// metrics.quality_checkpoints 0).
+std::vector<double> qualityCheckpointTimes(const SimConfig& config);
 
 // =============================================================================
 // Provenance
