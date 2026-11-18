@@ -74,7 +74,7 @@ METHOD_STYLES = {
 LABEL_STYLES = {
     "h2": ("#0072B2", "-"),                       # the time-aware planner
     "h2-ent": ("#D55E00", "--"),                  # its entropy signal
-    "h2-nt": ("#F0E442", (0, (1, 1))),            # without the landmark tiers
+    "h2-nt": ("#555555", (0, (1, 1))),            # without the landmark tiers
     "h2-nu": ("#999999", (0, (2, 2))),            # without the uncertainty part
     "h2-fp": ("#0072B2", (0, (1, 1))),            # frames along the path
     "hx1": ("#56B4E9", (0, (3, 1, 1, 1, 1, 1))),  # the planner of experiment 1
@@ -195,9 +195,9 @@ def select_pair(rows: List[Dict[str, str]], m: Method, ref: Method, metric: str,
 def fmt(v: Optional[float], digits: int = 3, signed: bool = False) -> str:
     if v is None:
         return "--"
+    # The sign is that of the unrounded value: an interval bound of -0.0005
+    # prints as "-0.000", so a rounded bound never hides that zero is inside.
     s = f"{v:+.{digits}f}" if signed else f"{v:.{digits}f}"
-    if float(s) == 0.0:  # no "-0.000"
-        s = s.replace("-", "+" if signed else "")
     return s.replace("-", "$-$") if signed or v < 0 else s
 
 
@@ -558,7 +558,7 @@ def cmd_pairs_time(args: argparse.Namespace) -> None:
         ax.axvline(0.0, color="#333333", linewidth=0.6)
         ax.set_title(title, loc="left")
         ax.grid(True, axis="x", color="#DDDDDD", linewidth=0.4)
-        ax.locator_params(axis="x", nbins=4)
+        ax.locator_params(axis="x", nbins=3)
     axes[0].set_yticks(range(len(others)))
     axes[0].set_yticklabels([tex_escape(m.label) for m in reversed(others)])
     fig.text(0.99, 0.005, "method $-$ " + tex_escape(ref.label) + ", 95\\,\\% CI", ha="right", va="bottom")

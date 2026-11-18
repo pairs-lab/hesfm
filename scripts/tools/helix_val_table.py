@@ -35,9 +35,7 @@ def num(row: Dict[str, str], key: str) -> Optional[float]:
 def fmt(v: Optional[float], d: int, signed: bool = False) -> str:
     if v is None:
         return "--"
-    s = f"{v:+.{d}f}" if signed else f"{v:.{d}f}"
-    if float(s) == 0.0:
-        s = s.replace("-", "+" if signed else "")
+    s = f"{v:+.{d}f}" if signed else f"{v:.{d}f}"  # sign of the unrounded value
     return s.replace("-", "$-$")
 
 
