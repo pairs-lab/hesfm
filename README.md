@@ -360,6 +360,51 @@ On coverage per metre of path, the tuned frontier baselines are better than HELI
 benchmark, and the vacuity signal does no better than entropy. The landmark tiers do not change
 coverage; they only act under simulated odometry drift, where they trigger loop-closure goals.
 
+#### Mission-time protocol (experiment 2)
+
+`config/helix_sim_scannet_time.yaml` budgets 120 s of mission time on a clock fitted to flights of
+a simulated quadrotor: 2.12 s per motion + path / 2.32 m/s + turn / 2.35 rad/s, planning free, one
+frame per second also while turning. The semantic input is a multi-look bank (up to 16 real views
+per vertex). The time-aware planner (HELIX-T) is `helix_full` with the lattice switches below.
+
+```bash
+# multi-look evidence bank (format 2) for a list of scans
+~/.venvs/edl-train/bin/python scripts/benchmark/helix_sim_bank.py --format 2 \
+    --checkpoint checkpoints/segformer_b2_sunrgbd37/last.pth --data-root ~/hesfm_dataset/ScanNet \
+    --bank-dir ~/hesfm_runs/helix_sim/bank2 --scenes scene0316_00 scene0647_00
+# one HELIX-T episode under the time protocol
+export HELIX_SIM_BANK_ROOT=~/hesfm_runs/helix_sim/bank2
+"$HELIX_SIM_GRID" --protocol time --root ~/hesfm_runs/helix_sim/runs/time --scans scene0549_00 \
+    --starts 0 --seeds 1 --policies helix_full --semantics bank --jobs 1 --label h2 -- \
+    --set helix.enable_lattice=true --set helix.rate_utility=true --set helix.path_frame_period=1.0 \
+    --set helix.unknown_decay=0.5 --set helix.bonus_vacuity=0 --set helix.w_risk=0 --set helix.w_3d=0 \
+    --set helix.body_collision=lethal_only --set helix.lattice_hit_weight=0.15 --set helix.lattice_novelty=0.1
+# baselines with a random-walk continuation
+"$HELIX_SIM_GRID" --protocol time ... --policies nearest_frontier -- --policy-set ranking=viewpoint,after=random
+# primary metrics with Holm p-values, and a rescoring on other clocks
+~/.venvs/edl-train/bin/python scripts/benchmark/helix_sim_summarize.py <roots> --reference helix_full:h2 \
+    --holm nearest_frontier:<tag> fuel_style:<tag> random:<tag> helix_entropy:<tag> --clock-sweep
+```
+
+Test rooms of experiment 2 (20 new rooms x 5 starts x 2 seeds, run once). (A) pooled mIoU, (B)
+coverage AUC over 0-120 s; differences to HELIX-T with 95 % intervals over rooms; a claim needs the
+Holm-adjusted p (four comparisons per metric) below 0.05.
+
+| Method | mIoU (A) | Difference [95 % CI] | Coverage AUC (B) | Difference [95 % CI] | p (Holm, B) |
+|---|---|---|---|---|---|
+| HELIX-T | 0.346 | – | 0.772 | – | – |
+| Nearest frontier | 0.338 | −0.008 [−0.021, +0.004] | 0.689 | −0.083 [−0.122, −0.044] | 0.001 |
+| FUEL-style | 0.340 | −0.006 [−0.013, +0.001] | 0.721 | −0.050 [−0.087, −0.013] | 0.031 |
+| Random walk (oracle-feasible) | 0.360 | +0.014 [−0.000, +0.028] | 0.781 | +0.009 [−0.029, +0.047] | 0.615 |
+| Entropy signal (same planner) | 0.345 | −0.001 [−0.005, +0.003] | 0.773 | +0.001 [−0.001, +0.003] | 0.608 |
+| Random order over the same viewpoints | 0.353 | +0.006 [−0.006, +0.019] | 0.771 | −0.001 [−0.028, +0.027] | – |
+
+![Coverage over mission time on the test rooms](docs/images/helix_test2_curves.png)
+
+On the measured clock HELIX-T covers faster than both frontier baselines, but not faster than random
+viewpoints, and the uncertainty signal changes nothing measurable. Without the per-motion term of
+the clock, the lead over the frontier baselines vanishes.
+
 ### Figures and videos
 
 `--dump-map` writes the map as CSV (`x,y,z,label,conf,vacuity,conflict`): one `map_final.csv`, and
