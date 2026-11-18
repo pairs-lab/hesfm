@@ -425,10 +425,11 @@ Floors and walls are textured meshes. Doors are 1.2 m (medium) or 1.0 m (hard): 
 
 *The three levels in Gazebo, rendered by a camera in the simulator.*
 
-![The three levels from above](docs/images/gazebo_levels.png)
+![The three levels from above](docs/images/gazebo_levels_top.jpg)
 
-*The three levels from above, at one scale: floors, walls, furniture, doors, and the check route
-through every door. Regenerate with `scripts/tools/gazebo_model_levels.py`.*
+*The three levels from straight above, at one scale: Gazebo renders from a camera far above with a
+narrow lens, so nearly orthographic. The generator also writes a schematic plan with the check route
+(`levels_top.png`).*
 
 ```bash
 # furniture: the ros1 branch of the AWS RoboMaker worlds
@@ -446,6 +447,10 @@ start pose, a check route through every door, a safety box) and `<level>_grid.np
 clearance at flight height, 5 cm cells). `scripts/tools/gazebo_levels.py` builds the same layouts
 from the scanned validation rooms of the benchmark instead (`scannet_to_gazebo.py` bakes each
 scan's colours into a texture).
+
+The simulated x500 (Gazebo with PX4 SITL, ground-truth state estimate, goals every 0.2 m) flew the
+check route of every level through every door: easy 9 of 9 motions, medium 10 of 10, hard 49 of 49.
+The true path kept at least 0.425 m from every obstacle at flight height (UAV radius 0.38 m).
 
 ### Figures and videos
 
