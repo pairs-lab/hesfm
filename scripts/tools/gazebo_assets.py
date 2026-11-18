@@ -100,6 +100,104 @@ def dae_points(path: str) -> np.ndarray:
     return np.concatenate(pts) * scale if pts else np.zeros((0, 3))
 
 
+def dae_mesh(path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(vertices (N, 3) in metres in the scene frame, triangles (M, 3)) of a COLLADA file:
+    triangles, polylist and polygons primitives (polygons fan-triangulated)"""
+    root = ET.parse(path).getroot()
+    ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+    unit = root.find(f"{ns}asset/{ns}unit")
+    scale = float(unit.get("meter")) if unit is not None and unit.get("meter") else 1.0
+    geoms = {}
+    for g in root.iter(f"{ns}geometry"):
+        mesh = g.find(f"{ns}mesh")
+        if mesh is None:
+            continue
+        vin = mesh.find(f"{ns}vertices/{ns}input[@semantic='POSITION']")
+        src = {s.get("id"): s for s in mesh.findall(f"{ns}source")}.get(vin.get("source")[1:]) if vin is not None else None
+        if src is None or src.find(f"{ns}float_array") is None:
+            continue
+        pos = np.array(src.find(f"{ns}float_array").text.split(), float).reshape(-1, 3)
+        tris = []
+        for prim in list(mesh):
+            kind = prim.tag[len(ns):]
+            if kind not in ("triangles", "polylist", "polygons"):
+                continue
+            inputs = prim.findall(f"{ns}input")
+            stride = 1 + max(int(i.get("offset", 0)) for i in inputs) if inputs else 1
+            off = next((int(i.get("offset", 0)) for i in inputs if i.get("semantic") == "VERTEX"), 0)
+            ps = [np.array(p.text.split(), np.int64) for p in prim.findall(f"{ns}p") if p.text]
+            if kind == "triangles":
+                for p in ps:
+                    tris.append(p[off::stride].reshape(-1, 3))
+            else:
+                if kind == "polylist":
+                    vc = prim.find(f"{ns}vcount")
+                    counts = np.array(vc.text.split(), np.int64) if vc is not None and vc.text else np.zeros(0, np.int64)
+                    idx = ps[0][off::stride] if ps else np.zeros(0, np.int64)
+                    polys = np.split(idx, np.cumsum(counts)[:-1]) if len(counts) else []
+                else:
+                    polys = [p[off::stride] for p in ps]
+                for poly in polys:
+                    if len(poly) >= 3:
+                        tris.append(np.stack([np.full(len(poly) - 2, poly[0]), poly[1:-1], poly[2:]], axis=1))
+        if tris:
+            geoms[g.get("id")] = (pos, np.concatenate(tris))
+    library = {n.get("id"): n for n in root.iter(f"{ns}node") if n.get("id")}
+    vs: List[np.ndarray] = []
+    fs: List[np.ndarray] = []
+    count = [0]
+
+    def walk(node, m):
+        m = m @ _matrix(node, ns)
+        for ig in node.findall(f"{ns}instance_geometry"):
+            got = geoms.get(ig.get("url", "#")[1:])
+            if got is not None:
+                p, f = got
+                vs.append((np.c_[p, np.ones(len(p))] @ m.T)[:, :3])
+                fs.append(f + count[0])
+                count[0] += len(p)
+        for inode in node.findall(f"{ns}instance_node"):
+            if inode.get("url", "#")[1:] in library:
+                walk(library[inode.get("url")[1:]], m)
+        for child in node.findall(f"{ns}node"):
+            walk(child, m)
+
+    scene = root.find(f"{ns}library_visual_scenes/{ns}visual_scene")
+    for n in scene.findall(f"{ns}node") if scene is not None else []:
+        walk(n, np.eye(4))
+    if not vs:
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64)
+    return np.concatenate(vs) * scale, np.concatenate(fs)
+
+
+def model_mesh(model_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(vertices, triangles) of all visual meshes of a model, in the model frame"""
+    root = ET.parse(os.path.join(model_dir, "model.sdf")).getroot()
+    models_root = os.path.dirname(os.path.abspath(model_dir))
+    vs, fs, n = [], [], 0
+    for link in root.iter("link"):
+        ml = _pose(link.find("pose"))
+        for vis in link.findall("visual"):
+            mesh = vis.find("geometry/mesh")
+            if mesh is None:
+                continue
+            uri = mesh.find("uri").text.strip()
+            path = os.path.join(models_root, re.sub(r"^(model://|file://models/)", "", uri))
+            if not os.path.exists(path) or not path.lower().endswith(".dae"):
+                continue
+            p, f = dae_mesh(path)
+            sc = mesh.find("scale")
+            if sc is not None and sc.text:
+                p = p * np.array([float(v) for v in sc.text.split()])
+            m = ml @ _pose(vis.find("pose"))
+            vs.append((np.c_[p, np.ones(len(p))] @ m.T)[:, :3])
+            fs.append(f + n)
+            n += len(p)
+    if not vs:
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64)
+    return np.concatenate(vs), np.concatenate(fs)
+
+
 def _pose(el) -> np.ndarray:
     v = [float(x) for x in el.text.split()] if el is not None and el.text else [0.0] * 6
     x, y, z, r, p, w = (v + [0.0] * 6)[:6]
