@@ -447,6 +447,91 @@ def clock_times(axes: Tuple[Sequence[float], Sequence[float], Sequence[int], Seq
             for p, t, m, n in zip(path, turn, motions, planned)]
 
 
+def _wrap(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def timed_frame_shares(frames: Sequence[Dict[str, Any]], cycles: Sequence[Dict[str, Any]],
+                       own: Dict[str, Any]) -> Tuple[List[Dict[str, float]], List[Tuple[int, float]]]:
+    """Frames in time (executor_config.frame_period > 0): every frame is taken at
+    a share of its motion, and the robot moves evenly over a motion (executor.h,
+    "Frames in time"). Returns the motions, in order, as {"pan": 0|1, "L": full
+    path, "th": full turn, "done": executed share}, and per frame (motion index,
+    share u of the full motion after its planning charge). The start panorama
+    is N motions of 2 pi / N; a goal's full path is its planned length and its
+    full turn the shortest turn to the requested yaw; a fallback rotation turns
+    fallback_turn_deg; the step that the time budget cut has done < 1."""
+    o, v, w, plan = own["overhead"], own["speed"], own["yaw_rate"], own["plan"]
+    n_pan = int(own.get("panorama", 1) or 1)
+    sector = 2.0 * math.pi / n_pan if n_pan > 1 else 0.0
+    motions: List[Dict[str, float]] = []
+    if n_pan > 1:
+        motions += [{"pan": 1, "L": 0.0, "th": sector, "done": 1.0} for _ in range(n_pan)]
+    index: Dict[int, int] = {}
+    for c in sorted(cycles, key=lambda c: int(c["step"])):
+        if c.get("type") == "fallback_rotation":
+            length, turn = 0.0, math.radians(float(own.get("fallback_turn_deg", 90.0)))
+        else:
+            length = float(c.get("planned_length", c.get("move_length", 0.0)))
+            req, before = c.get("requested") or {}, c.get("pose_before") or {}
+            if "yaw" in req and "yaw" in before:
+                turn = abs(_wrap(float(req["yaw"]) - float(before["yaw"])))
+            else:
+                turn = abs(float(c.get("turn", 0.0)))
+        done = 1.0
+        if c.get("cut_by") == "time":
+            if length > 1e-9:
+                done = float(c.get("move_length", 0.0)) / length
+            elif turn > 1e-9:
+                done = abs(float(c.get("turn", 0.0))) / turn
+        index[int(c["step"])] = len(motions)
+        motions.append({"pan": 0, "L": length, "th": turn, "done": min(max(done, 0.0), 1.0)})
+    # the motions on the protocol clock: start times and full durations
+    def full(m: Dict[str, float]) -> float:
+        return o + m["L"] / v + m["th"] / w
+    starts, t = [], 0.0
+    for m in motions:
+        starts.append(t)
+        t += (0.0 if m["pan"] else plan) + m["done"] * full(m)
+    shares: List[Tuple[int, float]] = []
+    for f in frames:
+        time = float(f["sim_time"])
+        if f.get("type") == "panorama":
+            if n_pan <= 1:
+                shares.append((-1, 0.0))
+                continue
+            d = full(motions[0])
+            j = min(int(time // d), n_pan - 1) if d > 0.0 else 0
+            shares.append((j, (time - starts[j]) / d if d > 0.0 else 1.0))
+            continue
+        k = index.get(int(f["noise_key"][0]))
+        if k is None:
+            shares.append((-1, 0.0))
+            continue
+        d = full(motions[k])
+        shares.append((k, (time - starts[k] - plan) / d if d > 0.0 else 1.0))
+    return motions, shares
+
+
+def timed_clock_times(motions: Sequence[Dict[str, float]], shares: Sequence[Tuple[int, float]],
+                      overhead: float, speed: float, yaw_rate: float, plan: float) -> List[float]:
+    """Frame times under a clock, every frame at its share of its motion."""
+    def full(m: Dict[str, float]) -> float:
+        return overhead + m["L"] / speed + m["th"] / yaw_rate
+    starts, t = [], 0.0
+    for m in motions:
+        starts.append(t)
+        t += (0.0 if m["pan"] else plan) + m["done"] * full(m)
+    out = []
+    for k, u in shares:
+        if k < 0:
+            out.append(0.0)
+            continue
+        m = motions[k]
+        out.append(starts[k] + (0.0 if m["pan"] else plan) + u * full(m))
+    return out
+
+
 def clock_sweep_of(result_path: str, clocks: Sequence[Dict[str, Any]], horizon: float,
                    own_clock: Dict[str, float], plan_ms_median: Optional[float]
                    ) -> Optional[Dict[str, Any]]:
@@ -464,14 +549,23 @@ def clock_sweep_of(result_path: str, clocks: Sequence[Dict[str, Any]], horizon: 
     cycles = _read_jsonl(stem + ".cycles.jsonl")
     if not frames or cycles is None:
         return None
+    timed = float(own_clock.get("frame_period", 0.0) or 0.0) > 0.0
     try:
-        axes = frame_axes(frames, cycles)
         c_s = [float(f["c_s"]) for f in frames]
         logged = [float(f["sim_time"]) for f in frames]
-    except (KeyError, TypeError, ValueError, IndexError):
+        if timed:
+            motions, shares = timed_frame_shares(frames, cycles, own_clock)
+
+            def times(o: float, v: float, w: float, p: float) -> List[float]:
+                return timed_clock_times(motions, shares, o, v, w, p)
+        else:
+            axes = frame_axes(frames, cycles)
+
+            def times(o: float, v: float, w: float, p: float) -> List[float]:
+                return clock_times(axes, o, v, w, p)
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
         return None
-    own = clock_times(axes, own_clock["overhead"], own_clock["speed"], own_clock["yaw_rate"],
-                      own_clock["plan"])
+    own = times(own_clock["overhead"], own_clock["speed"], own_clock["yaw_rate"], own_clock["plan"])
     out: Dict[str, Any] = {
         SWEEP_PREFIX + "protocol": curve_average(own, c_s, horizon, 0.0),
         "sweep_time_error": max(abs(a - b) for a, b in zip(own, logged)),
@@ -482,7 +576,7 @@ def clock_sweep_of(result_path: str, clocks: Sequence[Dict[str, Any]], horizon: 
         if plan == "measured":
             plan = None if plan_ms_median is None else plan_ms_median / 1000.0
         out[SWEEP_PREFIX + clock["name"]] = None if plan is None else curve_average(
-            clock_times(axes, clock["overhead"], clock["speed"], clock["yaw_rate"], plan),
+            times(clock["overhead"], clock["speed"], clock["yaw_rate"], plan),
             c_s, horizon, 0.0)
     return out
 
@@ -615,7 +709,11 @@ def episode_of(doc: Dict[str, Any], path: str,
         "clock": {"overhead": _get(doc, "executor_config.goal_overhead", 0.0),
                   "speed": _get(doc, "executor_config.speed", 0.5),
                   "yaw_rate": _get(doc, "executor_config.yaw_rate", 0.6),
-                  "plan": _get(doc, "executor_config.plan_time", 2.0)},
+                  "plan": _get(doc, "executor_config.plan_time", 2.0),
+                  # frames in time (> 0) and what their rescoring needs
+                  "frame_period": _get(doc, "executor_config.frame_period", 0.0) or 0.0,
+                  "panorama": _get(doc, "executor_config.start_panorama_frames", 1) or 1,
+                  "fallback_turn_deg": _get(doc, "executor_config.fallback_turn_deg", 90.0)},
     }
 
 

@@ -1281,6 +1281,50 @@ class TimeProtocol(unittest.TestCase):
                                 "volatile": {"ms": {"plan": plan_ms[1]}}}) + "\n")
         return stem + ".json", times, c_s
 
+    def test_clock_sweep_with_frames_in_time(self):
+        """Frames in time: each frame keeps its share of its motion; a motion lasts
+        overhead + path / speed + turn / yaw rate (the cut one its done share)."""
+        q = math.pi / 2.0
+        own = {"overhead": 2.0, "speed": 1.0, "yaw_rate": 1.0, "plan": 0.0, "frame_period": 1.0,
+               "panorama": 4, "fallback_turn_deg": 90.0}
+        d_pan = 2.0 + q                      # one quarter turn of the panorama, 3.571 s
+        d_goal = 2.0 + 2.0 / 1.0 + 0.0       # a 2 m move without a turn, 4 s
+        d_full = 2.0 + 4.0 + q               # the cut step: 4 m and a quarter turn planned, 7.571 s
+        pan_end = 4 * d_pan
+        frames = [{"type": "panorama", "noise_key": [0, 0], "sim_time": 0.0},
+                  {"type": "panorama", "noise_key": [0, 1], "sim_time": 1.0},
+                  {"type": "panorama", "noise_key": [0, 2], "sim_time": 5.0},
+                  {"noise_key": [1, 0], "sim_time": pan_end + 1.0},
+                  {"noise_key": [1, 1], "sim_time": pan_end + d_goal},
+                  {"noise_key": [2, 0], "sim_time": pan_end + d_goal + 3.0}]
+        budget = pan_end + d_goal + 0.5 * d_full    # the budget cuts step 2 half way
+        cycles = [{"step": 1, "type": "frontier", "planned_length": 2.0, "move_length": 2.0,
+                   "turn": 0.0, "requested": {"yaw": 0.0}, "pose_before": {"yaw": 0.0}},
+                  {"step": 2, "type": "frontier", "planned_length": 4.0, "move_length": 2.0,
+                   "turn": 0.5 * q, "requested": {"yaw": q}, "pose_before": {"yaw": 0.0},
+                   "truncated": True, "cut_by": "time", "sim_time": budget}]
+        motions, shares = hs.timed_frame_shares(frames, cycles, own)
+        self.assertEqual([m["pan"] for m in motions], [1, 1, 1, 1, 0, 0])
+        self.assertAlmostEqual(motions[5]["done"], 0.5)
+        self.assertAlmostEqual(motions[5]["th"], q)
+        self.assertEqual([k for k, _ in shares], [0, 0, 1, 4, 4, 5])
+        # the protocol clock gives back the logged times
+        for a, f in zip(hs.timed_clock_times(motions, shares, 2.0, 1.0, 1.0, 0.0), frames):
+            self.assertAlmostEqual(a, f["sim_time"], places=9)
+        # another clock, by hand: overhead 1 s, 2 m/s, 2 rad/s, 0.5 s of planning per step
+        dp2 = 1.0 + q / 2.0
+        dg2 = 0.5 + 1.0 + 1.0
+        df2 = 1.0 + 2.0 + q / 2.0
+        want = [0.0, (1.0 / d_pan) * dp2, dp2 + ((5.0 - d_pan) / d_pan) * dp2,
+                4 * dp2 + 0.5 + (1.0 / d_goal) * (dg2 - 0.5),
+                4 * dp2 + dg2,
+                4 * dp2 + dg2 + 0.5 + (3.0 / d_full) * df2]
+        for a, b in zip(hs.timed_clock_times(motions, shares, 1.0, 2.0, 2.0, 0.5), want):
+            self.assertAlmostEqual(a, b, places=9)
+        # the cut step lasts its done share of the full motion under any clock
+        self.assertAlmostEqual(hs.timed_clock_times(motions, [(5, 0.5)], 1.0, 2.0, 2.0, 0.0)[0],
+                               4 * dp2 + (dg2 - 0.5) + 0.5 * df2)
+
     def test_clock_sweep_on_a_synthetic_episode(self):
         # ---- the clock specs ----
         spec = hs.parse_clock_spec("still:2.92:3.92:1.16")
