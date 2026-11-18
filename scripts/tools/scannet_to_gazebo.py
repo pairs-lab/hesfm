@@ -119,8 +119,11 @@ def model_config(name: str, note: str) -> str:
 """
 
 
-def make_world(base: str, name: str, floor_z: float) -> str:
+def make_world(base: str, name: str, floor_z: float, body: str = "") -> str:
+    """the base world with the ground plane just below floor_z, then `body` (default: the model
+    `name` at the origin)"""
     world = open(base).read()
+    body = body or f"<include><uri>model://{name}</uri><pose>0 0 0 0 0 0</pose></include>"
     # move the ground plane just below the scan's floor and make it plain grey
     ground = re.search(r'<model name="ground_plane">.*?</model>', world, flags=re.S)
     if ground is None:
@@ -141,7 +144,7 @@ def make_world(base: str, name: str, floor_z: float) -> str:
         </visual>
       </link>
     </model>
-    <include><uri>model://{name}</uri><pose>0 0 0 0 0 0</pose></include>"""
+    {body}"""
     return world[:ground.start()] + plain + world[ground.end():]
 
 

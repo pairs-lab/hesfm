@@ -405,6 +405,48 @@ On the measured clock HELIX-T covers faster than both frontier baselines, but no
 viewpoints, and the uncertainty signal changes nothing measurable. Without the per-motion term of
 the clock, the lead over the frontier baselines vanishes.
 
+### Gazebo worlds of three difficulty levels
+
+`scripts/tools/gazebo_model_levels.py` builds furnished Gazebo (classic) worlds for flights with a
+simulated UAV. Rooms of a given type (office, living room, bedroom, kitchen, library, meeting room,
+gym, storage) get furniture from open Gazebo models (the AWS RoboMaker small house, bookstore and
+small warehouse worlds, MIT-0), placed by simple rules: against a wall with the back to it, in a
+corner, in the middle, chairs around a table or in front of a desk, never in front of a door.
+Floors and walls are textured meshes. Doors are 1.2 m (medium) or 1.0 m (hard): the x500 spans
+0.77 m.
+
+| Level | Layout | Rooms | Doors | Narrowest passage | Furniture | Free space | Check route |
+|---|---|---|---|---|---|---|---|
+| Easy | one living room | 1 | – | – | 8 | 33 m² | 20.5 m |
+| Medium | a 2.0 m corridor | 3 | 3 | 1.2 m (doors) | 28 | 106 m² | 24.9 m |
+| Hard | a 1.65 m loop corridor with a 4 m dead end and wardrobes in it; neighbouring rooms open into each other; a dim bedroom and a textureless library | 8 | 13 | 1.0 m (doors, wardrobes) | 66 | 302 m² | 109.5 m |
+
+![The three levels in Gazebo](docs/images/gazebo_levels_3d.jpg)
+
+*The three levels in Gazebo, rendered by a camera in the simulator.*
+
+![The three levels from above](docs/images/gazebo_levels.png)
+
+*The three levels from above, at one scale: floors, walls, furniture, doors, and the check route
+through every door. Regenerate with `scripts/tools/gazebo_model_levels.py`.*
+
+```bash
+# furniture: the ros1 branch of the AWS RoboMaker worlds
+for w in small-house bookstore small-warehouse; do
+  git clone --depth 1 -b ros1 https://github.com/aws-robotics/aws-robomaker-$w-world.git; done
+~/.venvs/edl-train/bin/python scripts/tools/gazebo_model_levels.py \
+    --assets aws-robomaker-*-world/models \
+    --textures aws-robomaker-*-world/models /usr/share/gazebo-11/media/materials/textures \
+    --out ~/gazebo_levels --base-world <a world file of your UAV simulator>
+GAZEBO_MODEL_PATH=~/gazebo_levels/models:$GAZEBO_MODEL_PATH gazebo ~/gazebo_levels/hard.world
+```
+
+Each level also comes with `<level>.json` (rooms, furniture with semantic classes and poses, doors,
+start pose, a check route through every door, a safety box) and `<level>_grid.npz` (free space and
+clearance at flight height, 5 cm cells). `scripts/tools/gazebo_levels.py` builds the same layouts
+from the scanned validation rooms of the benchmark instead (`scannet_to_gazebo.py` bakes each
+scan's colours into a texture).
+
 ### Figures and videos
 
 `--dump-map` writes the map as CSV (`x,y,z,label,conf,vacuity,conflict`): one `map_final.csv`, and
@@ -487,6 +529,7 @@ Runtime parameters live in YAML; launch arguments set the topology only.
 | `src/nodes/`, `src/nodelets/` | System | mapper, cloud, costmap, HELIX nodes |
 | `src/tools/hesfm_benchmark.cpp` | Mapping evaluation | offline mapping benchmark |
 | `src/tools/helix_sim/`, `src/tools/helix_sim_benchmark.cpp` | Exploration evaluation | ScanNet teleport simulator, policies, metrics |
+| `scripts/tools/gazebo_model_levels.py`, `gazebo_assets.py`, `gazebo_levels.py`, `scannet_to_gazebo.py` | UAV simulation | Gazebo worlds of three difficulty levels: furnished from 3D models, or from scanned ScanNet rooms |
 | `scripts/benchmark/` | Evaluation | dataset loaders, projection, pooling, grid driver, summarizer |
 | `scripts/training/` | Training | trainers |
 | `test/` | – | 13 gtest suites |
