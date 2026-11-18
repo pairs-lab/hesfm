@@ -452,6 +452,35 @@ The simulated x500 (Gazebo with PX4 SITL, ground-truth state estimate, goals eve
 check route of every level through every door: easy 9 of 9 motions, medium 10 of 10, hard 49 of 49.
 The true path kept at least 0.425 m from every obstacle at flight height (UAV radius 0.38 m).
 
+**HELIX in the levels.** `scripts/tools/gazebo_level_to_scan.py` exports a level as a ScanNet-like
+scan (one labelled mesh, one instance per piece of furniture, the check route as camera poses), so
+the HELIX teleport benchmark can explore it. Each method ran 10 episodes per level (5 starts x 2
+seeds) on the measured mission clock, with ground-truth semantics. Coverage AUC over the mission,
+higher is better:
+
+| Level | Mission | HELIX-T | Nearest frontier | FUEL-style | Random walk | Random lattice | HELIX-T w/o landmark tiers* |
+|---|---|---|---|---|---|---|---|
+| Easy (1 room) | 120 s | **0.754** | 0.587 | 0.681 | 0.722 | 0.742 | 0.747 |
+| Medium (3 rooms) | 240 s | 0.707 | 0.482 | 0.592 | 0.590 | 0.561 | **0.737** |
+| Hard (8 rooms) | 360 s | 0.265 | 0.251 | 0.353 | 0.294 | 0.253 | **0.555** |
+
+In the easy and medium levels HELIX-T beats both frontier baselines and the random walk (paired over
+the 5 starts, Holm-adjusted p < 0.05). In the hard level 83 % of its goals are loop closures, so
+FUEL-style is faster (+0.088). *Added after the first hard results. The hard level (27.5 x 26.1 m)
+needs a larger map box than the benchmark default (+-12 m around the start): its runs use
+`bounds.margin_xy: 28`.
+
+```bash
+~/.venvs/edl-train/bin/python scripts/tools/gazebo_level_to_scan.py --worlds ~/gazebo_levels \
+    --level hard --root ~/levels_root --cache-root ~/levels_cache \
+    --tsv <ScanNet>/scannetv2-labels.combined.tsv
+helix_sim_benchmark prepare --scan level_hard --scannet-root ~/levels_root --cache-root ~/levels_cache
+# grid as for ScanNet: --protocol time --semantics oracle, run args --budget-time-s 360
+#   --starts ~/levels_cache/level_hard/starts.yaml; then the table and curves:
+~/.venvs/edl-train/bin/python scripts/tools/helix_levels_results.py --runs <grid root> \
+    --groups easy=<groups.csv> --groups medium=<groups.csv> --groups hard=<groups.csv> --out <dir>
+```
+
 ### Figures and videos
 
 `--dump-map` writes the map as CSV (`x,y,z,label,conf,vacuity,conflict`): one `map_final.csv`, and
@@ -535,6 +564,7 @@ Runtime parameters live in YAML; launch arguments set the topology only.
 | `src/tools/hesfm_benchmark.cpp` | Mapping evaluation | offline mapping benchmark |
 | `src/tools/helix_sim/`, `src/tools/helix_sim_benchmark.cpp` | Exploration evaluation | ScanNet teleport simulator, policies, metrics |
 | `scripts/tools/gazebo_model_levels.py`, `gazebo_assets.py`, `gazebo_levels.py`, `scannet_to_gazebo.py` | UAV simulation | Gazebo worlds of three difficulty levels: furnished from 3D models, or from scanned ScanNet rooms |
+| `scripts/tools/gazebo_level_to_scan.py`, `helix_levels_results.py` | Exploration evaluation | a level as a benchmark scan; the results of the methods in the levels |
 | `scripts/benchmark/` | Evaluation | dataset loaders, projection, pooling, grid driver, summarizer |
 | `scripts/training/` | Training | trainers |
 | `test/` | – | 13 gtest suites |

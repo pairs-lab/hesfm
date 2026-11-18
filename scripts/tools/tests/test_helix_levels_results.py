@@ -1,4 +1,4 @@
-"""Tests of helix_levels_results.py on a synthetic grid (3 worlds x 7 methods x 3 starts x 2 seeds)."""
+"""Tests of helix_levels_results.py on a synthetic grid (3 worlds x 6 methods x 3 starts x 2 seeds)."""
 
 import csv
 import json
@@ -11,7 +11,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import helix_levels_results as hl  # noqa: E402
 
-HORIZON = {"easy": 120.0, "medium": 240.0, "hard": 480.0}
+HORIZON = {"easy": 120.0, "medium": 240.0, "hard": 360.0}
 
 
 def auc_of(i, start, seed):
@@ -41,6 +41,11 @@ def make_grid(root):
                         for t, c in ((0.0, 0.1), (T / 2, a), (T, a + 0.1)):
                             f.write(json.dumps({"sim_time": t, "c_s": c, "path_length": 0.0}) + "\n")
                     open(os.path.join(d, "exit_code"), "w").write("0\n")
+                    with open(stem + ".cycles.jsonl", "w") as f:
+                        for ms in (100.0 + start, 300.0 + start, 500.0 + start):
+                            f.write(json.dumps({"volatile": {"ms": {"plan": ms}}}) + "\n")
+                    with open(os.path.join(d, "episode.log"), "w") as f:
+                        f.write(f"# command: x\n# exit 0 after {10.0 + start:.1f} s\n")
             rows.append({"policy": pol, "tag": tag, "n": len(aucs), "miou_pooled": 0.9 - 0.01 * i,
                          "cov_time_auc_mean": f"{sum(aucs) / len(aucs):.6f}"})
         path = os.path.join(root, f"{world}_groups.csv")
@@ -72,23 +77,43 @@ class TestStats(unittest.TestCase):
         self.assertEqual(p["ahead"], 5)              # start 0, seed 2 is behind
 
 
+class TestClassIoU(unittest.TestCase):
+    def test_pooled_over_episodes_unobserved_is_wrong(self):
+        # 3 classes; episode 1: wall 8 right, 2 wall voxels seen as floor, 5 wall voxels unseen;
+        # episode 2: floor 4 right, chair absent from the ground truth (not scored)
+        e1 = {"confusion": [8, 2, 0, 0, 0, 0, 0, 0, 0], "unobserved_gt": [5, 0, 0],
+              "scored": [0, 1, 2], "classes": ["wall", "floor", "chair"]}
+        e2 = {"confusion": [0, 0, 0, 0, 4, 0, 0, 0, 0], "unobserved_gt": [0, 1, 0],
+              "scored": [0, 1, 2], "classes": ["wall", "floor", "chair"]}
+        miou, per = hl.class_iou({(0, 1): e1, (0, 2): e2})
+        self.assertEqual(set(per), {"wall", "floor"})
+        self.assertAlmostEqual(per["wall"][0], 8 / 15)          # tp 8, gt 15, predicted wall 8
+        self.assertAlmostEqual(per["floor"][0], 4 / (5 + 6 - 4))  # tp 4, gt 5, predicted floor 6
+        self.assertEqual(per["wall"][1], 15)
+        self.assertAlmostEqual(miou, (8 / 15 + 4 / 7) / 2)
+
+
 class TestEndToEnd(unittest.TestCase):
     def test_table_and_curves(self):
         with tempfile.TemporaryDirectory() as root:
             groups = make_grid(root)
             rows = hl.analyse(root, groups, HORIZON)
-            self.assertEqual(len(rows), 21)
+            self.assertEqual(len(rows), 3 * len(hl.METHODS))
             nf = next(r for r in rows if r["world"] == "hard" and r["tag"] == "T-nf")
             # T-nf is method 1, HELIX-T method 0: difference per start = 0.02 + 0.003 * start
             self.assertAlmostEqual(nf["d_auc"], 0.02 + 0.003)
             self.assertIsNotNone(nf["d_auc_p_holm"])
             lru = next(r for r in rows if r["tag"] == "T-lru")
             self.assertIsNone(lru["d_auc_p_holm"])  # outside the family
+            # per episode: median plan 300 + start; median over episodes: 301 (starts 0..2, 2 seeds)
+            self.assertAlmostEqual(nf["plan_ms_median"], 301.0)
+            self.assertAlmostEqual(nf["plan_s_max"], 0.502)
+            self.assertAlmostEqual(nf["wall_s_mean"], 11.0)
             out = os.path.join(root, "out")
             os.makedirs(out)
             hl.write_table(rows, out, "levels")
             tex = open(os.path.join(out, "levels_main_table.tex")).read()
-            self.assertEqual(tex.count(r"\\"), 22)    # header + 21 rows
+            self.assertEqual(tex.count(r"\\"), 1 + 3 * len(hl.METHODS))    # header + one row per method and world
             self.assertIn("HELIX-T (ref.)", tex)
             hl.write_curves(root, rows, out, "levels")
             self.assertTrue(os.path.exists(os.path.join(out, "levels_curves_time.pdf")))
