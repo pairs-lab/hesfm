@@ -389,6 +389,8 @@ TEST(HelixSsmiPolicy, FactoryChecksItsKeys) {
                                {"after", "stop"}, {"cost", "length"}}),
               nullptr);
     EXPECT_NE(ssmiPolicy(sim, {{"cost", "time"}, {"frontier_res", "0.3"}}), nullptr);
+    EXPECT_NE(ssmiPolicy(sim, {{"goal_tolerance", "0.4"}}), nullptr);
+    EXPECT_EQ(ssmiPolicy(sim, {{"goal_tolerance", "-1"}}), nullptr);
     EXPECT_EQ(ssmiPolicy(sim, {{"select", "both"}}, &error), nullptr);
     EXPECT_NE(error.find("ssmi: bad parameter select=both"), std::string::npos);
     EXPECT_EQ(ssmiPolicy(sim, {{"rays", "64"}}), nullptr);
@@ -415,7 +417,9 @@ TEST(HelixSsmiPolicy, RanksFrontierGoalsBestFirstAndIsDeterministic) {
         EXPECT_GT(info.frontier_cells, 0);
         EXPECT_GT(info.semantic_voxels, 0u);
         EXPECT_GT(info.frames_scored, 0);
+        EXPECT_DOUBLE_EQ(info.goal_tolerance, 1.0);  // released delta: 2 cells of 0.5 m
         for (const SsmiCandidate& c : ssmi.lastCandidates()) {
+            EXPECT_LE((c.goal - c.frontier).norm(), 1.0 + 1e-9);
             EXPECT_GT(c.length, 0.2);
             EXPECT_GT(c.information, 0.0);
             EXPECT_NEAR(c.score, c.information / c.length, 1e-12);

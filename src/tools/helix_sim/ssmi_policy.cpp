@@ -864,17 +864,25 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
             }
         }
     }
-    const int tolerance = maskRadius(config_.footprint, res);  // released delta [cells]
+    // The released goal tolerance (delta of oriented_astar) in metres: the
+    // footprint mask radius on the released 0.5 m map, 2 cells = 1.0 m.
+    const double tolerance_m =
+        config_.goal_tolerance >= 0.0
+            ? config_.goal_tolerance
+            : maskRadius(config_.footprint, res * ratio) * res * ratio;
+    st.goal_tolerance = tolerance_m;
+    const int window = static_cast<int>(std::ceil(tolerance_m / res + 1e-9));
+    const double tolerance_sq = (tolerance_m / res) * (tolerance_m / res) + 1e-9;  // [cells^2]
     std::vector<SsmiCandidate> reachable;
     for (SsmiCandidate& cand : candidates) {
         const int gc = g.fineCol(cand.frontier.x());
         const int gr = g.fineRow(cand.frontier.y());
         int end = -1;
-        for (int dy = -tolerance; dy <= tolerance; ++dy) {
-            for (int dx = -tolerance; dx <= tolerance; ++dx) {
+        for (int dy = -window; dy <= window; ++dy) {
+            for (int dx = -window; dx <= window; ++dx) {
                 const int c = gc + dx;
                 const int r = gr + dy;
-                if (c < 0 || r < 0 || c >= fw || r >= fh || dx * dx + dy * dy > tolerance * tolerance) {
+                if (c < 0 || r < 0 || c >= fw || r >= fh || dx * dx + dy * dy > tolerance_sq) {
                     continue;
                 }
                 const int i = r * fw + c;
@@ -887,6 +895,14 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
         }
         if (end < 0) {
             ++st.unreachable;
+            // How far the nearest reached cell is (a diagnostic for the log).
+            double gap = std::numeric_limits<double>::infinity();
+            for (int i = 0; i < fw * fh; ++i) {
+                if (std::isfinite(dist[static_cast<std::size_t>(i)])) {
+                    gap = std::min(gap, std::hypot(i % fw - gc, i / fw - gr) * res);
+                }
+            }
+            st.unreachable_gaps.push_back(gap);
             continue;
         }
         std::vector<int> cells;
@@ -1056,17 +1072,28 @@ void SsmiPolicy::onCycle(const CycleFeedback& feedback) {
 
 std::string SsmiPolicy::cycleJson() const {
     const SsmiPlanInfo& s = info_;
+    std::string gaps;
+    for (std::size_t i = 0; i < s.unreachable_gaps.size(); ++i) {
+        gaps += (i ? ", " : "") + fixed(s.unreachable_gaps[i], 2);
+    }
+    std::string scores;
+    for (std::size_t i = 0; i < candidates_.size(); ++i) {
+        scores += (i ? ", " : "") + general(candidates_[i].score);
+    }
     std::ostringstream o;
     o << "{\"select\": \"" << selectName(config_.select) << "\", \"cost\": \""
       << (config_.select == SsmiSelect::RELEASE ? "poses" : costName(config_.cost)) << "\""
       << ", \"band_voxels\": " << s.band_voxels << ", \"grid\": [" << s.grid_w << ", " << s.grid_h
       << "], \"frontier_cells\": " << s.frontier_cells << ", \"contours\": " << s.contours
-      << ", \"contours_kept\": " << s.contours_kept << ", \"unreachable\": " << s.unreachable
-      << ", \"too_short\": " << s.too_short << ", \"candidates\": " << s.scored
+      << ", \"contours_kept\": " << s.contours_kept
+      << ", \"goal_tolerance\": " << fixed(s.goal_tolerance, 3)
+      << ", \"unreachable\": " << s.unreachable << ", \"unreachable_gaps\": [" << gaps
+      << "], \"too_short\": " << s.too_short << ", \"candidates\": " << s.scored
       << ", \"frames_scored\": " << s.frames_scored << ", \"rays\": " << s.rays_cast
       << ", \"srle_runs\": " << s.runs << ", \"voxels\": " << s.voxels
       << ", \"table_entries\": " << s.table_entries
-      << ", \"semantic_voxels\": " << s.semantic_voxels << ", \"best\": ";
+      << ", \"semantic_voxels\": " << s.semantic_voxels << ", \"scores\": [" << scores
+      << "], \"best\": ";
     if (!candidates_.empty()) {
         o << candidateJson(candidates_.front(), 0);
     } else {
@@ -1114,6 +1141,8 @@ std::string SsmiPolicy::describeJson() const {
       << ", \"unknown_slot\": " << fixed(ssmi::kUnknownSlot, 2)
       << ", \"min_contour\": " << c.min_contour << ", \"frontier_res\": " << fixed(c.frontier_res, 3)
       << ", \"band\": " << fixed(c.band, 3) << ", \"footprint\": " << fixed(c.footprint, 3)
+      << ", \"goal_tolerance\": "
+      << (c.goal_tolerance >= 0.0 ? fixed(c.goal_tolerance, 3) : std::string("\"released\""))
       << ", \"min_path\": " << fixed(c.min_path, 3) << ", \"rays\": [" << c.rays_h << ", "
       << c.rays_v << "], \"ray_cutoff\": " << general(c.ray_cutoff)
       << ", \"range\": [" << fixed(c.camera.range_min, 3) << ", " << fixed(c.camera.range_max, 3)
@@ -1177,6 +1206,9 @@ std::unique_ptr<Policy> makeSsmiPolicy(const PolicyOptions& options) {
         } else if (kv.first == "footprint") {
             ok = number && value >= 0.0;
             config.footprint = value;
+        } else if (kv.first == "goal_tolerance") {
+            ok = number && value >= 0.0;
+            config.goal_tolerance = value;
         } else if (kv.first == "min_path") {
             ok = number && value >= 0.0;
             config.min_path = value;
@@ -1206,7 +1238,8 @@ std::unique_ptr<Policy> makeSsmiPolicy(const PolicyOptions& options) {
                 *options.error = "ssmi: bad parameter " + kv.first + "=" + kv.second +
                                  " (select=paper|release, cost=length|time, min_contour >= 1, "
                                  "frontier_res = a multiple of the free-space voxel, band > 0, "
-                                 "footprint >= 0, min_path >= 0, rays=<h>x<v>, psi=, phi=, "
+                                 "footprint >= 0, goal_tolerance >= 0, min_path >= 0, rays=<h>x<v>, psi=, "
+                                 "phi=, "
                                  "0 <= ray_cutoff < 1, after=random|stop)";
             }
             return nullptr;

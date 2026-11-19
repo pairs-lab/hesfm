@@ -59,9 +59,10 @@
  * min_contour points gives one goal: the contour point nearest the contour
  * mean, yaw = bearing from the robot. The path to it runs through known free
  * space only, on the same projection at the 0.1 m voxel size (8-connected,
- * Euclidean step cost, disc footprint of footprint m, the goal reached within
- * the released goal tolerance ceil(footprint / res) + 1 cells); paths of
- * min_path m or less are dropped.
+ * Euclidean step cost, disc footprint of footprint m); the goal is reached
+ * within goal_tolerance of the frontier point (default: the released delta,
+ * ceil(footprint / 0.5 m) + 1 = 2 cells of the 0.5 m map = 1.0 m) and the
+ * goal pose is the end of the path; paths of min_path m or less are dropped.
  *
  * Selection (Eq. 3): score = I / J with J = the path length (cost=length,
  * the paper's choice) or our clock time of the motion (cost=time); the
@@ -77,8 +78,8 @@
  * follow the frontier goals, as nearest_frontier after=random does.
  *
  * --policy-set keys: select=paper|release, cost=length|time, min_contour=,
- * frontier_res=, band=, footprint=, min_path=, rays=<h>x<v>, psi=, phi=,
- * ray_cutoff=, after=random|stop.
+ * frontier_res=, band=, footprint=, goal_tolerance=, min_path=, rays=<h>x<v>,
+ * psi=, phi=, ray_cutoff=, after=random|stop.
  */
 
 #ifndef HESFM_HELIX_SIM_SSMI_POLICY_H
@@ -220,6 +221,9 @@ struct SsmiConfig {
     double frontier_res = 0.5;        ///< [m] the released 2D map (octree leaf 0.5 m)
     double band = 0.3;                ///< [m] half height of the flight band
     double footprint = 0.24;          ///< [m] disc footprint radius (released tricky_circle)
+    /// [m] the path may end this far from the frontier point; < 0: the
+    /// released delta (mask radius on the frontier grid, 1.0 m at 0.5 m).
+    double goal_tolerance = -1.0;
     double min_path = 0.2;            ///< [m] shorter paths are dropped (released planner)
     int rays_h = 64;                  ///< rays across the frustum
     int rays_v = 48;                  ///< rays down the frustum
@@ -267,7 +271,10 @@ struct SsmiPlanInfo {
     int frontier_cells = 0;                  ///< after the closing
     int contours = 0;
     int contours_kept = 0;                   ///< with >= min_contour points
+    double goal_tolerance = 0.0;             ///< [m] used in this step
     int unreachable = 0;                     ///< no path through known free space
+    /// [m] for each unreachable candidate: frontier point -> nearest reached cell.
+    std::vector<double> unreachable_gaps;
     int too_short = 0;                       ///< path <= min_path
     int scored = 0;
     int frames_scored = 0;
