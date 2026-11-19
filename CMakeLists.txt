@@ -394,6 +394,7 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/layers.cpp
   src/tools/helix_sim/helix_policy.cpp
   src/tools/helix_sim/baselines.cpp
+  src/tools/helix_sim/ssmi_policy.cpp
 )
 
 target_include_directories(hesfm_helix_sim PUBLIC
@@ -644,6 +645,15 @@ if(CATKIN_ENABLE_TESTING)
   )
   target_compile_definitions(test_helix_sim PRIVATE
     HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+
+  ## HELIX teleport simulator: SSMI baseline (semantic Shannon mutual information)
+  catkin_add_gtest(test_helix_ssmi test/test_helix_ssmi.cpp)
+  target_link_libraries(test_helix_ssmi
+    hesfm_helix_sim
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
   )
 
   ## HELIX teleport simulator: multi-look evidence bank (bank format version 2)

@@ -9,6 +9,7 @@
 
 #include "helix_sim/baselines.h"
 #include "helix_sim/helix_policy.h"
+#include "helix_sim/ssmi_policy.h"
 
 #include <cmath>
 #include <cstdio>
@@ -52,6 +53,7 @@ std::map<std::string, PolicyFactory>& registry() {
             {"random", makeRandom},
             {"nearest_frontier", makeNearestFrontierPolicy},
             {"fuel_style", makeFuelStylePolicy},
+            {"ssmi", makeSsmiPolicy},
         };
         // HELIX, its ablations and the entropy baseline.
         for (const std::string& method : helixMethodNames()) {

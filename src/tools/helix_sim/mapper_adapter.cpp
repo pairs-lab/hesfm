@@ -320,6 +320,36 @@ MapBounds FrameBoundsAccumulator::bounds(double margin) const {
 // Snapshot
 // =============================================================================
 
+MapSnapshot::ClassTop3 classTop3(const Eigen::VectorXd& probabilities) {
+    MapSnapshot::ClassTop3 top;
+    for (int c = 0; c < static_cast<int>(probabilities.size()); ++c) {
+        const double p = probabilities(c);
+        if (!(p >= 0.0)) {
+            continue;  // NaN
+        }
+        // Strictly larger: a tie keeps the lower class id in front.
+        int slot = 3;
+        while (slot > 0 && (top.cls[slot - 1] < 0 || p > top.p[slot - 1])) {
+            --slot;
+        }
+        if (slot >= 3) {
+            continue;
+        }
+        for (int s = 2; s > slot; --s) {
+            top.cls[s] = top.cls[s - 1];
+            top.p[s] = top.p[s - 1];
+        }
+        top.cls[slot] = static_cast<int16_t>(c);
+        top.p[slot] = static_cast<float>(p);
+    }
+    return top;
+}
+
+const MapSnapshot::ClassTop3* MapSnapshot::classTop3At(const Key& key) const {
+    const auto it = class_top3.find(key);
+    return it == class_top3.end() ? nullptr : &it->second;
+}
+
 float MapSnapshot::entropyAt(const Key& key) const {
     const auto it = entropy.find(key);
     return it == entropy.end() ? 1.0f : it->second;
@@ -601,6 +631,7 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     }
     out.view.clear();
     out.entropy.clear();
+    out.class_top3.clear();
     out.num_cells = 0;
     out.vacuity_sum = 0.0;
     out.entropy_sum = 0.0;
@@ -619,10 +650,12 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     };
 
     // Entropy of every cell: a side table, and HelixCell::entropy below.
+    // The top-3 classes of the posterior go to a second side table (SSMI).
     struct EntropyItem {
         uint64_t packed;
         MapSnapshot::Key key;
         float value;
+        MapSnapshot::ClassTop3 top3;
     };
     std::vector<EntropyItem> entropies;
     {
@@ -632,7 +665,8 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
             const MapSnapshot::Key key = out.view.keyOf(cell.position);
             double h = cell.state.getNormalizedEntropy();
             h = std::isfinite(h) ? std::min(std::max(h, 0.0), 1.0) : 1.0;
-            entropies.push_back({packKey(key), key, static_cast<float>(h)});
+            entropies.push_back({packKey(key), key, static_cast<float>(h),
+                                 classTop3(cell.state.getProbabilities())});
             // The mapper's own counter, for the log only.
             const long long updates = cell.state.observation_count;
             ++out.mapper_obs_hist[bin(updates)];
@@ -643,9 +677,11 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
     std::sort(entropies.begin(), entropies.end(),
               [](const EntropyItem& a, const EntropyItem& b) { return a.packed < b.packed; });
     out.entropy.reserve(entropies.size());
+    out.class_top3.reserve(entropies.size());
     for (const EntropyItem& e : entropies) {
         out.entropy[e.key] = e.value;
         out.entropy_sum += static_cast<double>(e.value);
+        out.class_top3[e.key] = e.top3;
     }
 
     // Cells in sorted key order: no hash order reaches the view or the sums.

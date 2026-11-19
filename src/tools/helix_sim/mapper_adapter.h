@@ -129,6 +129,20 @@ struct MapSnapshot {
     float entropyAt(const Eigen::Vector3d& position) const;
     float entropyAt(const Key& key) const;
 
+    /// The three most likely classes of a cell's class posterior, most likely
+    /// first (a tie: the lower class id first), and their probabilities. The
+    /// rest of the mass is 1 - p[0] - p[1] - p[2]. cls = -1: no such class
+    /// (fewer than three classes). For SSMI (ssmi_policy.h), which stores the
+    /// three most likely classes of a voxel and lumps the others.
+    struct ClassTop3 {
+        int16_t cls[3] = {-1, -1, -1};
+        float p[3] = {0.0f, 0.0f, 0.0f};
+    };
+    /// Same keys as `view`. Never iterated for an output without sorting.
+    std::unordered_map<Key, ClassTop3, KeyHash> class_top3;
+    /// The entry of `key`, nullptr for an unknown cell.
+    const ClassTop3* classTop3At(const Key& key) const;
+
     std::size_t num_cells = 0;        ///< observed cells
     double vacuity_sum = 0.0;         ///< sum over the cells, in sorted key order
     double entropy_sum = 0.0;         ///< sum over the cells, in sorted key order
@@ -148,6 +162,9 @@ struct MapSnapshot {
     long long mapper_obs_max = 0;
     long long mapper_obs_sum = 0;
 };
+
+/// MapSnapshot::ClassTop3 of a class probability vector.
+MapSnapshot::ClassTop3 classTop3(const Eigen::VectorXd& probabilities);
 
 /// The two observation-count histograms of a snapshot as one JSON object:
 /// {"cells", "num_obs": {"mean", "max", "hist"}, "mapper_observation_count":
