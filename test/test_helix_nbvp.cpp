@@ -1,0 +1,881 @@
+/**
+ * @file test_helix_nbvp.cpp
+ * @brief Unit tests of the NBVP port (src/tools/helix_sim/nbvp, Apache-2.0)
+ *        and its map adapter and policy (BSD-3): the four-plane frustum
+ *        against the pinhole camera, the ray rules against octomap's
+ *        computeRayKeys, the swept-box line check, the node gain, the planner
+ *        loop rules, determinism, and one episode on the level_easy world.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include <gtest/gtest.h>
+
+#include "helix_sim/bvh.h"
+#include "helix_sim/camera.h"
+#include "helix_sim/episode.h"
+#include "helix_sim/executor.h"
+#include "helix_sim/layers.h"
+#include "helix_sim/mapper_adapter.h"
+#include "helix_sim/navgrid.h"
+#include "helix_sim/nbvp/nbvp_planner.h"
+#include "helix_sim/nbvp_map.h"
+#include "helix_sim/nbvp_policy.h"
+#include "helix_sim/policies.h"
+#include "helix_sim/prepare.h"
+#include "helix_sim/scene.h"
+#include "helix_sim/semantic_model.h"
+#include "helix_sim/sim_config.h"
+
+#include "hesfm/helix_occupancy.h"
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace helix_sim;
+using hesfm::HelixOccupancy;
+using hesfm::HelixVoxelKey;
+using nbvInspection::CellStatus;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kRes = 0.1;
+
+#ifndef HELIX_SIM_SOURCE_DIR
+#define HELIX_SIM_SOURCE_DIR "."
+#endif
+
+std::string sourcePath(const std::string& relative) {
+    return std::string(HELIX_SIM_SOURCE_DIR) + "/" + relative;
+}
+
+bool exists(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0;
+}
+
+Eigen::Vector3d centre(int i, int j, int k) {
+    HelixVoxelKey key;
+    key.x = i;
+    key.y = j;
+    key.z = k;
+    return hesfm::helixVoxelCenter(key, kRes);
+}
+
+void setFree(HelixOccupancy& grid, int i, int j, int k) {
+    const Eigen::Vector3d c = centre(i, j, k);
+    grid.integrateRay(c, c, false);  // a zero-length ray: one miss on its voxel
+}
+
+void setOccupied(HelixOccupancy& grid, int i, int j, int k) {
+    const Eigen::Vector3d c = centre(i, j, k);
+    for (int n = 0; n < 4; ++n) {
+        grid.integrateRay(c, c, true);  // hits: log-odds above the threshold
+    }
+}
+
+void setFreeBox(HelixOccupancy& grid, int i0, int i1, int j0, int j1, int k0, int k1) {
+    for (int i = i0; i <= i1; ++i) {
+        for (int j = j0; j <= j1; ++j) {
+            for (int k = k0; k <= k1; ++k) {
+                setFree(grid, i, j, k);
+            }
+        }
+    }
+}
+
+/// The seeded stream of the tests.
+class TestRandom : public nbvInspection::RandomSource {
+public:
+    explicit TestRandom(uint64_t seed) : rng_(seed) {}
+    double uniform01() override { return rng_.uniform(); }
+
+private:
+    SimRng rng_;
+};
+
+/// octomap's OcTreeBaseImpl::computeRayKeys (commit 17c3faf, BSD-3-Clause,
+/// Copyright (c) 2009-2013 K. M. Wurm and A. Hornung, University of Freiburg;
+/// the license text is in src/tools/helix_sim/nbvp/NOTICE), transcribed in
+/// double precision for a grid
+/// with origin 0: the start voxel is on the ray, the end voxel is not, one
+/// voxel gives an empty ray, and the walk stops early once the crossing
+/// distance passes the length.
+std::vector<HelixVoxelKey> octomapRayKeys(const Eigen::Vector3d& origin, const Eigen::Vector3d& end,
+                                          double resolution) {
+    std::vector<HelixVoxelKey> ray;
+    const auto keyOf = [&](const Eigen::Vector3d& p) {
+        HelixVoxelKey k;
+        k.x = static_cast<int>(std::floor(p.x() * (1.0 / resolution)));
+        k.y = static_cast<int>(std::floor(p.y() * (1.0 / resolution)));
+        k.z = static_cast<int>(std::floor(p.z() * (1.0 / resolution)));
+        return k;
+    };
+    const HelixVoxelKey key_origin = keyOf(origin);
+    const HelixVoxelKey key_end = keyOf(end);
+    if (key_origin == key_end) {
+        return ray;
+    }
+    ray.push_back(key_origin);
+    Eigen::Vector3d direction = end - origin;
+    const double length = direction.norm();
+    direction /= length;
+    int step[3];
+    double tMax[3];
+    double tDelta[3];
+    int current[3] = {key_origin.x, key_origin.y, key_origin.z};
+    const int target[3] = {key_end.x, key_end.y, key_end.z};
+    for (int i = 0; i < 3; ++i) {
+        step[i] = direction(i) > 0.0 ? 1 : (direction(i) < 0.0 ? -1 : 0);
+        if (step[i] != 0) {
+            double voxelBorder = (current[i] + 0.5) * resolution;
+            voxelBorder += step[i] * resolution * 0.5;
+            tMax[i] = (voxelBorder - origin(i)) / direction(i);
+            tDelta[i] = resolution / std::fabs(direction(i));
+        } else {
+            tMax[i] = std::numeric_limits<double>::max();
+            tDelta[i] = std::numeric_limits<double>::max();
+        }
+    }
+    while (true) {
+        int dim;
+        if (tMax[0] < tMax[1]) {
+            dim = tMax[0] < tMax[2] ? 0 : 2;
+        } else {
+            dim = tMax[1] < tMax[2] ? 1 : 2;
+        }
+        current[dim] += step[dim];
+        tMax[dim] += tDelta[dim];
+        if (current[0] == target[0] && current[1] == target[1] && current[2] == target[2]) {
+            break;
+        }
+        const double dist = std::min(std::min(tMax[0], tMax[1]), tMax[2]);
+        if (dist > length) {
+            break;
+        }
+        HelixVoxelKey k;
+        k.x = current[0];
+        k.y = current[1];
+        k.z = current[2];
+        ray.push_back(k);
+    }
+    return ray;
+}
+
+/// OctomapWorld::getLineStatus on a key ray.
+CellStatus referenceLineStatus(const HelixNbvpMap& map, const std::vector<HelixVoxelKey>& ray) {
+    for (const HelixVoxelKey& key : ray) {
+        const CellStatus s = map.statusOf(key);
+        if (s != CellStatus::kFree) {
+            return s;
+        }
+    }
+    return CellStatus::kFree;
+}
+
+/// OctomapWorld::getVisibility (stop_at_unknown_cell false) on a key ray.
+CellStatus referenceVisibility(const HelixNbvpMap& map, const std::vector<HelixVoxelKey>& ray,
+                               const HelixVoxelKey& tested) {
+    for (const HelixVoxelKey& key : ray) {
+        if (key != tested && map.statusOf(key) == CellStatus::kOccupied) {
+            return CellStatus::kOccupied;
+        }
+    }
+    return CellStatus::kFree;
+}
+
+/// The protocol platform as upstream parameters (box +- 10 m around 0).
+nbvInspection::Params platformParams(double gain_range) {
+    NbvpPolicyConfig config;
+    config.gain_range = gain_range;
+    config.margin_xy = 10.0;
+    nbvInspection::Params p = nbvpParams(config, 0.0, 0.0);
+    p.camBoundNormals_ = nbvInspection::cameraBoundNormals(p.camPitch_, p.camHorizontal_,
+                                                           p.camVertical_);
+    return p;
+}
+
+}  // namespace
+
+// =============================================================================
+// Frustum
+// =============================================================================
+
+TEST(NbvpFrustum, FourPlanesAreThePinholeFrustumOfTheCamera) {
+    CameraModel camera;  // 212 x 120, 87 x 58 deg, pitched 20 deg down
+    const std::vector<std::vector<Eigen::Vector3d> > normals =
+        nbvInspection::cameraBoundNormals({camera.mount_pitch_deg}, {camera.hfov_deg},
+                                          {camera.vfov_deg});
+    ASSERT_EQ(normals.size(), 1u);
+    ASSERT_EQ(normals[0].size(), 4u);
+    const double margin = 0.70711 * kRes;  // the gain's margin, SQRT2 * resolution
+    SimRng rng(11);
+    int inside = 0;
+    int outside = 0;
+    int boundary = 0;
+    int inside_margin = 0;
+    for (int n = 0; n < 40000; ++n) {
+        const double yaw = rng.uniform(-kPi, kPi);
+        const Eigen::Isometry3d body = makeBodyPose(rng.uniform(-3, 3), rng.uniform(-3, 3),
+                                                    rng.uniform(0.5, 2.0), yaw);
+        const Eigen::Vector3d point = body.translation() + Eigen::Vector3d(rng.uniform(-4, 4),
+                                                                           rng.uniform(-4, 4),
+                                                                           rng.uniform(-3, 3));
+        const Eigen::Vector3d dir = point - body.translation();
+        double min_value = std::numeric_limits<double>::infinity();
+        for (const Eigen::Vector3d& n0 : normals[0]) {
+            const Eigen::Vector3d nr =
+                (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) * n0).normalized();
+            min_value = std::min(min_value, dir.dot(nr));
+        }
+        double u = 0.0, v = 0.0, range = 0.0;
+        const bool in_image = camera.project(body, point, u, v, range);
+        if (std::fabs(min_value) < 1e-9) {
+            ++boundary;
+            continue;
+        }
+        const bool in_planes = min_value > 0.0;
+        EXPECT_EQ(in_planes, in_image) << "point " << point.transpose() << " yaw " << yaw;
+        (in_planes ? inside : outside) += 1;
+        if (min_value >= margin) {
+            ++inside_margin;
+            EXPECT_TRUE(in_image);
+        }
+    }
+    EXPECT_GT(inside, 2000);
+    EXPECT_GT(outside, 20000);
+    EXPECT_GT(inside_margin, 1000);
+    EXPECT_LT(boundary, 5);
+
+    // The edges at yaw 0: 9 deg above the horizon, 49 deg below, +-43.5 deg
+    // on the boresight plane.
+    const auto inPlanes = [&](double elevation_deg, double azimuth_deg) {
+        const double e = elevation_deg * kPi / 180.0;
+        const double a = azimuth_deg * kPi / 180.0;
+        // A direction in the sensor frame, then rotated by the mount.
+        const Eigen::Vector3d sensor(std::cos(e) * std::cos(a), std::cos(e) * std::sin(a),
+                                     std::sin(e));
+        const Eigen::Vector3d body = camera.mountRotation() * sensor;
+        for (const Eigen::Vector3d& n0 : normals[0]) {
+            if (body.dot(n0) < 0.0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // Elevation in the sensor frame: +-29 deg about the boresight.
+    EXPECT_TRUE(inPlanes(28.9, 0.0));
+    EXPECT_FALSE(inPlanes(29.1, 0.0));
+    EXPECT_TRUE(inPlanes(-28.9, 0.0));
+    EXPECT_FALSE(inPlanes(-29.1, 0.0));
+    EXPECT_TRUE(inPlanes(0.0, 43.4));
+    EXPECT_FALSE(inPlanes(0.0, 43.6));
+    EXPECT_TRUE(inPlanes(0.0, -43.4));
+    EXPECT_FALSE(inPlanes(0.0, -43.6));
+    // In the body frame the top edge is 9 deg above the horizon.
+    const auto bodyInPlanes = [&](double elevation_deg) {
+        const double e = elevation_deg * kPi / 180.0;
+        const Eigen::Vector3d d(std::cos(e), 0.0, std::sin(e));
+        for (const Eigen::Vector3d& n0 : normals[0]) {
+            if (d.dot(n0) < 0.0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    EXPECT_TRUE(bodyInPlanes(8.9));
+    EXPECT_FALSE(bodyInPlanes(9.1));
+    EXPECT_TRUE(bodyInPlanes(-48.9));
+    EXPECT_FALSE(bodyInPlanes(-49.1));
+}
+
+// =============================================================================
+// Ray rules
+// =============================================================================
+
+TEST(NbvpRays, KeysAreThoseOfOctomapComputeRayKeys) {
+    HelixOccupancy grid;
+    const HelixNbvpMap map(grid);
+    // Hand cases.
+    EXPECT_TRUE(map.rayKeys(centre(3, 1, 2), centre(3, 1, 2) + Eigen::Vector3d(0.02, -0.01, 0.03))
+                    .empty());  // one voxel: an empty ray
+    const std::vector<HelixVoxelKey> two = map.rayKeys(centre(0, 0, 0), centre(1, 0, 0));
+    ASSERT_EQ(two.size(), 1u);  // the start voxel only
+    EXPECT_EQ(two[0], (HelixVoxelKey{0, 0, 0}));
+    const std::vector<HelixVoxelKey> five = map.rayKeys(centre(0, 0, 0), centre(5, 0, 0));
+    ASSERT_EQ(five.size(), 5u);  // 0..4, the end voxel 5 left out
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(five[static_cast<std::size_t>(i)], (HelixVoxelKey{i, 0, 0}));
+    }
+    // Random segments: the same keys in the same order.
+    SimRng rng(5);
+    int compared = 0;
+    int mismatches = 0;
+    for (int n = 0; n < 5000; ++n) {
+        const Eigen::Vector3d a(rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-1, 3));
+        Eigen::Vector3d b = a;
+        const double scale = n % 5 == 0 ? 0.15 : 4.0;  // short ones too
+        b += Eigen::Vector3d(rng.uniform(-scale, scale), rng.uniform(-scale, scale),
+                             rng.uniform(-scale, scale));
+        const std::vector<HelixVoxelKey> ours = map.rayKeys(a, b);
+        const std::vector<HelixVoxelKey> ref = octomapRayKeys(a, b, kRes);
+        ++compared;
+        if (ours != ref) {
+            ++mismatches;
+        }
+    }
+    EXPECT_EQ(compared, 5000);
+    EXPECT_EQ(mismatches, 0);
+}
+
+TEST(NbvpRays, LineStatusAndVisibilityRules) {
+    // A row of ten voxels along x at (j, k) = (0, 12).
+    const auto row = [](const std::vector<int>& unknown, const std::vector<int>& occupied) {
+        HelixOccupancy grid;
+        for (int i = 0; i < 10; ++i) {
+            if (std::find(unknown.begin(), unknown.end(), i) != unknown.end()) {
+                continue;
+            }
+            if (std::find(occupied.begin(), occupied.end(), i) != occupied.end()) {
+                setOccupied(grid, i, 0, 12);
+            } else {
+                setFree(grid, i, 0, 12);
+            }
+        }
+        return grid;
+    };
+    const Eigen::Vector3d a = centre(0, 0, 12);
+    const Eigen::Vector3d b = centre(9, 0, 12);
+    {
+        const HelixOccupancy g = row({}, {});
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatus(a, b), CellStatus::kFree);
+        EXPECT_EQ(m.getVisibility(a, b, false), CellStatus::kFree);
+    }
+    {  // the end voxel is not on the ray
+        const HelixOccupancy g = row({}, {9});
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatus(a, b), CellStatus::kFree);
+        EXPECT_EQ(m.getVisibility(a, b, false), CellStatus::kFree);
+        const HelixOccupancy g2 = row({9}, {});
+        const HelixNbvpMap m2(g2);
+        EXPECT_EQ(m2.getLineStatus(a, b), CellStatus::kFree);
+    }
+    {  // the start voxel is on the ray
+        const HelixOccupancy g = row({0}, {});
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatus(a, b), CellStatus::kUnknown);
+        EXPECT_EQ(m.getVisibility(a, b, false), CellStatus::kFree);
+        EXPECT_EQ(m.getVisibility(a, b, true), CellStatus::kUnknown);
+        const HelixOccupancy g2 = row({}, {0});
+        const HelixNbvpMap m2(g2);
+        EXPECT_EQ(m2.getLineStatus(a, b), CellStatus::kOccupied);
+        EXPECT_EQ(m2.getVisibility(a, b, false), CellStatus::kOccupied);
+    }
+    {  // the first voxel that is not free decides the line; unknown is transparent
+        const HelixOccupancy g = row({4}, {6});
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatus(a, b), CellStatus::kUnknown);
+        EXPECT_EQ(m.getVisibility(a, b, false), CellStatus::kOccupied);
+        EXPECT_EQ(m.getVisibility(a, b, true), CellStatus::kUnknown);
+        const HelixOccupancy g2 = row({6}, {4});
+        const HelixNbvpMap m2(g2);
+        EXPECT_EQ(m2.getLineStatus(a, b), CellStatus::kOccupied);
+        EXPECT_EQ(m2.getVisibility(a, b, false), CellStatus::kOccupied);
+    }
+    {  // start and end in one voxel: an empty ray, free even when unknown
+        const HelixOccupancy g = row({3}, {});
+        const HelixNbvpMap m(g);
+        const Eigen::Vector3d p = centre(3, 0, 12);
+        EXPECT_EQ(m.getLineStatus(p, p + Eigen::Vector3d(0.03, 0.0, 0.0)), CellStatus::kFree);
+        EXPECT_EQ(m.getVisibility(p, p, true), CellStatus::kFree);
+    }
+
+    // Random grids: the adapter against the octomap rules on the reference rays.
+    SimRng rng(9);
+    HelixOccupancy grid;
+    for (int i = -15; i < 15; ++i) {
+        for (int j = -15; j < 15; ++j) {
+            for (int k = 0; k < 25; ++k) {
+                const double u = rng.uniform();
+                if (u < 0.12) {
+                    setOccupied(grid, i, j, k);
+                } else if (u < 0.85) {
+                    setFree(grid, i, j, k);
+                }  // else unknown
+            }
+        }
+    }
+    const HelixNbvpMap map(grid);
+    int lines[3] = {0, 0, 0};
+    int views[3] = {0, 0, 0};
+    for (int n = 0; n < 4000; ++n) {
+        const Eigen::Vector3d s(rng.uniform(-1.4, 1.4), rng.uniform(-1.4, 1.4), rng.uniform(0.1, 2.4));
+        const Eigen::Vector3d e(rng.uniform(-1.4, 1.4), rng.uniform(-1.4, 1.4), rng.uniform(0.1, 2.4));
+        const Eigen::Vector3d e_short = s + 0.04 * (e - s);  // a few voxels
+        for (const Eigen::Vector3d& end : {e, e_short}) {
+            const std::vector<HelixVoxelKey> ray = octomapRayKeys(s, end, kRes);
+            const CellStatus line = map.getLineStatus(s, end);
+            const CellStatus view = map.getVisibility(s, end, false);
+            EXPECT_EQ(line, referenceLineStatus(map, ray));
+            EXPECT_EQ(view, referenceVisibility(map, ray, grid.keyOf(end)));
+            ++lines[static_cast<int>(line)];
+            ++views[static_cast<int>(view)];
+        }
+    }
+    // Every outcome occurs.
+    EXPECT_GT(lines[0], 50);
+    EXPECT_GT(lines[1], 50);
+    EXPECT_GT(lines[2], 50);
+    EXPECT_GT(views[0], 50);
+    EXPECT_GT(views[1], 50);
+    EXPECT_EQ(views[2], 0);  // unknown is transparent
+}
+
+// =============================================================================
+// Swept robot box
+// =============================================================================
+
+TEST(NbvpBox, LineCheckSweepsTheRobotBox) {
+    HelixOccupancy empty;
+    const HelixNbvpMap lattice(empty);
+    // 0.6 x 0.6 x 0 at 0.1 m: step 0.6 / ceil(0.601 / 0.1) = 0.6 / 7; the
+    // repeated addition of the original loop ends at 0.2143 (the eighth value
+    // rounds to 0.30000000000000004 > 0.3), so 7 x 7 x 1 offsets.
+    const std::vector<Eigen::Vector3d> offsets =
+        lattice.boxOffsets(Eigen::Vector3d(0.6, 0.6, 0.0));
+    ASSERT_EQ(offsets.size(), 49u);
+    EXPECT_DOUBLE_EQ(offsets.front().x(), -0.3);
+    EXPECT_DOUBLE_EQ(offsets.front().y(), -0.3);
+    EXPECT_EQ(offsets.front().z(), 0.0);
+    EXPECT_NEAR(offsets.back().x(), -0.3 + 6.0 * 0.6 / 7.0, 1e-12);
+    EXPECT_NEAR(offsets.back().y(), -0.3 + 6.0 * 0.6 / 7.0, 1e-12);
+    for (const Eigen::Vector3d& o : offsets) {
+        EXPECT_EQ(o.z(), 0.0);
+    }
+    // A zero box: the line itself.
+    EXPECT_EQ(lattice.boxOffsets(Eigen::Vector3d::Zero()).size(), 1u);
+
+    // A free slab in the voxel layer of the flight plane: z = 1.2 m lies in
+    // [1.1, 1.2) (1.2 / 0.1 rounds below 12).
+    EXPECT_EQ(empty.keyOf(Eigen::Vector3d(0.0, 0.0, 1.2)).z, 11);
+    const auto slab = [](int occupied_j, bool unknown) {
+        HelixOccupancy g;
+        setFreeBox(g, -10, 30, -10, 10, 11, 11);
+        if (occupied_j != 999) {
+            const HelixVoxelKey key{7, occupied_j, 11};
+            HelixOccupancy fresh;
+            for (const auto& kv : g.voxels()) {
+                if (kv.first == key) {
+                    continue;
+                }
+                const Eigen::Vector3d c = hesfm::helixVoxelCenter(kv.first, kRes);
+                fresh.integrateRay(c, c, false);
+            }
+            if (!unknown) {
+                setOccupied(fresh, 7, occupied_j, 11);
+            }
+            return fresh;
+        }
+        return g;
+    };
+    const Eigen::Vector3d start(0.05, 0.0, 1.2);
+    const Eigen::Vector3d end(1.55, 0.0, 1.2);
+    const Eigen::Vector3d box(0.6, 0.6, 0.0);
+    {
+        const HelixOccupancy g = slab(999, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kFree);
+        // Out of the slab: the layer above is unknown, a box with height fails.
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, Eigen::Vector3d(0.6, 0.6, 0.2)),
+                  CellStatus::kUnknown);
+    }
+    // An obstacle at x in [0.7, 0.8) and y in [0.2, 0.3): inside the box.
+    {
+        const HelixOccupancy g = slab(2, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kOccupied);
+        EXPECT_EQ(m.getLineStatus(start, end), CellStatus::kFree);  // the centre line misses it
+    }
+    {
+        const HelixOccupancy g = slab(-3, false);  // y in [-0.3, -0.2)
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kOccupied);
+    }
+    {
+        const HelixOccupancy g = slab(-3, true);  // the same voxel unknown
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kUnknown);
+    }
+    // Outside the swept lattice: y in [0.3, 0.4) and [-0.4, -0.3).
+    for (int j : {3, -4}) {
+        const HelixOccupancy g = slab(j, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kFree) << "j " << j;
+    }
+}
+
+// =============================================================================
+// Node gain
+// =============================================================================
+
+TEST(NbvpGain, CountsVisibleUnknownLatticePointsTimesTheVoxelVolume) {
+    // The node sits on a voxel centre and the range is a multiple of the
+    // resolution, so the gain lattice is the voxel centres: every unknown
+    // voxel in view counts once, 0.001 m^3.
+    const nbvInspection::StateVec node(0.05, 0.05, 1.25, 0.0);
+    // Everything within 2.5 m is known free except the block B: x [1.0,
+    // 1.3), y [-0.2, 0.2), z [1.0, 1.2), 24 voxels, 5 to 12 deg below the
+    // horizon in front of the camera.
+    const auto isB = [](int i, int j, int k) {
+        return i >= 10 && i <= 12 && j >= -2 && j <= 1 && k >= 10 && k <= 11;
+    };
+    const auto isShell = [](int i, int j, int k) {  // x [0.5, 0.6) in front of B
+        return i == 5 && j >= -2 && j <= 1 && k >= 10 && k <= 11;
+    };
+    const auto build = [&](bool shell, bool wall) {
+        HelixOccupancy g;
+        for (int i = -25; i <= 25; ++i) {
+            for (int j = -25; j <= 25; ++j) {
+                for (int k = -13; k <= 37; ++k) {
+                    if (isB(i, j, k) || (shell && isShell(i, j, k))) {
+                        continue;
+                    }
+                    if (wall && i == 5) {
+                        setOccupied(g, i, j, k);
+                    } else {
+                        setFree(g, i, j, k);
+                    }
+                }
+            }
+        }
+        return g;
+    };
+    const auto gainOf = [&](const HelixOccupancy& g, const nbvInspection::StateVec& s,
+                            double range) {
+        nbvInspection::Params p = platformParams(range);
+        p.minZ_ = -10.0;  // keep the lattice on the voxel centres in z too
+        p.maxZ_ = 10.0;
+        const HelixNbvpMap map(g);
+        nbvInspection::RrtTree tree;
+        tree.setParams(p);
+        tree.setMap(&map);
+        return tree.gain(s);
+    };
+    const HelixOccupancy plain = build(false, false);
+    EXPECT_NEAR(gainOf(plain, node, 2.0), 24 * 1e-3, 1e-12);
+    // Range 1.2 m: the layer i = 12 (1.2 m ahead, 0.1 m or more off the
+    // axis) is out of range, 16 voxels are left.
+    EXPECT_NEAR(gainOf(plain, node, 1.2), 16 * 1e-3, 1e-12);
+    // Turned away: nothing unknown in view.
+    nbvInspection::StateVec back = node;
+    back[3] = kPi;
+    EXPECT_NEAR(gainOf(plain, back, 2.0), 0.0, 1e-12);
+    // An unknown shell in front of B counts itself and hides nothing.
+    const HelixOccupancy shell = build(true, false);
+    EXPECT_NEAR(gainOf(shell, node, 2.0), (24 + 8) * 1e-3, 1e-12);
+    // An occupied wall at x [0.5, 0.6) hides B: no gain.
+    const HelixOccupancy wall = build(false, true);
+    EXPECT_NEAR(gainOf(wall, node, 2.0), 0.0, 1e-12);
+}
+
+// =============================================================================
+// Planner loop
+// =============================================================================
+
+namespace {
+
+/// The flight layer [1.1, 1.2) free over x, y in [-1.0, 3.0) x [-1.0, 1.0),
+/// everything else unknown.
+HelixOccupancy corridorSlab() {
+    HelixOccupancy g;
+    setFreeBox(g, -10, 29, -10, 9, 11, 11);
+    return g;
+}
+
+nbvInspection::Params loopParams() {
+    nbvInspection::Params p = platformParams(1.5);
+    return p;
+}
+
+}  // namespace
+
+TEST(NbvpPlanner, SameSeedSameTreesAndGoals) {
+    const HelixOccupancy g = corridorSlab();
+    const HelixNbvpMap map(g);
+    const auto run = [&](uint64_t seed) {
+        nbvInspection::Planner planner(loopParams());
+        TestRandom random(seed);
+        std::vector<nbvInspection::PlanResult> out;
+        nbvInspection::StateVec root(0.0, 0.0, 1.2, 0.3);
+        for (int c = 0; c < 3; ++c) {
+            out.push_back(planner.plan(map, random, root));
+            if (out.back().path.size() >= 2) {
+                root = out.back().path.back();
+            }
+        }
+        return out;
+    };
+    const std::vector<nbvInspection::PlanResult> a = run(3);
+    const std::vector<nbvInspection::PlanResult> b = run(3);
+    const std::vector<nbvInspection::PlanResult> c = run(4);
+    ASSERT_EQ(a.size(), b.size());
+    bool differs = false;
+    for (std::size_t n = 0; n < a.size(); ++n) {
+        EXPECT_EQ(a[n].outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+        EXPECT_EQ(a[n].outcome, b[n].outcome);
+        EXPECT_EQ(a[n].loop_count, b[n].loop_count);
+        EXPECT_EQ(a[n].nodes, b[n].nodes);
+        EXPECT_EQ(a[n].best_gain, b[n].best_gain);
+        EXPECT_EQ(a[n].stats.gain_evaluations, b[n].stats.gain_evaluations);
+        ASSERT_EQ(a[n].path.size(), 2u);
+        ASSERT_EQ(b[n].path.size(), 2u);
+        EXPECT_TRUE(a[n].path[1] == b[n].path[1]);
+        // The first edge: from the root, at most extension_range, in the plane.
+        EXPECT_NEAR(a[n].path[1][2], 1.2, 1e-12);
+        EXPECT_LE((a[n].path[1].head<2>() - a[n].path[0].head<2>()).norm(), 1.0 + 1e-9);
+        EXPECT_GE(a[n].nodes, 15);
+        EXPECT_GT(a[n].best_gain, 0.0);
+        differs = differs || !(c[n].path.size() == 2 && c[n].path[1] == a[n].path[1]);
+    }
+    EXPECT_TRUE(differs);  // another seed, another tree
+    // The second cycle re-inserts the remembered branch.
+    EXPECT_GT(a[1].stats.memory_offered + a[2].stats.memory_offered, 0);
+}
+
+TEST(NbvpPlanner, NoGainForMoreThanTheCutoffEndsTheExploration) {
+    // Everything within the gain range of the box is known free.
+    HelixOccupancy g;
+    setFreeBox(g, -35, 34, -35, 34, 0, 24);
+    nbvInspection::Params p = platformParams(1.0);
+    p.minX_ = -2.0;
+    p.maxX_ = 2.0;
+    p.minY_ = -2.0;
+    p.maxY_ = 2.0;
+    p.minZ_ = 0.0;
+    p.maxZ_ = 2.5;
+    nbvInspection::Planner planner(p);
+    const HelixNbvpMap map(g);
+    TestRandom random(1);
+    const nbvInspection::StateVec root(0.0, 0.0, 1.2, 0.0);
+    const nbvInspection::PlanResult done = planner.plan(map, random, root);
+    EXPECT_EQ(done.outcome, nbvInspection::PlanOutcome::NO_GAIN_DONE);
+    EXPECT_EQ(done.nodes, 201);  // the first count above cuttoffIterations
+    EXPECT_TRUE(done.path.empty());
+    EXPECT_TRUE(planner.finished());
+    const nbvInspection::PlanResult after = planner.plan(map, random, root);
+    EXPECT_EQ(after.outcome, nbvInspection::PlanOutcome::FINISHED);
+    EXPECT_TRUE(after.path.empty());
+}
+
+TEST(NbvpPlanner, TooManyFailedIterationsGoBackToThePreviousPoint) {
+    // Unknown all around a root in a closed cell: every edge is refused.
+    HelixOccupancy closed;
+    setFree(closed, 0, 0, 11);
+    const HelixNbvpMap closed_map(closed);
+    {
+        nbvInspection::Planner planner(loopParams());
+        TestRandom random(2);
+        const nbvInspection::PlanResult r =
+            planner.plan(closed_map, random, nbvInspection::StateVec(0.05, 0.05, 1.2, 0.0));
+        EXPECT_EQ(r.outcome, nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+        EXPECT_EQ(r.loop_count, 1001);  // the first count above 1000 (0 + 1)
+        EXPECT_EQ(r.nodes, 0);
+        EXPECT_EQ(r.stats.edges_free, 0);
+        EXPECT_EQ(r.stats.edges_unknown, 1001);
+        EXPECT_FALSE(planner.finished());
+    }
+    // After one edge from A, a closed map sends the robot back to A.
+    const HelixOccupancy open = corridorSlab();
+    const HelixNbvpMap open_map(open);
+    nbvInspection::Planner planner(loopParams());
+    TestRandom random(2);
+    const nbvInspection::StateVec a(0.0, 0.0, 1.2, 0.5);
+    const nbvInspection::PlanResult first = planner.plan(open_map, random, a);
+    ASSERT_EQ(first.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    ASSERT_EQ(first.path.size(), 2u);
+    const nbvInspection::StateVec b = first.path.back();
+    const nbvInspection::PlanResult back = planner.plan(closed_map, random, b);
+    EXPECT_EQ(back.outcome, nbvInspection::PlanOutcome::PATH_BACK);
+    ASSERT_EQ(back.path.size(), 2u);
+    EXPECT_TRUE(back.path[0] == b);
+    EXPECT_TRUE(back.path[1] == a);
+    // The history is used up.
+    const nbvInspection::PlanResult again = planner.plan(closed_map, random, a);
+    EXPECT_EQ(again.outcome, nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+}
+
+TEST(NbvpPlanner, WholeBranchReturnsTheBranchToTheBestNode) {
+    const HelixOccupancy g = corridorSlab();
+    const HelixNbvpMap map(g);
+    nbvInspection::Planner planner(loopParams());
+    TestRandom random(8);
+    const nbvInspection::StateVec root(0.0, 0.0, 1.2, 0.0);
+    const nbvInspection::PlanResult r = planner.plan(map, random, root, true);
+    ASSERT_EQ(r.outcome, nbvInspection::PlanOutcome::BEST_BRANCH);
+    ASSERT_GE(r.path.size(), 2u);
+    EXPECT_EQ(static_cast<int>(r.path.size()), r.best_depth + 1);
+    EXPECT_TRUE(r.path.front() == root);
+    for (std::size_t n = 1; n < r.path.size(); ++n) {
+        EXPECT_LE((r.path[n].head<3>() - r.path[n - 1].head<3>()).norm(), 1.0 + 1e-9);
+    }
+    EXPECT_TRUE(planner.tree().bestBranchMemory().empty());
+}
+
+// =============================================================================
+// Policy
+// =============================================================================
+
+TEST(NbvpPolicy, RegisteredWithItsParameters) {
+    const std::vector<std::string> names = policyNames();
+    EXPECT_NE(std::find(names.begin(), names.end(), "nbvp"), names.end());
+    const SimConfig config = defaultSimConfig();
+    PolicyOptions options;
+    options.config = &config;
+    std::string error;
+    std::unique_ptr<Policy> policy = makePolicy("nbvp", options, &error);
+    ASSERT_TRUE(policy) << error;
+    EXPECT_EQ(policy->name(), "nbvp");
+    const NbvpPolicy* nbvp = dynamic_cast<const NbvpPolicy*>(policy.get());
+    ASSERT_NE(nbvp, nullptr);
+    EXPECT_DOUBLE_EQ(nbvp->config().gain_range, 4.5);
+    EXPECT_DOUBLE_EQ(nbvp->config().lambda, 0.5);
+    EXPECT_DOUBLE_EQ(nbvp->config().extension_range, 1.0);
+    EXPECT_DOUBLE_EQ(nbvp->config().bbx_z, 0.0);
+    EXPECT_DOUBLE_EQ(nbvp->config().margin_xy, config.bounds_margin_xy);
+    EXPECT_DOUBLE_EQ(nbvp->config().cam_pitch_deg, config.camera.mount_pitch_deg);
+
+    options.params = {{"gain_range", "3.0"}, {"whole_branch", "true"}, {"cutoff_iterations", "50"}};
+    policy = makePolicy("nbvp", options, &error);
+    ASSERT_TRUE(policy) << error;
+    nbvp = dynamic_cast<const NbvpPolicy*>(policy.get());
+    EXPECT_DOUBLE_EQ(nbvp->config().gain_range, 3.0);
+    EXPECT_TRUE(nbvp->config().whole_branch);
+    EXPECT_EQ(nbvp->config().cutoff_iterations, 50);
+    for (const auto& bad : std::vector<std::pair<std::string, std::string> >{
+             {"gain_range", "-1"}, {"lambda", "x"}, {"initial_iterations", "1.5"},
+             {"whole_branch", "yes"}, {"unknown_key", "1"}, {"bbx_z", "4"}}) {
+        options.params = {{bad.first, bad.second}};
+        error.clear();
+        EXPECT_FALSE(makePolicy("nbvp", options, &error)) << bad.first << "=" << bad.second;
+        EXPECT_NE(error.find("nbvp"), std::string::npos);
+    }
+    // No free-space layer: no goal, and the cycle log says why.
+    NbvpPolicy alone;
+    PolicyInput input;
+    SimRng rng(1);
+    input.rng = &rng;
+    EXPECT_TRUE(alone.plan(input).empty());
+    EXPECT_NE(alone.cycleJson().find("\"outcome\": \"no_map\""), std::string::npos);
+    EXPECT_NE(alone.cycleJson().find("no free-space layer"), std::string::npos);
+}
+
+// =============================================================================
+// One episode on the level_easy world
+// =============================================================================
+
+namespace {
+
+std::string dataDir(const char* variable, const std::string& fallback) {
+    const char* value = std::getenv(variable);
+    if (value != nullptr && value[0] != '\0') {
+        return value;
+    }
+    const char* home = std::getenv("HOME");
+    return home != nullptr ? std::string(home) + "/" + fallback : fallback;
+}
+
+}  // namespace
+
+TEST(NbvpEpisode, LeavesTheStartOnLevelEasy) {
+    const std::string root = dataDir("HELIX_SIM_LEVELS_ROOT", "hesfm_runs/helix_sim/levels_root");
+    const std::string cache =
+        dataDir("HELIX_SIM_LEVELS_CACHE", "hesfm_runs/helix_sim/levels_cache");
+    const std::string scan = "level_easy";
+    if (!exists(cache + "/" + scan + "/nav.bin") || !exists(root + "/scans/" + scan)) {
+        GTEST_SKIP() << "no " << scan << " under " << root << " and " << cache
+                     << " (HELIX_SIM_LEVELS_ROOT, HELIX_SIM_LEVELS_CACHE)";
+    }
+    std::string error;
+    SimConfig config;
+    ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet_time.yaml"), config, &error))
+        << error;
+    // The start panorama ends at 11.2 s, a 1 m edge takes about 3.4 s.
+    config.budget_time_s = 20.0;
+    ASSERT_EQ(checkBudgetsAndClock(config), "");
+    LayersConfig layers_config;
+    ASSERT_TRUE(layersConfigFrom(config, layers_config, &error)) << error;
+
+    StartSet starts;
+    ASSERT_TRUE(readStartsYaml(cache + "/" + scan + "/starts.yaml", starts, &error)) << error;
+    ASSERT_FALSE(starts.starts.empty());
+    const StartPose& s0 = starts.starts.front();
+
+    SceneLoadOptions load;
+    load.scannet_root = root;
+    load.scan = scan;
+    Scene scene;
+    ASSERT_TRUE(loadScanNetScene(load, scene, &error)) << error;
+    Bvh bvh;
+    bvh.build(scene.vertices, scene.faces);
+    std::unique_ptr<SemanticModel> model = makeSemanticModel(config.semantic, &error, &scene);
+    ASSERT_TRUE(model) << error;
+    MapperSettings mapper;
+    ASSERT_TRUE(loadMapperSettings(config.base_config_path, config.mapper_overrides,
+                                   model->numClasses(), mapper, &error))
+        << error;
+    VoxelSet voxels;
+    NavGrid grid;
+    ASSERT_TRUE(readVoxels(cache + "/" + scan + "/voxels.bin", voxels, &error)) << error;
+    ASSERT_TRUE(readNavGrid(cache + "/" + scan + "/nav.bin", grid, &error)) << error;
+
+    ExecutorConfig exec = executorConfigFrom(config);
+    exec.wall_clock_cap_s = 0.0;
+    RobotPose start;
+    start.x = s0.x;
+    start.y = s0.y;
+    start.z = exec.z_flight;
+    start.yaw = s0.yaw;
+    const Renderer renderer(scene, bvh, config.camera);
+    const MapBounds bounds =
+        startCentredBounds(Eigen::Vector3d(start.x, start.y, start.z), config.bounds_margin_xy,
+                           config.bounds_z_min, config.bounds_z_max, mapper.config.map.resolution);
+    Episode episode(config, mapper, scene, voxels, *model, bounds, 1);
+    SimLayers layers(layers_config, episodeSeed(scan, s0.id, 1, "drift"), &scene);
+    episode.addObserver(&layers);
+    PolicyOptions options;
+    options.config = &config;
+    std::unique_ptr<Policy> policy = makePolicy("nbvp", options, &error);
+    ASSERT_TRUE(policy) << error;
+    Executor executor(exec, grid, episode, renderer, *policy,
+                      SimRng(episodeSeed(scan, s0.id, 1, "policy")));
+    executor.setPoseEstimator(&layers);
+    executor.setPlanningLayers(&layers);
+    const ExecutorStats stats = executor.run(start);
+
+    EXPECT_GT(stats.goals_executed, 0);
+    EXPECT_GT(stats.path_length, 0.9);
+    double farthest = 0.0;
+    for (const StepRecord& r : episode.steps()) {
+        farthest = std::max(farthest, std::hypot(r.position.x() - start.x, r.position.y() - start.y));
+    }
+    EXPECT_GT(farthest, 0.9);
+    int edges = 0;
+    for (const CycleRecord& c : executor.cycles()) {
+        edges += c.policy_json.find("\"outcome\": \"best_edge\"") != std::string::npos ? 1 : 0;
+    }
+    EXPECT_GT(edges, 0);
+}
+
+int main(int argc, char** argv) {
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

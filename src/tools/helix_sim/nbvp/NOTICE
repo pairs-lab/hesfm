@@ -1,0 +1,119 @@
+NBVP port of the HELIX teleport simulator
+=========================================
+
+This folder holds a modified version of the receding-horizon next-best-view
+planner (NBVP):
+
+  Copyright 2015 Andreas Bircher, ASL, ETH Zurich, Switzerland
+  Licensed under the Apache License, Version 2.0 (see LICENSE here).
+  Upstream: https://github.com/ethz-asl/nbvplanner
+  Commit:   5c07657af18f967d7049d187db0607024746a42c (2017-07-26)
+  Paper:    A. Bircher, M. Kamel, K. Alexis, H. Oleynikova, R. Siegwart,
+            "Receding Horizon "Next-Best-View" Planner for 3D Exploration",
+            ICRA 2016, pp. 1462-1468.
+
+Files of this folder
+  nbvp_planner.h    MODIFIED. Made from nbvplanner/include/nbvplanner/tree.h,
+                    tree.hpp, rrt.h and nbvp.hpp.
+  nbvp_planner.cpp  MODIFIED. Made from nbvplanner/src/rrt.cpp (iterate,
+                    initialize, getBestEdge, gain, getPathBackToPrevious,
+                    memorizeBestBranch, clear), include/nbvplanner/tree.hpp
+                    (gainFound, getCounter) and include/nbvplanner/nbvp.hpp
+                    (FOV normals lines 64-89, planner loop lines 160-219,
+                    defaults lines 222-405).
+  upstream/         NOT MODIFIED. Copies of the upstream files the port was
+                    made from, for reference (not compiled): rrt.cpp, rrt.h,
+                    tree.h, tree.hpp, nbvp.hpp, and exploration.yaml
+                    (interface_nbvp_rotors/resource/exploration.yaml).
+  LICENSE           The Apache License, Version 2.0.
+  NOTICE            This file.
+
+Outside this folder, under the BSD-3-Clause license of the hesfm package:
+  ../nbvp_map.h, ../nbvp_map.cpp        the map adapter over HelixOccupancy
+  ../nbvp_policy.h, ../nbvp_policy.cpp  the policy wrapper (registry "nbvp")
+  test/test_helix_nbvp.cpp              the unit tests
+
+Changes against upstream (each one is also marked MODIFIED in the code)
+  1. No ROS: tf, markers, logging files, the planner service, the pose and
+     point-cloud callbacks are removed. Planner::plan() is the body of
+     plannerCallback and returns the path instead of a service response.
+  2. The map is an interface (MapInterface) instead of
+     volumetric_mapping::OctomapManager; the simulator implements it over its
+     own free-space grid (../nbvp_map.h).
+  3. Random numbers come from an interface (RandomSource, the episode's seeded
+     stream) instead of rand() / RAND_MAX.
+  4. Sampling: upstream samples a sphere of radius = the box diagonal around
+     the root and rejects samples outside the box shrunk by half the robot box
+     (softBounds false, the default). With the root in the box the kept
+     samples are uniform over the shrunk box; they are drawn there directly.
+  5. Planar tree (new option, on in the simulator): samples, nodes and edges
+     have z = the flight height; the gain stays 3D.
+  6. Nearest node: an exact linear search instead of the kdtree library (same
+     node; an exact tie goes to the node inserted first). Yaw is not part of
+     the distance, as in the 3D kd-tree.
+  7. The tree is a vector of nodes with parent and child indices instead of
+     owning pointers.
+  8. Root: always the executed pose given by the caller. Upstream (exact_root
+     true) roots each tree at the planned end of the last edge, which is stale
+     after a path back (it is not updated there) and differs from the pose
+     when the executor snaps or cuts a move.
+  9. getBestEdge and getPathBackToPrevious return the two end states instead
+     of the poses samplePath interpolates between them (the simulator's
+     executor makes the motion).
+ 10. Gain: only unknown voxels count (igUnmapped). The free, occupied,
+     probabilistic and mesh-area terms are 0 in the defaults and in
+     exploration.yaml and are not ported. The plane normals rotated by the
+     yaw are computed once per gain call instead of once per point (same
+     values).
+ 11. No multi-agent collision check (one robot) and no mesh inspection.
+ 12. The failed-iteration factor 1000 of the planner loop is a parameter
+     (maxFailedIterationsFactor_, default 1000).
+ 13. The camera lists of different lengths: the shortest length is used
+     (upstream resets to the default camera).
+ 14. A whole_branch variant (new, off by default): the planner returns the
+     whole best branch and remembers nothing.
+ 15. Diagnostics (new): TreeStats counters and read access to the tree.
+
+Third-party rules followed by the map adapter and the tests
+-----------------------------------------------------------
+../nbvp_map.cpp re-implements, on our grid, the rules of OctomapWorld
+(getCellStatusPoint, getLineStatus, getVisibility, and the offset loop of
+getLineStatusBoundingBox) of
+
+  volumetric_mapping, https://github.com/ethz-asl/volumetric_mapping,
+  commit f4f7ba585d3020bfe2d453a194f288225332ff33,
+  Copyright (c) 2015, Helen Oleynikova, ETH Zurich, Switzerland.
+  All rights reserved.
+
+and test/test_helix_nbvp.cpp transcribes OcTreeBaseImpl::computeRayKeys of
+
+  octomap, https://github.com/OctoMap/octomap,
+  commit 17c3faf5d78952605d76fe7fdc08b9bd0ad0ac5d,
+  Copyright (c) 2009-2013, K.M. Wurm and A. Hornung, University of Freiburg.
+  All rights reserved.
+
+Both are distributed under the BSD 3-Clause license:
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  * Neither the name of ETHZ-ASL (volumetric_mapping) / the University of
+    Freiburg (octomap) nor the names of its contributors may be used to
+    endorse or promote products derived from this software without specific
+    prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.

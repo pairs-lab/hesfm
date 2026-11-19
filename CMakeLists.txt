@@ -395,6 +395,9 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/helix_policy.cpp
   src/tools/helix_sim/baselines.cpp
   src/tools/helix_sim/ssmi_policy.cpp
+  src/tools/helix_sim/nbvp/nbvp_planner.cpp
+  src/tools/helix_sim/nbvp_map.cpp
+  src/tools/helix_sim/nbvp_policy.cpp
 )
 
 target_include_directories(hesfm_helix_sim PUBLIC
@@ -700,6 +703,18 @@ if(CATKIN_ENABLE_TESTING)
     ${GTEST_LIBRARIES}
   )
   target_compile_definitions(test_helix_time PRIVATE
+    HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+
+  ## NBVP port (nbvp/, Apache-2.0): frustum, ray rules, box check, gain, loop
+  catkin_add_gtest(test_helix_nbvp test/test_helix_nbvp.cpp)
+  target_link_libraries(test_helix_nbvp
+    hesfm_helix_sim
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+  target_compile_definitions(test_helix_nbvp PRIVATE
     HELIX_SIM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   )
 endif()

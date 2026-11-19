@@ -40,8 +40,8 @@
  *                  the ablations abl_p4, abl_p3p4, abl_p2p3p4, abl_p1p2p3, abl_p1p2p4,
  *                  helix_entropy (all tiers, entropy as the uncertainty signal) and
  *                  helix_surface (helix_sim/helix_policy.h), the baselines
- *                  nearest_frontier, fuel_style (helix_sim/baselines.h) and
- *                  entropy_ig, and random.
+ *                  nearest_frontier, fuel_style (helix_sim/baselines.h),
+ *                  entropy_ig, nbvp (helix_sim/nbvp_policy.h), and random.
  *
  * The dataset root comes from --scannet-root or the environment variable
  * HELIX_SIM_SCANNET_ROOT, the cache root from --cache-root or HELIX_SIM_CACHE_ROOT.
@@ -1503,7 +1503,11 @@ int usageRun() {
         "                         release, cost=length|time, overlap=remove|keep,\n"
         "                         min_contour=, frontier_res=, band=, footprint=,\n"
         "                         goal_tolerance=, min_path=, rays=<h>x<v>, psi=, phi=,\n"
-        "                         ray_cutoff=, after=random|stop (default random)\n"
+        "                         ray_cutoff=, after=random|stop (default random).\n"
+        "                         nbvp (nbvp_policy.h): gain_range=, lambda=,\n"
+        "                         extension_range=, bbx_x=, bbx_y=, bbx_z=, overshoot=,\n"
+        "                         initial_iterations=, cutoff_iterations=, zero_gain=,\n"
+        "                         margin_xy=, z_min=, z_max=, whole_branch=true|false\n"
         "  --start-index <k>      start pose id in the frozen starts file (0)\n"
         "  --seed <n>             depth-noise seed, also seeds the policy stream (0)\n"
         "  --semantic <model>     oracle (M0, a ceiling) or bank (M2, real network evidence);\n"

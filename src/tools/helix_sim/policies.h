@@ -17,7 +17,8 @@
  *
  * Built in: random (here); helix_full, abl_p4, abl_p3p4, abl_p2p3p4,
  * abl_p1p2p3, helix_surface and entropy_ig (helix_policy.h);
- * nearest_frontier and fuel_style (baselines.h); ssmi (ssmi_policy.h).
+ * nearest_frontier and fuel_style (baselines.h); ssmi (ssmi_policy.h);
+ * nbvp (nbvp_policy.h).
  */
 
 #ifndef HESFM_HELIX_SIM_POLICIES_H
