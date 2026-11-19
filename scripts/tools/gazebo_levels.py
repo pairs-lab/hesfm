@@ -465,7 +465,9 @@ def route_targets(name: str, lay: dict, doors: List[dict], planner: Planner, clr
         return [front, tuple(dr["inside"]), front]
 
     start = lay["start"][:2]
-    if name == "easy":
+    # by layout family (single room: neither "end" nor "ring"; corridor: "end"; ring: "ring"), so that
+    # generated worlds (gazebo_world_gen.py) get the route of their family
+    if "end" not in lay and "ring" not in lay:
         # a tour of the room: farthest-point samples of the open cells (clearance >= 0.6 m)
         ok = np.argwhere(planner.ok & (clr >= 0.6))
         pts = [np.array(g.cell_of(*start))]
@@ -477,7 +479,7 @@ def route_targets(name: str, lay: dict, doors: List[dict], planner: Planner, clr
             k = int(np.argmin([np.hypot(*(q - tour[-1])) for q in rest]))
             tour.append(rest.pop(k))
         return [start] + [g.xy_of(*q) for q in tour[1:]] + [start]
-    if name == "medium":
+    if "end" in lay:
         out = [start]
         for dr in sorted(doors, key=lambda d: d["centre"][0]):
             out += visit(dr)
