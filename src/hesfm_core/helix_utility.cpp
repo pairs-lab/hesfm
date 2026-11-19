@@ -554,6 +554,42 @@ double HelixUtility::semanticNovelty(const RayStats& rays, const HelixMapView& m
     return clamp01(novelty_sum / static_cast<double>(rays.num_rays));
 }
 
+double HelixUtility::semanticNovelty(int num_rays, int num_unknown,
+                                     const std::vector<HelixNoveltyHit>& hits,
+                                     const std::vector<double>& repeat_discount,
+                                     const std::array<double, 256>& novelty) const {
+    // The loop of semanticNovelty() above, term for term: the tables hold the
+    // values repeatDiscount() and 1 - classFrequency() give.
+    if (num_rays <= 0) {
+        return 0.0;
+    }
+    double novelty_sum = static_cast<double>(num_unknown);
+    for (const HelixNoveltyHit& hit : hits) {
+        novelty_sum += repeat_discount[hit.num_obs] *
+                       novelty[static_cast<size_t>(static_cast<int>(hit.pred_class) + 128)];
+    }
+    return clamp01(novelty_sum / static_cast<double>(num_rays));
+}
+
+std::vector<double> HelixUtility::repeatDiscountTable() const {
+    std::vector<double> table(65536);
+    for (size_t n = 0; n < table.size(); ++n) {
+        HelixCell cell;
+        cell.num_obs = static_cast<uint16_t>(n);
+        table[n] = repeatDiscount(cell);
+    }
+    return table;
+}
+
+std::array<double, 256> HelixUtility::noveltyTable(const HelixMapView& map) {
+    std::array<double, 256> table;
+    for (int cls = -128; cls < 128; ++cls) {
+        // An unclassified hit is maximally novel (as in semanticNovelty()).
+        table[static_cast<size_t>(cls + 128)] = (cls < 0) ? 1.0 : 1.0 - map.classFrequency(cls);
+    }
+    return table;
+}
+
 double HelixUtility::taskRelevance(const RayStats& rays) const {
     if (rays.hits.empty()) {
         return 0.0;
@@ -572,6 +608,10 @@ double HelixUtility::taskRelevance(const RayStats& rays) const {
 
 double HelixUtility::uncertaintyReduction(const RayStats& rays,
                                           const HelixMapView& map) const {
+    return uncertaintyReductionFrom(removableVacuity(rays), map);
+}
+
+double HelixUtility::removableVacuity(const RayStats& rays) const {
     // Each voxel is updated once per observation regardless of how many rays
     // hit it, so deduplicate the hit keys.
     std::set<std::tuple<int, int, int>> visited;
@@ -585,7 +625,11 @@ double HelixUtility::uncertaintyReduction(const RayStats& rays,
         removable_vacuity += std::max(
             static_cast<double>(hit.cell.vacuity) - config_.vacuity_min, 0.0);
     }
+    return removable_vacuity;
+}
 
+double HelixUtility::uncertaintyReductionFrom(double removable_vacuity,
+                                              const HelixMapView& map) const {
     const double reduction = (1.0 - config_.obs_decay) * removable_vacuity /
                              std::max(map.totalVacuity(), 1e-9);
     return clamp01(reduction);
@@ -703,6 +747,18 @@ double HelixUtility::collisionRisk(const HelixMapView& map,
                                    const Eigen::Vector3d& viewpoint_position,
                                    const Eigen::Vector3d& robot_position,
                                    const HelixOccupancy* occupancy) const {
+    const double rho_max = clearanceRisk(map, viewpoint_position, occupancy);
+    const double rho_path = approachRisk(map, viewpoint_position, robot_position, occupancy);
+    return combineRisk(rho_max, rho_path);
+}
+
+double HelixUtility::combineRisk(double clearance_risk, double approach_risk) {
+    return clamp01(0.7 * clearance_risk + 0.3 * approach_risk);
+}
+
+double HelixUtility::clearanceRisk(const HelixMapView& map,
+                                   const Eigen::Vector3d& viewpoint_position,
+                                   const HelixOccupancy* occupancy) const {
     const double resolution = map.resolution();
 
     // Maximum risk over the clearance ball at the viewpoint.
@@ -723,7 +779,13 @@ double HelixUtility::collisionRisk(const HelixMapView& map,
             }
         }
     }
+    return rho_max;
+}
 
+double HelixUtility::approachRisk(const HelixMapView& map,
+                                  const Eigen::Vector3d& viewpoint_position,
+                                  const Eigen::Vector3d& robot_position,
+                                  const HelixOccupancy* occupancy) const {
     // Mean risk along the straight approach segment, skipping the 10% of the
     // segment adjacent to each endpoint.
     constexpr int kPathSamples = 20;
@@ -735,9 +797,7 @@ double HelixUtility::collisionRisk(const HelixMapView& map,
             robot_position + s * (viewpoint_position - robot_position);
         rho_path_sum += pointRisk(map, sample, occupancy);
     }
-    const double rho_path = rho_path_sum / static_cast<double>(kPathSamples);
-
-    return clamp01(0.7 * rho_max + 0.3 * rho_path);
+    return rho_path_sum / static_cast<double>(kPathSamples);
 }
 
 double HelixUtility::costmap3D(const HelixMapView& map,
@@ -827,17 +887,52 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
         terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
     }
     terms.time = motionTime(viewpoint, robot_pose);
-
-    const HelixWeights& w = config_.weights;
-    terms.total = w.w_ig * terms.ig +
-                  w.w_sn * terms.sn +
-                  w.w_tr * terms.tr +
-                  w.w_ur * terms.ur -
-                  w.w_mc * terms.mc -
-                  w.w_risk * terms.risk -
-                  w.w_3d * terms.c3d;
+    terms.total = weightedTotal(terms);
 
     return terms;
+}
+
+HelixTerms HelixUtility::evaluateWithFrames(const HelixMapView& map,
+                                            const Eigen::Isometry3d& viewpoint,
+                                            const Eigen::Isometry3d& robot_pose,
+                                            const HelixOccupancy* occupancy,
+                                            const HelixEvalOptions& options,
+                                            const std::vector<RayStats>& frames) const {
+    // The path branch of evaluate() with its ray casts done by the caller;
+    // the last frame is the viewpoint's.
+    HelixTerms terms;
+    if (frames.empty()) {
+        return terms;
+    }
+    const RayStats& rays = frames.back();
+    terms.frames = static_cast<int>(frames.size());
+    terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown);
+    terms.sn = semanticNovelty(rays, map);
+    terms.tr = taskRelevance(rays);
+    terms.ur = uncertaintyReduction(rays, map);
+    terms.mc = motionCost(viewpoint, robot_pose);
+    if (options.have_point_costs) {
+        terms.risk = options.risk;
+        terms.c3d = options.c3d;
+    } else {
+        terms.risk = collisionRisk(map, viewpoint.translation(), robot_pose.translation(),
+                                   occupancy);
+        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
+    }
+    terms.time = motionTime(viewpoint, robot_pose);
+    terms.total = weightedTotal(terms);
+    return terms;
+}
+
+double HelixUtility::weightedTotal(const HelixTerms& terms) const {
+    const HelixWeights& w = config_.weights;
+    return w.w_ig * terms.ig +
+           w.w_sn * terms.sn +
+           w.w_tr * terms.tr +
+           w.w_ur * terms.ur -
+           w.w_mc * terms.mc -
+           w.w_risk * terms.risk -
+           w.w_3d * terms.c3d;
 }
 
 double HelixUtility::relevanceOf(int cls) const {

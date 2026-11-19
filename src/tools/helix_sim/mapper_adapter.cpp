@@ -568,8 +568,19 @@ InsertStats MapperAdapter::insert(const MapperFrame& frame) {
             ++frames;
         }
         view_masks_[key] |= (1u << hesfm::helixViewBin(sensor, centre));
+        changed_cells_.push_back(centre);
     }
     return stats;
+}
+
+void MapperAdapter::takeChangedCells(std::vector<Eigen::Vector3d>& out) {
+    out.insert(out.end(), changed_cells_.begin(), changed_cells_.end());
+    changed_cells_.clear();
+}
+
+bool MapperAdapter::mayHavePruned() const {
+    const std::size_t limit = settings_.config.map.max_cells;
+    return limit > 0 && numCells() >= limit;
 }
 
 uint32_t MapperAdapter::viewMask(const MapSnapshot::Key& key) const {

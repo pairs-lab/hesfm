@@ -515,7 +515,11 @@ std::string cycleJson(const CycleRecord& r) {
     }
     o << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
       << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"select\": " << fixed(r.ms_select, 3)
-      << ", \"frames\": " << fixed(r.ms_frames, 3) << "}}}";
+      << ", \"frames\": " << fixed(r.ms_frames, 3) << "}";
+    if (!r.policy_volatile_json.empty()) {
+        o << ", \"policy\": " << r.policy_volatile_json;
+    }
+    o << "}}";
     return o.str();
 }
 
@@ -752,6 +756,9 @@ ExecutorStats Executor::run(const RobotPose& start) {
         input.remaining_steps = config_.budget_steps - step + 1;
         input.rng = &rng_;
         input.extra = layers_ != nullptr ? layers_->beforePlan(input) : extra_;
+        // The frames since the previous plan (the start panorama for step 1).
+        const MapChanges changes = episode_.takeChanges();
+        input.changes = &changes;
         t0 = Clock::now();
         const std::vector<Goal> goals = policy_.plan(input);
         rec.ms_plan = msSince(t0);
@@ -899,6 +906,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
         policy_.onCycle(feedback);
 
         rec.policy_json = policy_.cycleJson();
+        rec.policy_volatile_json = policy_.cycleVolatileJson();
         if (layers_ != nullptr) {
             rec.layers_json = layers_->cycleJson();
         }

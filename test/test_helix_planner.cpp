@@ -13,6 +13,7 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -21,6 +22,10 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 using namespace hesfm;
 
@@ -2591,6 +2596,436 @@ TEST(HelixPlannerLattice, UnknownSpaceThatWasLookedAtCountsLess) {
     }
     planner.reset();
     EXPECT_EQ(planner.unknownMemory().size(), 0u);
+}
+
+// =============================================================================
+// Lattice cache and parallel scoring: the same goals, faster
+// =============================================================================
+
+namespace {
+
+/// Everything a lattice goal carries, bit for bit.
+bool sameLatticeGoal(const HelixCandidate& a, const HelixCandidate& b) {
+    const auto samePoints = [](const std::vector<Eigen::Vector3d>& x,
+                               const std::vector<Eigen::Vector3d>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (x[i] != y[i]) return false;
+        }
+        return true;
+    };
+    bool same_paths = a.path_poses.size() == b.path_poses.size();
+    for (size_t i = 0; same_paths && i < a.path_poses.size(); ++i) {
+        same_paths = a.path_poses[i].matrix() == b.path_poses[i].matrix();
+    }
+    return sameCandidate(a, b) && a.terms.ig_unknown == b.terms.ig_unknown &&
+           a.terms.time == b.terms.time && a.terms.frames == b.terms.frames &&
+           a.group == b.group && a.lattice == b.lattice && a.preferred == b.preferred &&
+           samePoints(a.unknown_points, b.unknown_points) && same_paths;
+}
+
+::testing::AssertionResult sameGoals(const std::vector<HelixCandidate>& a,
+                                     const std::vector<HelixCandidate>& b) {
+    if (a.size() != b.size()) {
+        return ::testing::AssertionFailure() << "sizes " << a.size() << " vs " << b.size();
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!sameLatticeGoal(a[i], b[i])) {
+            return ::testing::AssertionFailure()
+                   << "goal " << i << ": score " << a[i].score << " vs " << b[i].score
+                   << ", ig " << a[i].terms.ig << " vs " << b[i].terms.ig << ", sn "
+                   << a[i].terms.sn << " vs " << b[i].terms.sn;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+/// The counters a cycle log carries (the cache counters and timings excepted).
+::testing::AssertionResult sameStats(const HelixPlanStats& a, const HelixPlanStats& b) {
+    for (size_t t = 0; t < a.tiers.size(); ++t) {
+        const HelixTierStats& x = a.tiers[t];
+        const HelixTierStats& y = b.tiers[t];
+        if (x.generated != y.generated || x.valid != y.valid ||
+            x.rejected_invalid != y.rejected_invalid || x.rejected_risk != y.rejected_risk ||
+            x.rejected_nonfinite != y.rejected_nonfinite ||
+            x.rejected_at_robot != y.rejected_at_robot || x.proposed != y.proposed ||
+            x.rejected_duplicate != y.rejected_duplicate || x.returned != y.returned) {
+            return ::testing::AssertionFailure() << "tier " << t;
+        }
+    }
+    if (a.num_lattice_positions != b.num_lattice_positions ||
+        a.num_lattice_blocked != b.num_lattice_blocked ||
+        a.num_lattice_refined != b.num_lattice_refined || a.lattice_used != b.lattice_used) {
+        return ::testing::AssertionFailure() << "lattice counters";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+/// A 16 m x 4 m hall, x in [-8, 8], y in [-2, 2], z in [0, 2.4], carved from
+/// five points along its axis, with its shell in the map view (0.1 m). A door
+/// in the east wall (|y| < 0.6, z < 2) opens to unknown space.
+struct Hall {
+    HelixMapView view{0.1};
+    HelixOccupancy occ;
+    Eigen::Isometry3d robot = poseAt(0.05, 0.05, kRobotZ);
+
+    Hall() {
+        const double hx = 8.0, hy = 2.0, height = 2.4, skin = 1e-3, spacing = 0.1;
+        std::vector<Eigen::Vector3d> hits;
+        for (double u = -hx + 0.5 * spacing; u < hx; u += spacing) {
+            for (double z = 0.5 * spacing; z < height; z += spacing) {
+                hits.emplace_back(u, hy + skin, z);
+                hits.emplace_back(u, -hy - skin, z);
+            }
+            for (double v = -hy + 0.5 * spacing; v < hy; v += spacing) {
+                hits.emplace_back(u, v, -skin);
+                hits.emplace_back(u, v, height + skin);
+            }
+        }
+        for (double v = -hy + 0.5 * spacing; v < hy; v += spacing) {
+            for (double z = 0.5 * spacing; z < height; z += spacing) {
+                if (!(std::fabs(v) < 0.6 && z < 2.0)) {
+                    hits.emplace_back(hx + skin, v, z);  // east wall, but the door
+                }
+                hits.emplace_back(-hx - skin, v, z);
+            }
+        }
+        for (double x : {-6.0, -3.0, 0.0, 3.0, 6.0}) {
+            occ.integrateScan(Eigen::Vector3d(x + 0.05, 0.05, kRobotZ), hits, {}, 4.5);
+        }
+        std::vector<std::pair<HelixVoxelKey, HelixCell>> cells;
+        const HelixCell wall = makeCell(0, 0.3f, 100);
+        const HelixCell floor = makeCell(1, 0.2f, 0);
+        for (int a = -80; a <= 79; ++a) {
+            for (int iz = 0; iz <= 23; ++iz) {
+                cells.emplace_back(key(a, 20, iz), wall);
+                cells.emplace_back(key(a, -21, iz), wall);
+            }
+            for (int b = -20; b <= 19; ++b) {
+                cells.emplace_back(key(a, b, -1), floor);
+            }
+        }
+        for (int b = -20; b <= 19; ++b) {
+            for (int iz = 0; iz <= 23; ++iz) {
+                if (!(b >= -6 && b <= 5 && iz <= 19)) {
+                    cells.emplace_back(key(80, b, iz), wall);
+                }
+                cells.emplace_back(key(-81, b, iz), wall);
+            }
+        }
+        fill(view, cells);
+    }
+};
+
+/// The four corner rays of a pinhole frustum (87 x 58 deg, pitched 20 deg
+/// down) with the boresight at @p yaw, world frame.
+std::array<Eigen::Vector3d, 4> frustumCorners(double yaw) {
+    const Eigen::Matrix3d R = (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+                               Eigen::AngleAxisd(20.0 * M_PI / 180.0, Eigen::Vector3d::UnitY()))
+                                  .toRotationMatrix();
+    const double tw = std::tan(0.5 * 87.0 * M_PI / 180.0);
+    const double th = std::tan(0.5 * 58.0 * M_PI / 180.0);
+    return {{R * Eigen::Vector3d(1, tw, th).normalized(), R * Eigen::Vector3d(1, -tw, th).normalized(),
+             R * Eigen::Vector3d(1, tw, -th).normalized(), R * Eigen::Vector3d(1, -tw, -th).normalized()}};
+}
+
+/// One synthetic frame: rays inside the frustum change the free-space layer
+/// (returns at random ranges up to 4.5 m, some max-range rays), the map view
+/// gets cells at some returns and changed cells near them, and @p changes
+/// records it as the simulator would.
+void applyFrame(Hall& h, std::mt19937& rng, const Eigen::Vector3d& origin, double yaw,
+                HelixMapChanges& changes) {
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    const std::array<Eigen::Vector3d, 4> corners = frustumCorners(yaw);
+    std::vector<Eigen::Vector3d> hits, no_returns;
+    std::vector<Eigen::Vector3d> new_cells;
+    for (int i = 0; i < 60; ++i) {
+        // A convex combination of the corners: inside the cone.
+        Eigen::Vector4d wgt(unit(rng), unit(rng), unit(rng), unit(rng));
+        wgt /= wgt.sum();
+        Eigen::Vector3d d = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) d += wgt[k] * corners[k];
+        d.normalize();
+        if (unit(rng) < 0.2) {
+            no_returns.push_back(d);
+        } else {
+            const Eigen::Vector3d p = origin + (0.8 + 3.7 * unit(rng)) * d;
+            hits.push_back(p);
+            if (unit(rng) < 0.5) new_cells.push_back(p);
+        }
+    }
+    h.occ.integrateScan(origin, hits, no_returns, 4.5);
+    HelixMapChanges::Frame frame;
+    frame.origin = origin;
+    frame.corners = corners;
+    frame.range = 4.5;
+    changes.frames.push_back(frame);
+    // Map cells: new ones at returns, and existing ones within 0.4 m of them
+    // updated (a mapper kernel reaches past the frustum).
+    std::uniform_int_distribution<int> cls(0, 12);
+    for (const Eigen::Vector3d& p : new_cells) {
+        HelixCell c = makeCell(cls(rng), static_cast<float>(unit(rng)), unit(rng) < 0.3 ? 100 : 20);
+        c.num_obs = static_cast<uint16_t>(1 + cls(rng));
+        h.view.upsert(p, c);
+        changes.map_cells.push_back(h.view.centerOf(h.view.keyOf(p)));
+        const Eigen::Vector3d q = p + Eigen::Vector3d(0.4 * (unit(rng) - 0.5), 0.4, 0.0);
+        if (const HelixCell* old = h.view.at(q)) {
+            HelixCell changed = *old;
+            changed.num_obs = static_cast<uint16_t>(changed.num_obs + 1);
+            changed.vacuity = 0.5f * changed.vacuity;
+            h.view.upsert(q, changed);
+            changes.map_cells.push_back(h.view.centerOf(h.view.keyOf(q)));
+        }
+    }
+    h.view.finalize();
+}
+
+HelixPlannerConfig cacheTestConfig() {
+    HelixPlannerConfig c = latticeConfig();
+    c.max_goals = 10;
+    c.dedup_dist = 0.25;
+    c.utility.sensor.num_rays = 64;
+    c.utility.sensor.mount_pitch_down = 20.0 * M_PI / 180.0;
+    c.rate_utility = true;
+    c.utility.path_frame_period = 1.0;
+    c.unknown_decay = 0.5;
+    c.lattice_hit_weight = 0.15;
+    c.lattice_novelty = 0.1;
+    c.lattice_refine = 20;
+    return c;
+}
+
+}  // namespace
+
+TEST(HelixPlannerLatticeCache, OffByDefault) {
+    EXPECT_FALSE(HelixPlannerConfig().lattice_cache);
+    // Off, nothing is kept.
+    const Scene s = fullScene();
+    HelixPlanner planner(latticeConfig());
+    planner.plan(s.view, &s.occ, s.robot, {}, 0.0);
+    EXPECT_EQ(planner.latticeCacheSize(), 0u);
+    EXPECT_EQ(planner.latticeCacheEpoch(), 0u);
+}
+
+TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
+    for (bool optimistic : {false, true}) {
+        Hall h;
+        HelixPlannerConfig config = cacheTestConfig();
+        config.utility.allow_unknown_viewpoint = optimistic;
+        HelixPlanner plain(config);
+        config.lattice_cache = true;
+        HelixPlanner cached(config);
+        config.lattice_cache_check = true;  // and every reused value checked
+        HelixPlanner checked(config);
+        size_t num_checked = 0;
+        std::mt19937 rng(11);
+        std::uniform_real_distribution<double> ux(-7.5, 7.5), uy(-1.5, 1.5), uyaw(-M_PI, M_PI);
+        size_t reused = 0, computed = 0;
+        for (int step = 0; step < 7; ++step) {
+            // The frames of a move (none before the first plan), then a plan.
+            HelixMapChanges changes;
+            const int frames = step == 0 ? 0 : 1 + step % 3;
+            for (int f = 0; f < frames; ++f) {
+                applyFrame(h, rng, Eigen::Vector3d(ux(rng), uy(rng), kRobotZ), uyaw(rng), changes);
+            }
+            if (step == 4) {
+                cached.markAllMapChanged();  // unknown changes: everything again
+                checked.markAllMapChanged();
+            } else {
+                cached.noteMapChanges(changes);
+                checked.noteMapChanges(changes);
+            }
+            HelixPlanStats a, b, c;
+            const double now = static_cast<double>(step);
+            const auto off = plain.plan(h.view, &h.occ, h.robot, {}, now, &a);
+            const auto on = cached.plan(h.view, &h.occ, h.robot, {}, now, &b);
+            const auto on_checked = checked.plan(h.view, &h.occ, h.robot, {}, now, &c);
+            ASSERT_FALSE(off.empty());
+            EXPECT_TRUE(sameGoals(off, on)) << "step " << step << " optimistic " << optimistic;
+            EXPECT_TRUE(sameGoals(off, on_checked)) << "step " << step;
+            EXPECT_TRUE(sameStats(a, b)) << "step " << step;
+            EXPECT_EQ(c.lattice_cache_mismatches, 0u) << "step " << step;
+            num_checked += c.lattice_cache_checked;
+            EXPECT_EQ(b.lattice_cache_cleared, step == 0 || step == 4);
+            if (step > 0 && step != 4) {
+                reused += b.lattice_cache_headings_reused;
+            }
+            computed += b.lattice_cache_headings_computed;
+            // The robot goes to the best goal: the unknown-space memory and
+            // the viewpoint visits change in both planners.
+            plain.noteGoalAttempt(off.front());
+            cached.noteGoalAttempt(on.front());
+            checked.noteGoalAttempt(on.front());
+            if (step == 2) {
+                plain.blockGoalTarget(off.back());
+                cached.blockGoalTarget(on.back());
+                checked.blockGoalTarget(on.back());
+            }
+            h.robot = off.front().pose;
+        }
+        // The cache did work: some viewpoints were reused, some recomputed.
+        EXPECT_GT(reused, 0u) << "optimistic " << optimistic;
+        EXPECT_GT(computed, 0u);
+        EXPECT_GT(num_checked, 0u);
+    }
+}
+
+TEST(HelixPlannerLatticeCache, AFarViewpointIsReusedANearOneIsRecomputed) {
+    Hall h;
+    HelixPlannerConfig config = cacheTestConfig();
+    HelixPlanner plain(config);  // the same history, no cache
+    config.lattice_cache = true;
+    HelixPlanner planner(config);
+    planner.noteMapChanges(HelixMapChanges());
+    const auto first = planner.plan(h.view, &h.occ, h.robot, {}, 0.0);
+    EXPECT_TRUE(sameGoals(plain.plan(h.view, &h.occ, h.robot, {}, 0.0), first));
+    ASSERT_EQ(planner.latticeCacheEpoch(), 1u);
+    // Lattice headings: yaw = -pi + 2 pi k / 8.
+    const Eigen::Isometry3d east = poseAt(6.05, 0.05, kRobotZ, 0.0);        // looks +x
+    const Eigen::Isometry3d west = poseAt(-6.95, 0.05, kRobotZ, -M_PI);     // looks -x
+    const Eigen::Isometry3d west_back = poseAt(-4.95, 0.05, kRobotZ, 0.0);  // near, looks away
+    ASSERT_EQ(planner.latticeCacheComputedAt(east), 1u);
+    ASSERT_EQ(planner.latticeCacheComputedAt(west), 1u);
+    ASSERT_EQ(planner.latticeCacheComputedAt(west_back), 1u);
+
+    // A frame at the west end that looks at the west wall, and the cells it changed.
+    std::mt19937 rng(3);
+    HelixMapChanges changes;
+    applyFrame(h, rng, Eigen::Vector3d(-7.45, 0.05, kRobotZ), -M_PI, changes);
+    ASSERT_FALSE(changes.map_cells.empty());
+    planner.noteMapChanges(changes);
+    HelixPlanStats stats;
+    const auto goals = planner.plan(h.view, &h.occ, h.robot, {}, 1.0, &stats);
+    ASSERT_EQ(planner.latticeCacheEpoch(), 2u);
+    EXPECT_FALSE(stats.lattice_cache_cleared);
+    EXPECT_GT(stats.lattice_cache_dirty_cells, 0u);
+    EXPECT_EQ(planner.latticeCacheComputedAt(east), 1u);  // 13 m away: reused
+    EXPECT_EQ(planner.latticeCacheComputedAt(west), 2u);  // looks at the change: recomputed
+    // Its sector (4.5 m towards +x from x = -4.95) stays clear of the
+    // frame's (towards -x from x = -7.45) and of the cells: reused.
+    EXPECT_EQ(planner.latticeCacheComputedAt(west_back), 1u);
+    EXPECT_GT(stats.lattice_cache_headings_reused, 0u);
+    EXPECT_GT(stats.lattice_cache_headings_computed, 0u);
+    // And what it gives is what the planner without the cache gives.
+    EXPECT_TRUE(sameGoals(plain.plan(h.view, &h.occ, h.robot, {}, 1.0), goals));
+
+    // The robot went to the best goal (by the east door): the unknown-space
+    // regions it looked into decay. That makes stale only what read them.
+    ASSERT_FALSE(goals.empty());
+    plain.noteGoalAttempt(goals.front());
+    planner.noteGoalAttempt(goals.front());
+    planner.noteMapChanges(HelixMapChanges());
+    const auto third = planner.plan(h.view, &h.occ, h.robot, {}, 2.0, &stats);
+    EXPECT_FALSE(stats.lattice_cache_cleared);
+    EXPECT_EQ(planner.latticeCacheComputedAt(west), 2u);
+    EXPECT_TRUE(sameGoals(plain.plan(h.view, &h.occ, h.robot, {}, 2.0), third));
+
+    // No report before a plan: everything again.
+    planner.plan(h.view, &h.occ, h.robot, {}, 3.0, &stats);
+    EXPECT_TRUE(stats.lattice_cache_cleared);
+    EXPECT_EQ(planner.latticeCacheComputedAt(east), planner.latticeCacheEpoch());
+    // reset() and setConfig() drop it.
+    planner.reset();
+    EXPECT_EQ(planner.latticeCacheSize(), 0u);
+    planner.noteMapChanges(HelixMapChanges());
+    planner.plan(h.view, &h.occ, h.robot, {}, 0.0);
+    EXPECT_GT(planner.latticeCacheSize(), 0u);
+    planner.setConfig(config);
+    EXPECT_EQ(planner.latticeCacheSize(), 0u);
+}
+
+TEST(HelixPlannerLatticeCache, AnyThreadCountGivesTheSameGoals) {
+#ifdef _OPENMP
+    const int saved = omp_get_max_threads();
+    for (bool cache : {false, true}) {
+        std::vector<std::vector<std::vector<HelixCandidate>>> runs;
+        std::vector<std::vector<HelixPlanStats>> run_stats;
+        for (int threads : {1, 2, 3, 8}) {
+            omp_set_num_threads(threads);
+            Hall h;
+            HelixPlannerConfig config = cacheTestConfig();
+            config.lattice_cache = cache;
+            HelixPlanner planner(config);
+            std::mt19937 rng(5);
+            std::uniform_real_distribution<double> ux(-7.5, 7.5), uy(-1.5, 1.5), uyaw(-M_PI, M_PI);
+            runs.emplace_back();
+            run_stats.emplace_back();
+            for (int step = 0; step < 4; ++step) {
+                HelixMapChanges changes;
+                for (int f = 0; step > 0 && f < 2; ++f) {
+                    applyFrame(h, rng, Eigen::Vector3d(ux(rng), uy(rng), kRobotZ), uyaw(rng),
+                               changes);
+                }
+                planner.noteMapChanges(changes);
+                HelixPlanStats stats;
+                runs.back().push_back(planner.plan(h.view, &h.occ, h.robot, {}, step, &stats));
+                run_stats.back().push_back(stats);
+                ASSERT_FALSE(runs.back().back().empty());
+                planner.noteGoalAttempt(runs.back().back().front());
+                h.robot = runs.back().back().front().pose;
+            }
+        }
+        for (size_t r = 1; r < runs.size(); ++r) {
+            for (size_t step = 0; step < runs[0].size(); ++step) {
+                EXPECT_TRUE(sameGoals(runs[0][step], runs[r][step]))
+                    << "cache " << cache << " run " << r << " step " << step;
+                EXPECT_TRUE(sameStats(run_stats[0][step], run_stats[r][step]));
+            }
+        }
+    }
+    omp_set_num_threads(saved);
+#else
+    GTEST_SKIP() << "built without OpenMP";
+#endif
+}
+
+TEST(HelixUtilitySplit, ThePartsGiveTheWholeBitForBit) {
+    const Scene s = fullScene();
+    HelixUtilityConfig config;
+    config.repeat_decay = 0.7;
+    config.path_frame_period = 1.0;
+    HelixUtility u(config);
+    HelixUnknownMemory memory(0.4, 0.5);
+    std::mt19937 rng(2);
+    std::uniform_real_distribution<double> uxy(-1.8, 1.8), uyaw(-M_PI, M_PI);
+    const std::vector<double> rho = u.repeatDiscountTable();
+    const std::array<double, 256> novelty = HelixUtility::noveltyTable(s.view);
+    for (int i = 0; i < 40; ++i) {
+        const Eigen::Isometry3d v = poseAt(uxy(rng), uxy(rng), kRobotZ, uyaw(rng));
+        const Eigen::Isometry3d robot = poseAt(uxy(rng), uxy(rng), kRobotZ, uyaw(rng));
+        EXPECT_EQ(u.collisionRisk(s.view, v.translation(), robot.translation(), &s.occ),
+                  HelixUtility::combineRisk(u.clearanceRisk(s.view, v.translation(), &s.occ),
+                                            u.approachRisk(s.view, v.translation(),
+                                                           robot.translation(), &s.occ)));
+        const HelixUtility::RayStats rays = u.castRays(s.view, v, &s.occ);
+        EXPECT_EQ(u.uncertaintyReduction(rays, s.view),
+                  u.uncertaintyReductionFrom(u.removableVacuity(rays), s.view));
+        std::vector<HelixNoveltyHit> hits;
+        for (const auto& hit : rays.hits) {
+            HelixNoveltyHit n;
+            n.num_obs = hit.cell.num_obs;
+            n.pred_class = hit.cell.pred_class;
+            hits.push_back(n);
+        }
+        EXPECT_EQ(u.semanticNovelty(rays, s.view),
+                  u.semanticNovelty(rays.num_rays, rays.num_unknown, hits, rho, novelty));
+        // The frames along the move cast by the caller give the same terms.
+        HelixEvalOptions options;
+        options.unknown_memory = &memory;
+        options.have_point_costs = true;
+        options.risk = 0.25;
+        options.c3d = 0.125;
+        std::vector<HelixUtility::RayStats> frames;
+        for (const Eigen::Isometry3d& pose : u.pathFrames(robot, v)) {
+            frames.push_back(u.castRays(s.view, pose, &s.occ));
+        }
+        const HelixTerms a = u.evaluate(s.view, v, robot, &s.occ, options);
+        const HelixTerms b = u.evaluateWithFrames(s.view, v, robot, &s.occ, options, frames);
+        EXPECT_TRUE(sameTerms(a, b));
+        EXPECT_EQ(a.ig_unknown, b.ig_unknown);
+        EXPECT_EQ(a.frames, b.frames);
+        EXPECT_EQ(a.total, u.weightedTotal(a));
+    }
 }
 
 int main(int argc, char** argv) {

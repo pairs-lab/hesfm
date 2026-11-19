@@ -289,6 +289,8 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "lattice_refine") {
         ok = parseValue(value, p.lattice_refine) && p.lattice_refine >= 1;
     }
+    else if (key == "lattice_cache") ok = parseValue(value, p.lattice_cache);
+    else if (key == "lattice_cache_check") ok = parseValue(value, p.lattice_cache_check);
     else if (key == "unknown_decay") {
         ok = parseValue(value, p.unknown_decay) && p.unknown_decay > 0.0 && p.unknown_decay <= 1.0;
     }
@@ -582,6 +584,27 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
     const Eigen::Isometry3d robot =
         makeBodyPose(input.pose.x, input.pose.y, input.pose.z, input.pose.yaw);
 
+    if (config_.planner.lattice_cache) {
+        // What the frames since the previous plan changed: the lattice cache
+        // recomputes what they may reach. Unknown changes drop the cache.
+        if (input.changes != nullptr && input.changes->complete) {
+            hesfm::HelixMapChanges changes;
+            changes.frames.reserve(input.changes->frames.size());
+            for (const MapChanges::Frame& f : input.changes->frames) {
+                hesfm::HelixMapChanges::Frame frame;
+                frame.origin = f.origin;
+                for (std::size_t k = 0; k < 4; ++k) {
+                    frame.corners[k] = f.sensor_rotation * input.changes->corner_rays[k];
+                }
+                frame.range = input.changes->range_max;
+                changes.frames.push_back(frame);
+            }
+            changes.map_cells = input.changes->map_cells;
+            planner_.noteMapChanges(changes);
+        } else {
+            planner_.markAllMapChanged();
+        }
+    }
     if (config_.planner.lattice_random && input.rng != nullptr) {
         // The random-order baseline draws one value per plan from the
         // episode's policy stream.
@@ -687,6 +710,29 @@ std::string HelixPolicy::cycleJson() const {
         o << "null";
     }
     o << "}";
+    return o.str();
+}
+
+std::string HelixPolicy::cycleVolatileJson() const {
+    std::ostringstream o;
+    o << "{\"lattice\": {\"ms_first\": " << fixed(stats_.ms_lattice_first, 3)
+      << ", \"ms_second\": " << fixed(stats_.ms_lattice_second, 3)
+      << ", \"ms_total\": " << fixed(stats_.ms_total, 3);
+    if (config_.planner.lattice_cache) {
+        o << ", \"cache\": {\"cleared\": " << (stats_.lattice_cache_cleared ? "true" : "false")
+          << ", \"dirty_cells\": " << stats_.lattice_cache_dirty_cells
+          << ", \"positions_reused\": " << stats_.lattice_cache_positions_reused
+          << ", \"positions_computed\": " << stats_.lattice_cache_positions_computed
+          << ", \"headings_reused\": " << stats_.lattice_cache_headings_reused
+          << ", \"headings_computed\": " << stats_.lattice_cache_headings_computed;
+        if (config_.planner.lattice_cache_check) {
+            o << ", \"checked\": " << stats_.lattice_cache_checked
+              << ", \"mismatches\": " << stats_.lattice_cache_mismatches
+              << ", \"cells_outside_frames\": " << stats_.lattice_cache_cells_outside_frames;
+        }
+        o << "}";
+    }
+    o << "}}";
     return o.str();
 }
 

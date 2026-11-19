@@ -269,6 +269,8 @@ struct CycleRecord {
     /// Policy::cycleJson() and PlanningLayers::cycleJson() of this step
     /// (JSON objects, empty = not written).
     std::string policy_json;
+    /// Policy::cycleVolatileJson() of this step (under "volatile").
+    std::string policy_volatile_json;
     std::string layers_json;
     /// observationCountJson() of the map view the step planned on: how many
     /// frames updated the cells (JSON object, empty = not written).

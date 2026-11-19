@@ -501,6 +501,23 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     // ---- mapper ----
     const InsertStats inserted = mapper_.insert(mapper_frame_);
     rec.ms_mapper = inserted.ms;
+    // What a caching planner must recompute (PolicyInput::changes): this
+    // frame (the free-space layer fuses it below) and the cells the mapper
+    // changed.
+    {
+        const CameraModel& camera = renderer.camera();
+        MapChanges::Frame record;
+        record.origin = frame_.origin;
+        record.sensor_rotation = frame_.sensor_rotation;
+        changes_.frames.push_back(record);
+        const double w = static_cast<double>(camera.width);
+        const double h = static_cast<double>(camera.height);
+        changes_.corner_rays = {{camera.pixelRaySensor(0.0, 0.0), camera.pixelRaySensor(w, 0.0),
+                                 camera.pixelRaySensor(0.0, h), camera.pixelRaySensor(w, h)}};
+        changes_.range_max = camera.range_max;
+        mapper_.takeChangedCells(changes_.map_cells);
+        changes_.complete = changes_.complete && !mapper_.mayHavePruned();
+    }
     rec.points = inserted.points;
     rec.primitives_built = inserted.primitives_built;
     rec.primitives = inserted.primitives;
@@ -576,6 +593,14 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
         step_log_.flush();
     }
     return steps_.back();
+}
+
+MapChanges Episode::takeChanges() {
+    MapChanges out;
+    std::swap(out, changes_);
+    changes_.corner_rays = out.corner_rays;
+    changes_.range_max = out.range_max;
+    return out;
 }
 
 EpisodeResult Episode::finish() {

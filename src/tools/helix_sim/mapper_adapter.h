@@ -203,6 +203,14 @@ public:
     const hesfm::SemanticMap& map() const;
     hesfm::HESFMPipeline& pipeline() { return *pipeline_; }
 
+    /// Append the centres of the cells the updates changed since the last
+    /// call (the map's dirty set, the cells whose frame count and view mask
+    /// grew) to @p out and forget them.
+    void takeChangedCells(std::vector<Eigen::Vector3d>& out);
+    /// True if an update may have removed cells (the map is at its max_cells
+    /// limit, where SemanticMap::update prunes): changes outside the dirty set.
+    bool mayHavePruned() const;
+
     /// SemanticMap::getNumCells(), the count hesfm_benchmark reports.
     std::size_t numCells() const;
 
@@ -227,6 +235,8 @@ private:
     std::unordered_map<MapSnapshot::Key, uint16_t, MapSnapshot::KeyHash> frame_counts_;
     /// View bins that saw each cell, keyed like the map view.
     std::unordered_map<MapSnapshot::Key, uint32_t, MapSnapshot::KeyHash> view_masks_;
+    /// Centres of the cells changed since the last takeChangedCells().
+    std::vector<Eigen::Vector3d> changed_cells_;
 };
 
 }  // namespace helix_sim

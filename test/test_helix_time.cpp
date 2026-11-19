@@ -1501,6 +1501,135 @@ TEST(HelixTimeBaselines, NoNoGoalStopWithAfterRandom) {
 }
 
 // =============================================================================
+// HELIX-T lattice cache: what a plan gets about the frames since the last one,
+// and an episode with the cache is the episode without it
+// =============================================================================
+
+namespace {
+
+/// Keeps a copy of what every plan got in PolicyInput::changes.
+class ChangeRecorder : public Policy {
+public:
+    std::vector<MapChanges> seen;
+    std::vector<bool> given;
+    std::vector<Goal> plan(const PolicyInput& input) override {
+        given.push_back(input.changes != nullptr);
+        seen.push_back(input.changes != nullptr ? *input.changes : MapChanges());
+        Goal g;
+        g.x = (seen.size() % 2 == 0) ? -0.8 : 0.8;
+        g.y = 0.2;
+        g.z = 1.2;
+        g.yaw = 0.3 * static_cast<double>(seen.size());
+        g.type = "scripted";
+        return {g};
+    }
+    std::string name() const override { return "change_recorder"; }
+};
+
+/// The final HELIX-T flags (h2_final.txt of the TEST-2 runs).
+KeyValueList helixTFlags() {
+    return {{"enable_lattice", "true"},   {"rate_utility", "true"},
+            {"path_frame_period", "1.0"}, {"unknown_decay", "0.5"},
+            {"bonus_vacuity", "0"},       {"w_risk", "0"},
+            {"w_3d", "0"},                {"body_collision", "lethal_only"},
+            {"lattice_hit_weight", "0.15"}, {"lattice_novelty", "0.1"}};
+}
+
+}  // namespace
+
+TEST(HelixTimeLatticeCache, EachPlanGetsTheFramesSinceThePreviousOne) {
+    const TimeFixture fx;
+    LayersConfig layers_config;
+    std::string error;
+    ASSERT_TRUE(layersConfigFrom(fx.config, layers_config, &error)) << error;
+    ChangeRecorder policy;
+    SimLayers layers(layers_config, 31, &fx.room);
+    const TimeRun run =
+        runEpisode(fx, fx.executor(40.0, 4), policy, makeRobot(-0.8, 0.2, 0.3), 1, 2, 0, &layers);
+    ASSERT_GE(policy.seen.size(), 3u);
+    ASSERT_EQ(policy.seen.size(), run.cycles.size());
+    // Step 1: the start panorama; step k: the frames of step k - 1.
+    EXPECT_EQ(policy.seen[0].frames.size(), static_cast<size_t>(run.stats.panorama_frames));
+    size_t total = policy.seen[0].frames.size();
+    for (size_t k = 1; k < policy.seen.size(); ++k) {
+        EXPECT_TRUE(policy.given[k]);
+        EXPECT_EQ(policy.seen[k].frames.size(), static_cast<size_t>(run.cycles[k - 1].frames))
+            << "step " << k + 1;
+        total += policy.seen[k].frames.size();
+    }
+    EXPECT_LE(total, run.frames.size());
+    const CameraModel& camera = fx.config.camera;
+    for (size_t k = 0; k < policy.seen.size(); ++k) {
+        const MapChanges& c = policy.seen[k];
+        EXPECT_TRUE(c.complete);
+        EXPECT_DOUBLE_EQ(c.range_max, camera.range_max);
+        if (!c.frames.empty()) {
+            EXPECT_FALSE(c.map_cells.empty()) << "step " << k + 1;
+        }
+        // Every pixel ray lies in the cone of the four corner rays.
+        const Eigen::Vector3d mid = camera.pixelRaySensor(0.5 * camera.width, 0.5 * camera.height);
+        EXPECT_GT(mid.dot(c.corner_rays[0]), 0.5);
+        EXPECT_NEAR(c.corner_rays[0].norm(), 1.0, 1e-12);
+    }
+    // The frame of each record is a rendered frame: sensor centre and boresight.
+    size_t at = 0;
+    for (const MapChanges& c : policy.seen) {
+        for (const MapChanges::Frame& f : c.frames) {
+            ASSERT_LT(at, run.frames.size());
+            EXPECT_TRUE(f.origin.isApprox(run.frames[at].position, 1e-12));
+            const Eigen::Vector3d boresight = f.sensor_rotation.col(0);
+            EXPECT_NEAR(std::atan2(boresight.y(), boresight.x()), run.frames[at].yaw, 1e-9);
+            ++at;
+        }
+    }
+}
+
+TEST(HelixTimeLatticeCache, AnEpisodeIsTheSameWithTheCache) {
+    TimeFixture fx;
+    fx.config.frame_period_s = 1.0;  // frames in time, as the protocol
+    LayersConfig layers_config;
+    std::string error;
+    ASSERT_TRUE(layersConfigFrom(fx.config, layers_config, &error)) << error;
+    const RobotPose start = makeRobot(-0.8, 0.2, 0.3);
+    for (const char* method : {"abl_p3p4", "helix_full"}) {
+        TimeRun runs[2];
+        std::string described[2];
+        size_t reused = 0;
+        for (int cache = 0; cache < 2; ++cache) {
+            SimConfig config = fx.config;
+            config.helix_overrides = helixTFlags();
+            if (cache != 0) {
+                config.helix_overrides.emplace_back("lattice_cache", "true");
+            }
+            PolicyOptions options;
+            options.config = &config;
+            std::string local;
+            const std::unique_ptr<Policy> policy = makePolicy(method, options, &local);
+            ASSERT_TRUE(policy != nullptr) << local;
+            SimLayers layers(layers_config, 31, &fx.room);
+            runs[cache] = runEpisode(fx, fx.executor(45.0, 4), *policy, start, 1, 2, 0, &layers);
+            described[cache] = policy->describeJson();
+            for (const CycleRecord& c : runs[cache].cycles) {
+                const std::size_t pos = c.policy_volatile_json.find("\"headings_reused\": ");
+                if (cache != 0 && pos != std::string::npos) {
+                    reused += static_cast<size_t>(
+                        std::stoul(c.policy_volatile_json.substr(pos + 19)));
+                }
+            }
+        }
+        ASSERT_GT(runs[0].cycles.size(), 2u) << method;
+        EXPECT_EQ(runs[0].cycle_lines, runs[1].cycle_lines) << method;
+        EXPECT_EQ(runs[0].step_lines, runs[1].step_lines) << method;
+        EXPECT_EQ(runs[0].result_json, runs[1].result_json) << method;
+        // The cache did run (it reports its counters under "volatile").
+        EXPECT_NE(runs[1].cycles.back().policy_volatile_json.find("\"cache\""), std::string::npos);
+        EXPECT_EQ(runs[0].cycles.back().policy_volatile_json.find("\"cache\""), std::string::npos);
+        std::printf("  %s: %zu steps, the same with the cache (%zu ray casts reused)\n", method,
+                    runs[0].cycles.size(), reused);
+    }
+}
+
+// =============================================================================
 // Frames in time (ExecutorConfig::frame_period)
 // =============================================================================
 

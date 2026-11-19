@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -117,6 +118,162 @@ void countReject(HelixTierStats& stats, HelixReject reason) {
 inline size_t tierIndex(HelixGoalType type) {
     return std::min(static_cast<size_t>(type),
                     static_cast<size_t>(kHelixNumGoalTypes - 1));
+}
+
+// ── lattice cache geometry ──────────────────────────────────────────────────
+//
+// Everything is 2D (x, y): a change at any height marks the column. The
+// cache works on coarse cells of edge kCacheCell (origin 0).
+
+constexpr double kCacheCell = 0.25;  ///< [m]
+/// Added to each side of a frustum's azimuth interval [rad] (2 deg): the
+/// interval itself is exact (the cone of the four corner rays), this only
+/// absorbs rounding.
+constexpr double kCacheAngleMargin = 0.035;
+/// Extra distance [m] added to a frame's footprint against rounding.
+constexpr double kCacheSlack = 0.05;
+const double kCacheHalfDiagonal = kCacheCell * std::sqrt(0.5);
+
+inline int cacheIndex(double coordinate) {
+    return static_cast<int>(std::floor(coordinate / kCacheCell));
+}
+
+inline double cacheCentre(int index) {
+    return (static_cast<double>(index) + 0.5) * kCacheCell;
+}
+
+/// The horizontal footprint of a pinhole frustum: points within `range` of
+/// the apex whose azimuth lies in [lo, hi] (hi - lo < pi), or the disc of
+/// radius `range` (full).
+struct CacheSector {
+    Eigen::Vector2d apex = Eigen::Vector2d::Zero();
+    double lo = 0.0;
+    double hi = 0.0;
+    double range = 0.0;
+    bool full = true;
+};
+
+/// Azimuth interval of the cone spanned by @p dirs, projected to the
+/// horizontal plane. The projection of the cone is the cone of the projected
+/// rays; when they all lie within 90 deg of their mean direction it is the
+/// interval between the extreme ones. False otherwise (a ray near vertical,
+/// a cone wider than a half-plane): the caller uses the full disc.
+bool azimuthInterval(const std::vector<Eigen::Vector3d>& dirs, double& lo, double& hi) {
+    std::vector<Eigen::Vector2d> flat;
+    Eigen::Vector2d sum = Eigen::Vector2d::Zero();
+    for (const Eigen::Vector3d& d : dirs) {
+        Eigen::Vector2d v(d.x(), d.y());
+        const double n = v.norm();
+        if (!(n > 1e-9) || !v.allFinite()) {
+            return false;
+        }
+        v /= n;
+        flat.push_back(v);
+        sum += v;
+    }
+    if (flat.empty() || !(sum.norm() > 1e-9)) {
+        return false;
+    }
+    const double ref = std::atan2(sum.y(), sum.x());
+    double rel_lo = std::numeric_limits<double>::infinity();
+    double rel_hi = -std::numeric_limits<double>::infinity();
+    for (const Eigen::Vector2d& v : flat) {
+        const double rel = wrapAngle(std::atan2(v.y(), v.x()) - ref);
+        if (!(std::fabs(rel) < 0.5 * M_PI - 1e-6)) {
+            return false;
+        }
+        rel_lo = std::min(rel_lo, rel);
+        rel_hi = std::max(rel_hi, rel);
+    }
+    lo = ref + rel_lo;
+    hi = ref + rel_hi;
+    return true;
+}
+
+/// The sector of an azimuth interval widened by kCacheAngleMargin on each
+/// side; the full disc when that reaches a half turn.
+CacheSector makeSector(const Eigen::Vector2d& apex, bool pointed, double lo, double hi,
+                       double range) {
+    CacheSector s;
+    s.apex = apex;
+    s.range = std::max(range, 0.0);
+    s.lo = lo - kCacheAngleMargin;
+    s.hi = hi + kCacheAngleMargin;
+    s.full = !pointed || !(s.hi - s.lo < M_PI);
+    return s;
+}
+
+/// Euclidean distance from @p p to the sector (0 inside).
+double distanceToSector(const CacheSector& s, const Eigen::Vector2d& p) {
+    const Eigen::Vector2d v = p - s.apex;
+    const double r = v.norm();
+    if (s.full || !(r > 0.0)) {
+        return std::max(0.0, r - s.range);
+    }
+    const double mid = 0.5 * (s.lo + s.hi);
+    const double half = 0.5 * (s.hi - s.lo);
+    if (std::fabs(wrapAngle(std::atan2(v.y(), v.x()) - mid)) <= half) {
+        return std::max(0.0, r - s.range);
+    }
+    // Angularly outside: the nearest point lies on one of the two edges (the
+    // nearest point of the arc is an edge's end).
+    double best = std::numeric_limits<double>::infinity();
+    for (const double a : {s.lo, s.hi}) {
+        const Eigen::Vector2d e(std::cos(a), std::sin(a));
+        const double t = std::min(std::max(v.dot(e), 0.0), s.range);
+        best = std::min(best, (v - t * e).norm());
+    }
+    return best;
+}
+
+/// Calls fn(ix, iy) for every coarse cell whose centre is within
+/// @p dilation + half a cell diagonal of the sector: a superset of the cells
+/// that meet the sector dilated by @p dilation. Row by row, ix ascending.
+template <typename Fn>
+void forEachCellNearSector(const CacheSector& s, double dilation, Fn&& fn) {
+    const double reach = dilation + kCacheHalfDiagonal;
+    // Bounding box: the apex, the two edge ends and the axis extremes of the arc.
+    double x_lo = s.apex.x(), x_hi = s.apex.x(), y_lo = s.apex.y(), y_hi = s.apex.y();
+    const auto add = [&](double a) {
+        const double x = s.apex.x() + s.range * std::cos(a);
+        const double y = s.apex.y() + s.range * std::sin(a);
+        x_lo = std::min(x_lo, x); x_hi = std::max(x_hi, x);
+        y_lo = std::min(y_lo, y); y_hi = std::max(y_hi, y);
+    };
+    if (s.full) {
+        x_lo = s.apex.x() - s.range; x_hi = s.apex.x() + s.range;
+        y_lo = s.apex.y() - s.range; y_hi = s.apex.y() + s.range;
+    } else {
+        add(s.lo);
+        add(s.hi);
+        for (int k = static_cast<int>(std::ceil(s.lo / (0.5 * M_PI)));
+             k * 0.5 * M_PI <= s.hi; ++k) {
+            add(k * 0.5 * M_PI);
+        }
+    }
+    const int ix0 = cacheIndex(x_lo - reach), ix1 = cacheIndex(x_hi + reach);
+    const int iy0 = cacheIndex(y_lo - reach), iy1 = cacheIndex(y_hi + reach);
+    for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            if (distanceToSector(s, Eigen::Vector2d(cacheCentre(ix), cacheCentre(iy))) <= reach) {
+                fn(ix, iy);
+            }
+        }
+    }
+}
+
+/// Calls fn(ix, iy) for every coarse cell that meets the closed box
+/// [lo, hi] (2D), widened by a hair against rounding.
+template <typename Fn>
+void forEachCellInBox(const Eigen::Vector2d& lo, const Eigen::Vector2d& hi, Fn&& fn) {
+    constexpr double kHair = 1e-6;
+    const int ix0 = cacheIndex(lo.x() - kHair), ix1 = cacheIndex(hi.x() + kHair);
+    const int iy0 = cacheIndex(lo.y() - kHair), iy1 = cacheIndex(hi.y() + kHair);
+    for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            fn(ix, iy);
+        }
+    }
 }
 
 }  // namespace
@@ -231,6 +388,7 @@ void HelixPlanner::setConfig(const HelixPlannerConfig& config) {
     utility_.setConfig(config.utility);
     targets_.configure(config.target_memory_radius, config.target_max_attempts);
     unknown_.configure(config.unknown_memory_cell, config.unknown_decay);
+    resetLatticeCache();  // the cached values and regions follow from the config
 }
 
 void HelixPlanner::reset() {
@@ -238,6 +396,7 @@ void HelixPlanner::reset() {
     targets_.reset();
     unknown_.clear();
     viewpoint_visits_.clear();
+    resetLatticeCache();
 }
 
 std::tuple<int, int, int> HelixPlanner::viewpointKey(const Eigen::Isometry3d& pose) const {
@@ -257,9 +416,208 @@ int HelixPlanner::viewpointVisits(const Eigen::Isometry3d& pose) const {
     return it == viewpoint_visits_.end() ? 0 : it->second;
 }
 
+// =============================================================================
+// Lattice cache
+// =============================================================================
+
+uint32_t HelixPlanner::EpochGrid::at(int ix, int iy) const {
+    const long long dx = static_cast<long long>(ix) - x0;
+    const long long dy = static_cast<long long>(iy) - y0;
+    if (dx < 0 || dy < 0 || dx >= nx || dy >= ny) {
+        return 0;
+    }
+    return epochs[static_cast<size_t>(dy * nx + dx)];
+}
+
+void HelixPlanner::EpochGrid::mark(int ix, int iy, uint32_t epoch) {
+    constexpr int kGrow = 64;
+    if (nx == 0 || ix < x0 || iy < y0 || ix >= x0 + nx || iy >= y0 + ny) {
+        const int new_x0 = (nx == 0) ? ix - kGrow : std::min(x0, ix - kGrow);
+        const int new_y0 = (ny == 0) ? iy - kGrow : std::min(y0, iy - kGrow);
+        const int new_x1 = (nx == 0) ? ix + kGrow : std::max(x0 + nx, ix + kGrow);
+        const int new_y1 = (ny == 0) ? iy + kGrow : std::max(y0 + ny, iy + kGrow);
+        std::vector<uint32_t> grown(static_cast<size_t>(new_x1 - new_x0) *
+                                        static_cast<size_t>(new_y1 - new_y0),
+                                    0u);
+        for (int y = 0; y < ny; ++y) {
+            for (int x = 0; x < nx; ++x) {
+                grown[static_cast<size_t>(y + y0 - new_y0) * (new_x1 - new_x0) +
+                      static_cast<size_t>(x + x0 - new_x0)] =
+                    epochs[static_cast<size_t>(y) * nx + x];
+            }
+        }
+        epochs.swap(grown);
+        x0 = new_x0;
+        y0 = new_y0;
+        nx = new_x1 - new_x0;
+        ny = new_y1 - new_y0;
+    }
+    uint32_t& e = epochs[static_cast<size_t>(iy - y0) * nx + static_cast<size_t>(ix - x0)];
+    e = std::max(e, epoch);
+}
+
+void HelixPlanner::resetLatticeCache() {
+    cache_ = LatticeCache();
+}
+
+void HelixPlanner::noteMapChanges(const HelixMapChanges& changes) {
+    if (!config_.lattice_cache) {
+        return;
+    }
+    if (cache_.report != ChangeReport::ALL) {
+        cache_.report = ChangeReport::KNOWN;
+    }
+    cache_.frames.insert(cache_.frames.end(), changes.frames.begin(), changes.frames.end());
+    cache_.map_cells.insert(cache_.map_cells.end(), changes.map_cells.begin(),
+                            changes.map_cells.end());
+}
+
+void HelixPlanner::markAllMapChanged() {
+    cache_.report = ChangeReport::ALL;
+}
+
+size_t HelixPlanner::latticeCacheSize() const {
+    size_t n = 0;
+    for (const auto& entry : cache_.positions) {
+        for (const CacheHeading& h : entry.second.headings) {
+            n += h.computed ? 1u : 0u;
+        }
+    }
+    return n;
+}
+
+uint32_t HelixPlanner::latticeCacheComputedAt(const Eigen::Isometry3d& pose) const {
+    if (!(cache_.occ_resolution > 0.0)) {
+        return 0;
+    }
+    const HelixVoxelKey key = helixVoxelKeyOf(pose.translation(), cache_.occ_resolution);
+    const auto it = cache_.positions.find(std::make_tuple(key.x, key.y, key.z));
+    if (it == cache_.positions.end() || it->second.headings.empty()) {
+        return 0;
+    }
+    const int yaws = static_cast<int>(it->second.headings.size());
+    const double turn = (yawOf(pose) + M_PI) / (2.0 * M_PI);
+    const int k = floorMod(static_cast<int>(std::lround(turn * yaws)), yaws);
+    const CacheHeading& h = it->second.headings[static_cast<size_t>(k)];
+    return h.computed ? h.computed_at : 0;
+}
+
+bool HelixPlanner::regionChangedSince(const CacheRegion& region, uint32_t epoch) const {
+    const EpochGrid& g = cache_.grid;
+    for (size_t r = 0; r < region.spans.size(); ++r) {
+        const int iy = region.row0 + static_cast<int>(r);
+        if (iy < g.y0 || iy >= g.y0 + g.ny) {
+            continue;
+        }
+        const int lo = std::max(region.spans[r].first, g.x0);
+        const int hi = std::min(region.spans[r].second, g.x0 + g.nx - 1);
+        const uint32_t* row = g.epochs.data() + static_cast<size_t>(iy - g.y0) * g.nx;
+        for (int ix = lo; ix <= hi; ++ix) {
+            if (row[ix - g.x0] > epoch) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void HelixPlanner::updateLatticeCache(const HelixMapView& map, const HelixOccupancy* occ,
+                                      HelixPlanStats& st) const {
+    LatticeCache& c = cache_;
+    ++c.epoch;
+    const double occ_resolution = occ != nullptr ? occ->resolution() : 0.0;
+    // Without a report of every change since the last plan, or with another
+    // map, nothing cached can be trusted.
+    const bool clear = c.report != ChangeReport::KNOWN || c.map != &map || c.occ != occ ||
+                       c.map_resolution != map.resolution() ||
+                       c.occ_resolution != occ_resolution;
+    size_t marked = 0;
+    const auto mark = [&](int ix, int iy) {
+        if (c.grid.at(ix, iy) < c.epoch) {
+            ++marked;
+        }
+        c.grid.mark(ix, iy, c.epoch);
+    };
+    if (clear) {
+        c.positions.clear();
+        c.grid.clear();
+        st.lattice_cache_cleared = true;
+    } else {
+        // 1. Free-space layer: a voxel a frame changed touches one of its
+        //    rays, so its footprint lies within one voxel diagonal of the
+        //    frame's sector.
+        const double voxel_reach = occ_resolution * std::sqrt(2.0) + kCacheSlack;
+        for (const HelixMapChanges::Frame& f : c.frames) {
+            if (!f.origin.allFinite() || !std::isfinite(f.range)) {
+                continue;
+            }
+            double lo = 0.0, hi = 0.0;
+            const std::vector<Eigen::Vector3d> corners(f.corners.begin(), f.corners.end());
+            const bool pointed = azimuthInterval(corners, lo, hi);
+            forEachCellNearSector(makeSector(f.origin.head<2>(), pointed, lo, hi, f.range),
+                                  voxel_reach, mark);
+        }
+        // 2. Map cells the mapper changed: every coarse cell their voxel meets.
+        const double res = map.resolution();
+        if (config_.lattice_cache_check) {
+            // Diagnostic: the changed cells the frames alone do not cover.
+            for (const Eigen::Vector3d& p : c.map_cells) {
+                if (!p.allFinite()) {
+                    continue;
+                }
+                const HelixVoxelKey k = map.keyOf(p);
+                bool covered = true;
+                forEachCellInBox(Eigen::Vector2d(k.x * res, k.y * res),
+                                 Eigen::Vector2d((k.x + 1) * res, (k.y + 1) * res),
+                                 [&](int ix, int iy) {
+                                     covered = covered && c.grid.at(ix, iy) == c.epoch;
+                                 });
+                st.lattice_cache_cells_outside_frames += covered ? 0u : 1u;
+            }
+        }
+        for (const Eigen::Vector3d& p : c.map_cells) {
+            if (!p.allFinite()) {
+                continue;
+            }
+            const HelixVoxelKey k = map.keyOf(p);
+            forEachCellInBox(Eigen::Vector2d(k.x * res, k.y * res),
+                             Eigen::Vector2d((k.x + 1) * res, (k.y + 1) * res), mark);
+        }
+    }
+    // 3. Regions of the unknown-space memory that noteGoalAttempt() changed
+    //    (after a clear there is nothing left for them to make stale).
+    if (!clear) {
+        const double cell = unknown_.cell();
+        for (const HelixVoxelKey& k : c.unknown_regions) {
+            forEachCellInBox(Eigen::Vector2d(k.x * cell, k.y * cell),
+                             Eigen::Vector2d((k.x + 1) * cell, (k.y + 1) * cell), mark);
+        }
+    }
+    st.lattice_cache_dirty_cells = marked;
+    c.report = ChangeReport::NONE;
+    c.frames.clear();
+    c.map_cells.clear();
+    c.unknown_regions.clear();
+    c.map = &map;
+    c.occ = occ;
+    c.map_resolution = map.resolution();
+    c.occ_resolution = occ_resolution;
+    if (c.repeat_discount.empty()) {
+        c.repeat_discount = utility_.repeatDiscountTable();
+    }
+}
+
 void HelixPlanner::noteGoalAttempt(const HelixCandidate& candidate) {
     // The camera looked into these regions of unknown space (any goal type).
     unknown_.note(candidate.unknown_points);
+    if (config_.lattice_cache && unknown_.enabled()) {
+        // Their weight changed: a cached IG that read one of them is stale.
+        for (const Eigen::Vector3d& p : candidate.unknown_points) {
+            if (p.allFinite()) {
+                cache_.unknown_regions.push_back(unknown_.keyOf(p));
+            }
+        }
+    }
     if (candidate.lattice) {
         // A lattice goal has no target to count; its viewpoints are used.
         if (config_.lattice_novelty > 0.0) {
@@ -796,6 +1154,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     if (occ == nullptr || !(config_.enable_p3 || config_.enable_p4) || !poseFinite(robot_pose)) {
         return out;
     }
+    const Clock::time_point t_first = Clock::now();
     const double z = robot_pose.translation().z();
     const double res = occ->config().resolution;
     const int step = std::max(1, static_cast<int>(std::lround(config_.lattice_spacing / res)));
@@ -828,7 +1187,10 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
 
     // Free voxels of the layer that holds the robot altitude, on the grid,
     // and the robot's own position (a turn on the spot is a viewpoint too).
+    // grid_keys[i] is the grid cell of positions[i]; the robot's own
+    // position, when it is off the grid, has none (it is never cached).
     std::vector<Eigen::Vector3d> positions;
+    std::vector<HelixOccupancy::Key> grid_keys;
     const int layer = occ->keyOf(robot_pose.translation()).z;
     bool robot_on_grid = false;
     for (const HelixOccupancy::Key& key : occ->freeKeys(z - res, z + res)) {
@@ -839,6 +1201,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         position.z() = z;
         robot_on_grid = robot_on_grid || (position - robot_pose.translation()).norm() < 0.5 * res;
         positions.push_back(position);
+        grid_keys.push_back(key);
     }
     if (utility_.config().allow_unknown_viewpoint && !positions.empty()) {
         // Optimistic: grid positions in unknown space within 1 m (in x and
@@ -868,32 +1231,247 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                     Eigen::Vector3d position = occ->centerOf(key);
                     position.z() = z;
                     positions.push_back(position);
+                    grid_keys.push_back(key);
                 }
             }
         }
     }
+    const size_t num_grid = positions.size();
     if (!robot_on_grid) {
         positions.push_back(robot_pose.translation());
     }
-    for (const Eigen::Vector3d& position : positions) {
+
+    // ── lattice cache: apply the changes, find each grid position's entry ──
+    const bool use_cache = config_.lattice_cache;
+    std::vector<CachePosition*> entries(positions.size(), nullptr);
+    std::array<double, 256> novelty{};
+    // The planner frustum's azimuth interval relative to the heading (the
+    // cone of its four corner rays after the mount pitch).
+    bool frustum_pointed = false;
+    double frustum_lo = 0.0, frustum_hi = 0.0;
+    if (use_cache) {
+        updateLatticeCache(map, occ, st);
+        novelty = HelixUtility::noveltyTable(map);
+        const HelixSensorModel& sensor = utility_.config().sensor;
+        const double half_w = std::tan(0.5 * std::clamp(sensor.fov_h, 1e-3, M_PI - 1e-3));
+        const double half_h = std::tan(0.5 * std::clamp(sensor.fov_v, 1e-3, M_PI - 1e-3));
+        const Eigen::Matrix3d mount =
+            HelixUtility::sensorPose(sensor, Eigen::Isometry3d::Identity()).rotation();
+        std::vector<Eigen::Vector3d> corners;
+        for (const double sy : {-1.0, 1.0}) {
+            for (const double sz : {-1.0, 1.0}) {
+                corners.push_back(mount * Eigen::Vector3d(1.0, sy * half_w, sz * half_h).normalized());
+            }
+        }
+        frustum_pointed = azimuthInterval(corners, frustum_lo, frustum_hi);
+        for (size_t i = 0; i < num_grid; ++i) {
+            const HelixOccupancy::Key& key = grid_keys[i];
+            CachePosition& e = cache_.positions[std::make_tuple(key.x, key.y, key.z)];
+            if (e.position != positions[i] || static_cast<int>(e.headings.size()) != yaws) {
+                e = CachePosition();  // new, or another altitude
+                e.position = positions[i];
+                e.headings.resize(static_cast<size_t>(yaws));
+                e.epoch = cache_.epoch;
+            }
+            entries[i] = &e;
+        }
+    }
+    const uint32_t epoch = cache_.epoch;
+    const double sensor_range = utility_.config().sensor.range;
+    const double body_reach =
+        std::max({utility_.config().robot_radius, utility_.config().clearance_radius, 0.0}) +
+        kCacheCell;
+
+    // The read region of a heading: the frustum's sector from the sensor
+    // centre, dilated by one coarse cell (a ray reads a voxel whose centre
+    // lies within half a voxel diagonal of it).
+    const auto headingRegion = [&](const Eigen::Isometry3d& pose) {
+        const Eigen::Isometry3d sensor = HelixUtility::sensorPose(utility_.config().sensor, pose);
+        const double yaw = yawOf(pose);
+        const CacheSector sector = makeSector(sensor.translation().head<2>(), frustum_pointed,
+                                              yaw + frustum_lo, yaw + frustum_hi, sensor_range);
+        CacheRegion region;
+        bool first = true;
+        forEachCellNearSector(sector, kCacheCell, [&](int ix, int iy) {
+            if (first) {
+                region.row0 = iy;
+                first = false;
+            }
+            const size_t r = static_cast<size_t>(iy - region.row0);
+            if (r >= region.spans.size()) {
+                region.spans.resize(r + 1, std::make_pair(1, 0));  // (1, 0): empty
+            }
+            auto& span = region.spans[r];
+            if (span.first > span.second) {
+                span = std::make_pair(ix, ix);
+            } else {
+                span.first = std::min(span.first, ix);
+                span.second = std::max(span.second, ix);
+            }
+        });
+        return region;
+    };
+    // The read region of a position: the box of the body and clearance
+    // balls, widened by one coarse cell.
+    const auto positionRegion = [&](const Eigen::Vector3d& p) {
+        CacheRegion region;
+        const Eigen::Vector2d c = p.head<2>();
+        const Eigen::Vector2d reach(body_reach, body_reach);
+        bool first = true;
+        forEachCellInBox(c - reach, c + reach, [&](int ix, int iy) {
+            if (first) {
+                region.row0 = iy;
+                first = false;
+            }
+            const size_t r = static_cast<size_t>(iy - region.row0);
+            if (r >= region.spans.size()) {
+                region.spans.resize(r + 1, std::make_pair(ix, ix));
+            }
+            region.spans[r].first = std::min(region.spans[r].first, ix);
+            region.spans[r].second = std::max(region.spans[r].second, ix);
+        });
+        return region;
+    };
+
+    // The part of evaluate(first_pass) that reads the map near the viewpoint
+    // only (the ray cast and the gains that follow from it alone).
+    const auto localGains = [&](const Eigen::Isometry3d& pose, const HelixEvalOptions& pass,
+                                CacheHeading& h) {
+        const HelixUtility::RayStats rays = utility_.castRays(map, pose, occ);
+        h.ig_unknown = 0.0;
+        if (pass.unknown_memory != nullptr) {
+            h.ig = utility_.informationGain(rays, map, pass.unknown_memory, &h.ig_unknown);
+        } else {
+            h.ig = utility_.informationGain(rays);
+            if (utility_.config().ig_counts_unknown && rays.num_rays > 0) {
+                h.ig_unknown =
+                    static_cast<double>(rays.num_unknown) / static_cast<double>(rays.num_rays);
+            }
+        }
+        h.tr = utility_.taskRelevance(rays);
+        h.removable = utility_.removableVacuity(rays);
+        h.num_rays = rays.num_rays;
+        h.num_unknown = rays.num_unknown;
+        h.hits.resize(rays.hits.size());
+        for (size_t j = 0; j < rays.hits.size(); ++j) {
+            h.hits[j].num_obs = rays.hits[j].cell.num_obs;
+            h.hits[j].pred_class = rays.hits[j].cell.pred_class;
+        }
+    };
+    const auto sameGains = [](const CacheHeading& a, const CacheHeading& b) {
+        if (!(a.ig == b.ig && a.ig_unknown == b.ig_unknown && a.tr == b.tr &&
+              a.removable == b.removable && a.num_rays == b.num_rays &&
+              a.num_unknown == b.num_unknown && a.hits.size() == b.hits.size())) {
+            return false;
+        }
+        for (size_t j = 0; j < a.hits.size(); ++j) {
+            if (a.hits[j].num_obs != b.hits[j].num_obs ||
+                a.hits[j].pred_class != b.hits[j].pred_class) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // ── first pass: every position, in parallel; results by position index
+    //    so that the merged list has the serial order ──────────────────────
+    struct PositionResult {
+        int blocked = 0;
+        int positions = 0;
+        int generated = 0;
+        int rejected_invalid = 0;
+        int rejected_risk = 0;
+        int rejected_at_robot = 0;
+        int rejected_nonfinite = 0;
+        int position_reused = 0;
+        int position_computed = 0;
+        int headings_reused = 0;
+        int headings_computed = 0;
+        int checked = 0;
+        int mismatches = 0;
+        std::vector<HelixCandidate> candidates;
+    };
+    std::vector<PositionResult> results(positions.size());
+    const long num_positions = static_cast<long>(positions.size());
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (long i = 0; i < num_positions; ++i) {
+        const Eigen::Vector3d& position = positions[static_cast<size_t>(i)];
+        PositionResult& r = results[static_cast<size_t>(i)];
         if (targets_.blocked(position)) {
-            ++st.num_lattice_blocked;
+            r.blocked = 1;
             continue;
         }
-        if (!utility_.viewpointValid(map, occ, position)) {
-            frontier_stats.generated += yaws;
-            frontier_stats.rejected_invalid += yaws;
+        CachePosition* e = entries[static_cast<size_t>(i)];
+        if (e != nullptr) {
+            if (!e->has_region) {
+                e->region = positionRegion(position);
+                e->has_region = true;
+            }
+            if (regionChangedSince(e->region, e->epoch)) {
+                e->has_valid = e->has_clearance = e->has_c3d = false;
+            }
+            e->epoch = epoch;  // what it holds is valid now
+            (e->has_valid ? r.position_reused : r.position_computed) = 1;
+        }
+        if (e != nullptr && config_.lattice_cache_check) {
+            // Test aid: what is reused must equal a fresh value.
+            if (e->has_valid) {
+                ++r.checked;
+                r.mismatches += utility_.viewpointValid(map, occ, position) == e->valid ? 0 : 1;
+            }
+            if (e->has_clearance) {
+                ++r.checked;
+                r.mismatches +=
+                    utility_.clearanceRisk(map, position, occ) == e->clearance ? 0 : 1;
+            }
+            if (e->has_c3d) {
+                ++r.checked;
+                r.mismatches += utility_.costmap3D(map, position, occ) == e->c3d ? 0 : 1;
+            }
+        }
+        bool valid = false;
+        if (e != nullptr) {
+            if (!e->has_valid) {
+                e->valid = utility_.viewpointValid(map, occ, position);
+                e->has_valid = true;
+            }
+            valid = e->valid;
+        } else {
+            valid = utility_.viewpointValid(map, occ, position);
+        }
+        if (!valid) {
+            r.generated += yaws;
+            r.rejected_invalid += yaws;
             continue;
         }
-        first_pass.risk =
-            utility_.collisionRisk(map, position, robot_pose.translation(), occ);
-        if (!(first_pass.risk <= config_.risk_gate)) {
-            frontier_stats.generated += yaws;
-            frontier_stats.rejected_risk += yaws;
+        HelixEvalOptions pass = first_pass;
+        if (e != nullptr) {
+            if (!e->has_clearance) {
+                e->clearance = utility_.clearanceRisk(map, position, occ);
+                e->has_clearance = true;
+            }
+            pass.risk = HelixUtility::combineRisk(
+                e->clearance,
+                utility_.approachRisk(map, position, robot_pose.translation(), occ));
+        } else {
+            pass.risk = utility_.collisionRisk(map, position, robot_pose.translation(), occ);
+        }
+        if (!(pass.risk <= config_.risk_gate)) {
+            r.generated += yaws;
+            r.rejected_risk += yaws;
             continue;
         }
-        first_pass.c3d = utility_.costmap3D(map, position, occ);
-        ++st.num_lattice_positions;
+        if (e != nullptr) {
+            if (!e->has_c3d) {
+                e->c3d = utility_.costmap3D(map, position, occ);
+                e->has_c3d = true;
+            }
+            pass.c3d = e->c3d;
+        } else {
+            pass.c3d = utility_.costmap3D(map, position, occ);
+        }
+        r.positions = 1;
 
         const double dist = (position - robot_pose.translation()).norm();
         for (int k = 0; k < yaws; ++k) {
@@ -903,26 +1481,84 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
             c.pose = poseFromYaw(position, -M_PI + (2.0 * M_PI * k) / yaws);
             if (config_.min_goal_dist > 0.0 && dist < config_.min_goal_dist &&
                 std::fabs(wrapAngle(yawOf(c.pose) - yawOf(robot_pose))) < config_.min_goal_yaw) {
-                ++frontier_stats.generated;
-                ++frontier_stats.rejected_at_robot;
+                ++r.generated;
+                ++r.rejected_at_robot;
                 continue;
             }
-            c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, first_pass);
+            if (e != nullptr) {
+                CacheHeading& h = e->headings[static_cast<size_t>(k)];
+                if (!h.has_region) {
+                    h.region = headingRegion(c.pose);
+                    h.has_region = true;
+                }
+                if (h.computed && regionChangedSince(h.region, h.epoch)) {
+                    h.computed = false;
+                }
+                h.epoch = epoch;
+                if (!h.computed) {
+                    localGains(c.pose, pass, h);
+                    h.computed = true;
+                    h.computed_at = epoch;
+                    ++r.headings_computed;
+                } else {
+                    ++r.headings_reused;
+                    if (config_.lattice_cache_check) {
+                        CacheHeading fresh;
+                        localGains(c.pose, pass, fresh);
+                        ++r.checked;
+                        r.mismatches += sameGains(fresh, h) ? 0 : 1;
+                    }
+                }
+                // The rest of evaluate(first_pass), every cycle.
+                HelixTerms& t = c.terms;
+                t.ig = h.ig;
+                t.ig_unknown = h.ig_unknown;
+                t.sn = utility_.semanticNovelty(h.num_rays, h.num_unknown, h.hits,
+                                                cache_.repeat_discount, novelty);
+                t.tr = h.tr;
+                t.ur = utility_.uncertaintyReductionFrom(h.removable, map);
+                t.mc = utility_.motionCost(c.pose, robot_pose);
+                t.risk = pass.risk;
+                t.c3d = pass.c3d;
+                t.time = utility_.motionTime(c.pose, robot_pose);
+                t.total = utility_.weightedTotal(t);
+            } else {
+                c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, pass);
+            }
             if (!finish(c)) {
-                ++frontier_stats.generated;
-                ++frontier_stats.rejected_nonfinite;
+                ++r.generated;
+                ++r.rejected_nonfinite;
                 continue;
             }
             if (config_.lattice_random) {
                 const HelixOccupancy::Key cell = occ->keyOf(position);
                 c.score = unitHash(lattice_seed_, cell.x, cell.y, k);
             }
-            out.push_back(c);
+            r.candidates.push_back(c);
         }
     }
+    for (PositionResult& r : results) {
+        st.num_lattice_blocked += static_cast<size_t>(r.blocked);
+        st.num_lattice_positions += static_cast<size_t>(r.positions);
+        frontier_stats.generated += r.generated;
+        frontier_stats.rejected_invalid += r.rejected_invalid;
+        frontier_stats.rejected_risk += r.rejected_risk;
+        frontier_stats.rejected_at_robot += r.rejected_at_robot;
+        frontier_stats.rejected_nonfinite += r.rejected_nonfinite;
+        st.lattice_cache_positions_reused += static_cast<size_t>(r.position_reused);
+        st.lattice_cache_positions_computed += static_cast<size_t>(r.position_computed);
+        st.lattice_cache_headings_reused += static_cast<size_t>(r.headings_reused);
+        st.lattice_cache_headings_computed += static_cast<size_t>(r.headings_computed);
+        st.lattice_cache_checked += static_cast<size_t>(r.checked);
+        st.lattice_cache_mismatches += static_cast<size_t>(r.mismatches);
+        out.insert(out.end(), std::make_move_iterator(r.candidates.begin()),
+                   std::make_move_iterator(r.candidates.end()));
+    }
     std::sort(out.begin(), out.end(), rankedBefore);
+    st.ms_lattice_first = elapsedMs(t_first);
 
     // Second pass on the best ones: the frames along the move.
+    const Clock::time_point t_second = Clock::now();
     const size_t keep = static_cast<size_t>(std::max(config_.lattice_refine, 1));
     if (out.size() > keep) {
         for (size_t i = keep; i < out.size(); ++i) {
@@ -935,36 +1571,66 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     const bool refine = !config_.lattice_random &&
                         (utility_.config().path_frame_spacing > 0.0 ||
                          utility_.config().path_frame_period > 0.0);
-    std::vector<HelixCandidate> refined;
-    refined.reserve(out.size());
-    for (HelixCandidate& c : out) {
+    // In parallel too, one slot per candidate, merged in list order.
+    std::vector<char> survived(out.size(), 1);
+    const long num_out = static_cast<long>(out.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (long i = 0; i < num_out; ++i) {
+        HelixCandidate& c = out[static_cast<size_t>(i)];
+        std::vector<HelixUtility::RayStats> frames;
         if (refine) {
             HelixEvalOptions second_pass = first_pass;
             second_pass.path_frames = true;
             second_pass.risk = c.terms.risk;
             second_pass.c3d = c.terms.c3d;
-            c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, second_pass);
-            ++st.num_lattice_refined;
+            if (use_cache) {
+                // Cast the frames along the move once, for the gain and for
+                // the unknown regions below (unknownPointsOf casts the same).
+                for (const Eigen::Isometry3d& pose : utility_.pathFrames(robot_pose, c.pose)) {
+                    frames.push_back(utility_.castRays(map, pose, occ));
+                }
+                c.terms = utility_.evaluateWithFrames(map, c.pose, robot_pose, occ, second_pass,
+                                                      frames);
+            } else {
+                c.terms = utility_.evaluate(map, c.pose, robot_pose, occ, second_pass);
+            }
             if (!finish(c)) {
-                ++frontier_stats.generated;
-                ++frontier_stats.rejected_nonfinite;
+                survived[static_cast<size_t>(i)] = 0;
                 continue;
             }
         }
         if (unknown_.enabled()) {
-            c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose);
+            if (use_cache && refine) {
+                utility_.informationGain(frames, map, &unknown_, nullptr, &c.unknown_points);
+            } else {
+                c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose);
+            }
         }
         if (config_.lattice_novelty > 0.0) {
             c.path_poses = utility_.pathFrames(robot_pose, c.pose);
+        }
+    }
+    std::vector<HelixCandidate> refined;
+    refined.reserve(out.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        HelixCandidate& c = out[i];
+        if (refine) {
+            ++st.num_lattice_refined;
+            if (!survived[i]) {
+                ++frontier_stats.generated;
+                ++frontier_stats.rejected_nonfinite;
+                continue;
+            }
         }
         c.group = static_cast<int>(refined.size());
         HelixTierStats& tier = st.tier(c.type);
         ++tier.generated;
         ++tier.valid;
         ++tier.proposed;
-        refined.push_back(c);
+        refined.push_back(std::move(c));
     }
     std::sort(refined.begin(), refined.end(), rankedBefore);
+    st.ms_lattice_second = elapsedMs(t_second);
     return refined;
 }
 

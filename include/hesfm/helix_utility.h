@@ -74,6 +74,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -431,6 +432,12 @@ struct HelixEvalOptions {
     double c3d = 0.0;
 };
 
+/// What semanticNovelty() reads of one hit: the cell's num_obs and class.
+struct HelixNoveltyHit {
+    uint16_t num_obs = 0;
+    int8_t pred_class = -1;
+};
+
 class HelixUtility {
 public:
     /// One ray-cast pass shared by the four gain terms.
@@ -493,6 +500,25 @@ public:
                         const Eigen::Isometry3d& robot_pose,
                         const HelixOccupancy* occupancy,
                         const HelixEvalOptions& options) const;
+
+    /**
+     * @brief evaluate() with the frames along the move already cast:
+     *        frames[i] = castRays(map, pathFrames(robot_pose, viewpoint)[i],
+     *        occupancy) for every i (the last one is the viewpoint). Gives
+     *        what evaluate() gives with options.path_frames set and a frame
+     *        spacing or period configured; the caller can use the frames
+     *        again (HelixPlanner::unknownPointsOf casts the same ones).
+     */
+    HelixTerms evaluateWithFrames(const HelixMapView& map,
+                                  const Eigen::Isometry3d& viewpoint,
+                                  const Eigen::Isometry3d& robot_pose,
+                                  const HelixOccupancy* occupancy,
+                                  const HelixEvalOptions& options,
+                                  const std::vector<RayStats>& frames) const;
+
+    /// U(v) of the terms: w_IG IG + w_SN SN + w_TR TR + w_UR UR - w_MC MC -
+    /// w_Risk Risk - w_3D C3D (what evaluate() stores in HelixTerms::total).
+    double weightedTotal(const HelixTerms& terms) const;
 
     /**
      * @brief Body poses of the frames a camera takes on the straight move
@@ -581,6 +607,20 @@ public:
     /// where f_c is the map-wide frequency of class c. Clamped to [0,1].
     double semanticNovelty(const RayStats& rays, const HelixMapView& map) const;
 
+    /// The same from a copy of what it reads: the hits as (num_obs, class)
+    /// in ray order, with the tables of repeatDiscountTable() and
+    /// noveltyTable(map). Equal to semanticNovelty() on the rays the copy
+    /// was taken from, bit for bit.
+    double semanticNovelty(int num_rays, int num_unknown,
+                           const std::vector<HelixNoveltyHit>& hits,
+                           const std::vector<double>& repeat_discount,
+                           const std::array<double, 256>& novelty) const;
+    /// repeatDiscount() of a cell with num_obs n, at index n (all 65536).
+    std::vector<double> repeatDiscountTable() const;
+    /// Novelty of a hit of class c at index c + 128: 1 for c < 0, else
+    /// 1 - map.classFrequency(c).
+    static std::array<double, 256> noveltyTable(const HelixMapView& map);
+
     /// TR(v) = mean over hits of phi_c * u_res * rho_j, with residual
     /// uncertainty u_res = 0.5 * (kappa + (1 - confidence)) — task-relevant
     /// regions are only rewarded while they are still uncertain (no
@@ -598,6 +638,12 @@ public:
     /// observation from v under the evidential EMA update.
     double uncertaintyReduction(const RayStats& rays, const HelixMapView& map) const;
 
+    /// The two parts of uncertaintyReduction(): the sum over distinct hit
+    /// voxels of max(kappa - kappa_min, 0) (reads the hit cells only), and
+    /// the reduction from that sum (reads the total map vacuity).
+    double removableVacuity(const RayStats& rays) const;
+    double uncertaintyReductionFrom(double removable_vacuity, const HelixMapView& map) const;
+
     /// MC(v) = clamp(d/d_max + lambda_yaw*|dyaw|/pi + lambda_alt*|dz|/h_max, 0, 1).
     double motionCost(const Eigen::Isometry3d& viewpoint,
                       const Eigen::Isometry3d& robot_pose) const;
@@ -609,6 +655,19 @@ public:
                          const Eigen::Vector3d& viewpoint_position,
                          const Eigen::Vector3d& robot_position,
                          const HelixOccupancy* occupancy = nullptr) const;
+
+    /// The parts of collisionRisk(): the max rho over the clearance ball at
+    /// the viewpoint (reads the map near the viewpoint only), the mean rho
+    /// along the approach segment, and their combination
+    /// clamp(0.7 clearance + 0.3 approach, 0, 1).
+    double clearanceRisk(const HelixMapView& map,
+                         const Eigen::Vector3d& viewpoint_position,
+                         const HelixOccupancy* occupancy = nullptr) const;
+    double approachRisk(const HelixMapView& map,
+                        const Eigen::Vector3d& viewpoint_position,
+                        const Eigen::Vector3d& robot_position,
+                        const HelixOccupancy* occupancy = nullptr) const;
+    static double combineRisk(double clearance_risk, double approach_risk);
 
     /// C3D(v) = mean rho over the robot body ball centred at v — the
     /// evidential 3D costmap (occupancy + traversability + uncertainty

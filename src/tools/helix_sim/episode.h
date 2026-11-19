@@ -40,6 +40,7 @@
 
 #include <Eigen/Geometry>
 
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -179,6 +180,32 @@ struct RobotPose {
     double yaw = 0.0;  ///< [rad]
 };
 
+/// What changed in the map and the free-space layer between two plans
+/// (PolicyInput::changes): the frames rendered since the previous plan (all
+/// frames before the first one). For a planner that caches what it computed
+/// from the map (HELIX's lattice cache).
+struct MapChanges {
+    struct Frame {
+        Eigen::Vector3d origin = Eigen::Vector3d::Zero();               ///< sensor centre, world
+        Eigen::Matrix3d sensor_rotation = Eigen::Matrix3d::Identity();  ///< sensor -> world
+    };
+    std::vector<Frame> frames;  ///< in render order
+    /// Unit rays through the four image corners, sensor frame: every pixel ray
+    /// lies in their cone.
+    std::array<Eigen::Vector3d, 4> corner_rays = {{Eigen::Vector3d::UnitX(), Eigen::Vector3d::UnitX(),
+                                                   Eigen::Vector3d::UnitX(), Eigen::Vector3d::UnitX()}};
+    /// [m] a frame changes no free-space voxel farther than this from its
+    /// centre (the layer cuts every ray at the camera range).
+    double range_max = 0.0;
+    /// Centres of the map cells the mapper changed in those frames (its dirty
+    /// set: its kernel reaches past the frustum). Every other cell of the map
+    /// view, its observation count and view mask included, is as it was.
+    std::vector<Eigen::Vector3d> map_cells;
+    /// False when the map may have changed outside map_cells too (the mapper
+    /// pruned cells at its max_cells limit): assume everything changed.
+    bool complete = true;
+};
+
 struct Goal {
     double x = 0.0;
     double y = 0.0;
@@ -212,6 +239,10 @@ struct PolicyInput {
     /// Extra layers (free space, objects). Inside a `run` it points to a
     /// helix_sim::PlannerLayers (layers.h); nullptr when there are none.
     void* extra = nullptr;
+    /// The frames rendered since the previous plan and the map cells they
+    /// changed; nullptr when not known (a policy must then assume that
+    /// anything changed).
+    const MapChanges* changes = nullptr;
 };
 
 /// What the executor did with the goals of one planning step.
@@ -241,6 +272,9 @@ public:
     /// A JSON object about the last planning step, written to the cycle log
     /// under "policy" after onCycle(). Empty: nothing is written.
     virtual std::string cycleJson() const { return ""; }
+    /// The same for what may differ between two runs of one seed (timings,
+    /// cache counters): written under "volatile" -> "policy". Empty: nothing.
+    virtual std::string cycleVolatileJson() const { return ""; }
     /// Read after an empty plan(): true when the method itself ends its
     /// mission (FUEL's FINISH on NO_FRONTIER). The executor then stops the
     /// episode with stop reason "policy_finished" instead of rotating in place.
@@ -480,6 +514,10 @@ public:
     /// Final metrics. Can be called once the last frame is in.
     EpisodeResult finish();
 
+    /// The frames observed since the previous call (since the start for the
+    /// first one) and the map cells they changed; the record starts again.
+    MapChanges takeChanges();
+
     MapperAdapter& mapper() { return mapper_; }
     const MapperAdapter& mapper() const { return mapper_; }
     const MapSnapshot& snapshot() const { return snapshot_; }
@@ -512,6 +550,7 @@ private:
     Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
     std::string next_type_;
     bool next_zero_path_ = false;
+    MapChanges changes_;  ///< since the last takeChanges()
 
     /// The semantic evaluation of the map as it is now (the final one too).
     void evaluateMap(VoxelEvalCounts& counts, EvalMetrics& all, EvalMetrics& observed) const;

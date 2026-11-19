@@ -148,6 +148,7 @@ public:
     void onCycle(const CycleFeedback& feedback) override;
     std::string describeJson() const override;
     std::string cycleJson() const override;
+    std::string cycleVolatileJson() const override;
 
     const HelixPolicyConfig& config() const { return config_; }
     const hesfm::HelixPlanner& planner() const { return planner_; }

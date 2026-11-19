@@ -186,6 +186,58 @@ struct HelixPlannerConfig {
     /// unknown_decay^looks of its region. 1 = off.
     double unknown_decay = 1.0;
     double unknown_memory_cell = 0.4;  ///< [m] edge of a region
+    /// Lattice cache (speed only: the goals are the same as without it).
+    /// Per lattice viewpoint (grid cell, heading) the planner keeps the
+    /// first-pass values that read the map near the viewpoint only: the ray
+    /// cast and the gain terms it gives (IG, its unknown part, TR, the
+    /// removable vacuity of UR, the hits SN needs), and per position the
+    /// validity, the clearance part of Risk and C3D. It computes them again
+    /// where the map, the free-space layer or the unknown-space memory may
+    /// have changed since (noteMapChanges()); with no report of the changes
+    /// it computes everything again. The terms that read the robot pose or a
+    /// map-wide value (MC, the approach part of Risk, T(v), SN's class
+    /// frequencies, UR's total vacuity, the novelty, the score, the second
+    /// pass) are computed every cycle. With the cache on, latticeGoals(),
+    /// plan() and preview() update it and must not run concurrently on one
+    /// planner.
+    bool lattice_cache = false;
+    /// Test aid for the lattice cache: every cached value it reuses is also
+    /// computed again and compared bit for bit
+    /// (HelixPlanStats::lattice_cache_mismatches); the cached one is used.
+    /// As slow as no cache.
+    bool lattice_cache_check = false;
+};
+
+// =============================================================================
+// Map changes (lattice cache)
+// =============================================================================
+
+/**
+ * @brief What changed in the planner's inputs since the previous plan.
+ *
+ * The lattice cache recomputes a cached value when a change may reach what
+ * it read. Two kinds of change are reported here:
+ *   frames     each depth frame fused into the free-space layer: its sensor
+ *              centre and the unit rays through the four image corners
+ *              (world frame; every pixel ray lies in their cone), and the
+ *              range beyond which the frame changed no voxel. A changed
+ *              voxel touches a ray of the frame.
+ *   map_cells  centres of the map-view cells whose content may have changed
+ *              (new cells, fused cells, changed observation counts): the
+ *              mapper's own dirty set. Its kernel reaches past the frustum,
+ *              so the frames alone do not bound these.
+ * The planner adds a third itself: the regions of its unknown-space memory
+ * that noteGoalAttempt() changes.
+ */
+struct HelixMapChanges {
+    struct Frame {
+        Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+        std::array<Eigen::Vector3d, 4> corners = {{Eigen::Vector3d::UnitX(), Eigen::Vector3d::UnitX(),
+                                                   Eigen::Vector3d::UnitX(), Eigen::Vector3d::UnitX()}};
+        double range = 0.0;  ///< [m]
+    };
+    std::vector<Frame> frames;
+    std::vector<Eigen::Vector3d> map_cells;
 };
 
 // =============================================================================
@@ -369,6 +421,20 @@ struct HelixPlanStats {
     size_t num_lattice_positions = 0;          ///< lattice positions that passed the gates
     size_t num_lattice_blocked = 0;            ///< lattice positions skipped by the target memory
     size_t num_lattice_refined = 0;            ///< candidates scored with the frames along the move
+    // Lattice cache (lattice_cache; volatile: they differ with the cache off).
+    bool lattice_cache_cleared = false;        ///< every cached value was dropped this cycle
+    size_t lattice_cache_dirty_cells = 0;      ///< 2D cells marked as changed this cycle
+    size_t lattice_cache_positions_reused = 0; ///< positions whose cached values were used
+    size_t lattice_cache_positions_computed = 0;
+    size_t lattice_cache_headings_reused = 0;  ///< first-pass ray casts saved
+    size_t lattice_cache_headings_computed = 0;
+    size_t lattice_cache_checked = 0;          ///< reused values computed again (lattice_cache_check)
+    size_t lattice_cache_mismatches = 0;       ///< of those, values that differ (must stay 0)
+    /// Changed map cells (HelixMapChanges::map_cells) outside every frame's
+    /// footprint this cycle (lattice_cache_check): what the frames alone miss.
+    size_t lattice_cache_cells_outside_frames = 0;
+    double ms_lattice_first = 0.0;             ///< [ms] first pass (all positions)
+    double ms_lattice_second = 0.0;            ///< [ms] second pass (frames along the move)
     double total_map_vacuity = 0.0;     ///< HelixMapView::totalVacuity()
     double mean_cell_vacuity = 1.0;     ///< total / number of cells (1 for an empty map)
 
@@ -436,11 +502,36 @@ public:
     /// @p pose so far (lattice_novelty).
     int viewpointVisits(const Eigen::Isometry3d& pose) const;
 
+    // ── lattice cache (lattice_cache) ───────────────────────────────────────
+
+    /// Report what changed in the map and the free-space layer since the
+    /// previous plan; call it before every plan() (several reports before one
+    /// plan add up). A plan with no report since the previous one drops every
+    /// cached value, and so does a plan after markAllMapChanged().
+    void noteMapChanges(const HelixMapChanges& changes);
+    /// Anything may have changed: the next plan computes everything again.
+    void markAllMapChanged();
+    /// Lattice viewpoints with cached first-pass values.
+    size_t latticeCacheSize() const;
+    /// Planning cycle (latticeCacheEpoch() of that cycle) in which the cached
+    /// first-pass values of the lattice viewpoint @p pose were computed; 0
+    /// if none are cached.
+    uint32_t latticeCacheComputedAt(const Eigen::Isometry3d& pose) const;
+    /// Lattice cycles so far (counts from 1 with the cache on).
+    uint32_t latticeCacheEpoch() const { return cache_.epoch; }
+
     /**
      * @brief Scored lattice goals (enable_lattice), best first: every valid
      *        lattice viewpoint is scored with the frame at the viewpoint,
      *        the best lattice_refine again with the frames along the move.
      *        Empty without a free-space layer or with P3 and P4 both off.
+     *
+     * Both passes run in parallel (OpenMP, one result slot per position or
+     * candidate, merged in the serial order): the list and the statistics
+     * do not depend on the thread count. With lattice_cache the first pass
+     * reuses the cached values whose read region did not change (see
+     * HelixPlannerConfig::lattice_cache) and the second pass casts the
+     * frames along the move once for the gain and the unknown regions.
      */
     std::vector<HelixCandidate> latticeGoals(const HelixMapView& map,
                                              const HelixOccupancy* occ,
@@ -734,6 +825,80 @@ private:
     /// (position cell x, y, heading bin) -> visits (lattice_novelty).
     std::map<std::tuple<int, int, int>, int> viewpoint_visits_;
     std::tuple<int, int, int> viewpointKey(const Eigen::Isometry3d& pose) const;
+
+    // ── lattice cache ───────────────────────────────────────────────────────
+    //
+    // Cached values carry the epoch (planning cycle) they are known to hold
+    // for. A 2D grid of coarse cells holds the last epoch in which anything a
+    // cell covers may have changed. A cached value is stale when a cell of its
+    // read region has a later epoch.
+
+    /// Coarse 2D cells (0.25 m edge, origin 0): row row0 + i holds the
+    /// columns [spans[i].first, spans[i].second] (empty when first > second).
+    struct CacheRegion {
+        int row0 = 0;
+        std::vector<std::pair<int, int>> spans;
+    };
+    struct CacheHeading {
+        bool computed = false;
+        uint32_t epoch = 0;        ///< the values are known to hold in this cycle
+        uint32_t computed_at = 0;  ///< the cycle they were computed in
+        bool has_region = false;
+        CacheRegion region;  ///< cells the ray cast reads (sector of the frustum)
+        double ig = 0.0;
+        double ig_unknown = 0.0;
+        double tr = 0.0;
+        double removable = 0.0;  ///< HelixUtility::removableVacuity()
+        int num_rays = 0;
+        int num_unknown = 0;
+        std::vector<HelixNoveltyHit> hits;  ///< what SN reads, in ray order
+    };
+    struct CachePosition {
+        Eigen::Vector3d position = Eigen::Vector3d::Zero();
+        uint32_t epoch = 0;
+        bool has_region = false;
+        CacheRegion region;  ///< cells the validity, the clearance and C3D read
+        bool has_valid = false;
+        bool valid = false;
+        bool has_clearance = false;
+        double clearance = 0.0;  ///< HelixUtility::clearanceRisk()
+        bool has_c3d = false;
+        double c3d = 0.0;
+        std::vector<CacheHeading> headings;
+    };
+    /// Last epoch each coarse cell may have changed in (0: never). Grows to
+    /// hold every cell marked; a cell outside it reads 0.
+    struct EpochGrid {
+        int x0 = 0, y0 = 0, nx = 0, ny = 0;
+        std::vector<uint32_t> epochs;
+        uint32_t at(int ix, int iy) const;
+        void mark(int ix, int iy, uint32_t epoch);
+        void clear() { *this = EpochGrid(); }
+    };
+    enum class ChangeReport : uint8_t { NONE, KNOWN, ALL };
+    struct LatticeCache {
+        /// Grid position (occupancy key x, y, z) -> cached values.
+        std::map<std::tuple<int, int, int>, CachePosition> positions;
+        EpochGrid grid;
+        uint32_t epoch = 0;
+        const HelixMapView* map = nullptr;
+        const HelixOccupancy* occ = nullptr;
+        double map_resolution = 0.0;
+        double occ_resolution = 0.0;
+        std::vector<double> repeat_discount;  ///< HelixUtility::repeatDiscountTable()
+        // Changes reported since the last latticeGoals() call.
+        ChangeReport report = ChangeReport::NONE;
+        std::vector<HelixMapChanges::Frame> frames;
+        std::vector<Eigen::Vector3d> map_cells;
+        std::vector<HelixVoxelKey> unknown_regions;  ///< keys of unknown_
+    };
+    mutable LatticeCache cache_;
+    /// Forget every cached value (the reported changes too).
+    void resetLatticeCache();
+    /// Apply the reported changes (or drop everything); a new epoch.
+    void updateLatticeCache(const HelixMapView& map, const HelixOccupancy* occ,
+                            HelixPlanStats& stats) const;
+    bool regionChangedSince(const CacheRegion& region, uint32_t epoch) const;
 };
 
 }  // namespace hesfm
