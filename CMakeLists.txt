@@ -410,11 +410,27 @@ target_link_libraries(hesfm_helix_sim
   ${catkin_LIBRARIES}
 )
 
-add_executable(helix_sim_benchmark
+# The command line as a library function (helix_sim::benchmarkMain in
+# src/tools/helix_sim/benchmark_main.h). The stock binary below is a one-line
+# main() around it; a binary that registers more policies links the same
+# library (the separate package helix_fuel builds helix_sim_benchmark_fuel
+# this way, in the same catkin_make workspace).
+add_library(hesfm_helix_sim_benchmark STATIC
   src/tools/helix_sim_benchmark.cpp
 )
 
+target_link_libraries(hesfm_helix_sim_benchmark
+  hesfm_helix_sim
+  hesfm_core
+  ${catkin_LIBRARIES}
+)
+
+add_executable(helix_sim_benchmark
+  src/tools/helix_sim_benchmark_main.cpp
+)
+
 target_link_libraries(helix_sim_benchmark
+  hesfm_helix_sim_benchmark
   hesfm_helix_sim
   hesfm_core
   ${catkin_LIBRARIES}

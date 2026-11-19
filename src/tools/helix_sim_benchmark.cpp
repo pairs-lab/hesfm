@@ -49,8 +49,15 @@
  * replay-human write the final map with --dump-map <csv> (the CSV layout of
  * hesfm_benchmark --dump-map) and, with --dump-map-every <n>, the map after
  * every n-th frame; the dumps read the map only.
+ *
+ * This file is the command line as a library function,
+ * helix_sim::benchmarkMain() (helix_sim/benchmark_main.h). The stock binary
+ * is helix_sim_benchmark_main.cpp; a binary that adds policies registers them
+ * first and then calls the same function (the separate package helix_fuel
+ * adds `fuel` this way).
  */
 
+#include "helix_sim/benchmark_main.h"
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
@@ -2187,7 +2194,9 @@ int usage() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+namespace helix_sim {
+
+int benchmarkMain(int argc, char** argv) {
     if (argc < 2) {
         return usage();
     }
@@ -2226,3 +2235,5 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: unknown subcommand %s\n", command.c_str());
     return usage();
 }
+
+}  // namespace helix_sim

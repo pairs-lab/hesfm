@@ -1546,6 +1546,83 @@ TEST(HelixTimeFrames, PeriodZeroKeepsTheFramesAlongThePath) {
     EXPECT_DOUBLE_EQ(defaultSimConfig().frame_period_s, 0.0);
 }
 
+// =============================================================================
+// The update box of the free-space layer (PlannerLayers::update_box)
+// =============================================================================
+
+namespace {
+
+/// nearest_frontier that, at every plan, checks the update box against the
+/// voxels the free-space layer changed since its previous plan.
+class UpdateBoxProbe : public Policy {
+public:
+    explicit UpdateBoxProbe(std::unique_ptr<Policy> inner) : inner_(std::move(inner)) {}
+
+    std::vector<Goal> plan(const PolicyInput& input) override {
+        const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
+        EXPECT_TRUE(layers != nullptr && layers->occupancy != nullptr);
+        if (layers != nullptr && layers->occupancy != nullptr) {
+            const hesfm::HelixOccupancy& occ = *layers->occupancy;
+            const double half = 0.5 * occ.resolution() + 1e-9;
+            int changed = 0;
+            for (const auto& voxel : occ.voxels()) {
+                const auto before = previous_.find(voxel.first);
+                if (before != previous_.end() && before->second == voxel.second) {
+                    continue;
+                }
+                ++changed;
+                // The voxel [k r, (k + 1) r) meets the box.
+                const Eigen::Vector3d c = occ.centerOf(voxel.first);
+                const bool inside = layers->update_box_valid &&
+                                    (c.array() >= layers->update_box_min.array() - half).all() &&
+                                    (c.array() <= layers->update_box_max.array() + half).all();
+                outside_ += inside ? 0 : 1;
+            }
+            changed_total_ += changed;
+            boxes_ += layers->update_box_valid ? 1 : 0;
+            previous_ = occ.voxels();
+        }
+        ++plans_;
+        return inner_->plan(input);
+    }
+    std::string name() const override { return "update_box_probe"; }
+    void onCycle(const CycleFeedback& feedback) override { inner_->onCycle(feedback); }
+
+    int plans_ = 0;
+    int boxes_ = 0;
+    long long changed_total_ = 0;
+    long long outside_ = 0;
+
+private:
+    std::unique_ptr<Policy> inner_;
+    hesfm::HelixOccupancy::VoxelMap previous_;
+};
+
+}  // namespace
+
+// Every voxel the free-space layer changed between two plans lies in the box
+// of PlannerLayers at the second plan (the frames since the first), and the
+// box is reset at every plan.
+TEST(HelixTimeLayers, UpdateBoxHoldsEveryVoxelChangedSinceThePreviousPlan) {
+    const TimeFixture fx;
+    LayersConfig layers_config;
+    std::string error;
+    ASSERT_TRUE(layersConfigFrom(fx.config, layers_config, &error)) << error;
+    UpdateBoxProbe probe(makeBaseline("nearest_frontier", fx.config, {}));
+    SimLayers layers(layers_config, 31, &fx.room);
+    const TimeRun run = runEpisode(fx, fx.executor(40.0, 4), probe,
+                                   makeRobot(-0.8, 0.2, 0.3), 1, 2, 0, &layers);
+    ASSERT_GE(probe.plans_, 3);
+    EXPECT_EQ(probe.boxes_, probe.plans_);  // frames came in before every plan
+    EXPECT_GT(probe.changed_total_, 1000);
+    EXPECT_EQ(probe.outside_, 0);
+    // The frames of the last motion came after the last plan; once they are
+    // taken, a step without a frame has no box.
+    PolicyInput input;
+    EXPECT_TRUE(static_cast<const PlannerLayers*>(layers.beforePlan(input))->update_box_valid);
+    EXPECT_FALSE(static_cast<const PlannerLayers*>(layers.beforePlan(input))->update_box_valid);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

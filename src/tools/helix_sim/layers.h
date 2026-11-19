@@ -184,6 +184,16 @@ struct PlannerLayers {
     /// The odometry estimate of the robot pose (PolicyInput::pose is the same
     /// pose in the true frame).
     RobotPose estimated_pose;
+    /// Where the free-space layer changed since the previous planning step
+    /// (what FUEL's SDFMap::getUpdatedBox reports): the bounding box [m, true
+    /// frame] of the sensor origins and ray endpoints of every frame
+    /// integrated since then, a ray longer than the carve range cut there as
+    /// HelixOccupancy::integrateScan cuts it. Every voxel the layer touched
+    /// since the previous step lies in it. false: no frame integrated a ray
+    /// since the previous step (the box is then not set).
+    bool update_box_valid = false;
+    Eigen::Vector3d update_box_min = Eigen::Vector3d::Zero();
+    Eigen::Vector3d update_box_max = Eigen::Vector3d::Zero();
 };
 
 // =============================================================================
@@ -360,6 +370,13 @@ private:
     double previous_time_ = 0.0;
 
     std::vector<int> seen_instances_;  ///< sorted objectIds
+
+    /// The update box of the frames since the previous planning step
+    /// (PlannerLayers::update_box_valid); reset by beforePlan().
+    bool update_box_valid_ = false;
+    Eigen::Vector3d update_box_min_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d update_box_max_ = Eigen::Vector3d::Zero();
+    void growUpdateBox(const Eigen::Vector3d& point);
 
     // Scratch buffers, reused between frames.
     std::vector<Eigen::Vector3d> hits_;

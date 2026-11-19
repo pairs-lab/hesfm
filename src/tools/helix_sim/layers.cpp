@@ -436,6 +436,35 @@ void SimLayers::onFrame(const FrameObservation& o) {
         free_[i] = carve[i].cast<double>();
     }
     occupancy_.integrateScan(o.origin, hits_, free_, config_.free_space_max_range);
+    // The update box: integrateScan touches only the voxels on the segments
+    // from the origin to the ray endpoints, which it computes this way.
+    if (o.origin.allFinite()) {
+        const double max_range = config_.free_space_max_range;
+        const bool limited = max_range > 0.0 && std::isfinite(max_range);
+        bool any_ray = false;
+        for (const Eigen::Vector3d& point : hits_) {
+            if (!point.allFinite()) {
+                continue;
+            }
+            const Eigen::Vector3d delta = point - o.origin;
+            const double distance = delta.norm();
+            growUpdateBox(limited && distance > max_range
+                              ? Eigen::Vector3d(o.origin + delta * (max_range / distance))
+                              : point);
+            any_ray = true;
+        }
+        for (std::size_t i = 0; limited && i < free_.size(); ++i) {
+            const double norm = free_[i].norm();
+            if (!free_[i].allFinite() || !(norm > 0.0)) {
+                continue;
+            }
+            growUpdateBox(o.origin + free_[i] * (max_range / norm));
+            any_ray = true;
+        }
+        if (any_ray) {
+            growUpdateBox(o.origin);
+        }
+    }
     stats_.free_space_voxels = occupancy_.size();
     if (o.beyond_range_known) {
         ++stats_.frames_beyond_range_known;
@@ -593,7 +622,23 @@ void* SimLayers::beforePlan(const PolicyInput& input) {
     planner_.object_layer = config_.objects.enabled;
     planner_.landmarks = landmarksInTrueFrame();
     planner_.estimated_pose = drift_.estimate();
+    // The update box of the frames since the previous step, then a new one.
+    planner_.update_box_valid = update_box_valid_;
+    planner_.update_box_min = update_box_min_;
+    planner_.update_box_max = update_box_max_;
+    update_box_valid_ = false;
     return &planner_;
+}
+
+void SimLayers::growUpdateBox(const Eigen::Vector3d& point) {
+    if (!update_box_valid_) {
+        update_box_valid_ = true;
+        update_box_min_ = point;
+        update_box_max_ = point;
+        return;
+    }
+    update_box_min_ = update_box_min_.cwiseMin(point);
+    update_box_max_ = update_box_max_.cwiseMax(point);
 }
 
 LandmarkScore SimLayers::scoreLandmarks(bool true_frame) const {
