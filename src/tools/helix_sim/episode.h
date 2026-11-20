@@ -186,6 +186,10 @@ struct Goal {
     double yaw = 0.0;   ///< [rad]
     std::string type;   ///< tag counted in the result, e.g. "frontier", "random"
     double score = 0.0; ///< the policy's own ranking value (logged only)
+    /// [m] fly at most this far along the executor's path to the goal (with
+    /// the goal yaw at the end), then plan again, as FUEL's far-goal rule.
+    /// Infinity (the default): the whole path.
+    double max_path = std::numeric_limits<double>::infinity();
 };
 
 /// Everything a policy may look at. No ground truth is reachable from here.
@@ -237,6 +241,10 @@ public:
     /// A JSON object about the last planning step, written to the cycle log
     /// under "policy" after onCycle(). Empty: nothing is written.
     virtual std::string cycleJson() const { return ""; }
+    /// Read after an empty plan(): true when the method itself ends its
+    /// mission (FUEL's FINISH on NO_FRONTIER). The executor then stops the
+    /// episode with stop reason "policy_finished" instead of rotating in place.
+    virtual bool finished() const { return false; }
 };
 
 /// The simulated odometry: the pose estimate of every frame.

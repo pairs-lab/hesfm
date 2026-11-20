@@ -188,9 +188,11 @@ struct PlannerLayers {
     /// (what FUEL's SDFMap::getUpdatedBox reports): the bounding box [m, true
     /// frame] of the sensor origins and ray endpoints of every frame
     /// integrated since then, a ray longer than the carve range cut there as
-    /// HelixOccupancy::integrateScan cuts it. Every voxel the layer touched
-    /// since the previous step lies in it. false: no frame integrated a ray
-    /// since the previous step (the box is then not set).
+    /// HelixOccupancy::integrateScan cuts it. Every voxel key the layer
+    /// touched since the previous step lies in [keyOf(update_box_min),
+    /// keyOf(update_box_max)] per axis; a voxel cell may reach up to one voxel
+    /// beyond the metric box. false: no frame integrated a ray since the
+    /// previous step (the box is then not set).
     bool update_box_valid = false;
     Eigen::Vector3d update_box_min = Eigen::Vector3d::Zero();
     Eigen::Vector3d update_box_max = Eigen::Vector3d::Zero();

@@ -639,6 +639,89 @@ TEST(HelixTimeBudget, AFallbackRotationIsCutAndTheBudgetNamesTheStop) {
     EXPECT_EQ(idle.stats.motions, 3);
 }
 
+namespace {
+
+/// A scripted policy that ends its mission (finished()) at its first empty plan.
+class FinishingPolicy : public ScriptedPolicy {
+public:
+    std::vector<Goal> plan(const PolicyInput& input) override {
+        std::vector<Goal> goals = ScriptedPolicy::plan(input);
+        done_ = goals.empty();
+        return goals;
+    }
+    bool finished() const override { return done_; }
+
+private:
+    bool done_ = false;
+};
+
+}  // namespace
+
+// Policy::finished() after an empty plan ends the episode at once: no
+// fallback rotation, no motion, the clock stops where the last move ended.
+TEST(HelixTimeBudget, APolicyThatFinishedEndsTheEpisodeWithoutAFallback) {
+    const TimeFixture fx;
+    FinishingPolicy policy;
+    policy.script = {{makeGoal(1.0, 0.0, 0.0, "a")}, {}};
+    const double t1 = kOverhead + 1.0 / kSpeed;
+    const TimeRun run = runEpisode(fx, fx.executor(60.0), policy, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(run.stats.stop_reason, "policy_finished");
+    EXPECT_FALSE(run.stats.stuck);
+    EXPECT_EQ(run.stats.steps, 2);
+    EXPECT_EQ(policy.inputs.size(), 2u);
+    EXPECT_EQ(run.stats.fallback_rotations, 0);
+    EXPECT_EQ(run.stats.motions, 1);
+    EXPECT_EQ(run.stats.empty_plans, 1);
+    EXPECT_NEAR(run.stats.sim_time, t1, 1e-9);
+    EXPECT_NEAR(run.frames.back().sim_time, t1, 1e-9);
+    ASSERT_EQ(run.cycles.size(), 2u);
+    EXPECT_EQ(run.cycles[1].type, "policy_finished");
+    EXPECT_EQ(run.cycles[1].executed, -1);
+    EXPECT_DOUBLE_EQ(run.cycles[1].move_length, 0.0);
+    EXPECT_EQ(run.cycles[1].frames, 0);
+    // The same script without finished(): the fallback rotations as before.
+    ScriptedPolicy plain;
+    plain.script = policy.script;
+    const TimeRun before = runEpisode(fx, fx.executor(60.0), plain, makeRobot(0.0, 0.0, 0.0));
+    EXPECT_EQ(before.stats.stop_reason, "no_goal");
+    EXPECT_EQ(before.stats.fallback_rotations, 3);
+    // Up to the end the two episodes are the same.
+    EXPECT_EQ(run.cycle_lines[0], before.cycle_lines[0]);
+}
+
+// Goal::max_path: the executor flies the first max_path metres of the path,
+// with the goal yaw at the end, and the policy plans again from there.
+TEST(HelixTimeBudget, AGoalPathIsCutAtItsMaxPath) {
+    const TimeFixture fx;
+    ScriptedPolicy policy;
+    Goal far = makeGoal(1.3, 0.0, kPi / 2.0, "far");
+    far.max_path = 0.5;
+    policy.script = {{far}, {far}, {far}, {}};
+    const TimeRun run = runEpisode(fx, fx.executor(60.0), policy, makeRobot(0.0, 0.0, 0.0));
+    ASSERT_GE(run.cycles.size(), 3u);
+    const double ends[3] = {0.5, 1.0, 1.3};
+    for (int i = 0; i < 3; ++i) {
+        const CycleRecord& c = run.cycles[static_cast<std::size_t>(i)];
+        EXPECT_EQ(c.executed, 0) << i;
+        EXPECT_NEAR(c.pose_after.x, ends[i], 1e-9) << i;
+        EXPECT_NEAR(c.pose_after.y, 0.0, 1e-9) << i;
+        EXPECT_NEAR(c.pose_after.yaw, kPi / 2.0, 1e-9) << i;  // the goal yaw at every cut
+        EXPECT_EQ(c.path_capped, i < 2) << i;
+        EXPECT_FALSE(c.truncated) << i;
+        EXPECT_EQ(run.cycle_lines[static_cast<std::size_t>(i)].find("\"path_cap\": 0.5000") !=
+                      std::string::npos,
+                  i < 2)
+            << i;
+    }
+    EXPECT_NEAR(run.cycles[0].planned_length, 1.3, 1e-9);
+    EXPECT_NEAR(run.cycles[0].move_length, 0.5, 1e-9);
+    EXPECT_EQ(run.stats.capped_moves, 2);
+    EXPECT_EQ(run.stats.truncated_moves, 0);
+    EXPECT_NEAR(run.stats.path_length, 1.3, 1e-9);
+    // The clock of a cut move is the clock of the part flown.
+    EXPECT_NEAR(run.cycles[0].sim_time, kOverhead + 0.5 / kSpeed + (kPi / 2.0) / kYawRate, 1e-9);
+}
+
 TEST(HelixTimeBudget, StartPanoramaIsChargedAsFourMotions) {
     const TimeFixture fx;
     ScriptedPolicy policy;
@@ -1620,6 +1703,45 @@ TEST(HelixTimeLayers, UpdateBoxHoldsEveryVoxelChangedSinceThePreviousPlan) {
     // taken, a step without a frame has no box.
     PolicyInput input;
     EXPECT_TRUE(static_cast<const PlannerLayers*>(layers.beforePlan(input))->update_box_valid);
+    EXPECT_FALSE(static_cast<const PlannerLayers*>(layers.beforePlan(input))->update_box_valid);
+}
+
+// The box is exactly the bounding box of the sensor origins and the ray
+// endpoints, a hit beyond the carve range and a max-range ray cut at that
+// range, rays that are not finite skipped (tight, not only conservative).
+TEST(HelixTimeLayers, UpdateBoxIsTheBoxOfOriginsAndRangeCutEndpoints) {
+    LayersConfig config;
+    config.free_space_max_range = 2.0;
+    config.carve_no_return = false;
+    config.carve_max_range = true;
+    SimLayers layers(config, 31);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    FrameObservation o;
+    o.origin = Eigen::Vector3d(0.5, -0.25, 1.2);
+    o.range_max = 4.5;
+    o.returns = {Eigen::Vector3f(1.5f, -0.25f, 1.0f),     // inside the range
+                 Eigen::Vector3f(4.5f, -0.25f, 1.2f),     // 4 m: cut at 2 m
+                 Eigen::Vector3f(static_cast<float>(nan), 0.f, 0.f)};
+    o.free_directions = {Eigen::Vector3f(0.f, 0.6f, 0.8f), Eigen::Vector3f(0.f, -1.f, 0.f)};
+    o.beyond_range_directions = {Eigen::Vector3f(0.f, 0.6f, 0.8f)};  // carved to 2 m
+    o.beyond_range_known = true;
+    layers.onFrame(o);
+    PolicyInput input;
+    const PlannerLayers* box = static_cast<const PlannerLayers*>(layers.beforePlan(input));
+    ASSERT_TRUE(box->update_box_valid);
+    EXPECT_NEAR((box->update_box_min - Eigen::Vector3d(0.5, -0.25, 1.0)).norm(), 0.0, 1e-6);
+    EXPECT_NEAR((box->update_box_max - Eigen::Vector3d(2.5, 0.95, 2.8)).norm(), 0.0, 1e-6);
+    EXPECT_EQ(layers.stats().rays_beyond_range, 1);
+    // A second frame grows the box; a plan resets it.
+    o.origin = Eigen::Vector3d(-1.0, 0.0, 1.2);
+    o.returns = {Eigen::Vector3f(-1.5f, 0.0f, 1.2f)};
+    o.beyond_range_directions.clear();
+    layers.onFrame(o);
+    layers.onFrame(o);
+    box = static_cast<const PlannerLayers*>(layers.beforePlan(input));
+    ASSERT_TRUE(box->update_box_valid);
+    EXPECT_NEAR((box->update_box_min - Eigen::Vector3d(-1.5, 0.0, 1.2)).norm(), 0.0, 1e-6);
+    EXPECT_NEAR((box->update_box_max - Eigen::Vector3d(-1.0, 0.0, 1.2)).norm(), 0.0, 1e-6);
     EXPECT_FALSE(static_cast<const PlannerLayers*>(layers.beforePlan(input))->update_box_valid);
 }
 

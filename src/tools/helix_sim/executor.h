@@ -242,8 +242,10 @@ struct CycleRecord {
     RobotPose pose_after;
     int num_goals = 0;
     int examined = 0;
-    int executed = -1;           ///< goal index, -1 = fallback rotation
-    std::string type;            ///< goal type, "fallback_rotation" if none
+    int executed = -1;           ///< goal index, -1 = fallback rotation or the end
+    /// goal type; "fallback_rotation" if none; "policy_finished" when the
+    /// policy ended the mission (no motion, the last record)
+    std::string type;
     double score = 0.0;
     Goal requested;              ///< as the policy gave it
     bool snapped = false;
@@ -255,6 +257,9 @@ struct CycleRecord {
     double turn = 0.0;           ///< [rad] executed, absolute
     bool truncated = false;      ///< the motion was cut by a budget
     MotionCut cut = MotionCut::NONE;  ///< which one ("cut_by": "time" in the log)
+    /// The path was cut at the goal's max_path ("path_cap" in the log); then
+    /// planned_length is the full path and move_length at most the cap.
+    bool path_capped = false;
     int frames = 0;
     double path_length = 0.0;    ///< cumulative, after the step
     double sim_time = 0.0;       ///< cumulative, after the step
@@ -279,7 +284,8 @@ std::string cycleJson(const CycleRecord& record);
 
 struct ExecutorStats {
     std::string policy;
-    /// budget_path, budget_time, budget_steps, no_goal, stuck, wall_clock
+    /// budget_path, budget_time, budget_steps, no_goal, stuck, wall_clock,
+    /// policy_finished (Policy::finished() after an empty plan)
     std::string stop_reason;
     bool stuck = false;          ///< stop_reason == "stuck"
     int steps = 0;               ///< planning steps taken
@@ -303,6 +309,8 @@ struct ExecutorStats {
     int max_consecutive_fallbacks = 0;
     int empty_plans = 0;         ///< planning steps where the policy gave no goal
     int truncated_moves = 0;     ///< executed goals cut by a budget (0 or 1)
+    /// Executed goals whose path was cut at Goal::max_path (written when > 0).
+    int capped_moves = 0;
     std::map<std::string, int> executed_by_type;   ///< sorted by type
     std::array<int, kNumRejectReasons> rejected{{0, 0, 0, 0}};
     std::array<int, kNumNotNavigableCauses> not_navigable_cause{{0, 0, 0}};

@@ -78,6 +78,26 @@ Eigen::Vector2d pointAtArc(const std::vector<Eigen::Vector2d>& waypoints, double
     return waypoints.back();
 }
 
+/// The first `s` metres of a polyline (its end is pointAtArc(waypoints, s)).
+std::vector<Eigen::Vector2d> pathPrefix(const std::vector<Eigen::Vector2d>& waypoints, double s) {
+    std::vector<Eigen::Vector2d> out;
+    if (waypoints.empty()) {
+        return out;
+    }
+    out.push_back(waypoints.front());
+    double walked = 0.0;
+    for (std::size_t i = 1; i < waypoints.size(); ++i) {
+        const double seg = (waypoints[i] - waypoints[i - 1]).norm();
+        if (walked + seg >= s) {
+            out.push_back(pointAtArc(waypoints, s));
+            return out;
+        }
+        walked += seg;
+        out.push_back(waypoints[i]);
+    }
+    return out;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -476,6 +496,9 @@ std::string cycleJson(const CycleRecord& r) {
     if (r.cut == MotionCut::TIME) {
         o << ", \"cut_by\": \"time\"";  // written only for a cut by the time budget
     }
+    if (r.path_capped) {
+        o << ", \"path_cap\": " << fixed(r.requested.max_path, 4);  // only Goal::max_path cuts
+    }
     o << ", \"frames\": " << r.frames << ", \"pose_after\": " << poseJson(r.pose_after)
       << ", \"path_length\": " << fixed(r.path_length, 4)
       << ", \"sim_time\": " << fixed(r.sim_time, 4)
@@ -514,8 +537,11 @@ std::string executorStatsJson(const ExecutorStats& s) {
       << ",\n    \"fallback_rotations\": " << s.fallback_rotations
       << ", \"max_consecutive_fallbacks\": " << s.max_consecutive_fallbacks
       << ", \"empty_plans\": " << s.empty_plans
-      << ", \"truncated_moves\": " << s.truncated_moves
-      << ",\n    \"executed_by_type\": {";
+      << ", \"truncated_moves\": " << s.truncated_moves;
+    if (s.capped_moves > 0) {
+        o << ", \"capped_moves\": " << s.capped_moves;  // only Goal::max_path cuts
+    }
+    o << ",\n    \"executed_by_type\": {";
     bool first = true;
     for (const auto& kv : s.executed_by_type) {  // std::map: sorted
         o << (first ? "" : ", ") << jsonString(kv.first) << ": " << kv.second;
@@ -739,13 +765,22 @@ ExecutorStats Executor::run(const RobotPose& start) {
         rec.executed = sel.index;
         rec.rejected = sel.rejected_by_reason;
         rec.not_navigable_cause = sel.not_navigable_cause;
+        // The method ended its own mission (FUEL's FINISH): no fallback
+        // rotation, the episode ends after this record.
+        const bool finished = goals.empty() && policy_.finished();
 
         // ---- move ----
         const double max_time = time_budget ? config_.budget_time - sim_time : kNoTimeLimit;
         MotionPlan motion;
         if (sel.index >= 0) {
-            motion = planMotion(pose, sel.path.waypoints, sel.goal.yaw, input.remaining_path,
-                                config_, max_time, sim_time);
+            // Goal::max_path: fly the first max_path metres of the path, the
+            // goal yaw at the end, then plan again.
+            const bool capped = sel.goal.max_path < pathLength(sel.path.waypoints) - kArcEps;
+            motion = planMotion(pose,
+                                capped ? pathPrefix(sel.path.waypoints, sel.goal.max_path)
+                                       : sel.path.waypoints,
+                                sel.goal.yaw, input.remaining_path, config_, max_time, sim_time);
+            rec.path_capped = capped;
             rec.type = sel.goal.type;
             rec.score = sel.goal.score;
             rec.requested = goals[static_cast<std::size_t>(sel.index)];
@@ -753,6 +788,8 @@ ExecutorStats Executor::run(const RobotPose& start) {
             rec.snap_distance = sel.snap_distance;
             rec.planned_length = sel.path.length;
             consecutive_fallbacks = 0;
+        } else if (finished) {
+            rec.type = "policy_finished";  // no motion
         } else {
             motion = planRotation(pose, config_.fallback_turn_deg * kPi / 180.0, config_,
                                   max_time, sim_time);
@@ -834,7 +871,8 @@ ExecutorStats Executor::run(const RobotPose& start) {
             stats.snaps += sel.snapped ? 1 : 0;
             stats.snap_distance_sum += sel.snap_distance;
             stats.truncated_moves += motion.truncated ? 1 : 0;
-        } else {
+            stats.capped_moves += rec.path_capped ? 1 : 0;
+        } else if (!finished) {
             ++stats.fallback_rotations;
             stats.max_consecutive_fallbacks =
                 std::max(stats.max_consecutive_fallbacks, consecutive_fallbacks);
@@ -870,6 +908,10 @@ ExecutorStats Executor::run(const RobotPose& start) {
             cycle_log_.flush();
         }
 
+        if (finished) {
+            stats.stop_reason = "policy_finished";
+            break;
+        }
         if (motion.cut == MotionCut::TIME) {
             stats.stop_reason = "budget_time";  // the budget ended inside this motion
             break;
