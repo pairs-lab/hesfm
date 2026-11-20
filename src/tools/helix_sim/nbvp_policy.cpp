@@ -75,10 +75,14 @@ const char* outcomeReason(nbvInspection::PlanOutcome outcome) {
             return "the first edge of the best branch";
         case PlanOutcome::BEST_BRANCH:
             return "the whole best branch (whole_branch variant)";
+        case PlanOutcome::LIMIT_BEST_EDGE:
+            return "more than 1000 (n + 1) iterations with a gain: the first edge of the best "
+                   "branch (on_limit=best_edge variant)";
         case PlanOutcome::PATH_BACK:
             return "more than 1000 (n + 1) iterations: back to the previous point";
         case PlanOutcome::PATH_BACK_EMPTY:
-            return "more than 1000 (n + 1) iterations and no previous point: no goal";
+            return "more than 1000 (n + 1) iterations and no previous point in every try: "
+                   "no goal (a temporary failure, not the end)";
         case PlanOutcome::NO_GAIN_DONE:
             return "more than cutoff_iterations nodes and no gain above zero_gain: "
                    "exploration finished";
@@ -143,13 +147,18 @@ bool applyNbvpParams(const std::map<std::string, std::string>& params, NbvpPolic
             ok = number && ((c.z_max = v), true);
         } else if (key == "whole_branch") {
             ok = parseBool(kv.second, c.whole_branch);
+        } else if (key == "empty_retries") {
+            ok = parseCount(kv.second, c.empty_retries);
+        } else if (key == "on_limit") {
+            ok = kv.second == "path_back" || kv.second == "best_edge";
+            c.limit_best_edge = kv.second == "best_edge";
         }
         if (!ok) {
             return fail("bad parameter " + key + "=" + kv.second +
                         " (gain_range > 0, lambda >= 0, extension_range > 0, bbx_x, bbx_y, "
-                        "bbx_z >= 0, overshoot >= 0, initial_iterations and "
-                        "cutoff_iterations integers >= 0, zero_gain, margin_xy > 0, z_min, "
-                        "z_max, whole_branch=true|false)");
+                        "bbx_z >= 0, overshoot >= 0, initial_iterations, cutoff_iterations and "
+                        "empty_retries integers >= 0, zero_gain, margin_xy > 0, z_min, "
+                        "z_max, whole_branch=true|false, on_limit=path_back|best_edge)");
         }
     }
     if (!(c.z_min < c.z_max)) {
@@ -187,6 +196,7 @@ nbvInspection::Params nbvpParams(const NbvpPolicyConfig& c, double start_x, doub
     p.boundingBox_ = Eigen::Vector3d(c.bbx_x, c.bbx_y, c.bbx_z);
     p.planar_ = true;
     p.planarZ_ = c.z_flight;
+    p.limitBestEdge_ = c.limit_best_edge;
     return p;
 }
 
@@ -202,6 +212,9 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
     edge_length_ = 0.0;
     executed_ = -2;
     rejected_.clear();
+    tries_ = 0;
+    iterations_step_ = 0;
+    undone_ = false;
     ++cycles_;
 
     std::vector<Goal> goals;
@@ -213,6 +226,7 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
                                        : (input.rng == nullptr ? "no random stream"
                                                                : "the free-space layer is empty");
         ++outcomes_[nbvInspection::planOutcomeName(last_.outcome)];
+        ++empty_unfinished_;
         return goals;
     }
     if (!planner_) {
@@ -225,11 +239,27 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
     SimRngSource random(*input.rng);
     const nbvInspection::StateVec root(input.pose.x, input.pose.y, config_.z_flight,
                                        input.pose.yaw);
-    last_ = planner_->plan(map, random, root, config_.whole_branch);
+    // An empty path back is a temporary failure upstream: the exploration
+    // node hovers 1 s and calls the planner again with a fresh tree. The map
+    // does not change while the robot hovers, so the calls are made here, in
+    // this step, at most empty_retries more times (see the file header).
+    while (true) {
+        last_ = planner_->plan(map, random, root, config_.whole_branch);
+        ++tries_;
+        iterations_step_ += last_.loop_count;
+        iterations_total_ += last_.loop_count;
+        nodes_total_ += last_.nodes;
+        gain_evaluations_total_ += last_.stats.gain_evaluations;
+        if (last_.outcome != PlanOutcome::PATH_BACK_EMPTY || tries_ > config_.empty_retries) {
+            break;
+        }
+    }
     ++outcomes_[nbvInspection::planOutcomeName(last_.outcome)];
-    iterations_total_ += last_.loop_count;
-    nodes_total_ += last_.nodes;
-    gain_evaluations_total_ += last_.stats.gain_evaluations;
+    if (tries_ > 1) {
+        retries_total_ += tries_ - 1;
+        ++retried_steps_;
+        retry_goals_ += last_.path.size() >= 2 ? 1 : 0;
+    }
     if (last_.outcome == PlanOutcome::NO_GAIN_DONE) {
         finished_step_ = input.step;
     }
@@ -249,6 +279,10 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
                 goal_.type = "nbvp_back";
                 goal_.score = 0.0;
                 break;
+            case PlanOutcome::LIMIT_BEST_EDGE:
+                goal_.type = "nbvp_limit";
+                goal_.score = last_.best_gain;
+                break;
             default:
                 goal_.type = "nbvp";
                 goal_.score = last_.best_gain;
@@ -259,6 +293,9 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
         goals.push_back(goal_);
     } else {
         reason_ = outcomeReason(last_.outcome);
+        if (!planner_->finished()) {
+            ++empty_unfinished_;
+        }
     }
     return goals;
 }
@@ -271,6 +308,13 @@ void NbvpPolicy::onCycle(const CycleFeedback& feedback) {
         rejected_ = feedback.examined.front();
         ++rejected_by_reason_[rejected_];
     }
+    if (feedback.executed < 0 && has_goal_ && planner_) {
+        // The robot did not fly this step's goal: its history entry and
+        // remembered branch must not stay as if it had.
+        planner_->undoLastPlan();
+        undone_ = true;
+        ++undone_total_;
+    }
 }
 
 std::string NbvpPolicy::cycleJson() const {
@@ -278,6 +322,7 @@ std::string NbvpPolicy::cycleJson() const {
     const nbvInspection::TreeStats& s = last_.stats;
     o << "{\"outcome\": \"" << nbvInspection::planOutcomeName(last_.outcome) << "\", \"reason\": \""
       << (has_goal_ ? outcomeReason(last_.outcome) : reason_) << "\""
+      << ", \"tries\": " << tries_ << ", \"iterations_all_tries\": " << iterations_step_
       << ", \"iterations\": " << last_.loop_count << ", \"nodes\": " << last_.nodes
       << ", \"edges\": {\"free\": " << s.edges_free << ", \"occupied\": " << s.edges_occupied
       << ", \"unknown\": " << s.edges_unknown << "}"
@@ -308,7 +353,7 @@ std::string NbvpPolicy::cycleJson() const {
     } else {
         o << "\"" << rejected_ << "\"";
     }
-    o << "}";
+    o << ", \"undone\": " << (undone_ ? "true" : "false") << "}";
     return o.str();
 }
 
@@ -330,6 +375,8 @@ std::string NbvpPolicy::describeJson() const {
       << fixed(c.cam_pitch_deg, 3) << ", \"hfov_deg\": " << fixed(c.cam_hfov_deg, 3)
       << ", \"vfov_deg\": " << fixed(c.cam_vfov_deg, 3) << "}"
       << ", \"planar\": true, \"whole_branch\": " << (c.whole_branch ? "true" : "false")
+      << ", \"empty_retries\": " << c.empty_retries
+      << ", \"on_limit\": \"" << (c.limit_best_edge ? "best_edge" : "path_back") << "\""
       << ", \"box\": ";
     if (planner_) {
         const nbvInspection::Params& p = planner_->params();
@@ -353,6 +400,9 @@ std::string NbvpPolicy::describeJson() const {
     }
     o << "}, \"iterations_total\": " << iterations_total_ << ", \"nodes_total\": " << nodes_total_
       << ", \"gain_evaluations_total\": " << gain_evaluations_total_
+      << ", \"retries_total\": " << retries_total_ << ", \"retried_steps\": " << retried_steps_
+      << ", \"retry_goals\": " << retry_goals_ << ", \"empty_unfinished\": " << empty_unfinished_
+      << ", \"refused_undone\": " << undone_total_
       << ", \"finished\": " << (finished() ? "true" : "false") << ", \"finished_step\": ";
     if (finished_step_ >= 0) {
         o << finished_step_;

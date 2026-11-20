@@ -54,9 +54,14 @@ Changes against upstream (each one is also marked MODIFIED in the code)
   7. The tree is a vector of nodes with parent and child indices instead of
      owning pointers.
   8. Root: always the executed pose given by the caller. Upstream (exact_root
-     true) roots each tree at the planned end of the last edge, which is stale
-     after a path back (it is not updated there) and differs from the pose
-     when the executor snaps or cuts a move.
+     true) roots the first two trees at the odometry pose (iterationCount_ <=
+     1 is tested before the increment) and every later tree at exact_root_,
+     the planned end of the last edge getBestEdge returned. A path back does
+     not update it, so it is stale after a path back, and it differs from the
+     pose when the executor snaps or cuts a move. One effect: after a path
+     back upstream keeps planning (and retrying an empty answer) from the
+     point the robot just left; here the next trees start at the robot's
+     pose.
   9. getBestEdge and getPathBackToPrevious return the two end states instead
      of the poses samplePath interpolates between them (the simulator's
      executor makes the motion).
@@ -64,7 +69,9 @@ Changes against upstream (each one is also marked MODIFIED in the code)
      probabilistic and mesh-area terms are 0 in the defaults and in
      exploration.yaml and are not ported. The plane normals rotated by the
      yaw are computed once per gain call instead of once per point (same
-     values).
+     values). The status comes from getCellStatusPoint instead of
+     getCellProbabilityPoint (the same octree search; upstream does not use
+     the probability).
  11. No multi-agent collision check (one robot) and no mesh inspection.
  12. The failed-iteration factor 1000 of the planner loop is a parameter
      (maxFailedIterationsFactor_, default 1000).
@@ -73,19 +80,66 @@ Changes against upstream (each one is also marked MODIFIED in the code)
  14. A whole_branch variant (new, off by default): the planner returns the
      whole best branch and remembers nothing.
  15. Diagnostics (new): TreeStats counters and read access to the tree.
+ 16. Planner::undoLastPlan (new): when the simulator's executor refuses the
+     goal of a plan (not navigable or unreachable on its ground-truth grid,
+     or a stall), the history is set back to its state before that plan.
+     After a refused edge of the best branch the remembered branch is
+     forgotten (inserted again from the same pose it would offer the refused
+     edge again); after a refused path back it stays as it was. Upstream
+     flies every answer, so it has no such case.
+ 17. A limitBestEdge_ variant (new, off by default, on_limit=best_edge in the
+     simulator): at the failed-iteration limit, when some node has a gain,
+     the first edge of the best branch is returned (and the branch
+     remembered) instead of the path back. A sensitivity row only.
+
+The mission loop (upstream: interface_nbvp_rotors/src/exploration.cpp, not
+copied) is the simulator's executor plus the policy wrapper ../nbvp_policy.cpp:
+  - the initialization motion of exploration.cpp (a half turn on the spot,
+    then 0.5 m back in x and y) is replaced by the simulator's start
+    panorama, which every method gets;
+  - the mission ends only on the cutoff ("No gain found, shutting down",
+    ros::shutdown upstream): Policy::finished() is true from then on;
+  - an empty answer (no previous point to go back to) is a temporary failure
+    upstream: the node hovers 1 s and calls the planner again, without a
+    bound. The wrapper calls the planner again with a fresh tree in the same
+    step, at most empty_retries (2000) more times (the map does not change
+    while the robot hovers). Upstream spends 1 s of hover per call; here the
+    calls cost no mission time (the protocol charges planning to no method,
+    plan_time 0). Then the plan is empty with finished() false, and the
+    executor applies its platform recovery (a 90 deg rotation in place;
+    three in a row end the episode). Upstream has no such recovery: it
+    hovers until it succeeds.
+  - a goal the executor refuses is not flown: see item 16.
+
+The map adapter (../nbvp_map.h)
+  - It answers the planner's queries as OctomapWorld does, with octomap's
+    keying: a status query keys floor(c * (1 / r)) in double
+    (OcTree::search), a ray casts its end points to float (point3d) and walks
+    octomap's computeRayKeys. The simulator carves its free-space layer with
+    its own key floor(c / r); the two differ only on a voxel face, but on
+    this platform faces are systematic, and the queries follow octomap there:
+    the flight plane z = 1.2 m is the layer [1.2, 1.3) (the simulator puts
+    the sensor at z = 1.2 into [1.1, 1.2)), and the gain's z lattice from
+    the box floor z = 0 in steps of 0.1 reads [0.7, 0.8) and [0.9, 1.0) twice
+    and [0.8, 0.9) and [1.1, 1.2) never, as in octomap.
+  - Robot box 0.6 x 0.6 x 0.0 m: one voxel layer is checked; the offset loop
+    of upstream reaches -0.3 .. +0.2143 m sideways (7 x 7 offsets), weaker
+    than the executor's 0.3 m clearance. Kept: a known cost (the executor
+    refuses such a goal).
 
 Third-party rules followed by the map adapter and the tests
 -----------------------------------------------------------
 ../nbvp_map.cpp re-implements, on our grid, the rules of OctomapWorld
-(getCellStatusPoint, getLineStatus, getVisibility, and the offset loop of
-getLineStatusBoundingBox) of
+(getCellStatusPoint, getCellProbabilityPoint, getLineStatus, getVisibility,
+and the offset loop of getLineStatusBoundingBox) of
 
   volumetric_mapping, https://github.com/ethz-asl/volumetric_mapping,
   commit f4f7ba585d3020bfe2d453a194f288225332ff33,
   Copyright (c) 2015, Helen Oleynikova, ETH Zurich, Switzerland.
   All rights reserved.
 
-and test/test_helix_nbvp.cpp transcribes OcTreeBaseImpl::computeRayKeys of
+and ../nbvp_map.cpp and test/test_helix_nbvp.cpp transcribe
+OcTreeBaseImpl::computeRayKeys and the key rule of coordToKey of
 
   octomap, https://github.com/OctoMap/octomap,
   commit 17c3faf5d78952605d76fe7fdc08b9bd0ad0ac5d,

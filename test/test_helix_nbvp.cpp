@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -104,29 +105,36 @@ private:
 
 /// octomap's OcTreeBaseImpl::computeRayKeys (commit 17c3faf, BSD-3-Clause,
 /// Copyright (c) 2009-2013 K. M. Wurm and A. Hornung, University of Freiburg;
-/// the license text is in src/tools/helix_sim/nbvp/NOTICE), transcribed in
-/// double precision for a grid
-/// with origin 0: the start voxel is on the ray, the end voxel is not, one
-/// voxel gives an empty ray, and the walk stops early once the crossing
-/// distance passes the length.
-std::vector<HelixVoxelKey> octomapRayKeys(const Eigen::Vector3d& origin, const Eigen::Vector3d& end,
-                                          double resolution) {
+/// the license text is in src/tools/helix_sim/nbvp/NOTICE), transcribed for
+/// a grid with origin 0 with the float point3d of octomap (this file is
+/// compiled without fused multiply-adds): the start voxel is on the ray, the
+/// end voxel is not, one voxel gives an empty ray, and the walk stops early
+/// once the crossing distance passes the length. Written apart from the
+/// adapter's walk (nbvp_map.cpp), as a second transcription of the source.
+HelixVoxelKey octomapKeyOf(float x, float y, float z, double resolution) {
+    const double resolution_factor = 1. / resolution;
+    HelixVoxelKey k;
+    k.x = static_cast<int>(std::floor(resolution_factor * x));
+    k.y = static_cast<int>(std::floor(resolution_factor * y));
+    k.z = static_cast<int>(std::floor(resolution_factor * z));
+    return k;
+}
+
+std::vector<HelixVoxelKey> octomapRayKeys(const Eigen::Vector3d& origin_d,
+                                          const Eigen::Vector3d& end_d, double resolution) {
     std::vector<HelixVoxelKey> ray;
-    const auto keyOf = [&](const Eigen::Vector3d& p) {
-        HelixVoxelKey k;
-        k.x = static_cast<int>(std::floor(p.x() * (1.0 / resolution)));
-        k.y = static_cast<int>(std::floor(p.y() * (1.0 / resolution)));
-        k.z = static_cast<int>(std::floor(p.z() * (1.0 / resolution)));
-        return k;
-    };
-    const HelixVoxelKey key_origin = keyOf(origin);
-    const HelixVoxelKey key_end = keyOf(end);
+    const Eigen::Vector3f origin = origin_d.cast<float>();  // pointEigenToOctomap
+    const Eigen::Vector3f end = end_d.cast<float>();
+    const HelixVoxelKey key_origin = octomapKeyOf(origin.x(), origin.y(), origin.z(), resolution);
+    const HelixVoxelKey key_end = octomapKeyOf(end.x(), end.y(), end.z(), resolution);
     if (key_origin == key_end) {
         return ray;
     }
     ray.push_back(key_origin);
-    Eigen::Vector3d direction = end - origin;
-    const double length = direction.norm();
+    Eigen::Vector3f direction = end - origin;
+    const float norm_sq = direction.x() * direction.x() + direction.y() * direction.y() +
+                          direction.z() * direction.z();
+    const float length = static_cast<float>(std::sqrt(static_cast<double>(norm_sq)));
     direction /= length;
     int step[3];
     double tMax[3];
@@ -136,8 +144,8 @@ std::vector<HelixVoxelKey> octomapRayKeys(const Eigen::Vector3d& origin, const E
     for (int i = 0; i < 3; ++i) {
         step[i] = direction(i) > 0.0 ? 1 : (direction(i) < 0.0 ? -1 : 0);
         if (step[i] != 0) {
-            double voxelBorder = (current[i] + 0.5) * resolution;
-            voxelBorder += step[i] * resolution * 0.5;
+            double voxelBorder = (double(current[i]) + 0.5) * resolution;  // keyToCoord
+            voxelBorder += (float)(step[i] * resolution * 0.5);
             tMax[i] = (voxelBorder - origin(i)) / direction(i);
             tDelta[i] = resolution / std::fabs(direction(i));
         } else {
@@ -315,10 +323,24 @@ TEST(NbvpRays, KeysAreThoseOfOctomapComputeRayKeys) {
     for (int i = 0; i < 5; ++i) {
         EXPECT_EQ(five[static_cast<std::size_t>(i)], (HelixVoxelKey{i, 0, 0}));
     }
-    // Random segments: the same keys in the same order.
+    // Random segments: the same keys in the same order as the transcription.
+    // Independent check: the exact traversal (helixTraverseVoxels, double,
+    // driven by the end key) of the float points, without its end voxel,
+    // differs only where octomap's float walk rounds a crossing.
+    const auto exactKeys = [](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+        std::vector<HelixVoxelKey> keys;
+        hesfm::helixTraverseVoxels(a.cast<float>().cast<double>(), b.cast<float>().cast<double>(),
+                                   kRes, [&](const HelixVoxelKey& key, double) {
+                                       keys.push_back(key);
+                                       return true;
+                                   });
+        keys.pop_back();
+        return keys;
+    };
     SimRng rng(5);
     int compared = 0;
     int mismatches = 0;
+    int exact_mismatches = 0;
     for (int n = 0; n < 5000; ++n) {
         const Eigen::Vector3d a(rng.uniform(-2, 2), rng.uniform(-2, 2), rng.uniform(-1, 3));
         Eigen::Vector3d b = a;
@@ -328,12 +350,39 @@ TEST(NbvpRays, KeysAreThoseOfOctomapComputeRayKeys) {
         const std::vector<HelixVoxelKey> ours = map.rayKeys(a, b);
         const std::vector<HelixVoxelKey> ref = octomapRayKeys(a, b, kRes);
         ++compared;
-        if (ours != ref) {
-            ++mismatches;
-        }
+        mismatches += ours != ref ? 1 : 0;
+        exact_mismatches += ours != exactKeys(a, b) ? 1 : 0;
     }
     EXPECT_EQ(compared, 5000);
     EXPECT_EQ(mismatches, 0);
+    EXPECT_LE(exact_mismatches, 5);
+    std::printf("[ INFO     ] %d of 5000 rays differ from the transcription, %d from the exact walk\n",
+                mismatches, exact_mismatches);
+
+    // On voxel faces, octomap's keys: rays in the flight plane z = 1.2, in
+    // the planes of the gain lattice (the sums of 0.1 from 0, here 0.6, 0.7
+    // and 0.8999999999999999) and on other faces are keyed floor(10 z) of the
+    // float z, as in the transcription.
+    double z09 = 0.0;
+    for (int n = 0; n < 9; ++n) {
+        z09 += kRes;
+    }
+    for (double z : {1.2, 0.1 + 0.1 + 0.1 + 0.1 + 0.1 + 0.1, 0.7, z09, 0.5, 2.4}) {
+        for (int n = 0; n < 200; ++n) {
+            const Eigen::Vector3d a(rng.uniform(-2, 2), rng.uniform(-2, 2), z);
+            const Eigen::Vector3d b =
+                n % 2 == 0 ? Eigen::Vector3d(rng.uniform(-2, 2), rng.uniform(-2, 2), z)
+                           : Eigen::Vector3d(rng.uniform(-2, 2), rng.uniform(-2, 2),
+                                             rng.uniform(-1, 3));
+            EXPECT_TRUE(map.rayKeys(a, b) == octomapRayKeys(a, b, kRes)) << "z " << z;
+        }
+    }
+    const std::vector<HelixVoxelKey> plane =
+        map.rayKeys(Eigen::Vector3d(0.05, 0.0, 1.2), Eigen::Vector3d(1.55, 0.0, 1.2));
+    ASSERT_EQ(plane.size(), 15u);
+    for (const HelixVoxelKey& k : plane) {
+        EXPECT_EQ(k.z, 12);  // [1.2, 1.3), not the simulator's floor(1.2 / 0.1) = 11
+    }
 }
 
 TEST(NbvpRays, LineStatusAndVisibilityRules) {
@@ -426,7 +475,9 @@ TEST(NbvpRays, LineStatusAndVisibilityRules) {
             const CellStatus line = map.getLineStatus(s, end);
             const CellStatus view = map.getVisibility(s, end, false);
             EXPECT_EQ(line, referenceLineStatus(map, ray));
-            EXPECT_EQ(view, referenceVisibility(map, ray, grid.keyOf(end)));
+            const Eigen::Vector3f end_f = end.cast<float>();
+            EXPECT_EQ(view, referenceVisibility(map, ray,
+                                                octomapKeyOf(end_f.x(), end_f.y(), end_f.z(), kRes)));
             ++lines[static_cast<int>(line)];
             ++views[static_cast<int>(view)];
         }
@@ -464,14 +515,14 @@ TEST(NbvpBox, LineCheckSweepsTheRobotBox) {
     // A zero box: the line itself.
     EXPECT_EQ(lattice.boxOffsets(Eigen::Vector3d::Zero()).size(), 1u);
 
-    // A free slab in the voxel layer of the flight plane: z = 1.2 m lies in
-    // [1.1, 1.2) (1.2 / 0.1 rounds below 12).
-    EXPECT_EQ(empty.keyOf(Eigen::Vector3d(0.0, 0.0, 1.2)).z, 11);
+    // A free slab in the voxel layer of the flight plane: octomap keys z =
+    // 1.2 m into [1.2, 1.3) (10 * 1.2 = 12; see NbvpKeying).
+    EXPECT_EQ(lattice.searchKey(Eigen::Vector3d(0.0, 0.0, 1.2)).z, 12);
     const auto slab = [](int occupied_j, bool unknown) {
         HelixOccupancy g;
-        setFreeBox(g, -10, 30, -10, 10, 11, 11);
+        setFreeBox(g, -10, 30, -10, 10, 12, 12);
         if (occupied_j != 999) {
-            const HelixVoxelKey key{7, occupied_j, 11};
+            const HelixVoxelKey key{7, occupied_j, 12};
             HelixOccupancy fresh;
             for (const auto& kv : g.voxels()) {
                 if (kv.first == key) {
@@ -481,20 +532,22 @@ TEST(NbvpBox, LineCheckSweepsTheRobotBox) {
                 fresh.integrateRay(c, c, false);
             }
             if (!unknown) {
-                setOccupied(fresh, 7, occupied_j, 11);
+                setOccupied(fresh, 7, occupied_j, 12);
             }
             return fresh;
         }
         return g;
     };
-    const Eigen::Vector3d start(0.05, 0.0, 1.2);
-    const Eigen::Vector3d end(1.55, 0.0, 1.2);
+    // The line along the voxel centres y = 0.05: the offsets reach y = -0.25
+    // (j = -3) to 0.2643 (j = 2).
+    const Eigen::Vector3d start(0.05, 0.05, 1.2);
+    const Eigen::Vector3d end(1.55, 0.05, 1.2);
     const Eigen::Vector3d box(0.6, 0.6, 0.0);
     {
         const HelixOccupancy g = slab(999, false);
         const HelixNbvpMap m(g);
         EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kFree);
-        // Out of the slab: the layer above is unknown, a box with height fails.
+        // Out of the slab: the layer below is unknown, a box with height fails.
         EXPECT_EQ(m.getLineStatusBoundingBox(start, end, Eigen::Vector3d(0.6, 0.6, 0.2)),
                   CellStatus::kUnknown);
     }
@@ -521,6 +574,134 @@ TEST(NbvpBox, LineCheckSweepsTheRobotBox) {
         const HelixNbvpMap m(g);
         EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kFree) << "j " << j;
     }
+    // On the face y = 0 the offset -0.3 is the float -0.30000001 in
+    // octomap's ray keys: it falls into [-0.4, -0.3), so j = -4 is swept too.
+    const Eigen::Vector3d face_start(0.05, 0.0, 1.2);
+    const Eigen::Vector3d face_end(1.55, 0.0, 1.2);
+    for (int j : {-4, 2}) {
+        const HelixOccupancy g = slab(j, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(face_start, face_end, box), CellStatus::kOccupied)
+            << "j " << j;
+    }
+    {
+        const HelixOccupancy g = slab(3, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(face_start, face_end, box), CellStatus::kFree);
+    }
+}
+
+// =============================================================================
+// Keying on voxel faces (a platform adaptation, see nbvp_map.h)
+// =============================================================================
+
+TEST(NbvpKeying, FlightPlaneIsKeyedAsOctomapKeysIt) {
+    // The simulator carves with floor(1.2 / 0.1) = 11; octomap keys
+    // floor(1.2 * (1 / 0.1)) = 12, in double (search) and after the float
+    // cast of point3d (computeRayKeys). The adapter keys as octomap.
+    HelixOccupancy empty;
+    const HelixNbvpMap keys(empty);
+    const Eigen::Vector3d on_plane(0.05, 0.05, 1.2);
+    EXPECT_EQ(empty.keyOf(on_plane).z, 11);
+    EXPECT_EQ(static_cast<int>(std::floor(1.2 * (1.0 / kRes))), 12);
+    EXPECT_EQ(static_cast<int>(
+                  std::floor(static_cast<double>(static_cast<float>(1.2)) * (1.0 / kRes))),
+              12);
+    EXPECT_EQ(keys.searchKey(on_plane).z, 12);
+    EXPECT_EQ(keys.pointKey(on_plane).z, 12);
+    const Eigen::Vector3d start(0.05, 0.0, 1.2);
+    const Eigen::Vector3d end(1.55, 0.0, 1.2);
+    const Eigen::Vector3d box(0.6, 0.6, 0.0);
+    const std::vector<HelixVoxelKey> octomap_ray = octomapRayKeys(start, end, kRes);
+    ASSERT_EQ(octomap_ray.size(), 15u);
+    EXPECT_TRUE(keys.rayKeys(start, end) == octomap_ray);
+    for (const HelixVoxelKey& k : octomap_ray) {
+        EXPECT_EQ(k.z, 12);
+    }
+    const auto slabs = [](bool occupied_11, bool occupied_12) {
+        HelixOccupancy g;
+        for (int i = -10; i <= 30; ++i) {
+            for (int j = -10; j <= 10; ++j) {
+                occupied_11 ? setOccupied(g, i, j, 11) : setFree(g, i, j, 11);
+                occupied_12 ? setOccupied(g, i, j, 12) : setFree(g, i, j, 12);
+            }
+        }
+        return g;
+    };
+    {  // free below the face, occupied above: the layer above decides, as in octomap
+        const HelixOccupancy g = slabs(false, true);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kOccupied);
+        EXPECT_EQ(m.getVisibility(start, end, false), CellStatus::kOccupied);
+        EXPECT_EQ(m.getCellStatusPoint(start), CellStatus::kOccupied);
+        EXPECT_EQ(referenceLineStatus(m, octomap_ray), CellStatus::kOccupied);
+    }
+    {  // and the other way round
+        const HelixOccupancy g = slabs(true, false);
+        const HelixNbvpMap m(g);
+        EXPECT_EQ(m.getLineStatusBoundingBox(start, end, box), CellStatus::kFree);
+        EXPECT_EQ(m.getVisibility(start, end, false), CellStatus::kFree);
+        EXPECT_EQ(m.getCellStatusPoint(start), CellStatus::kFree);
+        EXPECT_EQ(referenceLineStatus(m, octomap_ray), CellStatus::kFree);
+    }
+}
+
+TEST(NbvpKeying, GainLatticeReadsTheLayersOctomapReads) {
+    // The z loop of RrtTree::gain for a node at the flight height 1.2 m with
+    // the range 4.5 m: it starts at the box floor 0 and adds 0.1 per step.
+    HelixOccupancy empty;
+    const HelixNbvpMap keys(empty);
+    std::vector<int> read(40, 0);
+    int values = 0;
+    int carving_differs = 0;
+    for (double z = std::max(1.2 - 4.5, 0.0); z < std::min(1.2 + 4.5, 4.0); z += kRes) {
+        ++values;
+        const Eigen::Vector3d p(0.05, 0.05, z);
+        const int k = keys.searchKey(p).z;
+        EXPECT_EQ(k, static_cast<int>(std::floor(z * (1.0 / kRes))));  // OcTree::search
+        ++read[static_cast<std::size_t>(k)];
+        carving_differs += empty.keyOf(p).z != k ? 1 : 0;
+    }
+    EXPECT_EQ(values, 40);
+    for (int k = 0; k < 40; ++k) {
+        EXPECT_EQ(read[static_cast<std::size_t>(k)],
+                  (k == 7 || k == 9) ? 2 : ((k == 8 || k == 11) ? 0 : 1))
+            << "k " << k;
+    }
+    // The simulator's floor(z / 0.1) would read other layers at 4 values
+    // (z = 0.6, 0.7, 0.9, 1.2): layer 5 twice and layer 12 never.
+    EXPECT_EQ(carving_differs, 4);
+
+    // Through the planner's gain: everything in range known free except one
+    // layer. The same lattice in z (range 2 m still reaches below the floor).
+    const auto onlyLayerUnknown = [](int layer) {
+        HelixOccupancy g;
+        for (int i = -21; i <= 21; ++i) {
+            for (int j = -21; j <= 21; ++j) {
+                for (int k = 0; k < 40; ++k) {
+                    if (k != layer) {
+                        setFree(g, i, j, k);
+                    }
+                }
+            }
+        }
+        return g;
+    };
+    nbvInspection::Params p = platformParams(2.0);
+    ASSERT_DOUBLE_EQ(p.minZ_, 0.0);
+    const nbvInspection::StateVec node(0.05, 0.05, 1.2, 0.0);
+    const auto gainOf = [&](const HelixOccupancy& g) {
+        const HelixNbvpMap map(g);
+        nbvInspection::RrtTree tree;
+        tree.setParams(p);
+        tree.setMap(&map);
+        return tree.gain(node);
+    };
+    EXPECT_EQ(gainOf(onlyLayerUnknown(8)), 0.0);  // never read
+    EXPECT_EQ(gainOf(onlyLayerUnknown(11)), 0.0);  // never read
+    EXPECT_GT(gainOf(onlyLayerUnknown(7)), 0.0);
+    EXPECT_GT(gainOf(onlyLayerUnknown(12)), 0.0);
+    EXPECT_GT(gainOf(onlyLayerUnknown(13)), 0.0);
 }
 
 // =============================================================================
@@ -593,11 +774,11 @@ TEST(NbvpGain, CountsVisibleUnknownLatticePointsTimesTheVoxelVolume) {
 
 namespace {
 
-/// The flight layer [1.1, 1.2) free over x, y in [-1.0, 3.0) x [-1.0, 1.0),
-/// everything else unknown.
+/// The flight layer [1.2, 1.3) (octomap keys z = 1.2 into it) free over
+/// x, y in [-1.0, 3.0) x [-1.0, 1.0), everything else unknown.
 HelixOccupancy corridorSlab() {
     HelixOccupancy g;
-    setFreeBox(g, -10, 29, -10, 9, 11, 11);
+    setFreeBox(g, -10, 29, -10, 9, 12, 12);
     return g;
 }
 
@@ -679,7 +860,7 @@ TEST(NbvpPlanner, NoGainForMoreThanTheCutoffEndsTheExploration) {
 TEST(NbvpPlanner, TooManyFailedIterationsGoBackToThePreviousPoint) {
     // Unknown all around a root in a closed cell: every edge is refused.
     HelixOccupancy closed;
-    setFree(closed, 0, 0, 11);
+    setFree(closed, 0, 0, 12);
     const HelixNbvpMap closed_map(closed);
     {
         nbvInspection::Planner planner(loopParams());
@@ -711,6 +892,131 @@ TEST(NbvpPlanner, TooManyFailedIterationsGoBackToThePreviousPoint) {
     // The history is used up.
     const nbvInspection::PlanResult again = planner.plan(closed_map, random, a);
     EXPECT_EQ(again.outcome, nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+    EXPECT_FALSE(planner.finished());  // a temporary failure, not the end
+}
+
+TEST(NbvpPlanner, UndoLastPlanSetsTheHistoryBackAndForgetsARefusedBranch) {
+    const HelixOccupancy open = corridorSlab();
+    const HelixNbvpMap open_map(open);
+    HelixOccupancy closed;
+    setFree(closed, 0, 0, 12);
+    const HelixNbvpMap closed_map(closed);
+    nbvInspection::Planner planner(loopParams());
+    TestRandom random(2);
+    const nbvInspection::StateVec a(0.0, 0.0, 1.2, 0.5);
+    const nbvInspection::PlanResult first = planner.plan(open_map, random, a);
+    ASSERT_EQ(first.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    const nbvInspection::StateVec b = first.path.back();
+    ASSERT_EQ(planner.tree().historySize(), 1u);
+    // The second edge is planned from b (the remembered branch inserted
+    // again) but the executor refuses it.
+    const nbvInspection::PlanResult second = planner.plan(open_map, random, b);
+    ASSERT_EQ(second.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    EXPECT_GT(second.stats.memory_offered, 0);
+    EXPECT_EQ(planner.tree().historySize(), 2u);
+    planner.undoLastPlan();
+    // The history as before the refused plan; the branch is forgotten, so
+    // the next tree from b inserts nothing of it again.
+    EXPECT_EQ(planner.tree().historySize(), 1u);
+    EXPECT_TRUE(planner.tree().bestBranchMemory().empty());
+    // The path back goes to a, the point the robot left, not to b itself.
+    const nbvInspection::PlanResult back = planner.plan(closed_map, random, b);
+    ASSERT_EQ(back.outcome, nbvInspection::PlanOutcome::PATH_BACK);
+    EXPECT_EQ(back.stats.memory_offered, 0);
+    EXPECT_TRUE(back.path[1] == a);
+    EXPECT_EQ(planner.tree().historySize(), 0u);
+    // A refused path back keeps its previous point and the branch as it was.
+    const nbvInspection::PlanResult edge = planner.plan(open_map, random, b);
+    ASSERT_EQ(edge.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    const nbvInspection::StateVec c = edge.path.back();
+    const nbvInspection::TreeMemory before_back = planner.tree().memory();
+    ASSERT_EQ(before_back.history.size(), 1u);
+    ASSERT_FALSE(before_back.branch.empty());
+    const nbvInspection::PlanResult back_c = planner.plan(closed_map, random, c);
+    ASSERT_EQ(back_c.outcome, nbvInspection::PlanOutcome::PATH_BACK);
+    EXPECT_EQ(planner.tree().historySize(), 0u);
+    planner.undoLastPlan();
+    EXPECT_EQ(planner.tree().historySize(), 1u);
+    ASSERT_EQ(planner.tree().bestBranchMemory().size(), before_back.branch.size());
+    for (std::size_t n = 0; n < before_back.branch.size(); ++n) {
+        EXPECT_TRUE(planner.tree().bestBranchMemory()[n] == before_back.branch[n]);
+    }
+}
+
+TEST(NbvpPlanner, LimitBestEdgeVariantFliesTheBestEdgeAtTheLimit) {
+    // A free flight layer, unknown above and below: the first edge is free
+    // and has a gain. A factor 0 puts the limit after the first iteration.
+    HelixOccupancy g;
+    setFreeBox(g, -110, 109, -110, 109, 12, 12);
+    const HelixNbvpMap map(g);
+    nbvInspection::Params p = loopParams();
+    p.maxFailedIterationsFactor_ = 0;
+    const nbvInspection::StateVec root(0.05, 0.05, 1.2, 0.0);
+    {  // upstream: the path back, empty here
+        nbvInspection::Planner planner(p);
+        TestRandom random(4);
+        const nbvInspection::PlanResult r = planner.plan(map, random, root);
+        EXPECT_EQ(r.outcome, nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+        EXPECT_EQ(r.loop_count, 1);
+        EXPECT_EQ(r.nodes, 1);
+        EXPECT_GT(r.best_gain, 0.0);
+        EXPECT_TRUE(r.path.empty());
+    }
+    p.limitBestEdge_ = true;
+    {  // the variant: the best edge, remembered as after a full tree
+        nbvInspection::Planner planner(p);
+        TestRandom random(4);
+        const nbvInspection::PlanResult r = planner.plan(map, random, root);
+        EXPECT_EQ(r.outcome, nbvInspection::PlanOutcome::LIMIT_BEST_EDGE);
+        EXPECT_TRUE(r.limit_hit);
+        ASSERT_EQ(r.path.size(), 2u);
+        EXPECT_TRUE(r.path[0] == root);
+        EXPECT_EQ(planner.tree().historySize(), 1u);
+    }
+    {  // no gain at the limit: the path back as upstream
+        HelixOccupancy closed;
+        setFree(closed, 0, 0, 12);
+        const HelixNbvpMap closed_map(closed);
+        nbvInspection::Planner planner(p);
+        TestRandom random(4);
+        EXPECT_EQ(planner.plan(closed_map, random, root).outcome,
+                  nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+    }
+}
+
+TEST(NbvpPlanner, ZeroGainIsOnlyAnOffset) {
+    // The root gain is zero_gain and gainFound() tests bestGain > zero_gain:
+    // the same trees and goals for any zero_gain (upstream tree.hpp, rrt.cpp).
+    const HelixOccupancy g = corridorSlab();
+    const HelixNbvpMap map(g);
+    const auto run = [&](double zero_gain) {
+        nbvInspection::Params p = loopParams();
+        p.zero_gain_ = zero_gain;
+        nbvInspection::Planner planner(p);
+        TestRandom random(3);
+        std::vector<nbvInspection::PlanResult> out;
+        nbvInspection::StateVec root(0.0, 0.0, 1.2, 0.3);
+        for (int c = 0; c < 3; ++c) {
+            out.push_back(planner.plan(map, random, root));
+            if (out.back().path.size() >= 2) {
+                root = out.back().path.back();
+            }
+        }
+        return out;
+    };
+    const std::vector<nbvInspection::PlanResult> a = run(0.0);
+    const std::vector<nbvInspection::PlanResult> b = run(0.5);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t n = 0; n < a.size(); ++n) {
+        EXPECT_EQ(a[n].outcome, b[n].outcome);
+        EXPECT_EQ(a[n].loop_count, b[n].loop_count);
+        EXPECT_EQ(a[n].nodes, b[n].nodes);
+        ASSERT_EQ(a[n].path.size(), b[n].path.size());
+        for (std::size_t w = 0; w < a[n].path.size(); ++w) {
+            EXPECT_TRUE(a[n].path[w] == b[n].path[w]);
+        }
+        EXPECT_NEAR(b[n].best_gain - a[n].best_gain, 0.5, 1e-9);
+    }
 }
 
 TEST(NbvpPlanner, WholeBranchReturnsTheBranchToTheBestNode) {
@@ -760,9 +1066,18 @@ TEST(NbvpPolicy, RegisteredWithItsParameters) {
     EXPECT_DOUBLE_EQ(nbvp->config().gain_range, 3.0);
     EXPECT_TRUE(nbvp->config().whole_branch);
     EXPECT_EQ(nbvp->config().cutoff_iterations, 50);
+    EXPECT_EQ(nbvp->config().empty_retries, 2000);
+    EXPECT_FALSE(nbvp->config().limit_best_edge);
+    options.params = {{"empty_retries", "0"}, {"on_limit", "best_edge"}};
+    policy = makePolicy("nbvp", options, &error);
+    ASSERT_TRUE(policy) << error;
+    nbvp = dynamic_cast<const NbvpPolicy*>(policy.get());
+    EXPECT_EQ(nbvp->config().empty_retries, 0);
+    EXPECT_TRUE(nbvp->config().limit_best_edge);
     for (const auto& bad : std::vector<std::pair<std::string, std::string> >{
              {"gain_range", "-1"}, {"lambda", "x"}, {"initial_iterations", "1.5"},
-             {"whole_branch", "yes"}, {"unknown_key", "1"}, {"bbx_z", "4"}}) {
+             {"whole_branch", "yes"}, {"unknown_key", "1"}, {"bbx_z", "4"},
+             {"empty_retries", "-1"}, {"on_limit", "random"}}) {
         options.params = {{bad.first, bad.second}};
         error.clear();
         EXPECT_FALSE(makePolicy("nbvp", options, &error)) << bad.first << "=" << bad.second;
@@ -776,6 +1091,114 @@ TEST(NbvpPolicy, RegisteredWithItsParameters) {
     EXPECT_TRUE(alone.plan(input).empty());
     EXPECT_NE(alone.cycleJson().find("\"outcome\": \"no_map\""), std::string::npos);
     EXPECT_NE(alone.cycleJson().find("no free-space layer"), std::string::npos);
+    EXPECT_FALSE(static_cast<const Policy&>(alone).finished());
+}
+
+namespace {
+
+/// The policy input of a test grid at the pose (x, y, yaw).
+PolicyInput gridInput(PlannerLayers& layers, const HelixOccupancy& grid, SimRng& rng, double x,
+                      double y, double yaw, int step) {
+    layers.occupancy = &grid;
+    PolicyInput input;
+    input.extra = &layers;
+    input.rng = &rng;
+    input.pose.x = x;
+    input.pose.y = y;
+    input.pose.z = 1.2;
+    input.pose.yaw = yaw;
+    input.step = step;
+    return input;
+}
+
+NbvpPolicyConfig testPolicyConfig() {
+    NbvpPolicyConfig c;
+    c.margin_xy = 10.0;
+    c.gain_range = 1.5;
+    return c;
+}
+
+}  // namespace
+
+TEST(NbvpPolicy, EmptyPathBackIsRetriedThenLeftToTheExecutor) {
+    // A closed cell: every tree fails, there is no previous point.
+    HelixOccupancy closed;
+    setFree(closed, 0, 0, 12);
+    for (int retries : {4, 0}) {
+        NbvpPolicyConfig c = testPolicyConfig();
+        c.empty_retries = retries;
+        NbvpPolicy policy(c);
+        PlannerLayers layers;
+        SimRng rng(7);
+        const PolicyInput input = gridInput(layers, closed, rng, 0.05, 0.05, 0.0, 1);
+        EXPECT_TRUE(policy.plan(input).empty());
+        EXPECT_EQ(policy.lastTries(), retries + 1);
+        EXPECT_EQ(policy.lastResult().outcome, nbvInspection::PlanOutcome::PATH_BACK_EMPTY);
+        // Not the end of the mission: the executor's platform recovery follows.
+        EXPECT_FALSE(static_cast<const Policy&>(policy).finished());
+        EXPECT_NE(policy.cycleJson().find("\"tries\": " + std::to_string(retries + 1)),
+                  std::string::npos);
+        EXPECT_NE(policy.describeJson().find("\"empty_unfinished\": 1"), std::string::npos);
+        EXPECT_NE(policy.describeJson().find("\"retries_total\": " + std::to_string(retries)),
+                  std::string::npos);
+    }
+    // An open map: one call.
+    const HelixOccupancy open = corridorSlab();
+    NbvpPolicy policy(testPolicyConfig());
+    PlannerLayers layers;
+    SimRng rng(7);
+    ASSERT_EQ(policy.plan(gridInput(layers, open, rng, 0.0, 0.0, 0.3, 1)).size(), 1u);
+    EXPECT_EQ(policy.lastTries(), 1);
+}
+
+TEST(NbvpPolicy, FinishedOnlyAfterTheCutoff) {
+    // Everything within the gain range of the box is known free: no gain.
+    HelixOccupancy g;
+    setFreeBox(g, -35, 34, -35, 34, 0, 24);
+    NbvpPolicyConfig c = testPolicyConfig();
+    c.margin_xy = 2.0;
+    c.gain_range = 1.0;
+    c.z_max = 2.5;
+    NbvpPolicy policy(c);
+    const Policy& base = policy;
+    PlannerLayers layers;
+    SimRng rng(1);
+    EXPECT_FALSE(base.finished());
+    EXPECT_TRUE(policy.plan(gridInput(layers, g, rng, 0.0, 0.0, 0.0, 1)).empty());
+    EXPECT_EQ(policy.lastResult().outcome, nbvInspection::PlanOutcome::NO_GAIN_DONE);
+    EXPECT_TRUE(base.finished());
+    EXPECT_TRUE(policy.plan(gridInput(layers, g, rng, 0.0, 0.0, 0.0, 2)).empty());
+    EXPECT_EQ(policy.lastResult().outcome, nbvInspection::PlanOutcome::FINISHED);
+    EXPECT_EQ(policy.lastTries(), 1);
+    EXPECT_NE(policy.describeJson().find("\"empty_unfinished\": 0"), std::string::npos);
+}
+
+TEST(NbvpPolicy, RefusedGoalDoesNotAdvanceTheHistory) {
+    const HelixOccupancy open = corridorSlab();
+    NbvpPolicy policy(testPolicyConfig());
+    PlannerLayers layers;
+    SimRng rng(7);
+    const PolicyInput input = gridInput(layers, open, rng, 0.0, 0.0, 0.3, 1);
+    ASSERT_EQ(policy.plan(input).size(), 1u);
+    ASSERT_EQ(policy.planner()->tree().historySize(), 1u);
+    CycleFeedback refused;
+    refused.executed = -1;
+    refused.num_goals = 1;
+    refused.examined = {"stall"};
+    policy.onCycle(refused);
+    EXPECT_EQ(policy.planner()->tree().historySize(), 0u);
+    EXPECT_TRUE(policy.planner()->tree().bestBranchMemory().empty());
+    EXPECT_NE(policy.cycleJson().find("\"undone\": true"), std::string::npos);
+    EXPECT_NE(policy.describeJson().find("\"refused_undone\": 1"), std::string::npos);
+    // An executed goal stays.
+    ASSERT_EQ(policy.plan(input).size(), 1u);
+    CycleFeedback flown;
+    flown.executed = 0;
+    flown.num_goals = 1;
+    flown.examined = {""};
+    policy.onCycle(flown);
+    EXPECT_EQ(policy.planner()->tree().historySize(), 1u);
+    EXPECT_NE(policy.cycleJson().find("\"undone\": false"), std::string::npos);
 }
 
 // =============================================================================

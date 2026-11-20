@@ -6,17 +6,20 @@
  * @date 2026
  *
  * The planner was written against volumetric_mapping::OctomapManager. This
- * adapter gives the same answers on our 0.1 m grid (origin 0, the keying of
- * octomap too):
+ * adapter answers its queries as OctomapWorld would on our 0.1 m grid
+ * (origin 0, the voxel lattice of octomap), with octomap's keying:
  *
- *   status      state(keyOf(p)): never touched = unknown.
- *   ray keys    octomap's computeRayKeys(start, end): the voxels the segment
- *               crosses, the start voxel included and the end voxel left out;
- *               start and end in one voxel give an empty ray. Here: the exact
- *               traversal helixTraverseVoxels() without its last key (it
- *               always ends in the end voxel). It is not
- *               HelixOccupancy::castRay, which stops at the first unknown
- *               voxel.
+ *   status      OctomapWorld::getCellStatusPoint / getCellProbabilityPoint:
+ *               octree_->search(x, y, z), the key floor(c * (1 / r)) of each
+ *               coordinate in double; never touched = unknown.
+ *   ray keys    OcTreeBaseImpl::computeRayKeys(start, end), transcribed: the
+ *               points are cast to float (point3d), keyed floor(c * (1 / r)),
+ *               and walked in octomap's DDA (float direction and length,
+ *               double crossing distances, an early stop once the crossing
+ *               distance passes the length); the start voxel is on the ray,
+ *               the end voxel is not, and start and end in one voxel give an
+ *               empty ray. It is not HelixOccupancy::castRay, which stops at
+ *               the first unknown voxel.
  *   lineStatus  OctomapWorld::getLineStatus: the first voxel of the ray that
  *               is not free decides (unknown or occupied); none: free.
  *   visibility  OctomapWorld::getVisibility(view, voxel, stop_at_unknown):
@@ -31,13 +34,24 @@
  *
  * The rules follow octomap_world of https://github.com/ethz-asl/volumetric_mapping
  * (commit f4f7ba5, BSD-3-Clause, Copyright (c) 2015 Helen Oleynikova, ETH
- * Zurich) and octomap's OcTreeBaseImpl::computeRayKeys (BSD-3-Clause, K. M.
- * Wurm and A. Hornung); the code is our own (see nbvp/NOTICE for the
- * notices). Two differences: octomap walks the ray in single precision and
- * accumulates the crossing distances, this walk is double precision and
- * driven by the integer end key; and octomap's key of a coordinate is
- * floor(c * (1 / r)), ours floor(c / r). They can differ only for a point
- * within rounding of a voxel face.
+ * Zurich) and octomap's OcTreeBaseImpl (commit 17c3faf, BSD-3-Clause, K. M.
+ * Wurm and A. Hornung); see nbvp/NOTICE for the notices.
+ *
+ * Keying on voxel faces. The simulator carves the free-space layer with its
+ * own key floor(c / r) (HelixOccupancy::keyOf); the queries here use
+ * octomap's floor(c * (1 / r)). The two differ only for a coordinate on a
+ * voxel face, but on this platform such coordinates are systematic, and the
+ * queries follow octomap there:
+ *   - the flight plane z = 1.2 m: 10 * 1.2 = 12 (also 10 * float(1.2)), so
+ *     every box line check and every gain visibility ray starts in the layer
+ *     k = 12, [1.2, 1.3), as in octomap; the simulator itself puts the sensor
+ *     at z = 1.2 into k = 11 (1.2 / 0.1 = 11.999999999999998);
+ *   - the z lattice of the gain starts at the box floor z = 0 (the range
+ *     4.5 m reaches below it) and adds 0.1 per step: its 40 values read the
+ *     layers 0 .. 39 except that 7 and 9 are read twice and 8 and 11 never,
+ *     as octomap's search() reads them (floor(z / r) would read 5 twice and
+ *     12 never).
+ * Pinned in test/test_helix_nbvp.cpp (NbvpKeying, NbvpRays).
  */
 
 #ifndef HESFM_HELIX_SIM_NBVP_MAP_H
@@ -72,6 +86,11 @@ public:
                                               const Eigen::Vector3d& end) const;
     /// The offsets lineStatusBox visits for a box, in visiting order.
     std::vector<Eigen::Vector3d> boxOffsets(const Eigen::Vector3d& bounding_box_size) const;
+
+    /// octomap's key of a point in double (OcTree::search(x, y, z)).
+    hesfm::HelixVoxelKey searchKey(const Eigen::Vector3d& point) const;
+    /// octomap's key of a point cast to float (coordToKey(point3d)).
+    hesfm::HelixVoxelKey pointKey(const Eigen::Vector3d& point) const;
 
     nbvInspection::CellStatus statusOf(const hesfm::HelixVoxelKey& key) const;
     const hesfm::HelixOccupancy& occupancy() const { return occupancy_; }

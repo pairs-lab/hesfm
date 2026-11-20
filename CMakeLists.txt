@@ -404,6 +404,11 @@ target_include_directories(hesfm_helix_sim PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
 )
 
+# The NBVP map adapter transcribes octomap's float ray walk: no fused
+# multiply-adds, so its arithmetic is that of the source.
+set_source_files_properties(src/tools/helix_sim/nbvp_map.cpp
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+
 add_dependencies(hesfm_helix_sim
   ${${PROJECT_NAME}_EXPORTED_TARGETS}
   ${catkin_EXPORTED_TARGETS}
@@ -707,6 +712,9 @@ if(CATKIN_ENABLE_TESTING)
   )
 
   ## NBVP port (nbvp/, Apache-2.0): frustum, ray rules, box check, gain, loop
+  ## (the test transcribes octomap's float ray walk too: no fused multiply-adds)
+  set_source_files_properties(test/test_helix_nbvp.cpp
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   catkin_add_gtest(test_helix_nbvp test/test_helix_nbvp.cpp)
   target_link_libraries(test_helix_nbvp
     hesfm_helix_sim

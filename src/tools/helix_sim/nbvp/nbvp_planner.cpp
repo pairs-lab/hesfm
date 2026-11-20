@@ -198,10 +198,11 @@ void RrtTree::initialize() {
     root.distance_ = 0.0;
     root.gain_ = params_.zero_gain_;
     root.parent_ = -1;
-    // MODIFIED: upstream (exact_root true, its default) roots every tree
-    // after the first at exact_root_, the planned end of the last edge it
-    // returned (it is not updated by a path back). Here the root is always
-    // the executed pose given with setRoot().
+    // MODIFIED: upstream (exact_root true, its default) roots the first two
+    // trees at the odometry pose root_ (iterationCount_ <= 1 is tested before
+    // the increment) and every later tree at exact_root_, the planned end of
+    // the last edge getBestEdge returned (a path back does not update it).
+    // Here the root is always the executed pose given with setRoot().
     root.state_ = root_;
     if (params_.planar_) {
         root.state_[2] = params_.planarZ_;
@@ -304,6 +305,9 @@ double RrtTree::gain(const StateVec& state) {
                     continue;
                 }
                 // Check cell status and add to the gain considering the corresponding factor.
+                // MODIFIED: upstream calls getCellProbabilityPoint(vec, &probability);
+                // the probability is unused there (the probabilistic gain is a TODO)
+                // and both look the point up with the same octree search.
                 const CellStatus node = manager_->getCellStatusPoint(vec);
                 if (node == CellStatus::kUnknown) {
                     // Rayshooting to evaluate inspectability of cell
@@ -365,6 +369,8 @@ const char* planOutcomeName(PlanOutcome outcome) {
             return "best_edge";
         case PlanOutcome::BEST_BRANCH:
             return "best_branch";
+        case PlanOutcome::LIMIT_BEST_EDGE:
+            return "limit_best_edge";
         case PlanOutcome::PATH_BACK:
             return "path_back";
         case PlanOutcome::PATH_BACK_EMPTY:
@@ -390,6 +396,7 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
     PlanResult result;
     const auto fill = [&](PlanOutcome outcome) {
         result.outcome = outcome;
+        last_outcome_ = outcome;  // MODIFIED (new): for undoLastPlan()
         result.nodes = tree_.getCounter();
         result.best_gain = tree_.bestGain();
         result.best_depth = tree_.depth(tree_.bestNode());
@@ -403,17 +410,21 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
     if (finished_) {
         // upstream: "Exploration finished. Not planning any further moves."
         result.outcome = PlanOutcome::FINISHED;
+        last_outcome_ = result.outcome;
         return result;
     }
     tree_.setMap(&map);
     tree_.setRandom(&random);
     tree_.setRoot(root);
+    // MODIFIED (new): kept for undoLastPlan().
+    before_last_plan_ = tree_.memory();
 
     // Clear old tree and reinitialize.
     tree_.clear();
     tree_.initialize();
     // Iterate the tree construction method.
     int loopCount = 0;
+    bool limit_hit = false;  // MODIFIED (new): the limitBestEdge_ variant
     while (!tree_.gainFound() || tree_.getCounter() < params_.initIterations_) {
         if (tree_.getCounter() > params_.cuttoffIterations_) {
             // "No gain found, shutting down" (upstream: ros::shutdown()).
@@ -423,6 +434,12 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
             return result;
         }
         if (loopCount > params_.maxFailedIterationsFactor_ * (tree_.getCounter() + 1)) {
+            if (params_.limitBestEdge_ && tree_.gainFound()) {
+                // MODIFIED (new, a labelled variant): the best edge found so
+                // far, extracted below as after a full tree.
+                limit_hit = true;
+                break;
+            }
             // "Exceeding maximum failed iterations, return to previous point!"
             result.path = tree_.getPathBackToPrevious();
             result.loop_count = loopCount;
@@ -433,6 +450,7 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
         loopCount++;
     }
     result.loop_count = loopCount;
+    result.limit_hit = limit_hit;
     if (whole_branch) {
         // MODIFIED (new): the whole_branch variant flies to the best node.
         result.path = tree_.getBestBranch();
@@ -442,10 +460,19 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
         // Extract the best edge.
         result.path = tree_.getBestEdge();
         tree_.memorizeBestBranch();
-        fill(PlanOutcome::BEST_EDGE);
+        fill(limit_hit ? PlanOutcome::LIMIT_BEST_EDGE : PlanOutcome::BEST_EDGE);
     }
     // The multi-agent segment of upstream is not ported (one robot).
     return result;
+}
+
+void Planner::undoLastPlan() {
+    // MODIFIED (new): a goal the simulator's executor refused (see the header).
+    tree_.restoreMemory(before_last_plan_);
+    if (last_outcome_ == PlanOutcome::BEST_EDGE || last_outcome_ == PlanOutcome::LIMIT_BEST_EDGE ||
+        last_outcome_ == PlanOutcome::BEST_BRANCH) {
+        tree_.forgetBestBranch();
+    }
 }
 
 }  // namespace nbvInspection

@@ -15,10 +15,63 @@
  * zero_gain or the tree has fewer than initial_iterations nodes, then the
  * FIRST EDGE of the best branch is the one goal (NBVP ranks nothing and has
  * no fallback). The rest of the branch is remembered for the next step.
- * More than cutoff_iterations nodes without gain end the exploration: every
- * plan from then on is empty (the executor's "no_goal" stop). More than
- * 1000 (n + 1) iterations for n nodes give the path back to the previous
- * point (the start of the last edge flown), or nothing when there is none.
+ *
+ * The end of the mission, as upstream:
+ *   - More than cutoff_iterations nodes without gain end the exploration
+ *     (upstream: ros::shutdown). The plan is empty and finished() is true
+ *     from then on: the executor stops with "policy_finished". This is the
+ *     only place finished() is true.
+ *   - More than 1000 (n + 1) iterations for n nodes give the path back to
+ *     the previous point (the start of the last edge flown). With no previous
+ *     point the answer is empty, a TEMPORARY failure: upstream's exploration
+ *     node (interface_nbvp_rotors exploration.cpp) hovers 1 s and calls the
+ *     planner again, without a bound, on a map that does not change while it
+ *     hovers. Here the policy calls the planner again with a fresh tree in the
+ *     same step, at most empty_retries (2000) more times. Upstream spends 1 s
+ *     of hover per call; here the calls cost no mission time (a policy cannot
+ *     spend time, and the protocol charges planning to no method, plan_time
+ *     0); the calls of each step are logged ("tries" per cycle,
+ *     "retries_total" per episode). The bound only ends a hopeless case. Only
+ *     then is the plan empty, with finished() false: the executor's platform
+ *     recovery (a 90 deg rotation in place; three in a row stop the episode
+ *     as "no_goal"). describeJson counts these steps ("empty_unfinished") so
+ *     such a stop is never read as the method's end.
+ *     Why 2000: at the hardest validation start, ring_1004 st3 (a 1.4 x 3.7 m
+ *     dead end, where the planar tree rarely reaches initial_iterations
+ *     nodes), the first step needed 509, 530 and 185 calls (seeds 1, 2, 3).
+ *     In the 300 s run (seed 1) 10 of the 15 steps planned there found a
+ *     path within 10 to 1600 calls and 5 found none in 2001: 10 paths in
+ *     14054 calls, about 1 in 1400. At that rate a step of 2001 calls stays
+ *     empty about once in 4 and three in a row (the executor's stop) about
+ *     once in 70; with 101 calls a step would stay empty 13 times in 14. A
+ *     hopeless step costs 2001 trees (3 to 5 min of wall time on the shared
+ *     machine). The bound does not take the robot out of that dead end (see
+ *     root below).
+ *   - A goal the executor refused (not navigable, unreachable, a stall) was
+ *     not flown: the planner's history is set back to what it was before
+ *     that step (Planner::undoLastPlan). After a refused edge of the best
+ *     branch the remembered branch is forgotten, not set back: the branch it
+ *     came from, inserted again from the same pose, offers the same refused
+ *     edge again (seen on corridor_1001 st0: one goal refused three times in
+ *     a row, the executor's "stuck" stop). After a refused path back the
+ *     branch stays as it was. Upstream flies every answer, so this case does
+ *     not exist there.
+ *
+ * Known costs, kept as they are (the method's own behaviour):
+ *   - The edge check sees one 0.1 m layer, [1.2, 1.3) (bbx_z = 0), and its
+ *     lateral offsets reach -0.3 .. +0.2143 m (upstream's offset loop),
+ *     weaker than the executor's 0.3 m clearance: an edge can pass it and end
+ *     next to an obstacle; the executor then refuses the goal.
+ *   - The tree stops at initial_iterations nodes once any node has a gain,
+ *     however small. zero_gain cannot act as a threshold: the root gain is
+ *     zero_gain, so gainFound() tests "some node has a positive gain sum".
+ *     In a room that is already seen NBVP can wander on gains below 1 m^3.
+ *
+ * Variant (a labelled sensitivity row, off by default):
+ *   on_limit=best_edge  at the failed-iteration limit, when some node has a
+ *              gain, fly the first edge of the best branch instead of the
+ *              path back (outcome "limit_best_edge"). The planar tree can hold
+ *              too few nodes in a narrow dead end to reach initial_iterations.
  *
  * Platform adaptations (each one a --policy-set key):
  *   camera     pitch 20 deg down, 87 x 58 deg (the simulator's camera; the
@@ -28,9 +81,11 @@
  *   extension_range 1.0 m (upstream default and yaml).
  *   bbx_x, bbx_y, bbx_z  robot box 0.6 x 0.6 x 0.0 m. A box with a height
  *              would never be verified free: the camera sees at most 9 deg
- *              above the horizon, so the layer above 1.25 m near the start
- *              stays unknown, and unknown blocks an edge. The flight plane
- *              z = 1.2 m lies in the voxel layer [1.1, 1.2).
+ *              above the horizon, so the layer above the flight layer stays
+ *              unknown near the robot, and unknown blocks an edge. The flight
+ *              plane z = 1.2 m lies on a voxel face; the map queries key it
+ *              as octomap does, floor(10 * 1.2) = 12, so the edge check reads
+ *              the layer [1.2, 1.3) (see nbvp_map.h).
  *   overshoot  0.5 m (upstream default and yaml).
  *   planar     samples x, y uniform over the exploration box shrunk by half
  *              the robot box, z = the flight height (z_flight of the
@@ -38,9 +93,18 @@
  *              plane; the gain stays 3D.
  *   box        the protocol map box around the start: start x, y +- margin_xy
  *              (sim bounds margin_xy), z in [z_min, z_max] = [0, 4] m.
- *   root       the executed pose of every step (upstream roots the tree at
- *              the planned end of the last edge, stale after a snap, a cut
- *              or a path back).
+ *   root       the executed pose of every step. Upstream (exact_root true)
+ *              roots the first two trees at the odometry pose and every
+ *              later tree at the planned end of the last returned edge, which
+ *              a path back does not update; it would be stale after a path
+ *              back, a snap or a cut move. One effect: after a path back
+ *              upstream keeps planning from the point the robot just left (and
+ *              retries an empty answer there), while here the next trees and
+ *              the retries start at the robot's pose. At a narrow start the
+ *              robot can then go back and forth between the start and the
+ *              next node until a tree at the next node succeeds (ring_1004
+ *              st3: 10 round trips of 1 m, then three empty steps at the
+ *              start and the executor's "no_goal" stop at 87.8 s).
  *   whole_branch=true  a labelled variant (a sensitivity row only): the goal
  *              is the best node, the end of the best branch, one motion; no
  *              branch is remembered.
@@ -83,6 +147,11 @@ struct NbvpPolicyConfig {
     double cam_hfov_deg = 87.0;
     double cam_vfov_deg = 58.0;
     bool whole_branch = false;
+    /// more planner calls with a fresh tree after an empty path back in the
+    /// same step (upstream: hover 1 s and ask again, no bound)
+    int empty_retries = 2000;
+    /// on_limit=best_edge (the variant): the best edge at the failed-iteration limit
+    bool limit_best_edge = false;
 };
 
 /// The defaults with the camera, the flight height and margin_xy of `config`.
@@ -111,7 +180,10 @@ public:
     /// nullptr before the first plan() (the box needs the start pose).
     const nbvInspection::Planner* planner() const { return planner_.get(); }
     const nbvInspection::PlanResult& lastResult() const { return last_; }
-    bool finished() const { return planner_ != nullptr && planner_->finished(); }
+    /// Planner calls of the last step (1 + the retries after empty paths back).
+    int lastTries() const { return tries_; }
+    /// True from the cutoff on (upstream's "No gain found, shutting down").
+    bool finished() const override { return planner_ != nullptr && planner_->finished(); }
 
 private:
     NbvpPolicyConfig config_;
@@ -128,6 +200,9 @@ private:
     double edge_length_ = 0.0;       ///< [m] root -> goal, straight
     int executed_ = -2;              ///< -2 = no feedback yet, -1 = not executed
     std::string rejected_;           ///< the executor's reason, "" when executed
+    int tries_ = 0;                  ///< planner calls in this step
+    long long iterations_step_ = 0;  ///< iterations over all of them
+    bool undone_ = false;            ///< the goal was refused: undoLastPlan()
 
     // ---- the episode ----
     int cycles_ = 0;
@@ -138,6 +213,11 @@ private:
     long long nodes_total_ = 0;
     long long gain_evaluations_total_ = 0;
     int finished_step_ = -1;         ///< step of the no-gain stop, -1 = none
+    int retries_total_ = 0;          ///< planner calls after an empty path back
+    int retried_steps_ = 0;          ///< steps with at least one retry
+    int retry_goals_ = 0;            ///< of them, steps a retry ended with a goal
+    int empty_unfinished_ = 0;       ///< empty plans while finished() is false
+    int undone_total_ = 0;           ///< refused goals set back
 };
 
 std::unique_ptr<Policy> makeNbvpPolicy(const PolicyOptions& options);

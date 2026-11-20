@@ -112,6 +112,11 @@ struct Params {
     /// planarZ_; the gain stays 3D.
     bool planar_ = false;
     double planarZ_ = 0.0;
+    /// MODIFIED (new, a labelled variant, off by default): when the failed
+    /// iterations pass the limit and some node has a gain above zero_gain_,
+    /// return the first edge of the best branch (and remember the branch)
+    /// instead of the path back to the previous point.
+    bool limitBestEdge_ = false;
 };
 
 /// nbvp.hpp lines 64-89: the inward normals of the four side planes of each
@@ -139,6 +144,13 @@ struct TreeStats {
     int memory_offered = 0;      ///< remembered branch nodes offered by initialize()
     int memory_reinserted = 0;   ///< of them inserted again
     long long gain_evaluations = 0;
+};
+
+/// What one planner call may change between calls (MODIFIED: new): the
+/// history of the path back and the remembered best branch.
+struct TreeMemory {
+    std::stack<StateVec> history;
+    std::vector<StateVec> branch;
 };
 
 /// rrt.h RrtTree (with TreeBase of tree.h).
@@ -180,6 +192,13 @@ public:
     double bestGain() const { return bestGain_; }
     const std::vector<StateVec>& bestBranchMemory() const { return bestBranchMemory_; }
     std::size_t historySize() const { return history_.size(); }
+    /// MODIFIED (new): the history and the remembered branch, and setting
+    /// them back (a goal the executor refused, see Planner::undoLastPlan).
+    TreeMemory memory() const { return TreeMemory{history_, bestBranchMemory_}; }
+    void restoreMemory(const TreeMemory& memory) {
+        history_ = memory.history;
+        bestBranchMemory_ = memory.branch;
+    }
     const TreeStats& stats() const { return stats_; }
     /// Depth of a node (the root is 0).
     int depth(int node) const;
@@ -213,8 +232,13 @@ private:
 enum class PlanOutcome {
     BEST_EDGE,        ///< the first edge of the best branch
     BEST_BRANCH,      ///< the whole best branch (the whole_branch variant)
+    /// too many failed iterations, a gain was found, and the limitBestEdge_
+    /// variant is on: the first edge of the best branch
+    LIMIT_BEST_EDGE,
     PATH_BACK,        ///< too many failed iterations: back to the previous point
-    PATH_BACK_EMPTY,  ///< too many failed iterations and no previous point
+    /// too many failed iterations and no previous point: an empty path, a
+    /// temporary failure (upstream's exploration node hovers 1 s and asks again)
+    PATH_BACK_EMPTY,
     NO_GAIN_DONE,     ///< more than cuttoffIterations nodes without gain: exploration ends
     FINISHED,         ///< exploration ended in an earlier call: no planning
     NO_MAP,           ///< no map (upstream: "Octomap is empty")
@@ -226,6 +250,9 @@ struct PlanResult {
     /// The states to fly through, the root first (empty: no motion).
     std::vector<StateVec> path;
     int loop_count = 0;  ///< iterations of the planner loop
+    /// the failed-iteration limit was hit and the limitBestEdge_ variant
+    /// extracted the best branch (MODIFIED: new)
+    bool limit_hit = false;
     int nodes = 0;       ///< tree nodes, the root excluded (getCounter)
     double best_gain = 0.0;
     int best_depth = 0;  ///< edges from the root to the best node
@@ -245,6 +272,15 @@ public:
     PlanResult plan(const MapInterface& map, RandomSource& random, const StateVec& root,
                     bool whole_branch = false);
 
+    /// MODIFIED (new): the robot did not fly the path of the last plan()
+    /// (the simulator's executor refused its goal). Sets the history back to
+    /// what it was before that call. After a refused edge of the best branch
+    /// the remembered branch is forgotten: inserted again from the same pose
+    /// it would offer the refused edge again. After a refused path back the
+    /// branch stays as it was (a path back does not change it). Upstream
+    /// flies every answer, so it has no counterpart.
+    void undoLastPlan();
+
     /// Exploration ended ("No gain found, shutting down").
     bool finished() const { return finished_; }
     const Params& params() const { return params_; }
@@ -254,6 +290,8 @@ private:
     Params params_;
     RrtTree tree_;
     bool finished_ = false;
+    TreeMemory before_last_plan_;
+    PlanOutcome last_outcome_ = PlanOutcome::NO_MAP;  ///< of the last plan()
 };
 
 }  // namespace nbvInspection
