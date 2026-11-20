@@ -28,6 +28,7 @@
 #include <queue>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace helix_sim {
 
@@ -177,6 +178,14 @@ void RayInformation::add(const CellTerms& terms, int width) {
     free_ += static_cast<double>(width) * terms.f_free;
 }
 
+void RayInformation::pass(const CellTerms& terms, int width) {
+    if (width <= 0) {
+        return;
+    }
+    pass_ *= std::exp(static_cast<double>(width) * terms.log_pi0);
+    free_ += static_cast<double>(width) * terms.f_free;
+}
+
 double rayInformationSrle(const std::vector<Run>& runs, int slots, const Increments& inc,
                           Kernel kernel) {
     RayInformation ray;
@@ -187,7 +196,7 @@ double rayInformationSrle(const std::vector<Run>& runs, int slots, const Increme
 }
 
 double rayInformationCells(const std::vector<std::vector<double>>& cells, int slots,
-                           const Increments& inc, Kernel kernel) {
+                           const Increments& inc, Kernel kernel, int blind) {
     // Eq. 13 term by term: p(n, k) C(n, k), with its own softmax and f.
     const int dim = slots + 1;
     double total = 0.0;
@@ -195,12 +204,14 @@ double rayInformationCells(const std::vector<std::vector<double>>& cells, int sl
     double free_info = 0.0;
     double buf[kMaxSlots + 1];
     double f_rows[kMaxSlots + 1];
+    int index = 0;
     for (const std::vector<double>& h : cells) {
         const double lse = logSumExp(h.data(), dim);
         if (kernel == Kernel::RELEASE) {
             fRelease(h.data(), slots, inc, f_rows);
         }
-        for (int k = 1; k < dim; ++k) {
+        const bool can_hit = index++ >= blind;
+        for (int k = 1; can_hit && k < dim; ++k) {
             double f_hit = 0.0;
             if (kernel == Kernel::PAPER) {
                 increment(k, slots, inc, buf);
@@ -255,6 +266,47 @@ void semanticChi(double s, const double* pmf, int slots, double* chi) {
     }
 }
 
+namespace {
+
+/// Hull of the released default footprint, tricky_circle [m]
+/// (footprint_points.py get_tricky_circular_footprint).
+constexpr double kTrickyCircle[17][2] = {
+    {0.22674791, 0.0},         {0.22129365, 0.14978179},  {0.21026903, 0.17772615},
+    {0.13216534, 0.22714073},  {0.07048001, 0.22728987},  {-0.06165067, 0.2245},
+    {-0.12432992, 0.2102427},  {-0.23903614, 0.16096445}, {-0.241, 0.15896477},
+    {-0.241, -0.15896477},     {-0.23903614, -0.16096445}, {-0.12432992, -0.2102427},
+    {-0.06165067, -0.2245},    {0.07048001, -0.22728987}, {0.13216534, -0.22714073},
+    {0.21026903, -0.17772615}, {0.22129365, -0.14978179}};
+
+}  // namespace
+
+int releasedMaskRadius(double resolution) {
+    // The first precomputed hull is the one of angle -pi: points.dot(R(-pi)),
+    // R(a) = [[cos a, -sin a], [sin a, cos a]]; then ceil per coordinate in
+    // pixels, the largest norm, ceil, + 1.
+    const double c = std::cos(-M_PI);
+    const double s = std::sin(-M_PI);
+    double largest = 0.0;
+    for (const auto& p : kTrickyCircle) {
+        const double u = std::ceil((p[0] * c + p[1] * s) / resolution);
+        const double v = std::ceil((-p[0] * s + p[1] * c) / resolution);
+        largest = std::max(largest, std::sqrt(u * u + v * v));
+    }
+    return static_cast<int>(std::ceil(largest)) + 1;
+}
+
+double releasedGoalTolerance() {
+    return releasedMaskRadius(kReleasedMapResolution) * kReleasedMapResolution;
+}
+
+double releasedRobotDisc() {
+    return (releasedMaskRadius(kReleasedMapResolution) + 1) * kReleasedMapResolution;
+}
+
+int releasedRobotDiscCells(double resolution) {
+    return static_cast<int>(std::lround(releasedRobotDisc() / resolution));
+}
+
 }  // namespace ssmi
 
 // =============================================================================
@@ -296,12 +348,6 @@ bool parseNumber(const std::string& text, double& value) {
 }
 
 int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
-
-/// The released goal tolerance and robot disc: ceil(radius / res) + 1 cells
-/// (footprints.py: mask radius of the circumscribed footprint).
-int maskRadius(double footprint, double res) {
-    return static_cast<int>(std::ceil(footprint / res - 1e-9)) + 1;
-}
 
 const char* selectName(SsmiSelect select) {
     return select == SsmiSelect::RELEASE ? "release" : "paper";
@@ -417,40 +463,60 @@ void clearRobotDisc(cv::Mat& grid, int col, int row, int radius) {
 // Log-odds of the voxels a ray crosses
 // -----------------------------------------------------------------------------
 
+using HitSet = std::unordered_set<hesfm::HelixVoxelKey, hesfm::HelixVoxelKeyHash>;
+
 /// Lazily filled table: voxel key -> entry (one CellTerms per distinct chi).
 /// Entry 0 is the unknown voxel; occupancy-only voxels share an entry per
-/// log-odds value; a voxel with a class PMF has its own.
+/// log-odds value; a hit voxel with a class PMF has its own. It also holds
+/// the owner stamps of Eq. 12 (which kept ray of which frame used a voxel).
 class VoxelTable {
 public:
     VoxelTable(const hesfm::HelixOccupancy& occupancy, const MapSnapshot* snapshot,
-               const ssmi::Increments& increments, ssmi::Kernel kernel,
-               const hesfm::HelixVoxelKey& lo, const hesfm::HelixVoxelKey& hi)
-        : occupancy_(occupancy), increments_(increments), kernel_(kernel), lo_(lo) {
+               const HitSet* hits, const ssmi::Increments& increments, ssmi::Kernel kernel,
+               const hesfm::HelixVoxelKey& lo, const hesfm::HelixVoxelKey& hi, bool owners)
+        : occupancy_(occupancy), hits_(hits), increments_(increments), kernel_(kernel), lo_(lo) {
         nx_ = hi.x - lo.x + 1;
         ny_ = hi.y - lo.y + 1;
         nz_ = hi.z - lo.z + 1;
         cells_.assign(static_cast<std::size_t>(nx_) * ny_ * nz_, -1);
+        if (owners) {
+            owner_.assign(cells_.size(), -1);
+        }
         double chi[ssmi::kSlots + 1];
         ssmi::unknownChi(ssmi::kSlots, chi);
         terms_.push_back(ssmi::cellTerms(chi, ssmi::kSlots, increments_, kernel_));
-        if (snapshot != nullptr) {
+        if (snapshot != nullptr && hits != nullptr && !hits->empty()) {
             buildSemantic(*snapshot, hi);
         }
     }
 
-    int entry(const hesfm::HelixVoxelKey& key) {
+    /// Index in the box, -1 outside it (the box holds every ray).
+    int index(const hesfm::HelixVoxelKey& key) const {
         const int ix = key.x - lo_.x;
         const int iy = key.y - lo_.y;
         const int iz = key.z - lo_.z;
         if (ix < 0 || iy < 0 || iz < 0 || ix >= nx_ || iy >= ny_ || iz >= nz_) {
-            return compute(key);  // not cached (the box holds every ray)
+            return -1;
         }
-        int32_t& slot = cells_[(static_cast<std::size_t>(iz) * ny_ + iy) * nx_ + ix];
+        return static_cast<int>((static_cast<std::size_t>(iz) * ny_ + iy) * nx_ + ix);
+    }
+
+    int entry(const hesfm::HelixVoxelKey& key) { return entryAt(index(key), key); }
+
+    int entryAt(int index, const hesfm::HelixVoxelKey& key) {
+        if (index < 0) {
+            return compute(key);  // not cached
+        }
+        int32_t& slot = cells_[static_cast<std::size_t>(index)];
         if (slot < 0) {
             slot = compute(key);
         }
         return slot;
     }
+
+    bool hasOwners() const { return !owner_.empty(); }
+    int32_t owner(int index) const { return owner_[static_cast<std::size_t>(index)]; }
+    void setOwner(int index, int32_t stamp) { owner_[static_cast<std::size_t>(index)] = stamp; }
 
     const ssmi::CellTerms& terms(int entry) const {
         return terms_[static_cast<std::size_t>(entry)];
@@ -463,8 +529,8 @@ private:
         double p[ssmi::kSlots];
     };
 
-    /// Mean class PMF of the surface cells in each voxel of the box (sorted
-    /// by voxel, then cell: the sums do not depend on the hash order).
+    /// Mean class PMF of the surface cells in each hit voxel of the box
+    /// (sorted by voxel, then cell: the sums do not depend on the hash order).
     void buildSemantic(const MapSnapshot& snapshot, const hesfm::HelixVoxelKey& hi) {
         const double res = occupancy_.resolution();
         const double view_res = snapshot.view.resolution();
@@ -489,6 +555,9 @@ private:
             if (parent.x < lo_.x || parent.y < lo_.y || parent.z < lo_.z || parent.x > hi.x ||
                 parent.y > hi.y || parent.z > hi.z) {
                 continue;
+            }
+            if (hits_->count(parent) == 0) {
+                continue;  // class slots only for a voxel that was hit (compute())
             }
             items.push_back({parent, kv.first, &kv.second});
         }
@@ -551,6 +620,9 @@ private:
                                               static_cast<double>(c.log_odds_min),
                                               static_cast<double>(c.log_odds_max));
         double chi[ssmi::kSlots + 1];
+        // Class slots only for a voxel that was hit (SSMI: semantics from the
+        // first hit on; buildSemantic keeps only those): a free voxel never
+        // hit stays occupancy-only even where the kernel spread evidence.
         const auto sem = semantic_.find(key);
         if (sem != semantic_.end()) {
             ssmi::semanticChi(s, sem->second.p, ssmi::kSlots, chi);
@@ -571,11 +643,13 @@ private:
     }
 
     const hesfm::HelixOccupancy& occupancy_;
+    const HitSet* hits_;
     ssmi::Increments increments_;
     ssmi::Kernel kernel_;
     hesfm::HelixVoxelKey lo_;
     int nx_ = 0, ny_ = 0, nz_ = 0;
     std::vector<int32_t> cells_;
+    std::vector<int32_t> owner_;  ///< Eq. 12 stamps, -1 = no kept ray
     std::vector<ssmi::CellTerms> terms_;
     std::unordered_map<uint32_t, int> by_log_odds_;
     std::unordered_map<hesfm::HelixVoxelKey, Pmf, hesfm::HelixVoxelKeyHash> semantic_;
@@ -583,84 +657,162 @@ private:
 
 struct RayCounters {
     long long rays = 0;
+    long long dropped = 0;  ///< removed by Eq. 12
     long long runs = 0;
     long long voxels = 0;
 };
 
-/// Information of one ray, range_min .. range_max along `direction` (unit).
-double rayInformation(VoxelTable& table, const Eigen::Vector3d& origin,
-                      const Eigen::Vector3d& direction, double range_min, double range_max,
-                      double resolution, double cutoff, RayCounters& counters) {
+/// Eq. 12 within one move: the stamps of the move's frames are
+/// [first, first + frames); `current` is the frame being scored.
+struct Claim {
+    int32_t first = 0;
+    int32_t current = 0;
+};
+
+/// Scratch buffers of rayInformation(), reused between rays.
+struct RayScratch {
+    std::vector<hesfm::HelixVoxelKey> near;
+    std::vector<int> touched;
+};
+
+/// Information of one ray from the sensor at `origin` along `direction`
+/// (unit) to range_max. The voxels it leaves before range_min pass or block
+/// it but cannot be its hit voxel. With `claim` (Eq. 12): the ray is dropped
+/// (false, value 0) when a voxel it traverses from range_min on (up to
+/// range_max or to the end of the run in which its pass probability falls
+/// below `cutoff`, where the traversal stops) carries the stamp of an earlier
+/// frame of the move; a kept ray stamps those voxels with claim->current.
+bool rayInformation(VoxelTable& table, const Eigen::Vector3d& origin,
+                    const Eigen::Vector3d& direction, double range_min, double range_max,
+                    double resolution, double cutoff, const Claim* claim, RayScratch& scratch,
+                    RayCounters& counters, double& value) {
+    value = 0.0;
+    ++counters.rays;
     ssmi::RayInformation ray;
-    int run = -1;
-    int width = 0;
-    hesfm::helixTraverseVoxels(
-        origin + range_min * direction, origin + range_max * direction, resolution,
-        [&](const hesfm::HelixVoxelKey& key, double) {
+    const Eigen::Vector3d near_end = origin + range_min * direction;
+    // ---- origin .. range_min: pass only (the voxel holding near_end starts the far part) ----
+    if (range_min > 0.0) {
+        scratch.near.clear();
+        hesfm::helixTraverseVoxels(origin, near_end, resolution,
+                                   [&](const hesfm::HelixVoxelKey& key, double) {
+                                       scratch.near.push_back(key);
+                                       return true;
+                                   });
+        if (!scratch.near.empty()) {
+            scratch.near.pop_back();
+        }
+        int run = -1;
+        int width = 0;
+        for (const hesfm::HelixVoxelKey& key : scratch.near) {
             ++counters.voxels;
             const int e = table.entry(key);
             if (e == run) {
                 ++width;
-                return true;
+                continue;
             }
             if (width > 0) {
-                ray.add(table.terms(run), width);
+                ray.pass(table.terms(run), width);
                 ++counters.runs;
-                if (ray.pass() < cutoff) {
-                    width = 0;
-                    return false;
-                }
             }
             run = e;
             width = 1;
+        }
+        if (width > 0) {
+            ray.pass(table.terms(run), width);
+            ++counters.runs;
+        }
+        if (ray.pass() < cutoff) {
+            return true;  // blocked before the camera can return anything
+        }
+    }
+    // ---- range_min .. range_max ----
+    const bool test = claim != nullptr && table.hasOwners();
+    scratch.touched.clear();
+    bool dropped = false;
+    int run = -1;
+    int width = 0;
+    hesfm::helixTraverseVoxels(
+        near_end, origin + range_max * direction, resolution,
+        [&](const hesfm::HelixVoxelKey& key, double) {
+            ++counters.voxels;
+            const int index = table.index(key);
+            const int e = table.entryAt(index, key);
+            if (e != run) {
+                if (width > 0) {
+                    ray.add(table.terms(run), width);
+                    ++counters.runs;
+                    if (ray.pass() < cutoff) {
+                        width = 0;
+                        return false;
+                    }
+                }
+                run = e;
+                width = 0;
+            }
+            if (test && index >= 0) {
+                const int32_t owner = table.owner(index);
+                if (owner >= claim->first && owner < claim->current) {
+                    dropped = true;  // Eq. 12: meets a kept ray of an earlier frame
+                    return false;
+                }
+                scratch.touched.push_back(index);
+            }
+            ++width;
             return true;
         });
+    if (dropped) {
+        ++counters.dropped;
+        return false;
+    }
     if (width > 0) {
         ray.add(table.terms(run), width);
         ++counters.runs;
     }
-    ++counters.rays;
-    return ray.value();
+    if (test) {
+        for (int index : scratch.touched) {
+            table.setOwner(index, claim->current);
+        }
+    }
+    value = ray.value();
+    return true;
 }
 
-struct FramePose {
-    double x = 0.0;
-    double y = 0.0;
-    double yaw = 0.0;
-};
-
-/// Where the executor's frames of the move will be (executor.h, "Frames in
-/// time": a tick of the mission clock in (t0, t0 + duration], the robot
-/// moving evenly in position and yaw after plan_time), plus the goal frame.
-std::vector<FramePose> moveFrames(const SsmiConfig& c, const RobotPose& robot,
+/// Where the executor's frames of the move will be. Frames in time
+/// (executor.h): a tick of the mission clock in (t0, t0 + duration], the
+/// robot moving evenly in position and yaw after plan_time; the time budget
+/// ends the move at `max_time`; no frame at the goal. Frames in distance: one
+/// every frame_spacing m and one at the goal.
+std::vector<SsmiFrame> moveFrames(const SsmiConfig& c, const RobotPose& robot,
                                   const std::vector<Eigen::Vector2d>& path, double length,
-                                  double goal_yaw, double start_time) {
-    std::vector<FramePose> frames;
+                                  double goal_yaw, double start_time, double max_time) {
+    std::vector<SsmiFrame> frames;
     const double dyaw = wrapAngle(goal_yaw - robot.yaw);
     const auto at = [&](double share) {
-        FramePose f;
+        SsmiFrame f;
         const Eigen::Vector2d p = pointAtArc(path, share * length);
         f.x = p.x();
         f.y = p.y();
         f.yaw = wrapAngle(robot.yaw + share * dyaw);
         return f;
     };
-    bool end_frame = false;
     if (c.frame_period > 0.0) {
         const double moving = c.goal_overhead + length / c.speed + std::fabs(dyaw) / c.yaw_rate;
         const double full = c.plan_time + moving;
+        const double duration = std::min(full, max_time);
         for (double k = std::floor((start_time + kTickEps) / c.frame_period) + 1.0;; k += 1.0) {
             const double tau = k * c.frame_period - start_time;
-            if (tau > full + kTickEps) {
+            if (tau > duration + kTickEps) {
                 break;
             }
             const double share =
-                moving > 0.0 ? std::min(std::max((std::min(tau, full) - c.plan_time) / moving, 0.0), 1.0)
-                             : 1.0;
+                moving > 0.0
+                    ? std::min(std::max((std::min(tau, duration) - c.plan_time) / moving, 0.0), 1.0)
+                    : 1.0;
             frames.push_back(at(share));
-            end_frame = tau >= full - kTickEps;
         }
-    } else if (c.frame_spacing > 0.0) {
+        return frames;
+    }
+    if (c.frame_spacing > 0.0) {
         for (int k = 1;; ++k) {
             const double s = k * c.frame_spacing;
             if (s >= length - kArcEps) {
@@ -669,14 +821,61 @@ std::vector<FramePose> moveFrames(const SsmiConfig& c, const RobotPose& robot,
             frames.push_back(at(length > 0.0 ? s / length : 1.0));
         }
     }
-    if (!end_frame) {
-        FramePose goal;
-        goal.x = path.back().x();
-        goal.y = path.back().y();
-        goal.yaw = wrapAngle(goal_yaw);
-        frames.push_back(goal);
-    }
+    SsmiFrame goal;
+    goal.x = path.back().x();
+    goal.y = path.back().y();
+    goal.yaw = wrapAngle(goal_yaw);
+    frames.push_back(goal);
     return frames;
+}
+
+/// The voxel box that holds every ray of `frames` (flight height z).
+void frameBox(const CameraModel& cam, const std::vector<Eigen::Vector3d>& rays, double z,
+              const std::vector<SsmiFrame>& frames, Eigen::Vector3d& lo, Eigen::Vector3d& hi) {
+    const Eigen::Matrix3d mount = cam.mountRotation();
+    double dz_lo = 0.0;
+    double dz_hi = 0.0;
+    for (const Eigen::Vector3d& d : rays) {
+        const double dz = (mount * d).z();  // a yaw does not change it
+        dz_lo = std::min(dz_lo, dz);
+        dz_hi = std::max(dz_hi, dz);
+    }
+    for (const SsmiFrame& f : frames) {
+        lo = lo.cwiseMin(Eigen::Vector3d(f.x - cam.range_max, f.y - cam.range_max,
+                                         z + cam.range_max * dz_lo));
+        hi = hi.cwiseMax(Eigen::Vector3d(f.x + cam.range_max, f.y + cam.range_max,
+                                         z + cam.range_max * dz_hi));
+    }
+}
+
+/// Eq. 16 over the frames of one move, in order; Eq. 12 when the table has
+/// owner stamps. `next_stamp` advances by the number of frames.
+SsmiMoveInformation scoreMove(VoxelTable& table, const CameraModel& cam,
+                              const std::vector<Eigen::Vector3d>& rays, double z,
+                              const std::vector<SsmiFrame>& frames, double resolution,
+                              double cutoff, int32_t& next_stamp, RayScratch& scratch,
+                              RayCounters& counters) {
+    SsmiMoveInformation out;
+    Claim claim;
+    claim.first = next_stamp;
+    for (std::size_t f = 0; f < frames.size(); ++f) {
+        claim.current = claim.first + static_cast<int32_t>(f);
+        const Eigen::Isometry3d body = makeBodyPose(frames[f].x, frames[f].y, z, frames[f].yaw);
+        const Eigen::Matrix3d rotation = cam.sensorRotation(body);
+        const Eigen::Vector3d origin = body.translation();
+        for (const Eigen::Vector3d& d : rays) {
+            double value = 0.0;
+            if (rayInformation(table, origin, rotation * d, cam.range_min, cam.range_max,
+                               resolution, cutoff, &claim, scratch, counters, value)) {
+                out.information += value;
+                ++out.rays_kept;
+            } else {
+                ++out.rays_dropped;
+            }
+        }
+    }
+    next_stamp = claim.first + static_cast<int32_t>(frames.size());
+    return out;
 }
 
 std::string pointJson(const Eigen::Vector2d& p) {
@@ -688,7 +887,8 @@ std::string candidateJson(const SsmiCandidate& c, int rank) {
     o << "{\"rank\": " << rank << ", \"score\": " << general(c.score)
       << ", \"information\": " << general(c.information) << ", \"cost\": " << general(c.cost)
       << ", \"length\": " << fixed(c.length, 3) << ", \"motion_time\": " << fixed(c.motion_time, 3)
-      << ", \"frames\": " << c.frames << ", \"contour_points\": " << c.contour_points
+      << ", \"frames\": " << c.frames << ", \"rays_kept\": " << c.rays_kept
+      << ", \"rays_dropped\": " << c.rays_dropped << ", \"contour_points\": " << c.contour_points
       << ", \"frontier\": " << pointJson(c.frontier) << ", \"goal\": [" << fixed(c.goal.x(), 3)
       << ", " << fixed(c.goal.y(), 3) << ", " << fixed(c.yaw, 4) << "]}";
     return o.str();
@@ -729,6 +929,13 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
     SsmiPlanInfo local;
     SsmiPlanInfo& st = info != nullptr ? *info : local;
     st = SsmiPlanInfo();
+    // The released goal tolerance (delta of oriented_astar: the footprint mask
+    // radius on the released 0.5 m map, 3 cells) in metres, whatever the
+    // frontier grid: our path search runs on the 0.1 m grid. Logged by every
+    // plan, also one that ends before the path stage.
+    const double tolerance_m =
+        config_.goal_tolerance >= 0.0 ? config_.goal_tolerance : ssmi::releasedGoalTolerance();
+    st.goal_tolerance = tolerance_m;
     std::vector<SsmiCandidate> out;
     const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
     if (layers == nullptr || layers->occupancy == nullptr) {
@@ -748,11 +955,16 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
     st.grid_h = g.coarse.rows;
     const int robot_col = g.fineCol(robot.x);
     const int robot_row = g.fineRow(robot.y);
+    // draw_circumscribed before the frontiers: the released 2.0 m (the mask
+    // radius + 1 cells of the 0.5 m map) on any frontier grid. The path grid
+    // clears only the robot's own disc by the released rule at 0.1 m (6
+    // cells = 0.6 m), so that paths keep the walls near the robot.
+    st.robot_disc_cells = ssmi::releasedRobotDiscCells(res * ratio);
+    st.path_disc_cells = ssmi::releasedMaskRadius(res) + 1;
     closeFreeSpace(g.coarse, cross);
-    clearRobotDisc(g.coarse, robot_col / ratio, robot_row / ratio,
-                   maskRadius(config_.footprint, res * ratio) + 1);
+    clearRobotDisc(g.coarse, robot_col / ratio, robot_row / ratio, st.robot_disc_cells);
     closeFreeSpace(g.fine, cross);
-    clearRobotDisc(g.fine, robot_col, robot_row, maskRadius(config_.footprint, res) + 1);
+    clearRobotDisc(g.fine, robot_col, robot_row, st.path_disc_cells);
 
     // ---- frontiers: free cells with an unknown 4-neighbour (extract_frontiers) ----
     const cv::Mat free_mask = g.coarse == kFreeCell;
@@ -775,6 +987,10 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(frontier, contours, cv::RETR_LIST, cv::CHAIN_APPROX_NONE);
     st.contours = static_cast<int>(contours.size());
+    for (const std::vector<cv::Point>& pts : contours) {
+        st.contour_sizes.push_back(static_cast<int>(pts.size()));
+    }
+    std::sort(st.contour_sizes.begin(), st.contour_sizes.end(), std::greater<int>());
 
     std::vector<SsmiCandidate> candidates;
     for (std::size_t c = 0; c < contours.size(); ++c) {
@@ -811,7 +1027,7 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
     // ---- paths through known free space (one Dijkstra replaces one A* per goal) ----
     const int fw = g.fine.cols;
     const int fh = g.fine.rows;
-    const int fr = maskRadius(config_.footprint, res) - 1;  // ceil(footprint / res)
+    const int fr = static_cast<int>(std::ceil(config_.footprint / res - 1e-9));
     cv::Mat blocked = g.fine != kFreeCell;
     {
         // Disc footprint: every cell within `footprint` of the centre.
@@ -864,13 +1080,7 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
             }
         }
     }
-    // The released goal tolerance (delta of oriented_astar) in metres: the
-    // footprint mask radius on the released 0.5 m map, 2 cells = 1.0 m.
-    const double tolerance_m =
-        config_.goal_tolerance >= 0.0
-            ? config_.goal_tolerance
-            : maskRadius(config_.footprint, res * ratio) * res * ratio;
-    st.goal_tolerance = tolerance_m;
+    const bool release = config_.select == SsmiSelect::RELEASE;
     const int window = static_cast<int>(std::ceil(tolerance_m / res + 1e-9));
     const double tolerance_sq = (tolerance_m / res) * (tolerance_m / res) + 1e-9;  // [cells^2]
     std::vector<SsmiCandidate> reachable;
@@ -921,6 +1131,13 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
             continue;
         }
         cand.goal = cand.path.back();
+        if (release) {
+            // The released A* gives every path pose the heading of the step
+            // into it (8 directions, astar.cpp); path[-1] is scored and sent.
+            const int prev = cells.size() >= 2 ? cells[1] : start;
+            cand.yaw = std::atan2(static_cast<double>(end / fw - prev / fw),
+                                  static_cast<double>(end % fw - prev % fw));
+        }
         const double turn = std::fabs(wrapAngle(cand.yaw - robot.yaw));
         cand.motion_time = config_.plan_time + config_.goal_overhead +
                            cand.length / config_.speed + turn / config_.yaw_rate;
@@ -931,70 +1148,58 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
         return out;
     }
 
-    // ---- information of every move (Eq. 16) ----
-    const bool release = config_.select == SsmiSelect::RELEASE;
-    std::vector<std::vector<FramePose>> frames(reachable.size());
+    // ---- information of every move (Eq. 16, Eq. 12) ----
+    std::vector<std::vector<SsmiFrame>> frames(reachable.size());
     for (std::size_t i = 0; i < reachable.size(); ++i) {
         const SsmiCandidate& cand = reachable[i];
         if (release) {
-            FramePose goal;  // skip_pose 1000: the goal pose only
+            SsmiFrame goal;  // skip_pose 1000: the goal pose only
             goal.x = cand.goal.x();
             goal.y = cand.goal.y();
             goal.yaw = cand.yaw;
             frames[i].push_back(goal);
         } else {
-            frames[i] = moveFrames(config_, robot, cand.path, cand.length, cand.yaw, input.sim_time);
+            frames[i] = moveFrames(config_, robot, cand.path, cand.length, cand.yaw, input.sim_time,
+                                   input.remaining_time);
         }
     }
     const CameraModel& cam = config_.camera;
-    const Eigen::Matrix3d mount = cam.mountRotation();
-    double dz_lo = 0.0;
-    double dz_hi = 0.0;
-    for (const Eigen::Vector3d& d : rays_) {
-        const double dz = (mount * d).z();  // a yaw does not change it
-        dz_lo = std::min(dz_lo, dz);
-        dz_hi = std::max(dz_hi, dz);
-    }
     Eigen::Vector3d box_lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
     Eigen::Vector3d box_hi = -box_lo;
-    for (const std::vector<FramePose>& list : frames) {
-        for (const FramePose& f : list) {
-            box_lo = box_lo.cwiseMin(Eigen::Vector3d(f.x - cam.range_max, f.y - cam.range_max,
-                                                     robot.z + cam.range_max * dz_lo));
-            box_hi = box_hi.cwiseMax(Eigen::Vector3d(f.x + cam.range_max, f.y + cam.range_max,
-                                                     robot.z + cam.range_max * dz_hi));
-        }
+    for (const std::vector<SsmiFrame>& list : frames) {
+        frameBox(cam, rays_, robot.z, list, box_lo, box_hi);
+    }
+    if (!box_lo.allFinite()) {  // no frame at all (the budget ends first)
+        box_lo = box_hi = Eigen::Vector3d(robot.x, robot.y, robot.z);
     }
     const hesfm::HelixVoxelKey key_lo = occupancy.keyOf(box_lo - Eigen::Vector3d::Constant(res));
     const hesfm::HelixVoxelKey key_hi = occupancy.keyOf(box_hi + Eigen::Vector3d::Constant(res));
-    VoxelTable table(occupancy, input.snapshot, config_.increments,
-                     release ? ssmi::Kernel::RELEASE : ssmi::Kernel::PAPER, key_lo, key_hi);
+    VoxelTable table(occupancy, input.snapshot, &hit_voxels_, config_.increments,
+                     release ? ssmi::Kernel::RELEASE : ssmi::Kernel::PAPER, key_lo, key_hi,
+                     config_.remove_overlap);
     RayCounters counters;
+    RayScratch scratch;
+    int32_t next_stamp = 0;
     for (std::size_t i = 0; i < reachable.size(); ++i) {
         SsmiCandidate& cand = reachable[i];
-        double information = 0.0;
-        for (const FramePose& f : frames[i]) {
-            const Eigen::Isometry3d body = makeBodyPose(f.x, f.y, robot.z, f.yaw);
-            const Eigen::Matrix3d rotation = cam.sensorRotation(body);
-            const Eigen::Vector3d origin = body.translation();
-            for (const Eigen::Vector3d& d : rays_) {
-                information += rayInformation(table, origin, rotation * d, cam.range_min,
-                                              cam.range_max, res, config_.ray_cutoff, counters);
-            }
-        }
+        const SsmiMoveInformation move = scoreMove(table, cam, rays_, robot.z, frames[i], res,
+                                                   config_.ray_cutoff, next_stamp, scratch, counters);
         cand.frames = static_cast<int>(frames[i].size());
-        cand.information = information;
+        cand.information = move.information;
+        cand.rays_kept = move.rays_kept;
+        cand.rays_dropped = move.rays_dropped;
         st.frames_scored += cand.frames;
         if (release) {
             cand.cost = 0.1 + static_cast<double>(cand.frames);
         } else {
             cand.cost = config_.cost == SsmiCost::TIME ? cand.motion_time : cand.length;
         }
-        cand.score = information / cand.cost;
+        cand.score = cand.information / cand.cost;
         out.push_back(cand);
     }
     st.scored = static_cast<int>(out.size());
     st.rays_cast = counters.rays;
+    st.rays_dropped = counters.dropped;
     st.runs = counters.runs;
     st.voxels = counters.voxels;
     st.table_entries = table.entries();
@@ -1010,13 +1215,52 @@ std::vector<SsmiCandidate> SsmiPolicy::rank(const PolicyInput& input, SsmiPlanIn
     return out;
 }
 
+SsmiMoveInformation SsmiPolicy::scoreFrames(const PolicyInput& input,
+                                            const std::vector<SsmiFrame>& frames) const {
+    SsmiMoveInformation out;
+    const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
+    if (layers == nullptr || layers->occupancy == nullptr || frames.empty()) {
+        return out;
+    }
+    const hesfm::HelixOccupancy& occupancy = *layers->occupancy;
+    const double res = occupancy.resolution();
+    Eigen::Vector3d lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+    Eigen::Vector3d hi = -lo;
+    frameBox(config_.camera, rays_, input.pose.z, frames, lo, hi);
+    VoxelTable table(occupancy, input.snapshot, &hit_voxels_, config_.increments,
+                     config_.select == SsmiSelect::RELEASE ? ssmi::Kernel::RELEASE
+                                                           : ssmi::Kernel::PAPER,
+                     occupancy.keyOf(lo - Eigen::Vector3d::Constant(res)),
+                     occupancy.keyOf(hi + Eigen::Vector3d::Constant(res)), config_.remove_overlap);
+    RayCounters counters;
+    RayScratch scratch;
+    int32_t next_stamp = 0;
+    return scoreMove(table, config_.camera, rays_, input.pose.z, frames, res, config_.ray_cutoff,
+                     next_stamp, scratch, counters);
+}
+
+void SsmiPolicy::recordHits(const hesfm::HelixOccupancy& occupancy) {
+    const float threshold = occupancy.config().occupied_threshold;
+    for (const auto& kv : occupancy.voxels()) {
+        if (kv.second > threshold) {
+            hit_voxels_.insert(kv.first);
+        }
+    }
+}
+
 std::vector<Goal> SsmiPolicy::plan(const PolicyInput& input) {
     executed_ = -1;
     random_goals_ = 0;
+    finished_ = false;
     examined_.clear();
+    const PlannerLayers* layers = static_cast<const PlannerLayers*>(input.extra);
+    if (layers != nullptr && layers->occupancy != nullptr) {
+        recordHits(*layers->occupancy);
+    }
     candidates_ = rank(input, &info_);
     candidates_total_ += static_cast<long long>(candidates_.size());
     frames_total_ += info_.frames_scored;
+    rays_dropped_total_ += info_.rays_dropped;
     if (candidates_.empty()) {
         auto it = std::find_if(no_goal_.begin(), no_goal_.end(),
                                [this](const std::pair<std::string, int>& kv) {
@@ -1045,6 +1289,13 @@ std::vector<Goal> SsmiPolicy::plan(const PolicyInput& input) {
         const std::vector<Goal> random = walk.plan(input);
         goals.insert(goals.end(), random.begin(), random.end());
         random_goals_ = static_cast<int>(random.size());
+    } else if (goals.empty()) {
+        // after=stop: the exploration ends when no frontier is left (no
+        // contour of min_contour points); frontiers left but none reachable
+        // or long enough are not an end (the executor's recovery rotation).
+        const std::string& r = info_.no_goal_reason;
+        finished_ = r == "no_free_or_unknown" || r == "no_frontier_cells" ||
+                    r == "no_contour_with_min_points";
     }
     return goals;
 }
@@ -1080,19 +1331,27 @@ std::string SsmiPolicy::cycleJson() const {
     for (std::size_t i = 0; i < candidates_.size(); ++i) {
         scores += (i ? ", " : "") + general(candidates_[i].score);
     }
+    std::string sizes;  // the 32 largest
+    for (std::size_t i = 0; i < s.contour_sizes.size() && i < 32; ++i) {
+        sizes += (i ? ", " : "") + std::to_string(s.contour_sizes[i]);
+    }
     std::ostringstream o;
     o << "{\"select\": \"" << selectName(config_.select) << "\", \"cost\": \""
       << (config_.select == SsmiSelect::RELEASE ? "poses" : costName(config_.cost)) << "\""
       << ", \"band_voxels\": " << s.band_voxels << ", \"grid\": [" << s.grid_w << ", " << s.grid_h
       << "], \"frontier_cells\": " << s.frontier_cells << ", \"contours\": " << s.contours
-      << ", \"contours_kept\": " << s.contours_kept
+      << ", \"contour_sizes\": [" << sizes << "], \"contours_kept\": " << s.contours_kept
       << ", \"goal_tolerance\": " << fixed(s.goal_tolerance, 3)
+      << ", \"robot_disc_cells\": " << s.robot_disc_cells
+      << ", \"path_disc_cells\": " << s.path_disc_cells
       << ", \"unreachable\": " << s.unreachable << ", \"unreachable_gaps\": [" << gaps
       << "], \"too_short\": " << s.too_short << ", \"candidates\": " << s.scored
       << ", \"frames_scored\": " << s.frames_scored << ", \"rays\": " << s.rays_cast
+      << ", \"rays_dropped\": " << s.rays_dropped
       << ", \"srle_runs\": " << s.runs << ", \"voxels\": " << s.voxels
       << ", \"table_entries\": " << s.table_entries
-      << ", \"semantic_voxels\": " << s.semantic_voxels << ", \"scores\": [" << scores
+      << ", \"semantic_voxels\": " << s.semantic_voxels
+      << ", \"hit_voxels\": " << hit_voxels_.size() << ", \"scores\": [" << scores
       << "], \"best\": ";
     if (!candidates_.empty()) {
         o << candidateJson(candidates_.front(), 0);
@@ -1105,7 +1364,11 @@ std::string SsmiPolicy::cycleJson() const {
     } else {
         o << "\"" << s.no_goal_reason << "\"";
     }
-    o << ", \"random_goals\": " << random_goals_ << ", \"executed\": ";
+    o << ", \"random_goals\": " << random_goals_;
+    if (finished_) {
+        o << ", \"finished\": true";  // after=stop, no frontier left
+    }
+    o << ", \"executed\": ";
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
         o << candidateJson(candidates_[static_cast<std::size_t>(executed_)], executed_);
     } else if (executed_ >= 0) {
@@ -1136,13 +1399,16 @@ std::string SsmiPolicy::describeJson() const {
                                        : "path length")
           << "\"";
     }
+    o << ", \"overlap\": \"" << (c.remove_overlap ? "remove (Eq. 12)" : "keep") << "\"";
     o << ", \"psi\": " << fixed(c.increments.psi, 4) << ", \"phi\": " << fixed(c.increments.phi, 4)
       << ", \"slots\": " << ssmi::kSlots << ", \"clamp\": " << fixed(ssmi::kClampLogOdds, 2)
       << ", \"unknown_slot\": " << fixed(ssmi::kUnknownSlot, 2)
       << ", \"min_contour\": " << c.min_contour << ", \"frontier_res\": " << fixed(c.frontier_res, 3)
       << ", \"band\": " << fixed(c.band, 3) << ", \"footprint\": " << fixed(c.footprint, 3)
       << ", \"goal_tolerance\": "
-      << (c.goal_tolerance >= 0.0 ? fixed(c.goal_tolerance, 3) : std::string("\"released\""))
+      << fixed(c.goal_tolerance >= 0.0 ? c.goal_tolerance : ssmi::releasedGoalTolerance(), 3)
+      << ", \"robot_disc\": " << fixed(ssmi::releasedRobotDisc(), 3)
+      << ", \"robot_disc_cells\": " << ssmi::releasedRobotDiscCells(c.frontier_res)
       << ", \"min_path\": " << fixed(c.min_path, 3) << ", \"rays\": [" << c.rays_h << ", "
       << c.rays_v << "], \"ray_cutoff\": " << general(c.ray_cutoff)
       << ", \"range\": [" << fixed(c.camera.range_min, 3) << ", " << fixed(c.camera.range_max, 3)
@@ -1167,7 +1433,8 @@ std::string SsmiPolicy::describeJson() const {
           << "\": " << rejected_[static_cast<std::size_t>(r)];
     }
     o << "}, \"candidates_scored\": " << candidates_total_ << ", \"frames_scored\": " << frames_total_
-      << "}";
+      << ", \"rays_dropped\": " << rays_dropped_total_ << ", \"hit_voxels\": " << hit_voxels_.size()
+      << ", \"finished\": " << (finished_ ? "true" : "false") << "}";
     return o.str();
 }
 
@@ -1192,6 +1459,9 @@ std::unique_ptr<Policy> makeSsmiPolicy(const PolicyOptions& options) {
             ok = kv.second == "length" || kv.second == "time";
             config.cost = kv.second == "time" ? SsmiCost::TIME : SsmiCost::LENGTH;
             cost_set = true;
+        } else if (kv.first == "overlap") {
+            ok = kv.second == "remove" || kv.second == "keep";
+            config.remove_overlap = kv.second != "keep";
         } else if (kv.first == "min_contour") {
             ok = number && value >= 1.0 && value == std::floor(value);
             config.min_contour = static_cast<int>(value);
@@ -1236,7 +1506,8 @@ std::unique_ptr<Policy> makeSsmiPolicy(const PolicyOptions& options) {
         if (!ok) {
             if (options.error != nullptr) {
                 *options.error = "ssmi: bad parameter " + kv.first + "=" + kv.second +
-                                 " (select=paper|release, cost=length|time, min_contour >= 1, "
+                                 " (select=paper|release, cost=length|time, overlap=remove|keep, "
+                                 "min_contour >= 1, "
                                  "frontier_res = a multiple of the free-space voxel, band > 0, "
                                  "footprint >= 0, goal_tolerance >= 0, min_path >= 0, rays=<h>x<v>, psi=, "
                                  "phi=, "

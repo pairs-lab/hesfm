@@ -3,7 +3,10 @@
  * @brief Unit tests of the SSMI baseline (ssmi_policy.h): the closed form of
  *        Prop. 3 against the term-by-term Eq. 13, f >= 0, reference values,
  *        the ordering of the paper's Fig. 3, the released kernel, the map to
- *        log-odds mapping and the determinism of a planning step.
+ *        log-odds mapping, the released footprint radii (metric on every
+ *        frontier grid), Eq. 12 across the frames of a move, the class slots
+ *        of hit voxels only, the end of the mission and the determinism of a
+ *        planning step.
  * @author Anonymous Authors
  * @date 2026
  *
@@ -26,6 +29,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -215,6 +220,51 @@ TEST(HelixSsmiKernel, ReleaseKernelReproducesTheReleasedCode) {
                 0.000044, 5e-7);
 }
 
+TEST(HelixSsmiKernel, CellsNearerThanRangeMinBlockButAreNeverHit) {
+    // RayInformation::pass() for the first runs = Eq. 13 without the hit
+    // events of those cells (the camera returns nothing there).
+    std::mt19937_64 rng(11);
+    std::uniform_int_distribution<int> width(1, 6);
+    std::uniform_real_distribution<double> logodds(-kClampLogOdds, kClampLogOdds);
+    double worst = 0.0;
+    for (int trial = 0; trial < 500; ++trial) {
+        std::vector<ssmi::Run> near;
+        std::vector<ssmi::Run> far;
+        for (int r = 0; r < 2; ++r) {
+            std::vector<double> a = {0.0};
+            std::vector<double> b = {0.0};
+            for (int k = 0; k < kSlots; ++k) {
+                a.push_back(logodds(rng) - 4.0);  // mostly free, as near the robot
+                b.push_back(logodds(rng));
+            }
+            near.emplace_back(width(rng), a);
+            far.emplace_back(width(rng), b);
+        }
+        RayInformation ray;
+        int blind = 0;
+        for (const ssmi::Run& r : near) {
+            ray.pass(cellTerms(r.second.data(), kSlots, kInc), r.first);
+            blind += r.first;
+        }
+        for (const ssmi::Run& r : far) {
+            ray.add(cellTerms(r.second.data(), kSlots, kInc), r.first);
+        }
+        std::vector<ssmi::Run> all = near;
+        all.insert(all.end(), far.begin(), far.end());
+        const double brute = rayInformationCells(expand(all), kSlots, kInc, Kernel::PAPER, blind);
+        worst = std::max(worst, relativeDifference(ray.value(), brute));
+        // Fewer hit events than the ray from the sensor, more blocking than none.
+        EXPECT_LE(ray.value(), rayInformationSrle(all, kSlots, kInc) + 1e-15);
+    }
+    EXPECT_LE(worst, 1e-12);
+    // An occupied cell at the clamp in front of the camera blocks the ray.
+    const std::vector<double> wall = {0.0, 9.21, 9.21, 9.21, 9.21};
+    RayInformation blocked;
+    blocked.pass(cellTerms(wall.data(), kSlots, kInc), 2);
+    blocked.add(cellTerms(unknownVector().data(), kSlots, kInc), 20);
+    EXPECT_LT(blocked.value(), 1e-7);
+}
+
 TEST(HelixSsmiKernel, RunsOfEqualVoxelsMergeExactly) {
     // A run of w voxels equals w runs of one voxel (Def. 3 is lossless).
     const std::vector<double> a = fromProbabilities(0.3, {0.4, 0.2, 0.05, 0.05});
@@ -227,6 +277,78 @@ TEST(HelixSsmiKernel, RunsOfEqualVoxelsMergeExactly) {
         split.emplace_back(4, b);
         const double merged = rayInformationSrle({{w, a}, {4, b}}, kSlots, kInc);
         EXPECT_LE(relativeDifference(merged, rayInformationSrle(split, kSlots, kInc)), 1e-12);
+    }
+}
+
+// =============================================================================
+// Released footprint
+// =============================================================================
+
+TEST(HelixSsmiFootprint, MaskRadiusOfTheReleasedFootprint) {
+    // footprints.py on the tricky_circle hull (checked with numpy): the
+    // pixels of the hull rotated by -pi are {0, 1}^2 at 0.5 m, so the radius
+    // is ceil(sqrt 2) + 1 = 3 cells.
+    EXPECT_EQ(releasedMaskRadius(0.5), 3);
+    EXPECT_EQ(releasedMaskRadius(0.1), 5);
+    EXPECT_EQ(releasedMaskRadius(0.2), 4);
+    EXPECT_EQ(releasedMaskRadius(0.25), 3);
+    EXPECT_EQ(releasedMaskRadius(0.05), 8);
+    EXPECT_EQ(releasedMaskRadius(1.0), 3);
+    // delta of oriented_astar on the released 0.5 m map, in metres.
+    EXPECT_DOUBLE_EQ(releasedGoalTolerance(), 1.5);
+    // draw_circumscribed: mask radius + 1 = 4 cells = 2.0 m at 0.5 m, kept
+    // at 2.0 m on any frontier grid.
+    EXPECT_DOUBLE_EQ(releasedRobotDisc(), 2.0);
+    EXPECT_EQ(releasedRobotDiscCells(0.5), 4);
+    EXPECT_EQ(releasedRobotDiscCells(0.1), 20);
+    EXPECT_EQ(releasedRobotDiscCells(0.2), 10);
+    EXPECT_EQ(releasedRobotDiscCells(0.3), 7);  // 2.1 m, the nearest whole cells
+}
+
+TEST(HelixSsmiFootprint, ToleranceAndRobotDiscAreMetricOnEveryFrontierGrid) {
+    // The released planner's map is 0.5 m; a finer frontier grid must keep
+    // its metric delta (1.5 m) and robot disc (2.0 m), not its cell counts.
+    SimConfig sim = defaultSimConfig();
+    sim.frame_period_s = 1.0;
+    hesfm::HelixOccupancy occupancy;
+    const Eigen::Vector3d origin(0.0, 0.0, 1.2);
+    std::vector<Eigen::Vector3d> free_dirs;
+    for (int a = 0; a < 36; ++a) {
+        free_dirs.emplace_back(std::cos(a * M_PI / 18.0), std::sin(a * M_PI / 18.0), 0.0);
+    }
+    occupancy.integrateScan(origin, {}, free_dirs, 3.0);
+    PlannerLayers layers;
+    layers.occupancy = &occupancy;
+    MapSnapshot snapshot{0.05};
+    for (const char* res : {"0.5", "0.1", "0.2"}) {
+        for (const char* tolerance : {"", "1.0"}) {
+            PolicyOptions o;
+            o.config = &sim;
+            o.params = {{"frontier_res", res}, {"after", "stop"}};
+            if (tolerance[0] != '\0') {
+                o.params["goal_tolerance"] = tolerance;
+            }
+            std::unique_ptr<Policy> policy = makePolicy("ssmi", o, nullptr);
+            ASSERT_NE(policy, nullptr);
+            SimRng rng(1);
+            PolicyInput in;
+            in.snapshot = &snapshot;
+            in.map = &snapshot.view;
+            in.pose.z = 1.2;
+            in.rng = &rng;
+            in.extra = &layers;
+            policy->plan(in);
+            const SsmiPlanInfo& info = static_cast<const SsmiPolicy&>(*policy).lastInfo();
+            EXPECT_DOUBLE_EQ(info.goal_tolerance, tolerance[0] != '\0' ? 1.0 : 1.5) << res;
+            EXPECT_NEAR(info.robot_disc_cells * std::atof(res), 2.0, 1e-9) << res;
+            EXPECT_EQ(info.path_disc_cells, 6);  // the released rule at the 0.1 m voxel
+            const std::string d = policy->describeJson();
+            EXPECT_NE(d.find("\"robot_disc\": 2.000"), std::string::npos) << d;
+            EXPECT_NE(d.find(tolerance[0] != '\0' ? "\"goal_tolerance\": 1.000"
+                                                  : "\"goal_tolerance\": 1.500"),
+                      std::string::npos)
+                << d;
+        }
     }
 }
 
@@ -309,7 +431,9 @@ struct World {
     MapSnapshot snapshot{0.05};
     PlannerLayers layers;
 
-    explicit World(double opening) {
+    /// wall_pmf: class PMFs on the wall cells; free_pmf: also on cells along
+    /// the free rays (as the HESFM kernel spreads evidence into free space).
+    explicit World(double opening, bool wall_pmf = true, bool free_pmf = false) {
         const Eigen::Vector3d origin(0.0, 0.0, 1.2);
         for (int pass = 0; pass < 3; ++pass) {
             std::vector<Eigen::Vector3d> hits;
@@ -339,7 +463,22 @@ struct World {
                 }
             }
             occupancy.integrateScan(origin, hits, free_dirs, 4.5);
-            if (pass == 0) {
+            if (pass == 0 && free_pmf) {
+                for (const Eigen::Vector3d& h : hits) {
+                    for (double t = 0.5; t < 0.95; t += 0.1) {
+                        const Eigen::Vector3d p = origin + t * (h - origin);
+                        MapSnapshot::ClassTop3 top;
+                        top.cls[0] = 2;
+                        top.cls[1] = 4;
+                        top.cls[2] = 6;
+                        top.p[0] = 0.9f;
+                        top.p[1] = 0.05f;
+                        top.p[2] = 0.03f;
+                        snapshot.class_top3[snapshot.view.keyOf(p)] = top;
+                    }
+                }
+            }
+            if (pass == 0 && wall_pmf) {
                 for (const Eigen::Vector3d& h : hits) {
                     MapSnapshot::ClassTop3 top;
                     top.cls[0] = 3;
@@ -390,6 +529,9 @@ TEST(HelixSsmiPolicy, FactoryChecksItsKeys) {
               nullptr);
     EXPECT_NE(ssmiPolicy(sim, {{"cost", "time"}, {"frontier_res", "0.3"}}), nullptr);
     EXPECT_NE(ssmiPolicy(sim, {{"goal_tolerance", "0.4"}}), nullptr);
+    EXPECT_NE(ssmiPolicy(sim, {{"overlap", "keep"}}), nullptr);
+    EXPECT_NE(ssmiPolicy(sim, {{"overlap", "remove"}}), nullptr);
+    EXPECT_EQ(ssmiPolicy(sim, {{"overlap", "both"}}), nullptr);
     EXPECT_EQ(ssmiPolicy(sim, {{"goal_tolerance", "-1"}}), nullptr);
     EXPECT_EQ(ssmiPolicy(sim, {{"select", "both"}}, &error), nullptr);
     EXPECT_NE(error.find("ssmi: bad parameter select=both"), std::string::npos);
@@ -417,17 +559,24 @@ TEST(HelixSsmiPolicy, RanksFrontierGoalsBestFirstAndIsDeterministic) {
         EXPECT_GT(info.frontier_cells, 0);
         EXPECT_GT(info.semantic_voxels, 0u);
         EXPECT_GT(info.frames_scored, 0);
-        EXPECT_DOUBLE_EQ(info.goal_tolerance, 1.0);  // released delta: 2 cells of 0.5 m
+        EXPECT_DOUBLE_EQ(info.goal_tolerance, 1.5);  // released delta: 3 cells of 0.5 m
+        EXPECT_FALSE(info.contour_sizes.empty());
+        EXPECT_TRUE(std::is_sorted(info.contour_sizes.rbegin(), info.contour_sizes.rend()));
+        EXPECT_GT(ssmi.hitVoxels(), 0u);
         for (const SsmiCandidate& c : ssmi.lastCandidates()) {
-            EXPECT_LE((c.goal - c.frontier).norm(), 1.0 + 1e-9);
+            EXPECT_LE((c.goal - c.frontier).norm(), 1.5 + 1e-9);
             EXPECT_GT(c.length, 0.2);
             EXPECT_GT(c.information, 0.0);
             EXPECT_NEAR(c.score, c.information / c.length, 1e-12);
-            // The time protocol: a frame every second of the motion and the goal.
-            EXPECT_GE(c.frames, static_cast<int>(std::floor(c.motion_time)));
+            // The time protocol from t = 10 s: one frame at every tick of the
+            // motion, none at the goal (as the executor).
+            EXPECT_EQ(c.frames, static_cast<int>(std::floor(c.motion_time + 1e-9)));
+            EXPECT_EQ(c.rays_kept + c.rays_dropped, static_cast<long long>(c.frames) * 32 * 24);
         }
+        EXPECT_FALSE(policy->finished());
         policy->onCycle(CycleFeedback());
         EXPECT_FALSE(policy->cycleJson().empty());
+        EXPECT_NE(policy->cycleJson().find("\"contour_sizes\": ["), std::string::npos);
         if (r == 0) {
             std::printf("cycle: %s\n", policy->cycleJson().c_str());
         }
@@ -460,15 +609,110 @@ TEST(HelixSsmiPolicy, ReleaseVariantRanksTheSmallestScoreFirst) {
     const SsmiPolicy& ssmi = static_cast<const SsmiPolicy&>(*policy);
     ASSERT_GE(goals.size(), 2u);
     for (std::size_t i = 0; i < goals.size(); ++i) {
-        EXPECT_EQ(ssmi.lastCandidates()[i].frames, 1);  // the goal frame only
-        EXPECT_NEAR(goals[i].score, ssmi.lastCandidates()[i].information / 1.1, 1e-12);
+        const SsmiCandidate& c = ssmi.lastCandidates()[i];
+        EXPECT_EQ(c.frames, 1);  // the goal frame only
+        EXPECT_NEAR(goals[i].score, c.information / 1.1, 1e-12);
         if (i > 0) {
             EXPECT_LE(goals[i - 1].score, goals[i].score);
         }
+        // The heading of the last A* step: one of 8 directions, the goal yaw.
+        EXPECT_EQ(goals[i].yaw, c.yaw);
+        const double octant = c.yaw / (M_PI / 4.0);
+        EXPECT_NEAR(octant, std::round(octant), 1e-12);
+        ASSERT_GE(c.path.size(), 3u);
+        const Eigen::Vector2d step = c.path.back() - c.path[c.path.size() - 2];
+        EXPECT_NEAR(std::atan2(step.y(), step.x()), c.yaw, 1e-12);
     }
 }
 
-TEST(HelixSsmiPolicy, ClosedRoomHasNoFrontierGoal) {
+TEST(HelixSsmiPolicy, Eq12RemovesTheRaysOfLaterFramesThatMeetEarlierOnes) {
+    const SimConfig sim = timeProtocol();
+    const World world(1.2);
+    SimRng rng(3);
+    const PolicyInput in = world.input(&rng);
+    std::unique_ptr<Policy> remove = ssmiPolicy(sim, {{"rays", "32x24"}});
+    std::unique_ptr<Policy> keep = ssmiPolicy(sim, {{"rays", "32x24"}, {"overlap", "keep"}});
+    auto& r = static_cast<SsmiPolicy&>(*remove);
+    auto& k = static_cast<SsmiPolicy&>(*keep);
+    r.recordHits(world.occupancy);
+    k.recordHits(world.occupancy);
+    SsmiFrame a;
+    a.x = 0.3;
+    a.y = -0.2;
+    a.yaw = 0.4;
+    SsmiFrame back = a;
+    back.yaw = a.yaw + M_PI;  // the opposite view: no voxel in common beyond range_min
+    const SsmiMoveInformation one = r.scoreFrames(in, {a});
+    ASSERT_GT(one.information, 0.0);
+    EXPECT_EQ(one.rays_dropped, 0);
+    EXPECT_EQ(one.rays_kept, 32 * 24);
+    // The same frame twice: every ray of the second one is removed.
+    const SsmiMoveInformation twice = r.scoreFrames(in, {a, a});
+    EXPECT_NEAR(twice.information, one.information, 1e-12 * one.information);
+    EXPECT_EQ(twice.rays_dropped, 32 * 24);
+    const SsmiMoveInformation twice_kept = k.scoreFrames(in, {a, a});
+    EXPECT_NEAR(twice_kept.information, 2.0 * one.information, 1e-12 * one.information);
+    EXPECT_EQ(twice_kept.rays_dropped, 0);
+    // Opposite views do not overlap: removing changes nothing.
+    const SsmiMoveInformation opposite = r.scoreFrames(in, {a, back});
+    const SsmiMoveInformation opposite_kept = k.scoreFrames(in, {a, back});
+    EXPECT_EQ(opposite.rays_dropped, 0);
+    EXPECT_NEAR(opposite.information, opposite_kept.information, 1e-12 * opposite_kept.information);
+    // A small step: part of the second frame is new, the rest is removed.
+    SsmiFrame turned = a;
+    turned.yaw = a.yaw + 0.8;
+    const SsmiMoveInformation partial = r.scoreFrames(in, {a, turned});
+    EXPECT_GT(partial.rays_dropped, 0);
+    EXPECT_LT(partial.rays_dropped, 32 * 24);
+    EXPECT_GT(partial.information, one.information);
+    EXPECT_LT(partial.information, k.scoreFrames(in, {a, turned}).information);
+}
+
+TEST(HelixSsmiPolicy, ClassSlotsOnlyForVoxelsThatWereHit) {
+    // The kernel's evidence in free voxels (free_pmf) must not change the
+    // information: those voxels were never hit, so they stay occupancy-only.
+    const SimConfig sim = timeProtocol();
+    const World plain(1.2, true, false);
+    const World spread(1.2, true, true);
+    const World no_class(1.2, false, false);
+    const std::map<std::string, std::string> params = {
+        {"min_contour", "3"}, {"after", "stop"}, {"rays", "32x24"}};
+    std::vector<std::vector<SsmiCandidate>> ranked;
+    for (const World* w : {&plain, &spread, &no_class}) {
+        std::unique_ptr<Policy> policy = ssmiPolicy(sim, params);
+        SimRng rng(99);
+        policy->plan(w->input(&rng));
+        ranked.push_back(static_cast<const SsmiPolicy&>(*policy).lastCandidates());
+    }
+    ASSERT_FALSE(ranked[0].empty());
+    ASSERT_EQ(ranked[0].size(), ranked[1].size());
+    ASSERT_EQ(ranked[0].size(), ranked[2].size());
+    bool differs = false;
+    for (std::size_t i = 0; i < ranked[0].size(); ++i) {
+        EXPECT_EQ(ranked[0][i].information, ranked[1][i].information);
+        differs = differs || ranked[0][i].information != ranked[2][i].information;
+    }
+    // The walls were hit: their class PMF does change the information.
+    EXPECT_TRUE(differs);
+}
+
+TEST(HelixSsmiPolicy, FramesEndWithTheTimeBudget) {
+    const SimConfig sim = timeProtocol();
+    const World world(1.2);
+    std::unique_ptr<Policy> policy =
+        ssmiPolicy(sim, {{"min_contour", "3"}, {"after", "stop"}, {"rays", "32x24"}});
+    SimRng rng(99);
+    PolicyInput in = world.input(&rng);
+    in.remaining_time = 1.5;  // one tick (t = 11 s) before the budget ends
+    policy->plan(in);
+    const SsmiPolicy& ssmi = static_cast<const SsmiPolicy&>(*policy);
+    ASSERT_FALSE(ssmi.lastCandidates().empty());
+    for (const SsmiCandidate& c : ssmi.lastCandidates()) {
+        EXPECT_EQ(c.frames, 1);
+    }
+}
+
+TEST(HelixSsmiPolicy, ClosedRoomHasNoFrontierGoalAndEndsTheMission) {
     const SimConfig sim = timeProtocol();
     const World world(0.0);
     std::unique_ptr<Policy> stop = ssmiPolicy(sim, {{"min_contour", "1"}, {"after", "stop"}});
@@ -476,6 +720,12 @@ TEST(HelixSsmiPolicy, ClosedRoomHasNoFrontierGoal) {
     EXPECT_TRUE(stop->plan(world.input(&rng)).empty());
     const SsmiPolicy& ssmi = static_cast<const SsmiPolicy&>(*stop);
     EXPECT_FALSE(ssmi.lastInfo().no_goal_reason.empty());
+    EXPECT_NE(ssmi.lastInfo().no_goal_reason, "no_reachable_candidate");
+    EXPECT_DOUBLE_EQ(ssmi.lastInfo().goal_tolerance, 1.5);  // set before the early return
+    // after=stop and no frontier left: the method ends its mission.
+    EXPECT_TRUE(stop->finished());
+    stop->onCycle(CycleFeedback());
+    EXPECT_NE(stop->cycleJson().find("\"finished\": true"), std::string::npos);
     // after=random: the random walk follows (64 candidates by default).
     std::unique_ptr<Policy> walk = ssmiPolicy(sim, {{"min_contour", "1"}});
     SimRng rng2(5);
@@ -484,6 +734,21 @@ TEST(HelixSsmiPolicy, ClosedRoomHasNoFrontierGoal) {
     for (const Goal& g : goals) {
         EXPECT_EQ(g.type, "random");
     }
+    EXPECT_FALSE(walk->finished());
+}
+
+TEST(HelixSsmiPolicy, UnreachableFrontiersDoNotEndTheMission) {
+    // Frontiers are left but a 3 m footprint fits nowhere: no reachable
+    // candidate, an empty plan, and the executor's recovery (not finished).
+    const SimConfig sim = timeProtocol();
+    const World world(1.2);
+    std::unique_ptr<Policy> policy =
+        ssmiPolicy(sim, {{"min_contour", "3"}, {"after", "stop"}, {"footprint", "3.0"}});
+    SimRng rng(5);
+    EXPECT_TRUE(policy->plan(world.input(&rng)).empty());
+    const SsmiPolicy& ssmi = static_cast<const SsmiPolicy&>(*policy);
+    EXPECT_EQ(ssmi.lastInfo().no_goal_reason, "no_reachable_candidate");
+    EXPECT_FALSE(policy->finished());
 }
 
 TEST(HelixSsmiPolicy, NoLayersNoGoal) {
