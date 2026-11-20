@@ -405,6 +405,52 @@ On the measured clock HELIX-T covers faster than both frontier baselines, but no
 viewpoints, and the uncertainty signal changes nothing measurable. Without the per-motion term of
 the clock, the lead over the frontier baselines vanishes.
 
+#### Published baselines and multi-room buildings (experiment 3)
+
+Four published exploration planners run on the same map, executor and clock as HELIX-T. Each port
+keeps the decision of its method and replaces only the platform (camera, flight height, the clock
+speeds in its cost, the executor).
+
+| Policy | Method | Source | Where |
+|---|---|---|---|
+| `nbvp` | NBVP, receding-horizon next-best view (ICRA 2016) | released code 5c07657, Apache-2.0 | `src/tools/helix_sim/nbvp/` (own LICENSE and NOTICE) |
+| `ssmi` | SSMI, semantic Shannon mutual information (T-RO 2023) | the paper's equations with the released defaults | `src/tools/helix_sim/ssmi_policy.cpp` |
+| `fuel` | FUEL (RA-L 2021) | released code 662dd23, GPL-3.0 | a separate package, not in this repository |
+| `falcon` | FALCON (T-RO 2025) | re-implemented from the paper (the release has no license) | a separate package, not in this repository |
+
+A policy can end its own mission (`Policy::finished()`, stop reason `policy_finished`), and a goal can
+cap the path flown to it (`Goal::max_path`). External policies link the benchmark library and call
+`helix_sim::benchmarkMain` (`src/tools/helix_sim/benchmark_main.h`).
+
+**Exact incremental scoring.** `--set helix.lattice_cache=true` keeps the first-pass ray statistics of
+every lattice viewpoint and recomputes only those whose view the frames since the last plan can have
+changed; the lattice is scored in parallel (`OMP_NUM_THREADS`) and merged in a fixed order. The
+decisions are identical to the full computation (`--set helix.lattice_cache_check=true` recomputes and
+compares every reused value). For HELIX-T without the landmark tiers (`abl_p3p4`), the median planning
+time per cycle in the largest furnished world fell from 51.8 s (1 thread) to 1.8 s (cache, 4 threads).
+
+**Multi-room buildings.** `scripts/tools/gazebo_world_gen.py` draws furnished buildings from a seed:
+`corridor` (3-6 rooms on a straight corridor) and `ring` (6-8 rooms around a loop), 1.5-2.2 m
+corridors, 1.0-1.2 m doors, at most one dim and one textureless room, and checks every building (one
+navigable component, passable doors).
+
+```bash
+# four validation and twelve test buildings, then export and prepare them for the simulator
+python3 scripts/tools/gazebo_world_gen.py --family corridor --seeds 1001 1002 --assets <model dirs> \
+    --textures <texture dirs> --base-world <empty.world> --out <worlds>/val
+python3 scripts/tools/gazebo_level_to_scan.py --worlds <worlds>/val --level corridor_1001 --root <scan root> \
+    --cache-root <cache> --tsv <scannetv2-labels.combined.tsv> --scan corridor_1001
+devel/lib/hesfm/helix_sim_benchmark prepare --scan corridor_1001 --scannet-root <scan root> --cache-root <cache>
+# one episode of a baseline on the measured clock
+devel/lib/hesfm/helix_sim_benchmark run --scan corridor_1001 --start-index 0 --seed 1 --policy nbvp \
+    --policy-set extension_range=2.0 --semantic oracle --config <config with bounds.margin_xy 34> \
+    --scannet-root <scan root> --cache-root <cache> --budget-time-s 270 --starts <cache>/corridor_1001/starts.yaml
+```
+
+The comparison was registered before it ran: every baseline got up to four configurations on the
+validation buildings (its published defaults among them), HELIX-T none, and the twelve test buildings
+ran once. Results follow when the test run is complete.
+
 ### Gazebo worlds of three difficulty levels
 
 `scripts/tools/gazebo_model_levels.py` builds furnished Gazebo (classic) worlds for flights with a
