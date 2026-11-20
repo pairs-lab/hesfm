@@ -2934,6 +2934,40 @@ TEST(HelixPlannerLatticeCache, AFarViewpointIsReusedANearOneIsRecomputed) {
     EXPECT_EQ(planner.latticeCacheSize(), 0u);
 }
 
+// A change report the dirty grid cannot place (a frame with no finite range or
+// origin, a changed cell that is not finite) drops the whole cache.
+TEST(HelixPlannerLatticeCache, AReportThatCannotBePlacedDropsTheCache) {
+    Hall h;
+    HelixPlannerConfig config = cacheTestConfig();
+    config.lattice_cache = true;
+    HelixPlanner planner(config);
+    planner.noteMapChanges(HelixMapChanges());
+    planner.plan(h.view, &h.occ, h.robot, {}, 0.0);
+    HelixPlanStats stats;
+    planner.noteMapChanges(HelixMapChanges());
+    planner.plan(h.view, &h.occ, h.robot, {}, 1.0, &stats);
+    ASSERT_FALSE(stats.lattice_cache_cleared);  // an empty report keeps it
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (int c = 0; c < 4; ++c) {
+        HelixMapChanges changes;
+        HelixMapChanges::Frame frame;
+        frame.origin = Eigen::Vector3d(0.0, 0.0, kRobotZ);
+        frame.range = 4.5;
+        if (c == 0) frame.range = std::numeric_limits<double>::infinity();
+        if (c == 1) frame.range = 0.0;  // the default of a Frame
+        if (c == 2) frame.origin.x() = nan;
+        changes.frames.push_back(frame);
+        if (c == 3) changes.map_cells.push_back(Eigen::Vector3d(nan, 0.0, kRobotZ));
+        planner.noteMapChanges(changes);
+        planner.plan(h.view, &h.occ, h.robot, {}, 2.0 + c, &stats);
+        EXPECT_TRUE(stats.lattice_cache_cleared) << "case " << c;
+        // and a good report after it keeps the cache again
+        planner.noteMapChanges(HelixMapChanges());
+        planner.plan(h.view, &h.occ, h.robot, {}, 2.5 + c, &stats);
+        EXPECT_FALSE(stats.lattice_cache_cleared) << "case " << c;
+    }
+}
+
 TEST(HelixPlannerLatticeCache, AnyThreadCountGivesTheSameGoals) {
 #ifdef _OPENMP
     const int saved = omp_get_max_threads();

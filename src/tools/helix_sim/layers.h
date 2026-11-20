@@ -196,6 +196,9 @@ struct PlannerLayers {
     bool update_box_valid = false;
     Eigen::Vector3d update_box_min = Eigen::Vector3d::Zero();
     Eigen::Vector3d update_box_max = Eigen::Vector3d::Zero();
+    /// [m] how far the free-space layer carves along a ray
+    /// (LayersConfig::free_space_max_range); infinity = no limit.
+    double free_space_max_range = std::numeric_limits<double>::infinity();
 };
 
 // =============================================================================

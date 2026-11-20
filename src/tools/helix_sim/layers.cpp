@@ -627,6 +627,10 @@ void* SimLayers::beforePlan(const PolicyInput& input) {
     planner_.update_box_min = update_box_min_;
     planner_.update_box_max = update_box_max_;
     update_box_valid_ = false;
+    // integrateScan's rule: a positive finite range limits the rays.
+    const double carve = config_.free_space_max_range;
+    planner_.free_space_max_range =
+        carve > 0.0 && std::isfinite(carve) ? carve : std::numeric_limits<double>::infinity();
     return &planner_;
 }
 

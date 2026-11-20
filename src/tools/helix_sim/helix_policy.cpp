@@ -586,8 +586,13 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
 
     if (config_.planner.lattice_cache) {
         // What the frames since the previous plan changed: the lattice cache
-        // recomputes what they may reach. Unknown changes drop the cache.
-        if (input.changes != nullptr && input.changes->complete) {
+        // recomputes what they may reach. Unknown changes drop the cache, and
+        // so does a free-space layer that carves farther than the frames'
+        // range (a footprint of that range would not hold its changes).
+        const bool carves_beyond = layers != nullptr && layers->occupancy != nullptr &&
+                                   input.changes != nullptr &&
+                                   layers->free_space_max_range > input.changes->range_max;
+        if (input.changes != nullptr && input.changes->complete && !carves_beyond) {
             hesfm::HelixMapChanges changes;
             changes.frames.reserve(input.changes->frames.size());
             for (const MapChanges::Frame& f : input.changes->frames) {

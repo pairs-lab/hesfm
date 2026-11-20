@@ -133,6 +133,10 @@ constexpr double kCacheAngleMargin = 0.035;
 /// Extra distance [m] added to a frame's footprint against rounding.
 constexpr double kCacheSlack = 0.05;
 const double kCacheHalfDiagonal = kCacheCell * std::sqrt(0.5);
+/// Pending change reports kept between two plans; more (a policy that does
+/// not reach the lattice for a long time) drops the cache instead.
+constexpr size_t kCacheMaxFrames = 100000;
+constexpr size_t kCacheMaxCells = 4000000;
 
 inline int cacheIndex(double coordinate) {
     return static_cast<int>(std::floor(coordinate / kCacheCell));
@@ -464,9 +468,28 @@ void HelixPlanner::noteMapChanges(const HelixMapChanges& changes) {
     if (!config_.lattice_cache) {
         return;
     }
-    if (cache_.report != ChangeReport::ALL) {
-        cache_.report = ChangeReport::KNOWN;
+    // A frame without a finite origin and a finite positive range, or a
+    // changed cell that is not finite, cannot be placed on the dirty grid:
+    // then anything may have changed. So also when the reports pile up
+    // without a plan (memory bound).
+    bool placeable = true;
+    for (const HelixMapChanges::Frame& f : changes.frames) {
+        placeable = placeable && f.origin.allFinite() && std::isfinite(f.range) && f.range > 0.0;
     }
+    for (const Eigen::Vector3d& p : changes.map_cells) {
+        placeable = placeable && p.allFinite();
+    }
+    if (!placeable || cache_.frames.size() + changes.frames.size() > kCacheMaxFrames ||
+        cache_.map_cells.size() + changes.map_cells.size() > kCacheMaxCells) {
+        markAllMapChanged();
+    }
+    if (cache_.report == ChangeReport::ALL) {
+        // The next plan recomputes everything: the reports are not needed.
+        cache_.frames.clear();
+        cache_.map_cells.clear();
+        return;
+    }
+    cache_.report = ChangeReport::KNOWN;
     cache_.frames.insert(cache_.frames.end(), changes.frames.begin(), changes.frames.end());
     cache_.map_cells.insert(cache_.map_cells.end(), changes.map_cells.begin(),
                             changes.map_cells.end());
