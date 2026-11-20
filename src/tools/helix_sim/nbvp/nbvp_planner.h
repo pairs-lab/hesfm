@@ -96,6 +96,10 @@ struct Params {
     double extensionRange_ = 1.0;    ///< [m]
     int initIterations_ = 15;
     int cuttoffIterations_ = 200;
+    /// tree/exact_root (true in the defaults and in exploration.yaml): the
+    /// trees after the first two are rooted at the planned end of the last
+    /// best edge instead of the pose of the caller.
+    bool exact_root_ = true;
     /// MODIFIED: 1000 was a literal in the planner loop (nbvp.hpp line 196).
     int maxFailedIterationsFactor_ = 1000;
 
@@ -147,10 +151,11 @@ struct TreeStats {
 };
 
 /// What one planner call may change between calls (MODIFIED: new): the
-/// history of the path back and the remembered best branch.
+/// history of the path back, the remembered best branch and exact_root_.
 struct TreeMemory {
     std::stack<StateVec> history;
     std::vector<StateVec> branch;
+    StateVec exact_root = StateVec::Zero();
 };
 
 /// rrt.h RrtTree (with TreeBase of tree.h).
@@ -173,7 +178,8 @@ public:
     /// child} (upstream: the poses of samplePath between them).
     std::vector<StateVec> getBestEdge();
     /// MODIFIED (new, the whole_branch variant): the whole best branch, root
-    /// first. Pushes the root to the history like getBestEdge().
+    /// first. Pushes the root to the history like getBestEdge(); exact_root_
+    /// becomes the end of the branch.
     std::vector<StateVec> getBestBranch();
     double gain(const StateVec& state);
     /// {root, previous point} or empty (upstream: samplePath between them).
@@ -192,13 +198,19 @@ public:
     double bestGain() const { return bestGain_; }
     const std::vector<StateVec>& bestBranchMemory() const { return bestBranchMemory_; }
     std::size_t historySize() const { return history_.size(); }
-    /// MODIFIED (new): the history and the remembered branch, and setting
-    /// them back (a goal the executor refused, see Planner::undoLastPlan).
-    TreeMemory memory() const { return TreeMemory{history_, bestBranchMemory_}; }
+    /// MODIFIED (new): the history, the remembered branch and exact_root_,
+    /// and setting them back (a goal the executor refused, see
+    /// Planner::undoLastPlan).
+    TreeMemory memory() const { return TreeMemory{history_, bestBranchMemory_, exact_root_}; }
     void restoreMemory(const TreeMemory& memory) {
         history_ = memory.history;
         bestBranchMemory_ = memory.branch;
+        exact_root_ = memory.exact_root;
     }
+    /// The root of the trees after the first two (exact_root_).
+    const StateVec& exactRoot() const { return exact_root_; }
+    /// initialize() calls so far (upstream iterationCount_).
+    int iterationCount() const { return iterationCount_; }
     const TreeStats& stats() const { return stats_; }
     /// Depth of a node (the root is 0).
     int depth(int node) const;
@@ -222,6 +234,8 @@ private:
     int bestNode_ = -1;
     int rootNode_ = -1;
     StateVec root_ = StateVec::Zero();
+    StateVec exact_root_ = StateVec::Zero();  ///< tree.h: the planned end of the last edge
+    int iterationCount_ = 0;                  ///< rrt.cpp: trees initialized so far
     std::vector<Node> nodes_;
     std::stack<StateVec> history_;
     std::vector<StateVec> bestBranchMemory_;
@@ -257,6 +271,9 @@ struct PlanResult {
     double best_gain = 0.0;
     int best_depth = 0;  ///< edges from the root to the best node
     double best_distance = 0.0;  ///< [m] along the tree to the best node
+    /// the root of the tree this call built (false: no tree, e.g. FINISHED)
+    bool has_tree_root = false;
+    StateVec tree_root = StateVec::Zero();
     TreeStats stats;
 };
 
@@ -273,12 +290,13 @@ public:
                     bool whole_branch = false);
 
     /// MODIFIED (new): the robot did not fly the path of the last plan()
-    /// (the simulator's executor refused its goal). Sets the history back to
-    /// what it was before that call. After a refused edge of the best branch
-    /// the remembered branch is forgotten: inserted again from the same pose
-    /// it would offer the refused edge again. After a refused path back the
-    /// branch stays as it was (a path back does not change it). Upstream
-    /// flies every answer, so it has no counterpart.
+    /// (the simulator's executor refused its goal). Sets the history and
+    /// exact_root_ back to what they were when that tree started, so the next
+    /// tree starts where the refused one did. After a refused edge of the
+    /// best branch the remembered branch is forgotten: inserted again from
+    /// the same root it would offer the refused edge again. After a refused
+    /// path back the branch stays as it was (a path back does not change it).
+    /// Upstream flies every answer, so it has no counterpart.
     void undoLastPlan();
 
     /// Exploration ended ("No gain found, shutting down").

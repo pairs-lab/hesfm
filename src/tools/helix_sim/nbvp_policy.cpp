@@ -147,6 +147,8 @@ bool applyNbvpParams(const std::map<std::string, std::string>& params, NbvpPolic
             ok = number && ((c.z_max = v), true);
         } else if (key == "whole_branch") {
             ok = parseBool(kv.second, c.whole_branch);
+        } else if (key == "exact_root") {
+            ok = parseBool(kv.second, c.exact_root);
         } else if (key == "empty_retries") {
             ok = parseCount(kv.second, c.empty_retries);
         } else if (key == "on_limit") {
@@ -158,7 +160,8 @@ bool applyNbvpParams(const std::map<std::string, std::string>& params, NbvpPolic
                         " (gain_range > 0, lambda >= 0, extension_range > 0, bbx_x, bbx_y, "
                         "bbx_z >= 0, overshoot >= 0, initial_iterations, cutoff_iterations and "
                         "empty_retries integers >= 0, zero_gain, margin_xy > 0, z_min, "
-                        "z_max, whole_branch=true|false, on_limit=path_back|best_edge)");
+                        "z_max, whole_branch=true|false, exact_root=true|false, "
+                        "on_limit=path_back|best_edge)");
         }
     }
     if (!(c.z_min < c.z_max)) {
@@ -187,6 +190,7 @@ nbvInspection::Params nbvpParams(const NbvpPolicyConfig& c, double start_x, doub
     p.extensionRange_ = c.extension_range;
     p.initIterations_ = c.initial_iterations;
     p.cuttoffIterations_ = c.cutoff_iterations;
+    p.exact_root_ = c.exact_root;
     p.minX_ = start_x - c.margin_xy;
     p.maxX_ = start_x + c.margin_xy;
     p.minY_ = start_y - c.margin_xy;
@@ -205,6 +209,8 @@ NbvpPolicy::NbvpPolicy(const NbvpPolicyConfig& config) : config_(config) {}
 std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
     using nbvInspection::PlanOutcome;
     step_ = input.step;
+    pose_x_ = input.pose.x;
+    pose_y_ = input.pose.y;
     last_ = nbvInspection::PlanResult();
     reason_.clear();
     has_goal_ = false;
@@ -237,6 +243,9 @@ std::vector<Goal> NbvpPolicy::plan(const PolicyInput& input) {
     }
     const HelixNbvpMap map(*occupancy);
     SimRngSource random(*input.rng);
+    // The executed pose (upstream: the odometry). It roots the first two trees
+    // and every path back; later trees start at the planned end of the last
+    // edge (exact_root, see the file header).
     const nbvInspection::StateVec root(input.pose.x, input.pose.y, config_.z_flight,
                                        input.pose.yaw);
     // An empty path back is a temporary failure upstream: the exploration
@@ -309,8 +318,9 @@ void NbvpPolicy::onCycle(const CycleFeedback& feedback) {
         ++rejected_by_reason_[rejected_];
     }
     if (feedback.executed < 0 && has_goal_ && planner_) {
-        // The robot did not fly this step's goal: its history entry and
-        // remembered branch must not stay as if it had.
+        // The robot did not fly this step's goal: its history entry, the
+        // planned root of the next tree and the remembered branch must not
+        // stay as if it had.
         planner_->undoLastPlan();
         undone_ = true;
         ++undone_total_;
@@ -332,7 +342,18 @@ std::string NbvpPolicy::cycleJson() const {
       << ", \"history\": " << (planner_ ? planner_->tree().historySize() : 0)
       << ", \"gain_evaluations\": " << s.gain_evaluations
       << ", \"best_gain\": " << fixed(last_.best_gain, 6) << ", \"best_depth\": " << last_.best_depth
-      << ", \"best_distance\": " << fixed(last_.best_distance, 4) << ", \"goal\": ";
+      << ", \"best_distance\": " << fixed(last_.best_distance, 4) << ", \"tree_root\": ";
+    // The root of the tree (exact_root: the planned end of the last edge
+    // after the first two trees) and its distance from the robot.
+    if (last_.has_tree_root) {
+        o << "{\"x\": " << fixed(last_.tree_root[0], 4) << ", \"y\": "
+          << fixed(last_.tree_root[1], 4) << ", \"offset\": "
+          << fixed(std::hypot(last_.tree_root[0] - pose_x_, last_.tree_root[1] - pose_y_), 4)
+          << "}";
+    } else {
+        o << "null";
+    }
+    o << ", \"goal\": ";
     if (has_goal_) {
         o << "{\"type\": \"" << goal_.type << "\", \"x\": " << fixed(goal_.x, 4)
           << ", \"y\": " << fixed(goal_.y, 4) << ", \"yaw\": " << fixed(goal_.yaw, 4)
@@ -375,6 +396,7 @@ std::string NbvpPolicy::describeJson() const {
       << fixed(c.cam_pitch_deg, 3) << ", \"hfov_deg\": " << fixed(c.cam_hfov_deg, 3)
       << ", \"vfov_deg\": " << fixed(c.cam_vfov_deg, 3) << "}"
       << ", \"planar\": true, \"whole_branch\": " << (c.whole_branch ? "true" : "false")
+      << ", \"exact_root\": " << (c.exact_root ? "true" : "false")
       << ", \"empty_retries\": " << c.empty_retries
       << ", \"on_limit\": \"" << (c.limit_best_edge ? "best_edge" : "path_back") << "\""
       << ", \"box\": ";

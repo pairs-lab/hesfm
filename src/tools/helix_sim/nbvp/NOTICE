@@ -53,15 +53,17 @@ Changes against upstream (each one is also marked MODIFIED in the code)
      the distance, as in the 3D kd-tree.
   7. The tree is a vector of nodes with parent and child indices instead of
      owning pointers.
-  8. Root: always the executed pose given by the caller. Upstream (exact_root
-     true) roots the first two trees at the odometry pose (iterationCount_ <=
-     1 is tested before the increment) and every later tree at exact_root_,
-     the planned end of the last edge getBestEdge returned. A path back does
-     not update it, so it is stale after a path back, and it differs from the
-     pose when the executor snaps or cuts a move. One effect: after a path
-     back upstream keeps planning (and retrying an empty answer) from the
-     point the robot just left; here the next trees start at the robot's
-     pose.
+  8. Root: as upstream (exact_root true, the default and the yaml), the first
+     two trees are rooted at the pose given by the caller (upstream: the
+     odometry; here: the executed pose; iterationCount_ <= 1 is tested before
+     the increment) and every later tree at exact_root_, the planned end of
+     the last edge getBestEdge returned. A path back starts at the given pose
+     and does not update exact_root_, so after a path back the next trees
+     (and the retries of an empty answer) start at the point the robot just
+     left. The only change: exact_root_ is set back with the history when
+     the simulator's executor refuses the edge (item 16), so it advances only
+     over edges the robot flew. exact_root false (a --policy-set key) roots
+     every tree at the given pose, as upstream.
   9. getBestEdge and getPathBackToPrevious return the two end states instead
      of the poses samplePath interpolates between them (the simulator's
      executor makes the motion).
@@ -78,15 +80,17 @@ Changes against upstream (each one is also marked MODIFIED in the code)
  13. The camera lists of different lengths: the shortest length is used
      (upstream resets to the default camera).
  14. A whole_branch variant (new, off by default): the planner returns the
-     whole best branch and remembers nothing.
+     whole best branch and remembers nothing; exact_root_ becomes the end of
+     that branch.
  15. Diagnostics (new): TreeStats counters and read access to the tree.
  16. Planner::undoLastPlan (new): when the simulator's executor refuses the
      goal of a plan (not navigable or unreachable on its ground-truth grid,
-     or a stall), the history is set back to its state before that plan.
-     After a refused edge of the best branch the remembered branch is
-     forgotten (inserted again from the same pose it would offer the refused
-     edge again); after a refused path back it stays as it was. Upstream
-     flies every answer, so it has no such case.
+     or a stall), the history and exact_root_ are set back to their state
+     when that plan's tree started, so the next tree starts where the
+     refused one did. After a refused edge of the best branch the remembered
+     branch is forgotten (inserted again from the same root it would offer
+     the refused edge again); after a refused path back it stays as it was.
+     Upstream flies every answer, so it has no such case.
  17. A limitBestEdge_ variant (new, off by default, on_limit=best_edge in the
      simulator): at the failed-iteration limit, when some node has a gain,
      the first edge of the best branch is returned (and the branch
@@ -101,14 +105,14 @@ copied) is the simulator's executor plus the policy wrapper ../nbvp_policy.cpp:
     ros::shutdown upstream): Policy::finished() is true from then on;
   - an empty answer (no previous point to go back to) is a temporary failure
     upstream: the node hovers 1 s and calls the planner again, without a
-    bound. The wrapper calls the planner again with a fresh tree in the same
-    step, at most empty_retries (2000) more times (the map does not change
-    while the robot hovers). Upstream spends 1 s of hover per call; here the
-    calls cost no mission time (the protocol charges planning to no method,
-    plan_time 0). Then the plan is empty with finished() false, and the
-    executor applies its platform recovery (a 90 deg rotation in place;
-    three in a row end the episode). Upstream has no such recovery: it
-    hovers until it succeeds.
+    bound. The wrapper calls the planner again with a fresh tree (rooted as
+    in item 8) in the same step, at most empty_retries (2000) more times
+    (the map does not change while the robot hovers). Upstream hovers 1 s
+    per call; here the calls cost no mission time (the protocol charges
+    planning to no method, plan_time 0). Then the plan is empty with
+    finished() false, and the executor applies its platform recovery (a 90
+    deg rotation in place; three in a row end the episode). Upstream has no
+    such recovery: it hovers until it succeeds.
   - a goal the executor refuses is not flown: see item 16.
 
 The map adapter (../nbvp_map.h)

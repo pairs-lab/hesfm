@@ -10,11 +10,23 @@
  * see nbvp/NOTICE). This wrapper and the map adapter (nbvp_map.h) are ours.
  *
  * One planning step = one call of the upstream planner service: a new tree
- * rooted at the executed pose, the remembered best branch inserted again with
- * gains recomputed on the current map, growth while no node has a gain above
+ * (rooted as below), the remembered best branch inserted again with gains
+ * recomputed on the current map, growth while no node has a gain above
  * zero_gain or the tree has fewer than initial_iterations nodes, then the
  * FIRST EDGE of the best branch is the one goal (NBVP ranks nothing and has
  * no fallback). The rest of the branch is remembered for the next step.
+ *
+ * Root, as upstream (tree/exact_root, true in the defaults and the yaml):
+ * the first two trees are rooted at the executed pose (upstream: the
+ * odometry), every later tree at exact_root_, the planned end of the last
+ * best edge returned. A path back does not update it: after a path back the
+ * next trees start at the point the robot just left, and so do the retries
+ * of an empty answer. The executor flies from the robot's real pose to the
+ * goal the planner returns; a path back starts at the executed pose, as
+ * upstream. MODIFIED for this executor: exact_root_ advances only when the
+ * executor flew the edge, a refused edge leaves it (Planner::undoLastPlan).
+ * exact_root=false (upstream's parameter, a --policy-set key) roots every
+ * tree at the executed pose.
  *
  * The end of the mission, as upstream:
  *   - More than cutoff_iterations nodes without gain end the exploration
@@ -38,24 +50,22 @@
  *     such a stop is never read as the method's end.
  *     Why 2000: at the hardest validation start, ring_1004 st3 (a 1.4 x 3.7 m
  *     dead end, where the planar tree rarely reaches initial_iterations
- *     nodes), the first step needed 509, 530 and 185 calls (seeds 1, 2, 3).
- *     In the 300 s run (seed 1) 10 of the 15 steps planned there found a
- *     path within 10 to 1600 calls and 5 found none in 2001: 10 paths in
- *     14054 calls, about 1 in 1400. At that rate a step of 2001 calls stays
- *     empty about once in 4 and three in a row (the executor's stop) about
- *     once in 70; with 101 calls a step would stay empty 13 times in 14. A
- *     hopeless step costs 2001 trees (3 to 5 min of wall time on the shared
- *     machine). The bound does not take the robot out of that dead end (see
- *     root below).
+ *     nodes), the first step needed 509, 530 and 185 calls (seeds 1, 2, 3);
+ *     with 101 calls it would have stayed empty in all three. In the 300 s
+ *     run (seed 1) the two steps after the first paths back, whose trees
+ *     start at the point the robot just left (exact_root), needed 868 and
+ *     90 calls; then the robot left the dead end (3.7 m from the start at
+ *     38 s, 23 m at the farthest). A hopeless step costs 2001 trees (3 to 5
+ *     min of wall time on the shared machine).
  *   - A goal the executor refused (not navigable, unreachable, a stall) was
- *     not flown: the planner's history is set back to what it was before
- *     that step (Planner::undoLastPlan). After a refused edge of the best
- *     branch the remembered branch is forgotten, not set back: the branch it
- *     came from, inserted again from the same pose, offers the same refused
- *     edge again (seen on corridor_1001 st0: one goal refused three times in
- *     a row, the executor's "stuck" stop). After a refused path back the
- *     branch stays as it was. Upstream flies every answer, so this case does
- *     not exist there.
+ *     not flown: the planner's history and exact_root_ are set back to what
+ *     they were when that step's tree started (Planner::undoLastPlan). After
+ *     a refused edge of the best branch the remembered branch is forgotten,
+ *     not set back: the branch it came from, inserted again from the same
+ *     root, offers the same refused edge again (seen on corridor_1001 st0:
+ *     one goal refused three times in a row, the executor's "stuck" stop).
+ *     After a refused path back the branch stays as it was. Upstream flies
+ *     every answer, so this case does not exist there.
  *
  * Known costs, kept as they are (the method's own behaviour):
  *   - The edge check sees one 0.1 m layer, [1.2, 1.3) (bbx_z = 0), and its
@@ -93,21 +103,9 @@
  *              plane; the gain stays 3D.
  *   box        the protocol map box around the start: start x, y +- margin_xy
  *              (sim bounds margin_xy), z in [z_min, z_max] = [0, 4] m.
- *   root       the executed pose of every step. Upstream (exact_root true)
- *              roots the first two trees at the odometry pose and every
- *              later tree at the planned end of the last returned edge, which
- *              a path back does not update; it would be stale after a path
- *              back, a snap or a cut move. One effect: after a path back
- *              upstream keeps planning from the point the robot just left (and
- *              retries an empty answer there), while here the next trees and
- *              the retries start at the robot's pose. At a narrow start the
- *              robot can then go back and forth between the start and the
- *              next node until a tree at the next node succeeds (ring_1004
- *              st3: 10 round trips of 1 m, then three empty steps at the
- *              start and the executor's "no_goal" stop at 87.8 s).
  *   whole_branch=true  a labelled variant (a sensitivity row only): the goal
  *              is the best node, the end of the best branch, one motion; no
- *              branch is remembered.
+ *              branch is remembered; exact_root_ becomes that node.
  * The executor flies the oracle A* path to the goal (upstream: the straight
  * edge with the yaw interpolated); the edge was verified free on the map.
  *
@@ -147,6 +145,9 @@ struct NbvpPolicyConfig {
     double cam_hfov_deg = 87.0;
     double cam_vfov_deg = 58.0;
     bool whole_branch = false;
+    /// tree/exact_root of upstream: later trees start at the planned end of
+    /// the last best edge (true, the default and the yaml) or at the pose
+    bool exact_root = true;
     /// more planner calls with a fresh tree after an empty path back in the
     /// same step (upstream: hover 1 s and ask again, no bound)
     int empty_retries = 2000;
@@ -193,11 +194,13 @@ private:
 
     // ---- the last step ----
     int step_ = 0;
+    double pose_x_ = 0.0;            ///< the executed pose of the step
+    double pose_y_ = 0.0;
     nbvInspection::PlanResult last_;
     std::string reason_;             ///< why the plan is empty, else ""
     bool has_goal_ = false;
     Goal goal_;
-    double edge_length_ = 0.0;       ///< [m] root -> goal, straight
+    double edge_length_ = 0.0;       ///< [m] executed pose -> goal, straight
     int executed_ = -2;              ///< -2 = no feedback yet, -1 = not executed
     std::string rejected_;           ///< the executor's reason, "" when executed
     int tries_ = 0;                  ///< planner calls in this step

@@ -943,6 +943,95 @@ TEST(NbvpPlanner, UndoLastPlanSetsTheHistoryBackAndForgetsARefusedBranch) {
     }
 }
 
+TEST(NbvpPlanner, LaterTreesStartAtThePlannedEndOfTheLastEdge) {
+    // exact_root (upstream rrt.cpp:401-411, :507): trees 1 and 2 at the pose
+    // of the caller, later trees at the planned end of the last best edge,
+    // which a path back does not change.
+    const HelixOccupancy open = corridorSlab();
+    const HelixNbvpMap open_map(open);
+    HelixOccupancy closed;
+    setFree(closed, 0, 0, 12);
+    const HelixNbvpMap closed_map(closed);
+    nbvInspection::Planner planner(loopParams());
+    ASSERT_TRUE(planner.params().exact_root_);
+    TestRandom random(2);
+    const auto rootOf = [&]() { return nbvInspection::StateVec(planner.tree().nodes().front().state_); };
+    const nbvInspection::StateVec off(0.07, -0.04, 0.0, 0.0);  // e.g. a snapped goal
+    const nbvInspection::StateVec a(0.0, 0.0, 1.2, 0.5);
+    const nbvInspection::PlanResult first = planner.plan(open_map, random, a);
+    ASSERT_EQ(first.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    EXPECT_TRUE(rootOf() == a);
+    const nbvInspection::StateVec b = first.path.back();
+    EXPECT_TRUE(planner.tree().exactRoot() == b);
+    // Tree 2: at the pose, 8 cm off the planned end b.
+    const nbvInspection::PlanResult second = planner.plan(open_map, random, b + off);
+    ASSERT_EQ(second.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    EXPECT_TRUE(rootOf() == b + off);
+    ASSERT_TRUE(second.has_tree_root);
+    EXPECT_TRUE(second.tree_root == b + off);
+    const nbvInspection::StateVec c = second.path.back();
+    // Tree 3: at the planned end c, not at the pose.
+    const nbvInspection::PlanResult third = planner.plan(open_map, random, c + off);
+    ASSERT_EQ(third.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    EXPECT_TRUE(rootOf() == c);
+    EXPECT_TRUE(third.path.front() == c);
+    const nbvInspection::StateVec d = third.path.back();
+    // A path back starts at the pose and goes to the root of the last edge;
+    // exact_root_ stays d.
+    const nbvInspection::PlanResult back = planner.plan(closed_map, random, d + off);
+    ASSERT_EQ(back.outcome, nbvInspection::PlanOutcome::PATH_BACK);
+    EXPECT_TRUE(rootOf() == d);
+    EXPECT_TRUE(back.path.front() == d + off);
+    EXPECT_TRUE(back.path.back() == c);
+    EXPECT_TRUE(planner.tree().exactRoot() == d);
+    // The robot flew back to c: the next tree still starts at d, the point
+    // it just left, and goes back further from c.
+    const nbvInspection::PlanResult again = planner.plan(closed_map, random, c);
+    ASSERT_EQ(again.outcome, nbvInspection::PlanOutcome::PATH_BACK);
+    EXPECT_TRUE(rootOf() == d);
+    EXPECT_TRUE(again.path.front() == c);
+    EXPECT_TRUE(again.path.back() == b + off);
+}
+
+TEST(NbvpPlanner, ARefusedEdgeLeavesThePlannedRoot) {
+    const HelixOccupancy open = corridorSlab();
+    const HelixNbvpMap open_map(open);
+    nbvInspection::Planner planner(loopParams());
+    TestRandom random(5);
+    const nbvInspection::StateVec a(0.0, 0.0, 1.2, 0.5);
+    const nbvInspection::PlanResult first = planner.plan(open_map, random, a);
+    ASSERT_EQ(first.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    const nbvInspection::StateVec b = first.path.back();
+    const nbvInspection::PlanResult second = planner.plan(open_map, random, b);
+    ASSERT_EQ(second.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    const nbvInspection::StateVec c = second.path.back();
+    EXPECT_TRUE(planner.tree().exactRoot() == c);
+    // The executor refuses the edge b -> c: the next tree starts at b again.
+    planner.undoLastPlan();
+    EXPECT_TRUE(planner.tree().exactRoot() == b);
+    const nbvInspection::PlanResult third = planner.plan(open_map, random, b);
+    ASSERT_EQ(third.outcome, nbvInspection::PlanOutcome::BEST_EDGE);
+    EXPECT_TRUE(planner.tree().nodes().front().state_ == b);
+    EXPECT_TRUE(third.path.front() == b);
+}
+
+TEST(NbvpPlanner, WithoutExactRootEveryTreeStartsAtThePose) {
+    const HelixOccupancy open = corridorSlab();
+    const HelixNbvpMap open_map(open);
+    nbvInspection::Params p = loopParams();
+    p.exact_root_ = false;
+    nbvInspection::Planner planner(p);
+    TestRandom random(2);
+    const nbvInspection::StateVec off(0.07, -0.04, 0.0, 0.0);
+    nbvInspection::StateVec pose(0.0, 0.0, 1.2, 0.5);
+    for (int n = 0; n < 4; ++n) {
+        const nbvInspection::PlanResult r = planner.plan(open_map, random, pose);
+        ASSERT_EQ(r.outcome, nbvInspection::PlanOutcome::BEST_EDGE) << "tree " << n;
+        EXPECT_TRUE(planner.tree().nodes().front().state_ == pose) << "tree " << n;
+        pose = r.path.back() + off;
+    }
+}
+
 TEST(NbvpPlanner, LimitBestEdgeVariantFliesTheBestEdgeAtTheLimit) {
     // A free flight layer, unknown above and below: the first edge is free
     // and has a gain. A factor 0 puts the limit after the first iteration.
@@ -1068,16 +1157,20 @@ TEST(NbvpPolicy, RegisteredWithItsParameters) {
     EXPECT_EQ(nbvp->config().cutoff_iterations, 50);
     EXPECT_EQ(nbvp->config().empty_retries, 2000);
     EXPECT_FALSE(nbvp->config().limit_best_edge);
-    options.params = {{"empty_retries", "0"}, {"on_limit", "best_edge"}};
+    EXPECT_TRUE(nbvp->config().exact_root);
+    EXPECT_TRUE(nbvpParams(nbvp->config(), 0.0, 0.0).exact_root_);
+    options.params = {{"empty_retries", "0"}, {"on_limit", "best_edge"}, {"exact_root", "false"}};
     policy = makePolicy("nbvp", options, &error);
     ASSERT_TRUE(policy) << error;
     nbvp = dynamic_cast<const NbvpPolicy*>(policy.get());
     EXPECT_EQ(nbvp->config().empty_retries, 0);
     EXPECT_TRUE(nbvp->config().limit_best_edge);
+    EXPECT_FALSE(nbvp->config().exact_root);
+    EXPECT_FALSE(nbvpParams(nbvp->config(), 0.0, 0.0).exact_root_);
     for (const auto& bad : std::vector<std::pair<std::string, std::string> >{
              {"gain_range", "-1"}, {"lambda", "x"}, {"initial_iterations", "1.5"},
              {"whole_branch", "yes"}, {"unknown_key", "1"}, {"bbx_z", "4"},
-             {"empty_retries", "-1"}, {"on_limit", "random"}}) {
+             {"empty_retries", "-1"}, {"on_limit", "random"}, {"exact_root", "maybe"}}) {
         options.params = {{bad.first, bad.second}};
         error.clear();
         EXPECT_FALSE(makePolicy("nbvp", options, &error)) << bad.first << "=" << bad.second;
@@ -1181,6 +1274,8 @@ TEST(NbvpPolicy, RefusedGoalDoesNotAdvanceTheHistory) {
     const PolicyInput input = gridInput(layers, open, rng, 0.0, 0.0, 0.3, 1);
     ASSERT_EQ(policy.plan(input).size(), 1u);
     ASSERT_EQ(policy.planner()->tree().historySize(), 1u);
+    const nbvInspection::StateVec tree_root = policy.lastResult().tree_root;
+    EXPECT_FALSE(policy.planner()->tree().exactRoot() == tree_root);  // advanced to the goal
     CycleFeedback refused;
     refused.executed = -1;
     refused.num_goals = 1;
@@ -1188,7 +1283,11 @@ TEST(NbvpPolicy, RefusedGoalDoesNotAdvanceTheHistory) {
     policy.onCycle(refused);
     EXPECT_EQ(policy.planner()->tree().historySize(), 0u);
     EXPECT_TRUE(policy.planner()->tree().bestBranchMemory().empty());
+    EXPECT_TRUE(policy.planner()->tree().exactRoot() == tree_root);  // set back
     EXPECT_NE(policy.cycleJson().find("\"undone\": true"), std::string::npos);
+    EXPECT_NE(policy.cycleJson().find("\"tree_root\": {\"x\": 0.0000, \"y\": 0.0000, "
+                                      "\"offset\": 0.0000}"),
+              std::string::npos);
     EXPECT_NE(policy.describeJson().find("\"refused_undone\": 1"), std::string::npos);
     // An executed goal stays.
     ASSERT_EQ(policy.plan(input).size(), 1u);

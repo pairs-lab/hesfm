@@ -198,18 +198,25 @@ void RrtTree::initialize() {
     root.distance_ = 0.0;
     root.gain_ = params_.zero_gain_;
     root.parent_ = -1;
-    // MODIFIED: upstream (exact_root true, its default) roots the first two
-    // trees at the odometry pose root_ (iterationCount_ <= 1 is tested before
-    // the increment) and every later tree at exact_root_, the planned end of
-    // the last edge getBestEdge returned (a path back does not update it).
-    // Here the root is always the executed pose given with setRoot().
-    root.state_ = root_;
+    // exact_root (its default, true): the first two trees at the pose of the
+    // caller (upstream: the odometry; here: the executed pose), every later
+    // tree at exact_root_, the planned end of the last edge getBestEdge
+    // returned. A path back does not update it.
+    if (params_.exact_root_) {
+        if (iterationCount_ <= 1) {
+            exact_root_ = root_;
+        }
+        root.state_ = exact_root_;
+    } else {
+        root.state_ = root_;
+    }
     if (params_.planar_) {
         root.state_[2] = params_.planarZ_;
     }
     nodes_.clear();
     nodes_.push_back(root);
     rootNode_ = 0;
+    iterationCount_++;
 
     // Insert all nodes of the remainder of the previous best branch, checking for collisions and
     // recomputing the gain.
@@ -236,7 +243,7 @@ std::vector<StateVec> RrtTree::getBestEdge() {
         ret.push_back(nodes_[static_cast<std::size_t>(parent)].state_);
         ret.push_back(nodes_[static_cast<std::size_t>(current)].state_);
         history_.push(nodes_[static_cast<std::size_t>(parent)].state_);
-        // MODIFIED: exact_root_ = current->state_ is not kept (see initialize).
+        exact_root_ = nodes_[static_cast<std::size_t>(current)].state_;
     }
     return ret;
 }
@@ -252,6 +259,7 @@ std::vector<StateVec> RrtTree::getBestBranch() {
         }
         std::reverse(ret.begin(), ret.end());
         history_.push(ret.front());
+        exact_root_ = ret.back();  // the planned end of the returned path
     }
     return ret;
 }
@@ -331,7 +339,9 @@ std::vector<StateVec> RrtTree::getPathBackToPrevious() {
     if (history_.empty()) {
         return ret;
     }
-    // MODIFIED: the two end states instead of samplePath() between them.
+    // MODIFIED: the two end states instead of samplePath() between them. As
+    // upstream the path back starts at the pose of the caller (root_), and
+    // exact_root_ is not changed.
     ret.push_back(root_);
     ret.push_back(history_.top());
     history_.pop();
@@ -404,6 +414,10 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
             tree_.bestNode() >= 0
                 ? tree_.nodes()[static_cast<std::size_t>(tree_.bestNode())].distance_
                 : 0.0;
+        result.has_tree_root = !tree_.nodes().empty();
+        if (result.has_tree_root) {
+            result.tree_root = tree_.nodes().front().state_;
+        }
         result.stats = tree_.stats();
     };
     // Check that planner is ready to compute path.
@@ -416,12 +430,14 @@ PlanResult Planner::plan(const MapInterface& map, RandomSource& random, const St
     tree_.setMap(&map);
     tree_.setRandom(&random);
     tree_.setRoot(root);
-    // MODIFIED (new): kept for undoLastPlan().
-    before_last_plan_ = tree_.memory();
 
     // Clear old tree and reinitialize.
     tree_.clear();
     tree_.initialize();
+    // MODIFIED (new): kept for undoLastPlan(): the history, the remembered
+    // branch and exact_root_ as this tree starts (initialize() changes only
+    // exact_root_, and only for the first two trees).
+    before_last_plan_ = tree_.memory();
     // Iterate the tree construction method.
     int loopCount = 0;
     bool limit_hit = false;  // MODIFIED (new): the limitBestEdge_ variant
