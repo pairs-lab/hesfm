@@ -1087,9 +1087,10 @@ bool makeDumpDirectory(const std::string& path, std::string& error) {
 }
 
 /// `run --first-hit`: <stem>.firsthit.bin = "HXFHIT01", int32 voxel count, then
-/// one uint16 per voxel of the cache's voxels.bin (same order): the step of the
-/// frame that hit it first (the "step" of the step log), 0 = never hit. It only
-/// reads the coverage: no result changes. False after printing the error.
+/// one uint16 per voxel of the cache's voxels.bin (same order): 1 + the "step"
+/// of the step log of the frame that hit it first (steps count from 0), 0 =
+/// never hit. It only reads the coverage: no result changes. False after
+/// printing the error.
 bool writeFirstHit(const std::string& path, const std::vector<uint16_t>& first) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     const int32_t count = static_cast<int32_t>(first.size());
@@ -1597,8 +1598,9 @@ int usageRun() {
         "                         The dumps only read the map: no result changes (their time\n"
         "                         counts towards --wall-cap-s)\n"
         "  --first-hit            also write <stem>.firsthit.bin: per voxel of the cache's\n"
-        "                         voxels.bin, the step of the frame that hit it first (0 =\n"
-        "                         never). Reads the coverage only: no result changes\n"
+        "                         voxels.bin, 1 + the step (step log) of the frame that hit\n"
+        "                         it first (0 = never). Reads the coverage only: no result\n"
+        "                         changes\n"
         "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
         "frame), .cycles.jsonl (one line per planning step) and .json (the result).\n"
         "The behaviour before the protocol amendments A5-A8: --start-panorama 1 --max-steps 30\n"
