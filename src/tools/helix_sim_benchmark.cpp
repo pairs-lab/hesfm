@@ -1086,6 +1086,24 @@ bool makeDumpDirectory(const std::string& path, std::string& error) {
     return true;
 }
 
+/// `run --first-hit`: <stem>.firsthit.bin = "HXFHIT01", int32 voxel count, then
+/// one uint16 per voxel of the cache's voxels.bin (same order): the step of the
+/// frame that hit it first (the "step" of the step log), 0 = never hit. It only
+/// reads the coverage: no result changes. False after printing the error.
+bool writeFirstHit(const std::string& path, const std::vector<uint16_t>& first) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const int32_t count = static_cast<int32_t>(first.size());
+    out.write("HXFHIT01", 8);
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(reinterpret_cast<const char*>(first.data()),
+              static_cast<std::streamsize>(first.size() * sizeof(uint16_t)));
+    if (!out) {
+        std::fprintf(stderr, "error: cannot write %s\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
 /// After the last frame: write the final map to `path` (nothing for an empty
 /// path) and check the snapshots of `dumps` (may be null). False after
 /// printing the error.
@@ -1578,6 +1596,9 @@ int usageRun() {
         "                         (<csv> without .csv, NNN = the frame); needs --dump-map.\n"
         "                         The dumps only read the map: no result changes (their time\n"
         "                         counts towards --wall-cap-s)\n"
+        "  --first-hit            also write <stem>.firsthit.bin: per voxel of the cache's\n"
+        "                         voxels.bin, the step of the frame that hit it first (0 =\n"
+        "                         never). Reads the coverage only: no result changes\n"
         "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
         "frame), .cycles.jsonl (one line per planning step) and .json (the result).\n"
         "The behaviour before the protocol amendments A5-A8: --start-panorama 1 --max-steps 30\n"
@@ -1650,6 +1671,7 @@ int runRun(Args& args) {
     int dump_every = 0;
     std::string dump_error;
     const bool dump_ok = readMapDumpOptions(args, dump_map, dump_every, dump_error);
+    const bool first_hit = args.flag("first-hit");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1975,6 +1997,9 @@ int runRun(Args& args) {
     const ExecutorStats stats = executor.run(start_pose);
     const EpisodeResult result = episode.finish();
     if (!writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
+        return 1;
+    }
+    if (first_hit && !writeFirstHit(stem + ".firsthit.bin", episode.coverage().firstFrame())) {
         return 1;
     }
 

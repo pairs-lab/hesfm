@@ -102,6 +102,12 @@ public:
     /// Only V_obs voxels are ever marked.
     const std::vector<uint8_t>& hitMask() const { return hit_; }
 
+    /// Per voxel of the set (same order as VoxelSet::voxels): the number of the
+    /// addFrame call that hit it first (1 = the first frame, saturates at
+    /// 65535), 0 if never hit. A point added with addPoint outside addFrame
+    /// takes the number of the last frame (0 before any frame).
+    const std::vector<uint16_t>& firstFrame() const { return first_frame_; }
+
     long long numInRangeHits() const { return num_in_range_hits_; }
     long long numHitsOutsideGt() const { return num_outside_gt_; }
     long long numHitsNotObservable() const { return num_not_observable_; }
@@ -109,6 +115,8 @@ public:
 private:
     const VoxelSet& voxels_;
     std::vector<uint8_t> hit_;
+    std::vector<uint16_t> first_frame_;
+    int frames_ = 0;  ///< addFrame calls so far
     std::size_t num_observable_ = 0;
     std::size_t num_hit_ = 0;
     long long num_in_range_hits_ = 0;

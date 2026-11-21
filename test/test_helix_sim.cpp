@@ -2472,6 +2472,42 @@ TEST(HelixSimCoverage, AnalyticFloorFootprint) {
     EXPECT_EQ(tracker.numHit(), expected.size());
 }
 
+TEST(HelixSimCoverage, FirstFrameIsTheFrameThatHitAVoxelFirst) {
+    // Two downward views of a floor, the second shifted by 0.5 m: a voxel keeps
+    // the number of the first frame that hit it, and the counts match addFrame.
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.98f, 0.02f), Eigen::Vector3f(2.02f, 2.02f, 3.02f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 90.0;
+    const Renderer renderer(room, bvh, camera);
+    RenderOptions options;
+    RenderedFrame a, b;
+    renderer.render(makeBodyPose(0.013, -0.007, 1.02, 0.3), options, a);
+    renderer.render(makeBodyPose(0.513, -0.007, 1.02, 0.3), options, b);
+    const VoxelSet set = makeFloorSet(-40, 41, -40, 41);
+    CoverageTracker tracker(set);
+    for (uint16_t f : tracker.firstFrame()) {
+        ASSERT_EQ(f, 0);
+    }
+    const int fresh_a = tracker.addFrame(a);
+    const int repeat = tracker.addFrame(a);
+    const int fresh_b = tracker.addFrame(b);
+    EXPECT_EQ(repeat, 0);
+    ASSERT_GT(fresh_b, 0);
+    int ones = 0, twos = 0, threes = 0;
+    for (std::size_t k = 0; k < set.size(); ++k) {
+        const uint16_t f = tracker.firstFrame()[k];
+        ASSERT_EQ(f != 0, tracker.hitMask()[k] != 0);
+        ones += f == 1;
+        twos += f == 2;
+        threes += f == 3;
+    }
+    EXPECT_EQ(ones, fresh_a);
+    EXPECT_EQ(twos, 0);
+    EXPECT_EQ(threes, fresh_b);
+}
+
 TEST(HelixSimCoverage, OnlyObservableVoxelsCount) {
     VoxelSet set;
     set.resolution = 0.05;

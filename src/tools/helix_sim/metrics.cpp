@@ -72,7 +72,10 @@ std::string jsonString(const std::string& text) {
 // =============================================================================
 
 CoverageTracker::CoverageTracker(const VoxelSet& voxels)
-    : voxels_(voxels), hit_(voxels.size(), 0), num_observable_(voxels.numObservable()) {}
+    : voxels_(voxels),
+      hit_(voxels.size(), 0),
+      first_frame_(voxels.size(), 0),
+      num_observable_(voxels.numObservable()) {}
 
 bool CoverageTracker::addPoint(const Eigen::Vector3f& point) {
     ++num_in_range_hits_;
@@ -89,11 +92,13 @@ bool CoverageTracker::addPoint(const Eigen::Vector3f& point) {
         return false;
     }
     hit_[static_cast<std::size_t>(index)] = 1;
+    first_frame_[static_cast<std::size_t>(index)] = static_cast<uint16_t>(std::min(frames_, 65535));
     ++num_hit_;
     return true;
 }
 
 int CoverageTracker::addFrame(const RenderedFrame& frame) {
+    ++frames_;
     int fresh = 0;
     const std::size_t n = static_cast<std::size_t>(frame.numPixels());
     for (std::size_t i = 0; i < n; ++i) {
