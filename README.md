@@ -449,7 +449,25 @@ devel/lib/hesfm/helix_sim_benchmark run --scan corridor_1001 --start-index 0 --s
 
 The comparison was registered before it ran: every baseline got up to four configurations on the
 validation buildings (its published defaults among them), HELIX-T none, and the twelve test buildings
-ran once. Results follow when the test run is complete.
+ran once (5 starts x 2 seeds). Coverage AUC over the mission time, mean over the buildings, higher is
+better; the difference is HELIX-T minus the method, paired by building, with a 95 % Student-t interval
+and Holm-corrected p over the four published planners.
+
+| Method | Coverage AUC | Final coverage | HELIX-T - method [95 % CI] | p (Holm) | Buildings HELIX-T ahead |
+|---|---|---|---|---|---|
+| HELIX-T (no landmark tiers) | **0.607** | **0.844** | – | – | – |
+| FUEL | 0.429 | 0.645 | +0.179 [+0.126, +0.232] | < 0.001 | 12/12 |
+| SSMI | 0.405 | 0.680 | +0.203 [+0.162, +0.243] | < 0.001 | 12/12 |
+| NBVP | 0.340 | 0.565 | +0.267 [+0.231, +0.304] | < 0.001 | 12/12 |
+| FALCON | 0.317 | 0.432 | +0.290 [+0.221, +0.359] | < 0.001 | 12/12 |
+| Random walk (reference) | 0.386 | 0.593 | +0.221 [+0.189, +0.254] | – | 12/12 |
+| Nearest frontier (reference) | 0.287 | 0.573 | +0.321 [+0.312, +0.329] | – | 12/12 |
+
+Planning is free on this clock for every method. HELIX-T plans in a median of 1.4 s per cycle on four
+threads (10 s on one loaded thread); with the four-thread planning time charged on the clock it still
+leads every baseline in every building (post-hoc rescoring), but at single-thread speed FUEL leads.
+FUEL and FALCON end their own missions early in most episodes: the pitched camera never sees above
+1.9 m, so their remaining frontiers cannot be qualified.
 
 ### Gazebo worlds of three difficulty levels
 
