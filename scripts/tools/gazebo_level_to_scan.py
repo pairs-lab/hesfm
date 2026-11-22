@@ -13,7 +13,10 @@ Output:
     <cache-root>/<scan>/real_poses.txt        the check-route waypoints as camera poses
 
 usage: gazebo_level_to_scan.py --worlds <model worlds dir> --level hard --root <dir> --cache-root <dir> \\
-           --tsv <ScanNet>/scannetv2-labels.combined.tsv [--scan level_hard]
+           --tsv <ScanNet>/scannetv2-labels.combined.tsv [--scan level_hard] [--json <level json>]
+
+--json reads the level from another file than <worlds>/<level>.json, e.g. the same building with
+search-and-rescue victims (gazebo_victims.py); the structure model stays <worlds>/models/<level>_structure.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ RAW = {"bookshelf": "bookshelf", "shelves": "shelf", "cabinet": "cabinet", "refr
        "sofa": "couch", "chair": "chair", "bed": "bed", "desk": "desk", "table": "table", "counter": "kitchen counter",
        "tv": "tv", "floor mat": "rug", "trash can": "trash can", "bucket": "bucket", "box": "box", "pallet": "cart",
        "computer": "monitor", "fitness equipment": "machine", "air conditioner": "heater", "shoe rack": "shoe rack",
-       "range hood": "range hood", "lamp": "lamp", "vase": "vase"}
+       "range hood": "range hood", "lamp": "lamp", "vase": "vase", "person": "person"}
 RAW_MODEL = {"Wardrobe": "wardrobe", "NightStand": "nightstand", "KitchenCabinet": "kitchen cabinets",
              "TVCabinet": "tv stand", "SofaB": "armchair", "CoffeeTable": "coffee table"}
 GREY = {"wall": (205, 200, 190), "floor": (150, 150, 150)}
@@ -120,9 +123,10 @@ def main() -> None:
     ap.add_argument("--cache-root", required=True)
     ap.add_argument("--tsv", required=True)
     ap.add_argument("--scan", default=None)
+    ap.add_argument("--json", default=None)
     args = ap.parse_args()
     scan = args.scan or f"level_{args.level}"
-    lv = json.load(open(os.path.join(args.worlds, args.level + ".json")))
+    lv = json.load(open(args.json or os.path.join(args.worlds, args.level + ".json")))
     models = os.path.join(args.worlds, "models")
     tsv = {}
     for line in open(args.tsv):
