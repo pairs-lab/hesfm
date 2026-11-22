@@ -1531,10 +1531,13 @@ int usageRun() {
         "                         on_limit=path_back|best_edge\n"
         "  --start-index <k>      start pose id in the frozen starts file (0)\n"
         "  --seed <n>             depth-noise seed, also seeds the policy stream (0)\n"
-        "  --semantic <model>     oracle (M0, a ceiling) or bank (M2, real network evidence);\n"
-        "                         default: the config's\n"
+        "  --semantic <model>     oracle (M0, a ceiling), bank (M2, real network evidence) or\n"
+        "                         pool (M1p, real network looks per ground-truth class and\n"
+        "                         range, noise_pool.h); default: the config's\n"
         "  --bank-dir <dir>       directory of <scan>.bank files, for --semantic bank\n"
         "                         (default: $HELIX_SIM_BANK_ROOT)\n"
+        "  --pool <file>          noise pool (helix_sim_noise_pool.py), for --semantic pool\n"
+        "                         (default: $HELIX_SIM_POOL); the draws follow --seed\n"
         "  --mapper-set <k=v;..>  extra mapper overrides after the config's list, e.g.\n"
         "                         benchmark.drop_top_uncertain_pct=0 (a sensitivity row)\n"
         "  --set <helix.k=v;..>   planner parameters after config/helix_params.yaml and the\n"
@@ -1632,6 +1635,7 @@ int runRun(Args& args) {
     const std::string policy_set = args.str("policy-set");
     std::string semantic = args.str("semantic");
     const std::string bank_dir = envOr(args, "bank-dir", "HELIX_SIM_BANK_ROOT");
+    const std::string pool_path = envOr(args, "pool", "HELIX_SIM_POOL");
     const std::string mapper_set = args.str("mapper-set");
     const std::string helix_set = args.str("set");
     const std::string drift_arg = args.str("drift-q-xy");
@@ -1828,6 +1832,14 @@ int runRun(Args& args) {
             return 2;
         }
         config.semantic.bank_path = bank_dir + "/" + scan + ".bank";
+    }
+    if (config.semantic.model == "pool" || config.semantic.model == "M1p") {
+        if (pool_path.empty()) {
+            std::fprintf(stderr, "error: --semantic pool needs --pool (or $HELIX_SIM_POOL)\n");
+            return 2;
+        }
+        config.semantic.pool_path = pool_path;
+        config.semantic.pool_seed = seed;
     }
 
     PolicyOptions policy_options;

@@ -9,6 +9,7 @@
 
 #include "helix_sim/bank.h"
 #include "helix_sim/json_min.h"
+#include "helix_sim/noise_pool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +58,28 @@ std::unique_ptr<SemanticModel> makeSemanticModel(const SemanticModelConfig& conf
             return nullptr;
         }
         return std::make_unique<OracleModel>(config.oracle_vacuity);
+    }
+    if (config.model == "pool" || config.model == "M1p") {
+        if (config.pool_path.empty()) {
+            if (error != nullptr) {
+                *error = "the pool model needs a noise pool file (--pool)";
+            }
+            return nullptr;
+        }
+        auto pool = std::make_shared<NoisePool>();
+        if (!pool->load(config.pool_path, error)) {
+            return nullptr;
+        }
+        const std::size_t slash = config.pool_path.find_last_of('/');
+        auto model = std::make_unique<PoolModel>(
+            pool, config.pool_seed,
+            slash == std::string::npos ? config.pool_path : config.pool_path.substr(slash + 1));
+        JsonValue meta;
+        if (parseJsonFile(config.pool_path + ".json", meta, nullptr)) {
+            const JsonValue* v = meta.find("sha256");
+            model->json_check = (v != nullptr && v->string == pool->sha256()) ? "match" : "mismatch";
+        }
+        return model;
     }
     if (config.model == "bank" || config.model == "M2") {
         if (scene == nullptr) {

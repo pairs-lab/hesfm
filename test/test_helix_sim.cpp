@@ -23,6 +23,7 @@
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
+#include "helix_sim/noise_pool.h"
 #include "helix_sim/policies.h"
 #include "helix_sim/prepare.h"
 #include "helix_sim/replay.h"
@@ -2369,6 +2370,109 @@ TEST(HelixSimSemantic, IgnorePixelsGiveNoPointButCountForCoverage) {
         ignore_hit += (tracker.hitMask()[i] != 0 && set.voxels[i].label == kIgnoreLabel) ? 1 : 0;
     }
     EXPECT_GT(ignore_hit, 500u);
+}
+
+namespace {
+/// A pool with C = 37, R = 3, T = 4: class 6 has 3 looks at [1, 2) m only, class 1 one look per bin.
+std::string writeTestPool(const std::string& dir) {
+    const std::string path = dir + "/test.pool";
+    std::ofstream out(path, std::ios::binary);
+    out.write("HXNP", 4);
+    const uint32_t head[4] = {1, 37, 3, 4};
+    out.write(reinterpret_cast<const char*>(head), sizeof(head));
+    for (int c = 0; c < 37; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            uint32_t n = 0;
+            if (c == 6 && r == 1) n = 3;
+            if (c == 1) n = 1;
+            out.write(reinterpret_cast<const char*>(&n), 4);
+            std::vector<uint8_t> cls;
+            std::vector<float> alpha;
+            std::vector<float> resid;
+            for (uint32_t k = 0; k < n; ++k) {
+                // look k: top class 6 + k (6 = right, 7 and 8 = wrong), then 0, 1, 2
+                cls.insert(cls.end(), {static_cast<uint8_t>(c == 1 ? 1 : 6 + k), 20, 21, 22});
+                alpha.insert(alpha.end(), {50.0f + k, 3.0f, 2.0f, 1.5f});
+                resid.push_back(66.0f);  // 2 on each of the other 33 classes
+            }
+            out.write(reinterpret_cast<const char*>(cls.data()), static_cast<std::streamsize>(cls.size()));
+            out.write(reinterpret_cast<const char*>(alpha.data()), static_cast<std::streamsize>(alpha.size() * 4));
+            out.write(reinterpret_cast<const char*>(resid.data()), static_cast<std::streamsize>(resid.size() * 4));
+        }
+    }
+    return path;
+}
+
+RenderedFrame onePixel(uint8_t label, int instance, const Eigen::Vector3f& point, const Eigen::Vector3f& dir,
+                       float range) {
+    RenderedFrame f;
+    f.width = 1;
+    f.height = 1;
+    f.label = {label};
+    f.instance = {instance};
+    f.point_true = {point};
+    f.direction = {dir.normalized()};
+    f.range_true = {range};
+    return f;
+}
+}  // namespace
+
+TEST(HelixSimPool, LooksAreDrawnPerGroupFromTheClassAndRangeBin) {
+    TempDir tmp;
+    const std::string path = writeTestPool(tmp.path);
+    auto pool = std::make_shared<NoisePool>();
+    std::string error;
+    ASSERT_TRUE(pool->load(path, &error)) << error;
+    EXPECT_EQ(pool->numClasses(), 37);
+    EXPECT_EQ(pool->count(6, 1), 3u);
+    EXPECT_EQ(pool->count(6, 0), 0u);
+    EXPECT_EQ(NoisePool::rangeBin(0.5), 0);
+    EXPECT_EQ(NoisePool::rangeBin(1.5), 1);
+    EXPECT_EQ(NoisePool::rangeBin(3.0), 2);
+    std::vector<float> a(37);
+    pool->fillAlpha(6, 1, 2, a.data());
+    EXPECT_FLOAT_EQ(a[8], 52.0f);   // look 2: top class 8
+    EXPECT_FLOAT_EQ(a[20], 3.0f);
+    EXPECT_FLOAT_EQ(a[5], 2.0f);    // resid / 33
+
+    PoolModel model(pool, 1);
+    const Eigen::Vector3f dir(1.0f, 0.2f, -0.3f);
+    // The same group (instance, 1 m cell, sector, range bin) always gets the same look.
+    std::vector<float> b(37), c(37);
+    ASSERT_TRUE(model.alpha(onePixel(6, 5, {2.2f, 3.4f, 0.7f}, dir, 1.5f), 0, b.data()));
+    ASSERT_TRUE(model.alpha(onePixel(6, 5, {2.7f, 3.9f, 0.2f}, dir, 1.6f), 0, c.data()));
+    EXPECT_EQ(b, c);
+    // A look at class 6 from [2, inf) m takes the nearest bin with looks, [1, 2).
+    ASSERT_TRUE(model.alpha(onePixel(6, 5, {2.2f, 3.4f, 0.7f}, dir, 3.0f), 0, c.data()));
+    const float peak = *std::max_element(c.begin(), c.end());
+    EXPECT_GE(peak, 50.0f);
+    // Over many groups all three looks are drawn.
+    std::set<int> tops;
+    for (int inst = 0; inst < 60; ++inst) {
+        ASSERT_TRUE(model.alpha(onePixel(6, inst, {0.5f, 0.5f, 0.5f}, dir, 1.5f), 0, c.data()));
+        tops.insert(static_cast<int>(std::max_element(c.begin(), c.end()) - c.begin()));
+    }
+    EXPECT_EQ(tops, (std::set<int>{6, 7, 8}));
+    // Ignore gives no point; a class without looks gives a vacuous alpha.
+    EXPECT_FALSE(model.alpha(onePixel(255, 5, {0.5f, 0.5f, 0.5f}, dir, 1.5f), 0, c.data()));
+    ASSERT_TRUE(model.alpha(onePixel(9, 5, {0.5f, 0.5f, 0.5f}, dir, 1.5f), 0, c.data()));
+    EXPECT_EQ(*std::min_element(c.begin(), c.end()), 1.0f);
+    EXPECT_EQ(*std::max_element(c.begin(), c.end()), 1.0f);
+    const std::string json = model.describeJson();
+    EXPECT_NE(json.find("\"M1p\""), std::string::npos);
+    EXPECT_NE(json.find("\"misses\": 1"), std::string::npos);
+    // Another episode seed draws other looks for some groups.
+    PoolModel other(pool, 2);
+    int differ = 0;
+    for (int inst = 0; inst < 30; ++inst) {
+        ASSERT_TRUE(model.alpha(onePixel(6, inst, {0.5f, 0.5f, 0.5f}, dir, 1.5f), 0, b.data()));
+        ASSERT_TRUE(other.alpha(onePixel(6, inst, {0.5f, 0.5f, 0.5f}, dir, 1.5f), 0, c.data()));
+        differ += b != c ? 1 : 0;
+    }
+    EXPECT_GT(differ, 0);
+    // A truncated file is refused.
+    std::ofstream(tmp.path + "/bad.pool", std::ios::binary).write("HXNP", 4);
+    EXPECT_FALSE(NoisePool().load(tmp.path + "/bad.pool", &error));
 }
 
 TEST(HelixSimSemantic, HbfRoundTrip) {

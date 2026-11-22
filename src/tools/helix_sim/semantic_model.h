@@ -99,9 +99,11 @@ private:
 };
 
 struct SemanticModelConfig {
-    std::string model = "oracle";  ///< "oracle" (M0) or "bank" (M2, M2v)
+    std::string model = "oracle";  ///< "oracle" (M0), "bank" (M2, M2v) or "pool" (M1p)
     double oracle_vacuity = 0.1;
     std::string bank_path;         ///< <scan>.bank of either version, model "bank" only
+    std::string pool_path;         ///< noise pool (noise_pool.h), model "pool" only
+    uint64_t pool_seed = 0;        ///< the episode seed, model "pool" only
 };
 
 /// Model factory. Returns nullptr and fills `error` for an unknown model or
