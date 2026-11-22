@@ -186,6 +186,20 @@ struct HelixPlannerConfig {
     /// unknown_decay^looks of its region. 1 = off.
     double unknown_decay = 1.0;
     double unknown_memory_cell = 0.4;  ///< [m] edge of a region
+    /// Search-and-rescue prior on unknown space (HelixSearchPrior): an unknown
+    /// region below search_z_low weighs 1 + search_beta_low, and also
+    /// + search_beta_hide within search_radius of a map cell whose dominant
+    /// class is in search_classes (confidence >= search_min_confidence).
+    /// Both betas 0 = off. The default classes are the furniture of sun37:
+    /// cabinet, bed, chair, sofa, table, bookshelf, counter, desk, shelves,
+    /// dresser, refrigerator, night stand.
+    double search_beta_low = 0.0;
+    double search_beta_hide = 0.0;
+    double search_z_low = 0.6;
+    double search_radius = 0.5;
+    double search_cell = 0.1;
+    double search_min_confidence = 0.5;
+    std::vector<int> search_classes{2, 3, 4, 5, 6, 9, 11, 13, 14, 16, 23, 31};
     /// Lattice cache (speed only: the goals are the same as without it).
     /// Per lattice viewpoint (grid cell, heading) the planner keeps the
     /// first-pass values that read the map near the viewpoint only: the ray
@@ -821,6 +835,8 @@ private:
     LcState lc_;
     HelixTargetMemory targets_;
     HelixUnknownMemory unknown_;
+    /// Rebuilt from the map at every lattice plan (search_beta_hide > 0).
+    mutable HelixSearchPrior search_prior_;
     uint64_t lattice_seed_ = 0;
     /// (position cell x, y, heading bin) -> visits (lattice_novelty).
     std::map<std::tuple<int, int, int>, int> viewpoint_visits_;
@@ -891,6 +907,7 @@ private:
         std::vector<HelixMapChanges::Frame> frames;
         std::vector<Eigen::Vector3d> map_cells;
         std::vector<HelixVoxelKey> unknown_regions;  ///< keys of unknown_
+        std::vector<HelixSearchPrior::Cell> prior_cells;  ///< cells of search_prior_
     };
     mutable LatticeCache cache_;
     /// Forget every cached value (the reported changes too).

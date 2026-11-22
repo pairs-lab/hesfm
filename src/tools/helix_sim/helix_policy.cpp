@@ -279,6 +279,34 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "lattice_novelty") {
         ok = parseValue(value, p.lattice_novelty) && p.lattice_novelty >= 0.0;
     }
+    else if (key == "search_beta_low") {
+        ok = parseValue(value, p.search_beta_low) && p.search_beta_low >= 0.0;
+    }
+    else if (key == "search_beta_hide") {
+        ok = parseValue(value, p.search_beta_hide) && p.search_beta_hide >= 0.0;
+    }
+    else if (key == "search_z_low") ok = parseValue(value, p.search_z_low);
+    else if (key == "search_radius") {
+        ok = parseValue(value, p.search_radius) && p.search_radius >= 0.0;
+    }
+    else if (key == "search_cell") ok = parseValue(value, p.search_cell) && p.search_cell > 0.0;
+    else if (key == "search_min_confidence") {
+        ok = parseValue(value, p.search_min_confidence) && p.search_min_confidence >= 0.0 &&
+             p.search_min_confidence <= 1.0;
+    }
+    else if (key == "search_classes") {
+        // sun37 ids separated by ':', e.g. 3:6:13
+        std::vector<int> classes;
+        std::stringstream ss(value);
+        std::string item;
+        ok = !value.empty();
+        while (ok && std::getline(ss, item, ':')) {
+            int c = -1;
+            ok = parseValue(item, c) && c >= 0 && c < 256;
+            classes.push_back(c);
+        }
+        if (ok) p.search_classes = classes;
+    }
     else if (key == "lattice_hit_weight") {
         ok = parseValue(value, p.lattice_hit_weight) && p.lattice_hit_weight >= 0.0;
     }
@@ -459,6 +487,19 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"novelty\": " << fixed(p.lattice_novelty, 4) << "}"
       << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)
       << ", \"unknown_memory_cell\": " << fixed(p.unknown_memory_cell, 3)
+      << ", \"search\": {\"beta_low\": " << fixed(p.search_beta_low, 4)
+      << ", \"beta_hide\": " << fixed(p.search_beta_hide, 4)
+      << ", \"z_low\": " << fixed(p.search_z_low, 3) << ", \"radius\": " << fixed(p.search_radius, 3)
+      << ", \"cell\": " << fixed(p.search_cell, 3)
+      << ", \"min_confidence\": " << fixed(p.search_min_confidence, 3) << ", \"classes\": ["
+      << [&p] {
+             std::string s;
+             for (size_t i = 0; i < p.search_classes.size(); ++i) {
+                 s += (i ? ", " : "") + std::to_string(p.search_classes[i]);
+             }
+             return s;
+         }()
+      << "]}"
       << ", \"max_distance\": " << fixed(u.max_distance, 3)
       << ", \"lambda_yaw\": " << fixed(u.lambda_yaw, 4)
       << ", \"clearance_radius\": " << fixed(u.clearance_radius, 3)

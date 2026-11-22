@@ -1734,6 +1734,83 @@ TEST(HelixTimeBudget, FramesOfAMoveCountACubeOnce) {
     EXPECT_DOUBLE_EQ(util.informationGain(a, map, &off), util.informationGain(a));
 }
 
+// ===========================================================================
+// Search-and-rescue prior
+// ===========================================================================
+
+namespace {
+HelixSearchPrior::Config priorConfig(double beta_low, double beta_hide) {
+    HelixSearchPrior::Config c;
+    c.beta_low = beta_low;
+    c.beta_hide = beta_hide;
+    c.z_low = 0.6;
+    c.radius = 0.5;
+    c.cell = 0.1;
+    c.min_confidence = 0.5;
+    c.classes = {6, 13};  // table, desk
+    return c;
+}
+}  // namespace
+
+TEST(HelixSearchPrior, LowSpaceAndSpaceNearFurnitureWeighMore) {
+    HelixMapView view(0.1);
+    const Eigen::Vector3d table(1.05, 1.05, 0.75);
+    view.upsert(table, makeCell(6, 0.9f, 0.1f, 0.0f, 0));
+    view.upsert(Eigen::Vector3d(3.05, 3.05, 1.05), makeCell(0, 0.9f, 0.1f, 0.0f, 100));  // a wall
+    view.upsert(Eigen::Vector3d(5.05, 1.05, 0.75), makeCell(13, 0.3f, 0.1f, 0.0f, 0));   // unsure desk
+    view.finalize();
+    HelixSearchPrior prior;
+    prior.configure(priorConfig(2.0, 3.0));
+    ASSERT_TRUE(prior.enabled());
+    ASSERT_TRUE(prior.usesMap());
+    const std::vector<HelixSearchPrior::Cell> changed = prior.build(view);
+    // One furniture cell grown by 0.5 m on a 0.1 m grid: the 81 cells within 5 cells.
+    EXPECT_EQ(prior.numHideCells(), 81u);
+    EXPECT_EQ(changed.size(), 81u);
+    EXPECT_TRUE(std::is_sorted(changed.begin(), changed.end()));
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(1.05, 1.05, 0.1)), 6.0);   // low, under the table
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(1.45, 1.05, 0.1)), 6.0);   // 0.4 m away
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(1.75, 1.05, 0.1)), 3.0);   // 0.7 m away: low only
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(1.05, 1.05, 0.9)), 1.0);   // above z_low
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(3.05, 3.05, 0.1)), 3.0);   // near a wall only
+    EXPECT_DOUBLE_EQ(prior.weight(Eigen::Vector3d(5.05, 1.05, 0.1)), 3.0);   // the unsure desk does not count
+    // The same map again changes nothing; the table turned into a wall clears it all.
+    EXPECT_TRUE(prior.build(view).empty());
+    view.upsert(table, makeCell(0, 0.9f, 0.1f, 0.0f, 100));
+    view.finalize();
+    EXPECT_EQ(prior.build(view).size(), 81u);
+    EXPECT_EQ(prior.numHideCells(), 0u);
+    // Off: weight 1 everywhere, and no map is read.
+    HelixSearchPrior off;
+    off.configure(priorConfig(0.0, 0.0));
+    EXPECT_FALSE(off.enabled());
+    EXPECT_TRUE(off.build(view).empty());
+    EXPECT_DOUBLE_EQ(off.weight(Eigen::Vector3d(1.05, 1.05, 0.1)), 1.0);
+}
+
+TEST(HelixSearchPrior, InformationGainWeighsEachUnknownRay) {
+    HelixMapView view(0.1);
+    view.upsert(Eigen::Vector3d(1.05, 1.05, 0.75), makeCell(6, 0.9f, 0.1f, 0.0f, 0));
+    view.finalize();
+    HelixSearchPrior prior;
+    prior.configure(priorConfig(2.0, 3.0));
+    prior.build(view);
+    HelixUtility util{HelixUtilityConfig()};
+    HelixUtility::RayStats rays;
+    rays.num_rays = 4;
+    rays.num_unknown = 2;
+    rays.unknown_keys = {view.keyOf(Eigen::Vector3d(1.05, 1.05, 0.15)),   // low, near the table: 6
+                         view.keyOf(Eigen::Vector3d(3.05, 3.05, 1.05))};  // high: 1
+    double unknown = -1.0;
+    EXPECT_DOUBLE_EQ(util.informationGain(rays, view, nullptr, &unknown, &prior), 7.0 / 4.0);
+    EXPECT_DOUBLE_EQ(unknown, 7.0 / 4.0);
+    // Without the prior every unknown ray counts 1.
+    EXPECT_DOUBLE_EQ(util.informationGain(rays, view, nullptr, &unknown, nullptr), 2.0 / 4.0);
+    // Over frames, a cube counts once with the weight at its centre.
+    std::vector<HelixUtility::RayStats> frames{rays, rays};
+    EXPECT_DOUBLE_EQ(util.informationGain(frames, view, nullptr, &unknown, nullptr, &prior), 7.0 / 4.0);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

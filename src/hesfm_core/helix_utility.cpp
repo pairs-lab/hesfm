@@ -395,7 +395,8 @@ double HelixUtility::hitWeight(const RayHit& hit) const {
 double HelixUtility::informationGain(const RayStats& rays,
                                      const HelixMapView& map,
                                      const HelixUnknownMemory* unknown_memory,
-                                     double* unknown_part) const {
+                                     double* unknown_part,
+                                     const HelixSearchPrior* search_prior) const {
     if (unknown_part != nullptr) {
         *unknown_part = 0.0;
     }
@@ -408,11 +409,15 @@ double HelixUtility::informationGain(const RayStats& rays,
     }
     double unknown_sum = 0.0;
     if (config_.ig_counts_unknown) {
-        const bool keyed = unknown_memory != nullptr && unknown_memory->enabled() &&
+        const bool memory = unknown_memory != nullptr && unknown_memory->enabled();
+        const bool prior = search_prior != nullptr && search_prior->enabled();
+        const bool keyed = (memory || prior) &&
                            static_cast<int>(rays.unknown_keys.size()) == rays.num_unknown;
         if (keyed) {
             for (const auto& key : rays.unknown_keys) {
-                unknown_sum += unknown_memory->weight(map.centerOf(key));
+                const Eigen::Vector3d centre = map.centerOf(key);
+                unknown_sum += (memory ? unknown_memory->weight(centre) : 1.0) *
+                               (prior ? search_prior->weight(centre) : 1.0);
             }
         } else {
             unknown_sum = static_cast<double>(rays.num_unknown);
@@ -429,7 +434,8 @@ double HelixUtility::informationGain(const std::vector<RayStats>& frames,
                                      const HelixMapView& map,
                                      const HelixUnknownMemory* unknown_memory,
                                      double* unknown_part,
-                                     std::vector<Eigen::Vector3d>* unknown_points) const {
+                                     std::vector<Eigen::Vector3d>* unknown_points,
+                                     const HelixSearchPrior* search_prior) const {
     if (unknown_part != nullptr) {
         *unknown_part = 0.0;
     }
@@ -466,7 +472,8 @@ double HelixUtility::informationGain(const std::vector<RayStats>& frames,
     if (config_.ig_counts_unknown) {
         for (const HelixVoxelKey& cube : unknown_cubes) {
             const Eigen::Vector3d centre = helixVoxelCenter(cube, cell);
-            unknown_sum += (unknown_memory != nullptr) ? unknown_memory->weight(centre) : 1.0;
+            unknown_sum += ((unknown_memory != nullptr) ? unknown_memory->weight(centre) : 1.0) *
+                           ((search_prior != nullptr) ? search_prior->weight(centre) : 1.0);
             if (unknown_points != nullptr) {
                 unknown_points->push_back(centre);
             }
@@ -483,6 +490,75 @@ double HelixUtility::informationGain(const std::vector<RayStats>& frames,
         *unknown_part = unknown_sum / n;
     }
     return (hit_sum + unknown_sum) / n;
+}
+
+// =============================================================================
+// Search-and-rescue prior
+// =============================================================================
+
+void HelixSearchPrior::configure(const Config& config) {
+    config_ = config;
+    if (!(config_.cell > 0.0) || !std::isfinite(config_.cell)) {
+        config_.cell = 0.1;
+    }
+    if (!(config_.radius >= 0.0) || !std::isfinite(config_.radius)) {
+        config_.radius = 0.0;
+    }
+    config_.beta_low = (config_.beta_low > 0.0 && std::isfinite(config_.beta_low)) ? config_.beta_low : 0.0;
+    config_.beta_hide =
+        (config_.beta_hide > 0.0 && std::isfinite(config_.beta_hide)) ? config_.beta_hide : 0.0;
+    std::sort(config_.classes.begin(), config_.classes.end());
+    config_.classes.erase(std::unique(config_.classes.begin(), config_.classes.end()),
+                          config_.classes.end());
+    hide_.clear();
+}
+
+std::vector<HelixSearchPrior::Cell> HelixSearchPrior::build(const HelixMapView& map) {
+    std::vector<Cell> changed;
+    std::unordered_set<Cell, CellHash> grown;
+    if (usesMap()) {
+        // 2D cells of the furniture cells of the map ...
+        std::unordered_set<Cell, CellHash> base;
+        for (const auto& entry : map.cells()) {
+            const HelixCell& c = entry.second;
+            if (c.pred_class < 0 || !(c.confidence >= config_.min_confidence) ||
+                !std::binary_search(config_.classes.begin(), config_.classes.end(),
+                                    static_cast<int>(c.pred_class))) {
+                continue;
+            }
+            base.insert(cellOf(map.centerOf(entry.first)));
+        }
+        // ... grown by the radius (cells whose centres lie within it).
+        const int r = static_cast<int>(std::ceil(config_.radius / config_.cell));
+        std::vector<Cell> disk;
+        for (int dx = -r; dx <= r; ++dx) {
+            for (int dy = -r; dy <= r; ++dy) {
+                if (std::hypot(static_cast<double>(dx), static_cast<double>(dy)) * config_.cell <=
+                    config_.radius + 1e-9) {
+                    disk.emplace_back(dx, dy);
+                }
+            }
+        }
+        grown.reserve(base.size() * disk.size() / 2 + 16);
+        for (const Cell& b : base) {
+            for (const Cell& d : disk) {
+                grown.emplace(b.first + d.first, b.second + d.second);
+            }
+        }
+    }
+    for (const Cell& c : grown) {
+        if (hide_.count(c) == 0) {
+            changed.push_back(c);
+        }
+    }
+    for (const Cell& c : hide_) {
+        if (grown.count(c) == 0) {
+            changed.push_back(c);
+        }
+    }
+    std::sort(changed.begin(), changed.end());
+    hide_.swap(grown);
+    return changed;
 }
 
 std::vector<Eigen::Isometry3d> HelixUtility::pathFrames(const Eigen::Isometry3d& robot_pose,
@@ -864,9 +940,11 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
         }
         frames.push_back(rays);
         terms.frames = static_cast<int>(frames.size());
-        terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown);
-    } else if (options.unknown_memory != nullptr) {
-        terms.ig = informationGain(rays, map, options.unknown_memory, &terms.ig_unknown);
+        terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown, nullptr,
+                                   options.search_prior);
+    } else if (options.unknown_memory != nullptr || options.search_prior != nullptr) {
+        terms.ig = informationGain(rays, map, options.unknown_memory, &terms.ig_unknown,
+                                   options.search_prior);
     } else {
         terms.ig = informationGain(rays);
         if (config_.ig_counts_unknown && rays.num_rays > 0) {
@@ -906,7 +984,8 @@ HelixTerms HelixUtility::evaluateWithFrames(const HelixMapView& map,
     }
     const RayStats& rays = frames.back();
     terms.frames = static_cast<int>(frames.size());
-    terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown);
+    terms.ig = informationGain(frames, map, options.unknown_memory, &terms.ig_unknown, nullptr,
+                               options.search_prior);
     terms.sn = semanticNovelty(rays, map);
     terms.tr = taskRelevance(rays);
     terms.ur = uncertaintyReduction(rays, map);

@@ -381,17 +381,34 @@ size_t HelixTargetMemory::numBlocked() const {
 
 HelixPlanner::HelixPlanner() : HelixPlanner(HelixPlannerConfig()) {}
 
+namespace {
+HelixSearchPrior::Config searchPriorConfig(const HelixPlannerConfig& c) {
+    HelixSearchPrior::Config p;
+    p.beta_low = c.search_beta_low;
+    p.beta_hide = c.search_beta_hide;
+    p.z_low = c.search_z_low;
+    p.radius = c.search_radius;
+    p.cell = c.search_cell;
+    p.min_confidence = c.search_min_confidence;
+    p.classes = c.search_classes;
+    return p;
+}
+}  // namespace
+
 HelixPlanner::HelixPlanner(const HelixPlannerConfig& config)
     : config_(config),
       utility_(config.utility),
       targets_(config.target_memory_radius, config.target_max_attempts),
-      unknown_(config.unknown_memory_cell, config.unknown_decay) {}
+      unknown_(config.unknown_memory_cell, config.unknown_decay) {
+    search_prior_.configure(searchPriorConfig(config));
+}
 
 void HelixPlanner::setConfig(const HelixPlannerConfig& config) {
     config_ = config;
     utility_.setConfig(config.utility);
     targets_.configure(config.target_memory_radius, config.target_max_attempts);
     unknown_.configure(config.unknown_memory_cell, config.unknown_decay);
+    search_prior_.configure(searchPriorConfig(config));
     resetLatticeCache();  // the cached values and regions follow from the config
 }
 
@@ -615,12 +632,20 @@ void HelixPlanner::updateLatticeCache(const HelixMapView& map, const HelixOccupa
             forEachCellInBox(Eigen::Vector2d(k.x * cell, k.y * cell),
                              Eigen::Vector2d((k.x + 1) * cell, (k.y + 1) * cell), mark);
         }
+        // 4. Cells where the search prior's furniture footprint changed: an
+        //    unknown ray that enters space there now has another weight.
+        const double pc = search_prior_.cell();
+        for (const HelixSearchPrior::Cell& k : c.prior_cells) {
+            forEachCellInBox(Eigen::Vector2d(k.first * pc, k.second * pc),
+                             Eigen::Vector2d((k.first + 1) * pc, (k.second + 1) * pc), mark);
+        }
     }
     st.lattice_cache_dirty_cells = marked;
     c.report = ChangeReport::NONE;
     c.frames.clear();
     c.map_cells.clear();
     c.unknown_regions.clear();
+    c.prior_cells.clear();
     c.map = &map;
     c.occ = occ;
     c.map_resolution = map.resolution();
@@ -1207,6 +1232,15 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     first_pass.path_frames = false;
     first_pass.unknown_memory = unknown_.enabled() ? &unknown_ : nullptr;
     first_pass.have_point_costs = true;
+    // Search-and-rescue prior: the furniture footprint of this map; where it
+    // changed, a cached gain read another weight and is stale.
+    if (search_prior_.usesMap()) {
+        const std::vector<HelixSearchPrior::Cell> changed = search_prior_.build(map);
+        if (config_.lattice_cache) {
+            cache_.prior_cells.insert(cache_.prior_cells.end(), changed.begin(), changed.end());
+        }
+    }
+    first_pass.search_prior = search_prior_.enabled() ? &search_prior_ : nullptr;
 
     // Free voxels of the layer that holds the robot altitude, on the grid,
     // and the robot's own position (a turn on the spot is a viewpoint too).
@@ -1362,8 +1396,9 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                                 CacheHeading& h) {
         const HelixUtility::RayStats rays = utility_.castRays(map, pose, occ);
         h.ig_unknown = 0.0;
-        if (pass.unknown_memory != nullptr) {
-            h.ig = utility_.informationGain(rays, map, pass.unknown_memory, &h.ig_unknown);
+        if (pass.unknown_memory != nullptr || pass.search_prior != nullptr) {
+            h.ig = utility_.informationGain(rays, map, pass.unknown_memory, &h.ig_unknown,
+                                            pass.search_prior);
         } else {
             h.ig = utility_.informationGain(rays);
             if (utility_.config().ig_counts_unknown && rays.num_rays > 0) {

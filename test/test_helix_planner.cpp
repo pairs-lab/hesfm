@@ -2808,10 +2808,17 @@ TEST(HelixPlannerLatticeCache, OffByDefault) {
 }
 
 TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
-    for (bool optimistic : {false, true}) {
+    // (optimistic lattice, search prior: 0 off, 1 low space only, 2 low space and furniture)
+    std::map<int, std::vector<double>> first_scores;  // per prior, the best score of each plan (not optimistic)
+    for (const auto& variant : std::vector<std::pair<bool, int>>{{false, 0}, {true, 0}, {false, 1}, {false, 2}}) {
+        const bool optimistic = variant.first;
         Hall h;
         HelixPlannerConfig config = cacheTestConfig();
         config.utility.allow_unknown_viewpoint = optimistic;
+        config.search_beta_low = variant.second >= 1 ? 2.0 : 0.0;
+        config.search_beta_hide = variant.second == 2 ? 3.0 : 0.0;
+        config.search_z_low = 1.0;   // the hall's unknown space reaches below the robot
+        SCOPED_TRACE("prior " + std::to_string(variant.second));
         HelixPlanner plain(config);
         config.lattice_cache = true;
         HelixPlanner cached(config);
@@ -2841,6 +2848,9 @@ TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
             const auto on = cached.plan(h.view, &h.occ, h.robot, {}, now, &b);
             const auto on_checked = checked.plan(h.view, &h.occ, h.robot, {}, now, &c);
             ASSERT_FALSE(off.empty());
+            if (!optimistic) {
+                first_scores[variant.second].push_back(off.front().score);
+            }
             EXPECT_TRUE(sameGoals(off, on)) << "step " << step << " optimistic " << optimistic;
             EXPECT_TRUE(sameGoals(off, on_checked)) << "step " << step;
             EXPECT_TRUE(sameStats(a, b)) << "step " << step;
@@ -2868,6 +2878,9 @@ TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
         EXPECT_GT(computed, 0u);
         EXPECT_GT(num_checked, 0u);
     }
+    // The prior is not a no-op here: each variant scores the plans differently.
+    EXPECT_NE(first_scores[0], first_scores[1]);
+    EXPECT_NE(first_scores[1], first_scores[2]);
 }
 
 TEST(HelixPlannerLatticeCache, AFarViewpointIsReusedANearOneIsRecomputed) {

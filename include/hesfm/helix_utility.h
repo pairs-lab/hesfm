@@ -294,6 +294,68 @@ private:
     std::unordered_map<HelixVoxelKey, uint16_t, HelixVoxelKeyHash> looks_;
 };
 
+/**
+ * @brief Search-and-rescue prior on unknown space.
+ *
+ * A person lies on the floor, often under or beside furniture. An unknown
+ * region whose centre lies below z_low weighs 1 + beta_low in the gain; one
+ * that also lies within `radius` (horizontally) of an observed map cell whose
+ * dominant class is one of `classes` with confidence >= min_confidence weighs
+ * 1 + beta_low + beta_hide. Every other region weighs 1. The furniture
+ * footprint is kept on a 2D grid of `cell`; build() makes it from the map and
+ * returns the grid cells whose flag changed, so a cache can mark them.
+ */
+class HelixSearchPrior {
+public:
+    struct Config {
+        double beta_low = 0.0;
+        double beta_hide = 0.0;
+        double z_low = 0.6;
+        double radius = 0.5;
+        double cell = 0.1;
+        double min_confidence = 0.5;
+        std::vector<int> classes;   ///< dominant classes that count as furniture
+    };
+    using Cell = std::pair<int, int>;
+
+    void configure(const Config& config);
+    const Config& config() const { return config_; }
+    bool enabled() const { return config_.beta_low > 0.0 || config_.beta_hide > 0.0; }
+    bool usesMap() const { return config_.beta_hide > 0.0; }
+
+    /// Rebuild the furniture footprint from @p map; the cells whose flag
+    /// changed since the last build, sorted (none when usesMap() is false).
+    std::vector<Cell> build(const HelixMapView& map);
+
+    double weight(const Eigen::Vector3d& point) const {
+        if (!enabled() || !(point.z() < config_.z_low)) {
+            return 1.0;
+        }
+        double w = 1.0 + config_.beta_low;
+        if (config_.beta_hide > 0.0 && hide_.count(cellOf(point)) != 0) {
+            w += config_.beta_hide;
+        }
+        return w;
+    }
+
+    Cell cellOf(const Eigen::Vector3d& point) const {
+        return {static_cast<int>(std::floor(point.x() / config_.cell)),
+                static_cast<int>(std::floor(point.y() / config_.cell))};
+    }
+    double cell() const { return config_.cell; }
+    size_t numHideCells() const { return hide_.size(); }
+
+private:
+    struct CellHash {
+        size_t operator()(const Cell& c) const {
+            return std::hash<int64_t>()((static_cast<int64_t>(c.first) << 32) ^
+                                        static_cast<uint32_t>(c.second));
+        }
+    };
+    Config config_;
+    std::unordered_set<Cell, CellHash> hide_;
+};
+
 // =============================================================================
 // Configuration
 // =============================================================================
@@ -425,6 +487,8 @@ struct HelixEvalOptions {
     bool path_frames = true;
     /// Looks into unknown space so far; nullptr: every unknown ray counts 1.
     const HelixUnknownMemory* unknown_memory = nullptr;
+    /// Search-and-rescue weight of unknown space; nullptr: weight 1.
+    const HelixSearchPrior* search_prior = nullptr;
     /// Risk and C3D of the viewpoint position when the caller already has
     /// them (they do not depend on the yaw); otherwise they are computed.
     bool have_point_costs = false;
@@ -553,13 +617,15 @@ public:
      * Unknown rays without a voxel (no free-space layer) count one each, for
      * the last frame only. @p unknown_part, if given, receives the part of
      * the result that comes from unknown rays; @p unknown_points the centres
-     * of the cubes with unknown space (sorted).
+     * of the cubes with unknown space (sorted). With @p search_prior a cube's
+     * memory weight is multiplied by its search weight (at the cube centre).
      */
     double informationGain(const std::vector<RayStats>& frames,
                            const HelixMapView& map,
                            const HelixUnknownMemory* unknown_memory = nullptr,
                            double* unknown_part = nullptr,
-                           std::vector<Eigen::Vector3d>* unknown_points = nullptr) const;
+                           std::vector<Eigen::Vector3d>* unknown_points = nullptr,
+                           const HelixSearchPrior* search_prior = nullptr) const;
 
     /**
      * @brief Cast all frustum rays from the sensor mounted at @p viewpoint.
@@ -596,12 +662,14 @@ public:
     double informationGain(const RayStats& rays) const;
 
     /// The same with the unknown-space memory: an unknown ray counts with
-    /// the memory weight of the voxel where it entered unknown space.
+    /// the memory weight of the voxel where it entered unknown space, times
+    /// its search weight with @p search_prior.
     /// @p unknown_part, if given, receives the part from unknown rays.
     double informationGain(const RayStats& rays,
                            const HelixMapView& map,
                            const HelixUnknownMemory* unknown_memory,
-                           double* unknown_part = nullptr) const;
+                           double* unknown_part = nullptr,
+                           const HelixSearchPrior* search_prior = nullptr) const;
 
     /// SN(v) = (1/N) [ #unknown rays + sum over hits of rho_j (1 - f_class) ]
     /// where f_c is the map-wide frequency of class c. Clamped to [0,1].
