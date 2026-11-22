@@ -108,6 +108,14 @@ public:
     /// takes the number of the last frame (0 before any frame).
     const std::vector<uint16_t>& firstFrame() const { return first_frame_; }
 
+    /// Also record, for each range r_k [m], the first frame that hit a V_obs
+    /// voxel with a noise-free return of range <= r_k (a close look). Call
+    /// before the first frame. Nothing else changes.
+    void setCloseRanges(const std::vector<double>& ranges);
+    const std::vector<double>& closeRanges() const { return close_ranges_; }
+    /// firstFrame() for the close looks of closeRanges()[k].
+    const std::vector<uint16_t>& firstCloseFrame(std::size_t k) const { return first_close_[k]; }
+
     long long numInRangeHits() const { return num_in_range_hits_; }
     long long numHitsOutsideGt() const { return num_outside_gt_; }
     long long numHitsNotObservable() const { return num_not_observable_; }
@@ -117,6 +125,8 @@ private:
     std::vector<uint8_t> hit_;
     std::vector<uint16_t> first_frame_;
     int frames_ = 0;  ///< addFrame calls so far
+    std::vector<double> close_ranges_;
+    std::vector<std::vector<uint16_t>> first_close_;
     std::size_t num_observable_ = 0;
     std::size_t num_hit_ = 0;
     long long num_in_range_hits_ = 0;

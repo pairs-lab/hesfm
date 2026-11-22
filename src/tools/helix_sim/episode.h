@@ -522,6 +522,8 @@ public:
     const MapperAdapter& mapper() const { return mapper_; }
     const MapSnapshot& snapshot() const { return snapshot_; }
     const CoverageTracker& coverage() const { return coverage_; }
+    /// CoverageTracker::setCloseRanges of the coverage (before the first frame).
+    void setCloseRanges(const std::vector<double>& ranges) { coverage_.setCloseRanges(ranges); }
     const std::vector<StepRecord>& steps() const { return steps_; }
     const RenderedFrame& lastFrame() const { return frame_; }
     const MapperFrame& lastMapperFrame() const { return mapper_frame_; }

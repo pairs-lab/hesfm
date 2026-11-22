@@ -97,13 +97,35 @@ bool CoverageTracker::addPoint(const Eigen::Vector3f& point) {
     return true;
 }
 
+void CoverageTracker::setCloseRanges(const std::vector<double>& ranges) {
+    close_ranges_ = ranges;
+    first_close_.assign(ranges.size(), std::vector<uint16_t>(voxels_.size(), 0));
+}
+
 int CoverageTracker::addFrame(const RenderedFrame& frame) {
     ++frames_;
     int fresh = 0;
     const std::size_t n = static_cast<std::size_t>(frame.numPixels());
+    const uint16_t tag = static_cast<uint16_t>(std::min(frames_, 65535));
     for (std::size_t i = 0; i < n; ++i) {
-        if (frame.in_range[i] != 0 && addPoint(frame.point_true[i])) {
+        if (frame.in_range[i] == 0) {
+            continue;
+        }
+        if (addPoint(frame.point_true[i])) {
             ++fresh;
+        }
+        if (!close_ranges_.empty()) {
+            const int index = voxels_.findPoint(frame.point_true[i]);
+            if (index < 0 || !voxels_.voxels[static_cast<std::size_t>(index)].observable()) {
+                continue;
+            }
+            const double range = static_cast<double>(frame.range_true[i]);
+            for (std::size_t k = 0; k < close_ranges_.size(); ++k) {
+                uint16_t& f = first_close_[k][static_cast<std::size_t>(index)];
+                if (f == 0 && range <= close_ranges_[k]) {
+                    f = tag;
+                }
+            }
         }
     }
     return fresh;

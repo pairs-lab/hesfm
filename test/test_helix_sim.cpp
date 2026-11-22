@@ -2612,6 +2612,42 @@ TEST(HelixSimCoverage, FirstFrameIsTheFrameThatHitAVoxelFirst) {
     EXPECT_EQ(threes, fresh_b);
 }
 
+TEST(HelixSimCoverage, CloseLooksCountOnlyReturnsWithinTheirRange) {
+    // A downward view of a floor from 1.02 m: ranges from 1.02 m (centre) to
+    // about 1.5 m (corners). A 1.2 m close range marks the centre only; 10 m
+    // marks exactly what the plain first-hit marks.
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.98f, 0.02f), Eigen::Vector3f(2.02f, 2.02f, 3.02f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    CameraModel camera;
+    camera.mount_pitch_deg = 90.0;
+    const Renderer renderer(room, bvh, camera);
+    RenderOptions options;
+    RenderedFrame a;
+    renderer.render(makeBodyPose(0.013, -0.007, 1.02, 0.3), options, a);
+    const VoxelSet set = makeFloorSet(-40, 41, -40, 41);
+    CoverageTracker tracker(set);
+    tracker.setCloseRanges({1.2, 10.0});
+    ASSERT_EQ(tracker.closeRanges().size(), 2u);
+    tracker.addFrame(a);
+    int near = 0, all = 0;
+    for (std::size_t k = 0; k < set.size(); ++k) {
+        const uint16_t f = tracker.firstFrame()[k];
+        EXPECT_EQ(tracker.firstCloseFrame(1)[k], f);
+        if (tracker.firstCloseFrame(0)[k] != 0) {
+            ++near;
+            EXPECT_EQ(tracker.firstCloseFrame(0)[k], 1);
+            EXPECT_NE(f, 0);
+            // the voxel centre lies within about 0.66 m (sqrt(1.2^2 - 1^2)) of the camera foot
+            const Eigen::Vector3d c = set.centre(set.voxels[k]);
+            EXPECT_LT(std::hypot(c.x() - 0.013, c.y() + 0.007), 0.75);
+        }
+        all += f != 0 ? 1 : 0;
+    }
+    EXPECT_GT(near, 0);
+    EXPECT_LT(near, all);
+}
+
 TEST(HelixSimCoverage, OnlyObservableVoxelsCount) {
     VoxelSet set;
     set.resolution = 0.05;

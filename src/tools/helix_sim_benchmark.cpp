@@ -1105,6 +1105,49 @@ bool writeFirstHit(const std::string& path, const std::vector<uint16_t>& first) 
     return true;
 }
 
+/// `run --first-hit-close`: <stem>.firsthit_close.bin = "HXFHCL01", int32 voxel
+/// count n, int32 K, float32 range[K], then K arrays of n uint16 (order of
+/// voxels.bin): 1 + the step of the first frame that hit the voxel with a return
+/// of range <= range[k], 0 = never. Reads the coverage only.
+bool writeFirstHitClose(const std::string& path, const helix_sim::CoverageTracker& coverage) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const auto& ranges = coverage.closeRanges();
+    const int32_t count = static_cast<int32_t>(coverage.firstFrame().size());
+    const int32_t k = static_cast<int32_t>(ranges.size());
+    out.write("HXFHCL01", 8);
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(reinterpret_cast<const char*>(&k), sizeof(k));
+    for (double r : ranges) {
+        const float f = static_cast<float>(r);
+        out.write(reinterpret_cast<const char*>(&f), sizeof(f));
+    }
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        const std::vector<uint16_t>& a = coverage.firstCloseFrame(i);
+        out.write(reinterpret_cast<const char*>(a.data()), static_cast<std::streamsize>(a.size() * sizeof(uint16_t)));
+    }
+    if (!out) {
+        std::fprintf(stderr, "error: cannot write %s\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+
+/// "1.5:2:2.5" -> {1.5, 2, 2.5}; false for an empty list or a value that is not > 0.
+bool parseRanges(const std::string& text, std::vector<double>& out) {
+    out.clear();
+    std::stringstream ss(text);
+    std::string item;
+    while (std::getline(ss, item, ':')) {
+        char* end = nullptr;
+        const double v = std::strtod(item.c_str(), &end);
+        if (item.empty() || end == item.c_str() || *end != '\0' || !(v > 0.0) || !std::isfinite(v)) {
+            return false;
+        }
+        out.push_back(v);
+    }
+    return !out.empty();
+}
+
 /// After the last frame: write the final map to `path` (nothing for an empty
 /// path) and check the snapshots of `dumps` (may be null). False after
 /// printing the error.
@@ -1604,6 +1647,9 @@ int usageRun() {
         "                         voxels.bin, 1 + the step (step log) of the frame that hit\n"
         "                         it first (0 = never). Reads the coverage only: no result\n"
         "                         changes\n"
+        "  --first-hit-close <r1:r2..>  also write <stem>.firsthit_close.bin: the same per\n"
+        "                         range r_k [m], counting only returns of range <= r_k (close\n"
+        "                         looks). Reads the coverage only: no result changes\n"
         "writes <out>/<scan>_<policy>_<model>_st<k>_s<seed>[_<tag>].steps.jsonl (one line per\n"
         "frame), .cycles.jsonl (one line per planning step) and .json (the result).\n"
         "The behaviour before the protocol amendments A5-A8: --start-panorama 1 --max-steps 30\n"
@@ -1678,6 +1724,8 @@ int runRun(Args& args) {
     std::string dump_error;
     const bool dump_ok = readMapDumpOptions(args, dump_map, dump_every, dump_error);
     const bool first_hit = args.flag("first-hit");
+    const std::string first_hit_close_arg = args.str("first-hit-close");
+    std::vector<double> close_ranges;
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1693,6 +1741,11 @@ int runRun(Args& args) {
     }
     if (!dump_ok || !makeDumpDirectory(dump_map, dump_error)) {
         std::fprintf(stderr, "error: %s\n", dump_error.c_str());
+        return 2;
+    }
+    if (!first_hit_close_arg.empty() && !parseRanges(first_hit_close_arg, close_ranges)) {
+        std::fprintf(stderr, "error: --first-hit-close wants ranges > 0 separated by ':', got \"%s\"\n",
+                     first_hit_close_arg.c_str());
         return 2;
     }
 
@@ -1988,6 +2041,9 @@ int runRun(Args& args) {
 
     Episode episode(config, mapper, scene, voxels, *model, bounds, seed);
     episode.setQualityCheckpoints(qualityCheckpointTimes(config));
+    if (!close_ranges.empty()) {
+        episode.setCloseRanges(close_ranges);
+    }
     const uint64_t policy_seed = episodeSeed(scan, start_index, seed, "policy");
     const uint64_t drift_seed = episodeSeed(scan, start_index, seed, "drift");
     // The shared layers: every method gets the same ones.
@@ -2014,6 +2070,9 @@ int runRun(Args& args) {
         return 1;
     }
     if (first_hit && !writeFirstHit(stem + ".firsthit.bin", episode.coverage().firstFrame())) {
+        return 1;
+    }
+    if (!close_ranges.empty() && !writeFirstHitClose(stem + ".firsthit_close.bin", episode.coverage())) {
         return 1;
     }
 
