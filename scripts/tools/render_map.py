@@ -30,6 +30,10 @@ from matplotlib.colors import ListedColormap
 
 # offroad7 palette, matching scripts/datasets/rellis_offroad.py OFFROAD7_PALETTE.
 CLASS_NAMES = ["water", "object", "paved", "unpaved", "dirt", "grass", "vegetation"]
+# Names as the paper's tables print them (RELLIS-3D's water is the paper's puddle), and the classes a
+# legend shows: unpaved never occurs in RELLIS-3D, so it is left out of every key.
+DISPLAY_NAMES = ["puddle", "object", "paved", "unpaved", "dirt", "grass", "vegetation"]
+LEGEND_CLASSES = [0, 1, 2, 4, 5, 6]
 CLASS_RGB = np.array([
     [0, 0, 255],        # water
     [204, 153, 255],    # object

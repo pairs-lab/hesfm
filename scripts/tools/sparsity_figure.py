@@ -26,11 +26,14 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+# Text in the paper's font: Times-like serif with STIX math, fonts embedded as TrueType.
+plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
+                     "mathtext.fontset": "stix", "pdf.fonttype": 42, "ps.fonttype": 42})
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "benchmark"))
-from render_map import CLASS_RGB, CLASS_NAMES          # noqa: E402
+from render_map import CLASS_RGB, CLASS_NAMES, DISPLAY_NAMES, LEGEND_CLASSES          # noqa: E402
 from camera_view import load_map                       # noqa: E402
 from qualitative_grid import voxel_maps, draw, crop     # noqa: E402
 import rellis_lidar as RL                               # noqa: E402
@@ -115,9 +118,9 @@ def main() -> int:
     fig.subplots_adjust(wspace=0.04, hspace=0.10, left=0.065, right=0.995,
                         top=0.945, bottom=0.095)
     fig.legend(handles=[plt.Line2D([], [], marker="s", ls="", markersize=5,
-                                   color=CLASS_RGB[i], label=CLASS_NAMES[i])
-                        for i in range(len(CLASS_NAMES))],
-               loc="upper center", ncol=7, fontsize=7, frameon=False,
+                                   color=CLASS_RGB[i], label=DISPLAY_NAMES[i])
+                        for i in LEGEND_CLASSES],
+               loc="upper center", ncol=len(LEGEND_CLASSES), fontsize=7, frameon=False,
                bbox_to_anchor=(0.5, 0.075))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight", facecolor="white")

@@ -31,12 +31,15 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+# Text in the paper's font: Times-like serif with STIX math, fonts embedded as TrueType.
+plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
+                     "mathtext.fontset": "stix", "pdf.fonttype": 42, "ps.fonttype": 42})
 from matplotlib.colors import LinearSegmentedColormap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "benchmark"))
-from render_map import CLASS_RGB, CLASS_NAMES                    # noqa: E402
+from render_map import CLASS_RGB, CLASS_NAMES, DISPLAY_NAMES, LEGEND_CLASSES                    # noqa: E402
 from qualitative_grid import voxel_maps, miou_on, crop, draw, rgb_for   # noqa: E402
 
 COST_CMAP = LinearSegmentedColormap.from_list(
@@ -79,7 +82,7 @@ def draw_scalar(ax, d, key, box, mvox, cmap, lo, hi, fill_cells=2, grey_neg=Fals
 
 
 def score_box(ax, v, bold=False):
-    ax.text(0.04, 0.04, f"{v:.2f}", transform=ax.transAxes, fontsize=7,
+    ax.text(0.04, 0.04, f"{100 * v:.1f}", transform=ax.transAxes, fontsize=7,
             ha="left", va="bottom", fontweight="bold" if bold else "normal",
             bbox=dict(fc="white", ec="0.55", lw=0.4, pad=1.3, alpha=0.93))
 
@@ -179,12 +182,14 @@ def main() -> int:
         draw_scalar(A[5], o, "nav", box, a.mvox, COST_CMAP, 0, 100, a.fill_cells, True)
     else:
         A[5].axis("off")
-    for axx, t in zip(A, ["(a) camera", "(b) ground truth", f"(c) {il}",
-                          "(d) HESFM (ours)", "(e) HESFM vacuity",
-                          "(f) HESFM costmap"]):
-        axx.set_title(t, fontsize=6.6, fontweight="bold", pad=1.8)
-    fig.text(0.5, 0.013, "one evidential Dirichlet, pixel to plan",
-             ha="center", fontsize=6.2, style="italic", color="0.25")
+    for axx, t in zip(A, ["(a) camera", "(b) reference", f"(c) {il}",
+                          "(d) HESFM (ours)", "(e) vacuity", "(f) costmap"]):
+        axx.set_title(t, fontsize=6.8, pad=1.8)
+    # one-line class key in the names the paper's tables use
+    fig.legend(handles=[plt.Line2D([], [], marker="s", ls="", markersize=4, color=CLASS_RGB[i],
+                                   label=DISPLAY_NAMES[i]) for i in LEGEND_CLASSES],
+               loc="lower center", ncol=len(LEGEND_CLASSES), fontsize=6.2, frameon=False,
+               bbox_to_anchor=(0.5, -0.01), handletextpad=0.2, columnspacing=0.9)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight", facecolor="white")
     print(f"-> {a.out}   (window margin {marg:+.3f} over {il})")
