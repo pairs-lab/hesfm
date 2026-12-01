@@ -23,6 +23,10 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+# Text in the paper's font (Times-like serif, STIX math) and fonts embedded as TrueType:
+# the default DejaVu Type 3 fonts fail the IEEE PDF check.
+plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
+                     "mathtext.fontset": "stix", "pdf.fonttype": 42, "ps.fonttype": 42})
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -32,7 +36,7 @@ POOL = os.path.join(HERE, "..", "benchmark", "pool_folds.py")
 STRIDES = ((1, 100), (2, 50), (4, 25), (10, 10), (20, 5))
 # Okabe-Ito, colourblind safe; distinct colour AND marker AND dash per series
 STYLE = [("#0072B2", "o", "-"), ("#D55E00", "s", "--"),
-         ("#009E73", "^", "-."), ("#CC79A7", "D", ":")]
+         ("#009E73", "^", "-."), ("#CC79A7", "D", ":"), ("#E69F00", "v", (0, (5, 1)))]
 
 
 def pooled(paths):
@@ -85,8 +89,8 @@ def main() -> int:
         print("no complete series", file=sys.stderr); return 1
 
     fig, axes = plt.subplots(1, 3, figsize=(7.1, 2.35))
-    panels = [("Acc $\\uparrow$ (\\%)", 2), ("mIoU $\\uparrow$ (\\%)", 1),
-              ("Brier $\\downarrow$ (\\%)", 3)]
+    panels = [("Acc $\\uparrow$ (%)", 2), ("mIoU $\\uparrow$ (%)", 1),
+              ("Brier $\\downarrow$ (%)", 3)]
     for ax, (ylab, col) in zip(axes, panels):
         for i, (lab, pts) in enumerate(series):
             c, mk, ls = STYLE[i % len(STYLE)]
@@ -96,14 +100,13 @@ def main() -> int:
                     lw=2.2 if last else 1.4, label=lab, zorder=3 if last else 2)
         ax.set_xscale("log"); ax.set_xticks([5, 10, 25, 50, 100])
         ax.set_xticklabels(["5", "10", "25", "50", "100"])
-        ax.set_ylabel(ylab, fontsize=8, fontweight="bold")
+        ax.set_ylabel(ylab, fontsize=8)
         ax.tick_params(labelsize=7)
         ax.grid(True, color="#CFCFCF", lw=0.5); ax.set_axisbelow(True)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax.axvline(20, color="0.45", ls=":", lw=0.9, zorder=1)
-    axes[1].set_xlabel("mapping data availability (\\%)", fontsize=8,
-                       fontweight="bold")
+    axes[1].set_xlabel("mapping data availability (%)", fontsize=8)
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(h, l, loc="lower center", ncol=len(series), fontsize=7.5,
                frameon=False, bbox_to_anchor=(0.5, -0.03))

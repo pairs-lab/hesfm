@@ -130,15 +130,18 @@ def kernel_signature(path: str) -> str:
         m = re.search(rf'"{k}":\s*("?\w+"?)', cfg)
         return m.group(1).strip('"') if m else d
     gate, iso, fa = g("anisotropy_gate", "absent"), g("force_isotropic"), g("use_fa_gating")
-    if iso == "true" or gate == "none":
-        shape = "isotropic"
-    elif fa == "false":
-        shape = "raw-ellipsoid"
-    elif gate == "planar":
-        shape = "planar-gated"
+    # AdaptiveKernel::kernelCovariance() reads only use_fa_gating, so that alone sets the
+    # kernel's SHAPE. anisotropy_gate and force_isotropic reach only gatedCovariance(),
+    # i.e. the covariance the length scale is computed from. Labelling gate=none as
+    # "isotropic" described a kernel the map never evaluated.
+    shape = "raw-ellipsoid" if fa == "false" else "FA-gated"
+    if fa == "false":
+        reach = "raw"
+    elif iso == "true" or gate == "none":
+        reach = "sphere"
     else:
-        shape = "FA-gated"
-    return f"{shape} (gate={gate}, force_iso={iso}, fa={fa})"
+        reach = gate
+    return f"{shape} shape, length scale from {reach} (gate={gate}, force_iso={iso}, fa={fa})"
 
 
 def check_consistent(label: str, paths, expect: str = None) -> str:
