@@ -77,8 +77,8 @@ def main() -> int:
     for e in a.extra:
         lab, tpl = e.split("=", 1)
         extras.append((lab, tpl))
-    cols = ["RGB", "Ground truth"] + [l for l, _ in extras] + \
-           ["HESFM (ours)", "HESFM vacuity"]
+    cols = ["camera", "reference"] + [l for l, _ in extras] + \
+           ["HESFM (ours)", "vacuity"]
     rows = []
 
     for k in seqs:
@@ -132,7 +132,10 @@ def main() -> int:
     if not rows:
         print("nothing to draw", file=sys.stderr); return 1
     nc_, nr = len(cols), len(rows)
-    fig, axes = plt.subplots(nr, nc_, figsize=(2.1 * nc_, 1.45 * nr), squeeze=False)
+    # size each row to the panels' own aspect so no image is letterboxed into dead space
+    h0, w0 = rows[0]["ours"].shape[:2]
+    asp = (h0 * (1.0 - a.crop_top)) / w0
+    fig, axes = plt.subplots(nr, nc_, figsize=(2.1 * nc_, (2.1 * asp + 0.16) * nr), squeeze=False)
     for r, row in enumerate(rows):
         panels = [row["rgb"], row["gt"]] + [im for _l, im in row["ex"]] + \
                  [row["ours"], row["vac"]]
