@@ -51,6 +51,48 @@ def agreement(img_a: np.ndarray, img_b: np.ndarray) -> float:
     return float(same.sum() / both.sum())
 
 
+def vtk_row(a, k, idx, calib, imgs, gtm, maps, ours) -> dict:
+    """One row from true cubes rendered at the camera pose (render_voxels3d.render_camera), blended
+    over the undistorted photo; uncovered pixels keep the photo. The box marks the window where our
+    map and the first rival disagree most with EACH OTHER, a rule that does not look at the reference."""
+    import cv2
+    import render_voxels3d as R3
+    im = cv2.cvtColor(cv2.imread(imgs[min(idx, len(imgs) - 1)]), cv2.COLOR_BGR2RGB)
+    und = cv2.undistort(im, calib.K, RL.DIST_COEFF)
+    W, H = 960, 600
+    base = cv2.resize(und, (W, H), interpolation=cv2.INTER_AREA).astype(float)
+    T_wc = calib.T_lidar_cam @ np.linalg.inv(calib.T_lidar_world(idx, 0))
+
+    def layer(m, colors):
+        img, mask = R3.render_camera(m["xyz"], colors, calib.K, T_wc, size=(W, H),
+                                     img_size=(calib.img_w, calib.img_h), mvox=a.mvox, max_range=60.0,
+                                     ambient=1.0, diffuse=0.0)     # flat class colours, as in the legend
+        out = base.copy()
+        out[mask] = (1 - a.alpha) * base[mask] + a.alpha * img[mask]
+        return out.astype(np.uint8), img, mask
+
+    sem = lambda m: CLASS_RGB[np.clip(m["label"], 0, len(CLASS_RGB) - 1)]
+    g = layer(gtm, sem(gtm))
+    ex = [(l, layer(m, sem(m))) for l, m in maps]
+    o = layer(ours, sem(ours))
+    hi = float(np.percentile(ours["vac"], 99))
+    v = layer(ours, plt.get_cmap("viridis")(np.clip(ours["vac"] / max(hi, 1e-9), 0, 1))[:, :3])
+    y_lo = int(a.crop_top * H)
+    box = None
+    if ex:
+        r_img, r_mask = ex[0][1][1], ex[0][1][2]
+        diff = (o[2] & r_mask & np.any(o[1] != r_img, axis=2))[y_lo:]
+        hh, ww = diff.shape
+        bw, bh = int(0.24 * ww), int(0.34 * hh)
+        S = np.pad(diff.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        tot = S[bh:, bw:] - S[:-bh, bw:] - S[bh:, :-bw] + S[:-bh, :-bw]
+        y0, x0 = np.unravel_index(int(np.argmax(tot)), tot.shape)
+        box = (int(x0), int(y0), bw, bh)
+    crop = lambda t: t[0][y_lo:]
+    return dict(k=k, idx=idx, rgb=base.astype(np.uint8)[y_lo:], gt=crop(g), ex=[(l, crop(t)) for l, t in ex],
+                ours=crop(o), vac=crop(v), box=box, s_ours=float("nan"), s_rival=float("nan"), cropped=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seqs", default="0,1,2,3,4")
@@ -70,6 +112,12 @@ def main() -> int:
                     help="drop this fraction of the image height: it is sky, which "
                          "no ground map can fill and which only adds white")
     ap.add_argument("--dpi", type=int, default=220)
+    ap.add_argument("--renderer", choices=["vtk", "paint"], default="vtk",
+                    help="vtk: true cubes from the camera pose blended over the undistorted photo; "
+                         "paint: the earlier painter's-order squares on white")
+    ap.add_argument("--frames", default="",
+                    help="SEQ:INDEX,... reuse frames chosen by an earlier run of the same rule")
+    ap.add_argument("--alpha", type=float, default=0.72, help="overlay opacity in vtk mode")
     a = ap.parse_args()
 
     seqs = [int(x) for x in a.seqs.split(",")]
@@ -95,6 +143,12 @@ def main() -> int:
 
         imgs = sorted(glob.glob(os.path.join(seq_dir, "pylon_camera_node", "*.jpg")))
         n = min(len(imgs), len(calib.poses))
+        fixed = dict(tuple(int(t) for t in kv.split(":")) for kv in a.frames.split(",") if kv)
+        if k in fixed:
+            rows.append(vtk_row(a, k, fixed[k], calib, imgs, gtm, maps, ours) if a.renderer == "vtk"
+                        else None)
+            print(f"seq 0000{k}: frame {fixed[k]} (reused)", flush=True)
+            continue
         cand = np.linspace(int(0.1 * n), int(0.9 * n), a.candidates).astype(int)
         print(f"seq 0000{k}: scoring {len(cand)} frames", flush=True)
         scored = []
@@ -133,8 +187,9 @@ def main() -> int:
         print("nothing to draw", file=sys.stderr); return 1
     nc_, nr = len(cols), len(rows)
     # size each row to the panels' own aspect so no image is letterboxed into dead space
+    rows = [r for r in rows if r is not None]
     h0, w0 = rows[0]["ours"].shape[:2]
-    asp = (h0 * (1.0 - a.crop_top)) / w0
+    asp = (h0 if rows[0].get("cropped") else h0 * (1.0 - a.crop_top)) / w0
     fig, axes = plt.subplots(nr, nc_, figsize=(2.1 * nc_, (2.1 * asp + 0.16) * nr), squeeze=False)
     for r, row in enumerate(rows):
         panels = [row["rgb"], row["gt"]] + [im for _l, im in row["ex"]] + \
@@ -143,7 +198,13 @@ def main() -> int:
             ax = axes[r][c]
             if im is not None:
                 h = im.shape[0]
-                ax.imshow(im[int(a.crop_top * h):], interpolation="nearest")
+                ax.imshow(im if row.get("cropped") else im[int(a.crop_top * h):], interpolation="nearest")
+                # the same box on reference, rival(s) and ours (not on the photo or the vacuity)
+                if row.get("box") and 1 <= c <= len(panels) - 2:
+                    from matplotlib.patches import Rectangle
+                    x0, y0, bw, bh = row["box"]
+                    ax.add_patch(Rectangle((x0, y0), bw, bh, fill=False, ec="white", lw=1.1))
+                    ax.add_patch(Rectangle((x0, y0), bw, bh, fill=False, ec="black", lw=0.4, ls=(0, (2, 2))))
             ax.set_xticks([]); ax.set_yticks([])
             for sp in ax.spines.values():
                 sp.set_edgecolor("black"); sp.set_linewidth(0.5)
@@ -159,6 +220,13 @@ def main() -> int:
                         for i in LEGEND_CLASSES],
                loc="upper center", ncol=len(LEGEND_CLASSES), fontsize=7, frameon=False,
                bbox_to_anchor=(0.5, 0.045))
+    if a.renderer == "vtk":
+        # how to read the vacuity column: one viridis bar, low to high
+        cax = fig.add_axes([0.80, 0.022, 0.12, 0.012])
+        cax.imshow(np.linspace(0, 1, 256)[None, :], aspect="auto", cmap="viridis")
+        cax.set_xticks([]); cax.set_yticks([])
+        cax.text(-0.04, 0.5, "low", transform=cax.transAxes, ha="right", va="center", fontsize=7)
+        cax.text(1.04, 0.5, "high vacuity", transform=cax.transAxes, ha="left", va="center", fontsize=7)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight", facecolor="white")
     print(f"-> {a.out}")

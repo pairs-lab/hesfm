@@ -117,6 +117,11 @@ def main() -> int:
         ax[r][0].set_ylabel(f"{row['avail']}% of frames", fontsize=7.5, labelpad=2)
     for c, t in enumerate(cols):
         ax[0][c].set_title(t, fontsize=7.5, pad=2)
+    # one scale bar, in the first panel only (panels are in metres via the imshow extent)
+    x0b, y0b = box[0] + 1.2, box[2] + 1.4
+    ax[0][0].plot([x0b, x0b + 5.0], [y0b, y0b], color="black", lw=1.6, solid_capstyle="butt")
+    ax[0][0].text(x0b + 2.5, y0b + 0.6, "5 m", ha="center", va="bottom", fontsize=6.5,
+                  bbox=dict(boxstyle="square,pad=0.1", fc="white", ec="none", alpha=0.8))
     fig.subplots_adjust(wspace=0.04, hspace=0.16, left=0.06, right=0.995,
                         top=0.95, bottom=0.11)
     fig.legend(handles=[plt.Line2D([], [], marker="s", ls="", markersize=4,

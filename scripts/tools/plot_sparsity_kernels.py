@@ -30,13 +30,16 @@ plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Tim
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from plot_sparsity import kernel_signature, check_consistent      # noqa: E402
+from plot_sparsity import kernel_signature, check_consistent, pool_ctl      # noqa: E402
+PROTOCOL_CLASSES = [0, 1, 2, 4, 5, 6]     # water, object, paved, dirt, grass, vegetation (protocol mIoU set)
 
 POOL = os.path.join(HERE, "..", "benchmark", "pool_folds.py")
 STRIDES = ((1, 100), (2, 50), (4, 25), (10, 10), (20, 5))
-# Okabe-Ito, colourblind safe; distinct colour AND marker AND dash per series
-STYLE = [("#0072B2", "o", "-"), ("#D55E00", "s", "--"),
-         ("#009E73", "^", "-."), ("#CC79A7", "D", ":"), ("#E69F00", "v", (0, (5, 1)))]
+# Okabe-Ito, colourblind safe; distinct colour AND marker AND dash per series. Ours keeps the
+# vermilion it has in every figure and the video, solid and heavier; baselines take the rest.
+OURS_STYLE = ("#D55E00", "o", "-")
+STYLE = [("#0072B2", "s", "--"), ("#009E73", "^", "-."), ("#CC79A7", "D", ":"),
+         ("#E69F00", "v", (0, (5, 1)))]
 
 
 def pooled(paths):
@@ -77,6 +80,14 @@ def main() -> int:
             if not all(os.path.exists(p) for p in paths):
                 print(f"  {lab}: stride {s} incomplete, skipped", file=sys.stderr)
                 continue
+            if prefix == "ctl":
+                # no-kernel voxel-majority control: its own record format, pooled by the same
+                # sum-then-divide estimator (plot_sparsity.pool_ctl); no probabilities, so no Brier
+                r = pool_ctl(paths, PROTOCOL_CLASSES, "voxel-control")
+                if r:
+                    pts.append((avail, r["miou"], r["acc"], float("nan")))
+                sig = "no kernel (voxel-majority control)"
+                continue
             sig = check_consistent(f"{lab} @ {avail}%", paths, expect or None)
             r = pooled(paths)
             if r:
@@ -93,11 +104,12 @@ def main() -> int:
               ("Brier $\\downarrow$ (%)", 3)]
     for ax, (ylab, col) in zip(axes, panels):
         for i, (lab, pts) in enumerate(series):
-            c, mk, ls = STYLE[i % len(STYLE)]
+            ours = lab.startswith("HESFM")
+            control = lab.lower().startswith("no-kernel")
+            c, mk, ls = OURS_STYLE if ours else (("#000000", "x", (0, (4, 2))) if control else STYLE[i % len(STYLE)])
             x = [p[0] for p in pts]; y = [p[col] for p in pts]
-            last = (i == len(series) - 1)
-            ax.plot(x, y, ls, color=c, marker=mk, ms=4,
-                    lw=2.2 if last else 1.4, label=lab, zorder=3 if last else 2)
+            ax.plot(x, y, linestyle=ls, color=c, marker=mk, ms=4.5 if ours else 3.5,
+                    lw=2.2 if ours else 1.2, label=lab, zorder=3 if ours else 2)
         ax.set_xscale("log"); ax.set_xticks([5, 10, 25, 50, 100])
         ax.set_xticklabels(["5", "10", "25", "50", "100"])
         ax.set_ylabel(ylab, fontsize=8)
@@ -108,9 +120,10 @@ def main() -> int:
         ax.axvline(20, color="0.45", ls=":", lw=0.9, zorder=1)
     axes[1].set_xlabel("mapping data availability (%)", fontsize=8)
     h, l = axes[0].get_legend_handles_labels()
-    fig.legend(h, l, loc="lower center", ncol=len(series), fontsize=7.5,
-               frameon=False, bbox_to_anchor=(0.5, -0.03))
-    fig.tight_layout(rect=(0, 0.10, 1, 1))
+    # one shared legend row above the panels (venue norm), baselines first and ours last
+    fig.legend(h, l, loc="upper center", ncol=len(series), fontsize=7.5,
+               frameon=False, bbox_to_anchor=(0.5, 1.0), handlelength=2.4, columnspacing=1.2)
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     for ext in ("pdf", "png"):
         fig.savefig(f"{a.out}.{ext}", dpi=300, bbox_inches="tight", facecolor="white")

@@ -457,6 +457,8 @@ struct Options {
     std::string out_path;
     std::string dump_sources;   // --dump-sources: per-source uncertainty histogram
     std::string dump_shapes;    // --dump-shapes: Westin shape decomposition of primitives
+    std::string dump_prims;     // --dump-primitives: primitives and points of one frame (figures)
+    int dump_prims_frame = -1;  // --dump-primitives-frame: source frame index to dump
     std::string dump_dir;
     std::string print_frame;        // debug: dump one .hbf and exit
     int bin_size = -1;              // -1: YAML benchmark.bin_frames, else 30
@@ -513,6 +515,8 @@ void printUsage() {
         "                            f_trav,f_obs,nav_cost)\n"
         "  --dump-sources <file>     write the four per-source uncertainty distributions as JSON\n"
         "                            (measures the DST product collapse from the mapper's own values)\n"
+        "  --dump-primitives <csv> --dump-primitives-frame N\n"
+        "                            write the primitives and points of source frame N (figures)\n"
         "  --print-frame <file.hbf>  debug: print the header, per-point sample and checksums of one frame, then exit\n"
         "  --quiet                   only print the summary table\n"
         "  --help\n"
@@ -549,6 +553,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
         else if (a == "--out") { if (!(v = need(i, "--out"))) return false; o.out_path = v; }
         else if (a == "--dump-sources") { if (!(v = need(i, "--dump-sources"))) return false; o.dump_sources = v; }
         else if (a == "--dump-shapes") { if (!(v = need(i, "--dump-shapes"))) return false; o.dump_shapes = v; }
+        else if (a == "--dump-primitives") { if (!(v = need(i, "--dump-primitives"))) return false; o.dump_prims = v; }
+        else if (a == "--dump-primitives-frame") { if (!(v = need(i, "--dump-primitives-frame"))) return false; o.dump_prims_frame = std::atoi(v); }
         else if (a == "--bin-size") { if (!(v = need(i, "--bin-size"))) return false; o.bin_size = std::atoi(v); }
         else if (a == "--reset-per-bin") { o.reset_per_bin = 1; }
         else if (a == "--accumulate") { o.reset_per_bin = 0; }
@@ -2033,6 +2039,26 @@ int main(int argc, char** argv) {
 
             double t0 = now_ms();
             int n_prims = processFrame(*pipeline, pts, origin, drop_top_pct, class_partitioned, pstate);
+            if (!opt.dump_prims.empty() && static_cast<int>(fr.index) == opt.dump_prims_frame) {
+                // Read-only figure dump: the primitives this frame built (before the uncertainty
+                // gate) and the labelled points they came from. Changes nothing in the run.
+                std::ofstream gp(opt.dump_prims);
+                gp << "id,cx,cy,cz,cxx,cxy,cxz,cyy,cyz,czz,class,uncertainty,conflict,fa\n";
+                for (const auto& g : pstate.last) {
+                    const auto& C3 = g.covariance;
+                    gp << g.id << ',' << g.centroid.x() << ',' << g.centroid.y() << ',' << g.centroid.z() << ','
+                       << C3(0,0) << ',' << C3(0,1) << ',' << C3(0,2) << ',' << C3(1,1) << ',' << C3(1,2) << ','
+                       << C3(2,2) << ',' << g.semantic_class << ',' << g.uncertainty << ',' << g.conflict << ','
+                       << g.fractional_anisotropy << '\n';
+                }
+                std::ofstream gq(opt.dump_prims + ".points.csv");
+                gq << "x,y,z,class,u_total\n";
+                for (const auto& q : pts)
+                    gq << q.position.x() << ',' << q.position.y() << ',' << q.position.z() << ','
+                       << q.semantic_class << ',' << q.uncertainty_total << '\n';
+                std::fprintf(stderr, "dumped %zu primitives and %zu points of frame %d\n",
+                             pstate.last.size(), pts.size(), opt.dump_prims_frame);
+            }
             double dt = now_ms() - t0;
             bs.process_ms_total += dt;
             bs.process_ms_max = std::max(bs.process_ms_max, dt);
