@@ -49,7 +49,8 @@ def main() -> int:
     ap.add_argument("--mvox", type=float, default=0.2)
     ap.add_argument("--win", type=float, default=25.0)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--dpi", type=int, default=240)
+    ap.add_argument("--dpi", type=int, default=450)
+    ap.add_argument("--width-in", type=float, default=3.5, help="printed width: one IEEE column")
     a = ap.parse_args()
 
     k = a.seq
@@ -103,25 +104,26 @@ def main() -> int:
     rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB) if im is not None else None
 
     cols = ["reference", "no-kernel control", "HESFM (ours)"]
-    fig, ax = plt.subplots(2, 3, figsize=(6.6, 4.5))
+    # drawn at its printed width, so the text prints at the sizes set here
+    fig, ax = plt.subplots(2, 3, figsize=(a.width_in, 0.80 * a.width_in))
     for r, row in enumerate(rows):
         for c, (m, fill) in enumerate(((row["gt"], None), (row["ctl"], row["fc"]),
                                        (row["ours"], row["fo"]))):
             A = ax[r][c]
             draw(A, m, "semantic", box, a.mvox, fill_cells=0)
             if fill is not None:
-                A.set_xlabel(f"{fill:.0f}% filled", fontsize=8, labelpad=1.5,
+                A.set_xlabel(f"{fill:.0f}% filled", fontsize=7, labelpad=1.0,
                              fontweight="bold" if c == 2 else "normal")
-        ax[r][0].set_ylabel(f"{row['avail']}% of frames", fontsize=9)
+        ax[r][0].set_ylabel(f"{row['avail']}% of frames", fontsize=7.5, labelpad=2)
     for c, t in enumerate(cols):
-        ax[0][c].set_title(t, fontsize=8.5, pad=2)
-    fig.subplots_adjust(wspace=0.04, hspace=0.10, left=0.065, right=0.995,
-                        top=0.945, bottom=0.095)
-    fig.legend(handles=[plt.Line2D([], [], marker="s", ls="", markersize=5,
+        ax[0][c].set_title(t, fontsize=7.5, pad=2)
+    fig.subplots_adjust(wspace=0.04, hspace=0.16, left=0.06, right=0.995,
+                        top=0.95, bottom=0.11)
+    fig.legend(handles=[plt.Line2D([], [], marker="s", ls="", markersize=4,
                                    color=CLASS_RGB[i], label=DISPLAY_NAMES[i])
                         for i in LEGEND_CLASSES],
-               loc="upper center", ncol=len(LEGEND_CLASSES), fontsize=7, frameon=False,
-               bbox_to_anchor=(0.5, 0.075))
+               loc="upper center", ncol=len(LEGEND_CLASSES), fontsize=6.5, frameon=False,
+               handletextpad=0.1, columnspacing=0.9, bbox_to_anchor=(0.5, 0.075))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     fig.savefig(a.out, dpi=a.dpi, bbox_inches="tight", facecolor="white")
     print(f"-> {a.out}")
