@@ -426,8 +426,16 @@ cap the path flown to it (`Goal::max_path`). External policies link the benchmar
 every lattice viewpoint and recomputes only those whose view the frames since the last plan can have
 changed; the lattice is scored in parallel (`OMP_NUM_THREADS`) and merged in a fixed order. The
 decisions are identical to the full computation (`--set helix.lattice_cache_check=true` recomputes and
-compares every reused value). For HELIX-T without the landmark tiers (`abl_p3p4`), the median planning
-time per cycle in the largest furnished world fell from 51.8 s (1 thread) to 1.8 s (cache, 4 threads).
+compares every reused value). A bit mask of the known free voxels, always on, speeds up every ray and is
+exact as well. Median planning time per cycle of HELIX-T without the landmark tiers (`abl_p3p4`) on an
+Intel i7-13700KF:
+
+| Scene | Direct ray casting | + bit mask | + cache | + cache, 4 threads |
+|---|---|---|---|---|
+| ScanNet room, 13 m² | 0.66 s | 0.16 s | 0.13 s | 0.05 s |
+| Generated corridor building, 171 m² | 21.35 s | 2.39 s | 1.36 s | 0.37 s |
+| Generated ring building, 245 m² | 30.25 s | 3.08 s | 1.09 s | 0.37 s |
+| Furnished world `level_hard`, 247 m² | 31.96 s | 3.16 s | 1.23 s | 0.42 s |
 
 **Multi-room buildings.** `scripts/tools/gazebo_world_gen.py` draws furnished buildings from a seed:
 `corridor` (3-6 rooms on a straight corridor) and `ring` (6-8 rooms around a loop), 1.5-2.2 m
