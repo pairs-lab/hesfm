@@ -381,6 +381,7 @@ Episode::Episode(const SimConfig& config, const MapperSettings& mapper, const Sc
       mapper_(mapper, bounds),
       coverage_(voxels),
       coverage_no_zero_path_(voxels),
+      map_coverage_(voxels),
       snapshot_(mapper.config.map.resolution),
       noise_seed_(noise_seed) {}
 
@@ -503,6 +504,7 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     // ---- mapper ----
     const InsertStats inserted = mapper_.insert(mapper_frame_);
     rec.ms_mapper = inserted.ms;
+    const std::size_t earlier_changes = changes_.map_cells.size();
     // What a caching planner must recompute (PolicyInput::changes): this
     // frame (the free-space layer fuses it below) and the cells the mapper
     // changed.
@@ -559,7 +561,15 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
         coverage_no_zero_path_.addFrame(frame_);
     }
     rec.c_s_no_zero_path = coverage_no_zero_path_.coverage();
-    const MapCoverage mc = measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()));
+    const MapQuery query = semanticMapVacuityQuery(mapper_.map());
+    if (mapper_.latticeAligned() && !mapper_.mayHavePruned() &&
+        std::fabs(voxels_.resolution - mapper_.settings().config.map.resolution) < 1e-12) {
+        const Eigen::Vector3d* cells = changes_.map_cells.data();
+        map_coverage_.update(query, cells + earlier_changes, cells + changes_.map_cells.size());
+    } else {
+        map_coverage_.reset(query);
+    }
+    const MapCoverage mc = map_coverage_.coverage();
     rec.c_m = mc.coverage;
     rec.k = mc.mean_vacuity;
     rec.mean_observed_vacuity = mc.mean_observed_vacuity;
@@ -704,10 +714,10 @@ EpisodeResult Episode::finish() {
     }
     r.lethal_cells = snapshot_.num_lethal;
     r.free_cells = snapshot_.num_free;
-    const MapCoverage via_map = measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()));
+    const MapCoverage via_map = measureMapCoverage(voxels_, semanticMapVacuityQuery(mapper_.map()));
     const MapCoverage via_view = measureMapCoverage(voxels_, snapshotQuery(snapshot_));
     const MapCoverage labelled =
-        measureMapCoverage(voxels_, semanticMapQuery(mapper_.map()), true);
+        measureMapCoverage(voxels_, semanticMapVacuityQuery(mapper_.map()), true);
     r.c_m_labelled = labelled.coverage;
     r.k_labelled = labelled.mean_vacuity;
     r.num_observable_labelled = labelled.num_voxels;

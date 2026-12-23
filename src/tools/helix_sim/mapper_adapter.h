@@ -50,6 +50,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -161,6 +162,12 @@ struct MapSnapshot {
     long long num_obs_sum = 0;
     long long mapper_obs_max = 0;
     long long mapper_obs_sum = 0;
+
+    /// Written by MapperAdapter::snapshot(): the adapter that filled this
+    /// copy last, the number of that call, and the cells it had to write.
+    uint64_t adapter_id = 0;
+    uint64_t adapter_call = 0;
+    std::size_t cells_written = 0;
 };
 
 /// MapSnapshot::ClassTop3 of a class probability vector.
@@ -174,9 +181,14 @@ std::string observationCountJson(const MapSnapshot& snapshot);
 /// Map access for the metrics through the planner view (float precision).
 MapQuery snapshotQuery(const MapSnapshot& snapshot);
 
-/// Map access for the metrics through SemanticMap::getCell, the way
+/// Map access for the metrics through the map's own cells, the way
 /// hesfm_benchmark evaluates a query point.
 MapQuery semanticMapQuery(const hesfm::SemanticMap& map);
+
+/// semanticMapQuery() without the class and its confidence (left at the
+/// defaults of CellSample): enough for measureMapCoverage(), which asks for
+/// every observable voxel after every frame.
+MapQuery semanticMapVacuityQuery(const hesfm::SemanticMap& map);
 
 /// Write the map as hesfm_benchmark --dump-map does (one CSV row per observed
 /// cell: x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost), rows sorted.
@@ -207,8 +219,12 @@ public:
     /// update touched gets one more frame in its observation count.
     InsertStats insert(const MapperFrame& frame);
 
-    /// Build the planner view of the current map (cells in sorted key order).
-    void snapshot(MapSnapshot& out) const;
+    /// Build the planner view of the current map. If @p out still holds the
+    /// adapter's previous snapshot, only the cells changed since then are
+    /// written; the result is the one of a new snapshot in every value (the
+    /// iteration order of its hash tables may differ). The caller must not
+    /// change @p out between two calls.
+    void snapshot(MapSnapshot& out);
 
     /// Frames that updated the cell with this view key (0: never).
     uint16_t frameCount(const MapSnapshot::Key& key) const;
@@ -218,7 +234,6 @@ public:
     uint32_t viewMask(const MapSnapshot::Key& key) const;
 
     const hesfm::SemanticMap& map() const;
-    hesfm::HESFMPipeline& pipeline() { return *pipeline_; }
 
     /// Append the centres of the cells the updates changed since the last
     /// call (the map's dirty set, the cells whose frame count and view mask
@@ -227,6 +242,9 @@ public:
     /// True if an update may have removed cells (the map is at its max_cells
     /// limit, where SemanticMap::update prunes): changes outside the dirty set.
     bool mayHavePruned() const;
+    /// True if the map cells are the voxels floor(coordinate / resolution)
+    /// (the map origin lies on that lattice, as startCentredBounds() puts it).
+    bool latticeAligned() const { return aligned_; }
 
     /// SemanticMap::getNumCells(), the count hesfm_benchmark reports.
     std::size_t numCells() const;
@@ -240,6 +258,13 @@ public:
                             std::vector<hesfm::SemanticPoint>& points, hesfm::Vector3d& origin);
 
 private:
+    /// One map cell of the last snapshot, for the sums over all cells.
+    struct CellRecord {
+        uint64_t packed = 0;  ///< the view key as one number: the sort key
+        long long mapper_updates = 0;  ///< CellState::observation_count
+        hesfm::HelixCell cell;
+    };
+
     MapperSettings settings_;
     MapBounds bounds_;
     std::unique_ptr<hesfm::HESFMPipeline> pipeline_;
@@ -254,6 +279,14 @@ private:
     std::unordered_map<MapSnapshot::Key, uint32_t, MapSnapshot::KeyHash> view_masks_;
     /// Centres of the cells changed since the last takeChangedCells().
     std::vector<Eigen::Vector3d> changed_cells_;
+
+    // The last snapshot: its cells in sorted key order, the keys changed
+    // since then, and the two numbers that mark the copy it went to.
+    std::vector<CellRecord> records_;
+    std::unordered_set<MapSnapshot::Key, MapSnapshot::KeyHash> changed_keys_;
+    uint64_t id_ = 0;
+    uint64_t snapshot_calls_ = 0;
+    bool aligned_ = false;  ///< without it every snapshot is built anew
 };
 
 }  // namespace helix_sim

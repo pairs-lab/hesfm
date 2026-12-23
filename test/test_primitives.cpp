@@ -9,8 +9,10 @@
 #include <ros/ros.h>
 #include "hesfm/gaussian_primitives.h"
 #include "hesfm/types.h"
-#include <set>
 #include <cmath>
+#include <limits>
+#include <random>
+#include <set>
 
 using namespace hesfm;
 
@@ -556,6 +558,108 @@ TEST_F(PrimitivesTest, MergePrimitives) {
     EXPECT_EQ(merged.semantic_class, 1);
 }
 
+
+namespace {
+
+/// K-Means++ and K-Means as defined, every distance computed in every round.
+std::vector<int> plainKMeans(const std::vector<SemanticPoint>& points, int k, const PrimitiveConfig& cfg,
+                             std::vector<Vector3d>& centroids) {
+    std::mt19937 rng(static_cast<std::mt19937::result_type>(static_cast<uint64_t>(cfg.random_seed)));
+    const int n = static_cast<int>(points.size());
+    std::vector<double> weights(n), factor(n);
+    for (int i = 0; i < n; ++i) {
+        weights[i] = 1.0 / (points[i].uncertainty_total + 0.1);
+        factor[i] = 1.0 + cfg.uncertainty_weight_lambda * points[i].uncertainty_total;
+    }
+    centroids.clear();
+    std::discrete_distribution<size_t> first(weights.begin(), weights.end());
+    centroids.push_back(points[first(rng)].position);
+    while (static_cast<int>(centroids.size()) < k) {
+        std::vector<double> nearest(n, std::numeric_limits<double>::max());
+        for (int i = 0; i < n; ++i) {
+            for (const auto& c : centroids) {
+                nearest[i] = std::min(nearest[i], (points[i].position - c).squaredNorm() * factor[i]);
+            }
+        }
+        std::discrete_distribution<size_t> next(nearest.begin(), nearest.end());
+        centroids.push_back(points[next(rng)].position);
+    }
+    std::vector<int> assigned(n, 0);
+    for (int iter = 0; iter < cfg.kmeans_max_iter; ++iter) {
+        for (int i = 0; i < n; ++i) {
+            double best = std::numeric_limits<double>::max();
+            for (int c = 0; c < k; ++c) {
+                const double d = (points[i].position - centroids[c]).squaredNorm() * factor[i];
+                if (d < best) { best = d; assigned[i] = c; }
+            }
+        }
+        std::vector<Vector3d> sum(k, Vector3d::Zero());
+        std::vector<double> total(k, 0.0);
+        for (int i = 0; i < n; ++i) {
+            sum[assigned[i]] += weights[i] * points[i].position;
+            total[assigned[i]] += weights[i];
+        }
+        double shift = 0.0;
+        for (int c = 0; c < k; ++c) {
+            if (total[c] > EPSILON) {
+                sum[c] /= total[c];
+                shift = std::max(shift, (sum[c] - centroids[c]).norm());
+                centroids[c] = sum[c];
+            } else {
+                double worst = 0.0;
+                int at = 0;
+                for (int i = 0; i < n; ++i) {
+                    const double d = (points[i].position - centroids[assigned[i]]).squaredNorm();
+                    if (d > worst) { worst = d; at = i; }
+                }
+                centroids[c] = points[at].position;
+                shift = std::numeric_limits<double>::max();
+            }
+        }
+        if (shift < cfg.kmeans_tolerance) break;
+    }
+    return assigned;
+}
+
+}  // namespace
+
+// The builder skips the distances that cannot change a group. The groups and
+// the centroids must stay those of the full computation, bit by bit, also
+// with ties (points on a grid, equal points) and with empty clusters.
+TEST(KMeansShortcuts, KeepTheGroupsOfTheFullComputation) {
+    for (int seed = 1; seed <= 4; ++seed) {
+        for (int kind = 0; kind < 4; ++kind) {
+            std::mt19937 rng(100 * seed + kind);
+            std::uniform_real_distribution<double> u(0.0, 1.0);
+            const int n = kind == 3 ? 60 : 1500;
+            const int k = kind == 3 ? 40 : 60;
+            std::vector<SemanticPoint> points(n);
+            for (SemanticPoint& p : points) {
+                if (kind == 0) {         // a volume
+                    p.position = Vector3d(4.0 * u(rng), 3.0 * u(rng), 2.0 * u(rng));
+                } else if (kind == 1) {  // a floor and a wall with depth noise
+                    p.position = u(rng) < 0.6 ? Vector3d(5.0 * u(rng), 4.0 * u(rng), 0.02 * u(rng))
+                                              : Vector3d(5.0 + 0.02 * u(rng), 4.0 * u(rng), 2.5 * u(rng));
+                } else {                 // a grid: many equal distances and equal points
+                    p.position = Vector3d(std::floor(12.0 * u(rng)), std::floor(9.0 * u(rng)), std::floor(3.0 * u(rng)));
+                }
+                p.uncertainty_total = kind == 2 ? 0.25 : u(rng);
+            }
+            PrimitiveConfig cfg;
+            cfg.random_seed = seed;
+            std::vector<Vector3d> full, fast;
+            const std::vector<int> want = plainKMeans(points, k, cfg, full);
+            const std::vector<int> got = GaussianPrimitiveBuilder(cfg).uncertaintyWeightedKMeans(points, k, fast);
+            EXPECT_EQ(want, got) << "seed " << seed << " kind " << kind;
+            ASSERT_EQ(full.size(), fast.size());
+            for (std::size_t c = 0; c < full.size(); ++c) {
+                EXPECT_EQ(full[c].x(), fast[c].x()) << "seed " << seed << " kind " << kind << " centroid " << c;
+                EXPECT_EQ(full[c].y(), fast[c].y());
+                EXPECT_EQ(full[c].z(), fast[c].z());
+            }
+        }
+    }
+}
 
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);

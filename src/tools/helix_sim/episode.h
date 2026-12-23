@@ -540,6 +540,7 @@ private:
     MapperAdapter mapper_;
     CoverageTracker coverage_;
     CoverageTracker coverage_no_zero_path_;  ///< every frame but the zero-path ones
+    MapCoverageCounter map_coverage_;
     MapSnapshot snapshot_;
     uint64_t noise_seed_;
     bool snapshot_each_step_ = true;

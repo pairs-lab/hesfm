@@ -149,6 +149,33 @@ struct MapCoverage {
 MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query,
                                bool labelled_only = false);
 
+/// measureMapCoverage() of a growing map, over the whole V_obs: keeps the
+/// answer of the map for every voxel and asks again only where it changed.
+/// The sums run over the voxels in the same order, so the results are equal
+/// bit by bit.
+class MapCoverageCounter {
+public:
+    explicit MapCoverageCounter(const VoxelSet& voxels);
+
+    /// Ask for every voxel.
+    void reset(const MapQuery& query);
+    /// Ask again for the voxels that contain the points [first, last), the
+    /// centres of the changed map cells. Cells and voxels must coincide.
+    void update(const MapQuery& query, const Eigen::Vector3d* first, const Eigen::Vector3d* last);
+
+    /// The result of measureMapCoverage(voxels, query) for the same map.
+    MapCoverage coverage() const;
+
+private:
+    void ask(const MapQuery& query, const GtVoxel& voxel, double& vacuity) const;
+
+    const VoxelSet& voxels_;
+    /// Per V_gt voxel its place in vacuity_, -1 = not in V_obs.
+    std::vector<int32_t> place_;
+    /// Per V_obs voxel the vacuity of its map cell in [0, 1], -1 = no cell.
+    std::vector<double> vacuity_;
+};
+
 // =============================================================================
 // Curves over path length (and, with the same rule, over simulated time:
 // EpisodeResult::cov_time_auc and c_s_at_time)

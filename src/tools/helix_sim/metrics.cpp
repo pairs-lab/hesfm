@@ -167,6 +167,66 @@ MapCoverage measureMapCoverage(const VoxelSet& voxels, const MapQuery& query,
     return out;
 }
 
+MapCoverageCounter::MapCoverageCounter(const VoxelSet& voxels)
+    : voxels_(voxels), place_(voxels.size(), -1) {
+    int32_t next = 0;
+    for (std::size_t i = 0; i < voxels.size(); ++i) {
+        if (voxels.voxels[i].observable()) {
+            place_[i] = next++;
+        }
+    }
+    vacuity_.assign(static_cast<std::size_t>(next), -1.0);
+}
+
+void MapCoverageCounter::ask(const MapQuery& query, const GtVoxel& voxel, double& vacuity) const {
+    CellSample sample;
+    vacuity = query(voxels_.centre(voxel), sample) ? std::min(std::max(sample.vacuity, 0.0), 1.0)
+                                                   : -1.0;
+}
+
+void MapCoverageCounter::reset(const MapQuery& query) {
+    for (std::size_t i = 0; i < place_.size(); ++i) {
+        if (place_[i] >= 0) {
+            ask(query, voxels_.voxels[i], vacuity_[static_cast<std::size_t>(place_[i])]);
+        }
+    }
+}
+
+void MapCoverageCounter::update(const MapQuery& query, const Eigen::Vector3d* first,
+                                const Eigen::Vector3d* last) {
+    for (; first != last; ++first) {
+        const int i = voxels_.findPoint(*first);
+        if (i >= 0 && place_[static_cast<std::size_t>(i)] >= 0) {
+            ask(query, voxels_.voxels[static_cast<std::size_t>(i)],
+                vacuity_[static_cast<std::size_t>(place_[static_cast<std::size_t>(i)])]);
+        }
+    }
+}
+
+MapCoverage MapCoverageCounter::coverage() const {
+    MapCoverage out;
+    double vacuity_sum = 0.0;
+    double observed_vacuity_sum = 0.0;
+    for (const double u : vacuity_) {
+        if (u >= 0.0) {
+            ++out.num_observed;
+            vacuity_sum += u;
+            observed_vacuity_sum += u;
+        } else {
+            vacuity_sum += 1.0;
+        }
+    }
+    out.num_voxels = vacuity_.size();
+    if (out.num_voxels > 0) {
+        out.coverage = static_cast<double>(out.num_observed) / static_cast<double>(out.num_voxels);
+        out.mean_vacuity = vacuity_sum / static_cast<double>(out.num_voxels);
+    }
+    if (out.num_observed > 0) {
+        out.mean_observed_vacuity = observed_vacuity_sum / static_cast<double>(out.num_observed);
+    }
+    return out;
+}
+
 // =============================================================================
 // Curves over path length
 // =============================================================================

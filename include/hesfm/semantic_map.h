@@ -187,6 +187,37 @@ public:
     std::vector<MapCell> getOccupiedCells() const;
 
     /**
+     * @brief Call visit(const MapCell&) on the cell at a position, without
+     *        the copy of getCell(). The visitor must not call the map.
+     * @return false if the map has no cell there
+     */
+    template <class Visitor>
+    bool visitCell(const Vector3d& position, Visitor&& visit) const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        const auto it = cells_.find(positionToHash(position));
+        if (it == cells_.end()) {
+            return false;
+        }
+        visit(it->second);
+        return true;
+    }
+
+    /**
+     * @brief Call visit(const MapCell&) on every observed cell, in no
+     *        particular order, without the copies of getOccupiedCells().
+     *        The visitor must not call the map.
+     */
+    template <class Visitor>
+    void visitCells(Visitor&& visit) const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        for (const auto& entry : cells_) {
+            if (entry.second.state.observation_count > 0) {
+                visit(entry.second);
+            }
+        }
+    }
+
+    /**
      * @brief Lightweight publish view: position, predicted class, confidence
      * plus the evidential summary (vacuity, conflict, nav_cost).
      * ~32 bytes vs ~250 bytes for MapCell — used by the publish timer.

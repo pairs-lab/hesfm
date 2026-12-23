@@ -3318,6 +3318,104 @@ TEST(HelixSimMapper, NumObsCountsFramesNotKernelUpdates) {
     EXPECT_EQ(other.snapshot().mapper_obs_hist, snap.mapper_obs_hist);
 }
 
+/// Every value of the two map copies is the same, bit by bit.
+void expectSameSnapshot(const MapSnapshot& a, const MapSnapshot& b) {
+    ASSERT_EQ(a.view.size(), b.view.size());
+    ASSERT_EQ(a.entropy.size(), b.entropy.size());
+    ASSERT_EQ(a.class_top3.size(), b.class_top3.size());
+    for (const auto& kv : b.view.cells()) {
+        const hesfm::HelixCell* cell = a.view.at(kv.first);
+        ASSERT_NE(cell, nullptr);
+        ASSERT_EQ(cell->pred_class, kv.second.pred_class);
+        ASSERT_EQ(cell->confidence, kv.second.confidence);
+        ASSERT_EQ(cell->vacuity, kv.second.vacuity);
+        ASSERT_EQ(cell->conflict, kv.second.conflict);
+        ASSERT_EQ(cell->nav_cost, kv.second.nav_cost);
+        ASSERT_EQ(cell->entropy, kv.second.entropy);
+        ASSERT_EQ(cell->num_obs, kv.second.num_obs);
+        ASSERT_EQ(cell->view_mask, kv.second.view_mask);
+        ASSERT_EQ(a.entropyAt(kv.first), b.entropyAt(kv.first));
+        const MapSnapshot::ClassTop3* ta = a.classTop3At(kv.first);
+        const MapSnapshot::ClassTop3* tb = b.classTop3At(kv.first);
+        ASSERT_NE(ta, nullptr);
+        ASSERT_NE(tb, nullptr);
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(ta->cls[i], tb->cls[i]);
+            ASSERT_EQ(ta->p[i], tb->p[i]);
+        }
+    }
+    EXPECT_EQ(a.num_cells, b.num_cells);
+    EXPECT_EQ(a.vacuity_sum, b.vacuity_sum);
+    EXPECT_EQ(a.entropy_sum, b.entropy_sum);
+    EXPECT_EQ(a.num_high_vacuity, b.num_high_vacuity);
+    EXPECT_EQ(a.num_lethal, b.num_lethal);
+    EXPECT_EQ(a.num_free, b.num_free);
+    EXPECT_EQ(a.num_obs_hist, b.num_obs_hist);
+    EXPECT_EQ(a.mapper_obs_hist, b.mapper_obs_hist);
+    EXPECT_EQ(a.num_obs_max, b.num_obs_max);
+    EXPECT_EQ(a.num_obs_sum, b.num_obs_sum);
+    EXPECT_EQ(a.mapper_obs_max, b.mapper_obs_max);
+    EXPECT_EQ(a.mapper_obs_sum, b.mapper_obs_sum);
+    EXPECT_EQ(a.view.totalVacuity(), b.view.totalVacuity());
+    for (int c = 0; c < 40; ++c) {
+        EXPECT_EQ(a.view.classFrequency(c), b.view.classFrequency(c));
+    }
+}
+
+TEST(HelixSimMapper, SnapshotUpdateEqualsANewSnapshot) {
+    const Scene room = makeRoom(Eigen::Vector3f(-1.98f, -1.48f, 0.02f), Eigen::Vector3f(2.02f, 1.52f, 2.52f));
+    Bvh bvh;
+    bvh.build(room.vertices, room.faces);
+    std::vector<SurfaceSample> samples;
+    sampleSurface(room, 0.02, 11, samples);
+    VoxelSet voxels;
+    buildGtVoxels(samples, 0.05, 0.9, voxels);
+    SimConfig config = defaultSimConfig();
+    config.camera.width = 106;
+    config.camera.height = 60;
+    const MapperSettings settings = protocolMapperSettings();
+    const Renderer renderer(room, bvh, config.camera);
+    const MapBounds bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,
+                                                config.bounds_z_min, config.bounds_z_max, 0.05);
+    const double yaw[] = {0.0, 0.4, 0.4, kPi, 0.2};
+
+    // The same frames in two episodes. One updates its copy after every
+    // frame, the other builds a new copy every time.
+    OracleModel model(0.1);
+    OracleModel other_model(0.1);
+    Episode updated(config, settings, room, voxels, model, bounds, 3);
+    Episode other(config, settings, room, voxels, other_model, bounds, 3);
+    other.setSnapshotEachStep(false);
+    for (int k = 0; k < 5; ++k) {
+        const Eigen::Isometry3d pose = makeBodyPose(0.1 * k, 0.0, 1.2, yaw[k]);
+        const StepRecord record = updated.observe(renderer, pose, 0.1 * k, 2.0 * k, k, 0);
+        other.observe(renderer, pose, 0.1 * k, 2.0 * k, k, 0);
+        const MapSnapshot& snap = updated.snapshot();
+        MapSnapshot fresh(0.05);
+        other.mapper().snapshot(fresh);
+        std::printf("  after %d frames: %zu cells, %zu written\n", k + 1, snap.num_cells,
+                    snap.cells_written);
+        EXPECT_EQ(fresh.cells_written, fresh.num_cells);
+        if (k > 0) {
+            EXPECT_LT(snap.cells_written, snap.num_cells);
+        }
+        expectSameSnapshot(snap, fresh);
+
+        // The coverage of the map, counted from the changed cells only.
+        const MapCoverage all = measureMapCoverage(voxels, semanticMapQuery(updated.mapper().map()));
+        EXPECT_GT(all.num_observed, 0u);
+        EXPECT_EQ(record.c_m, all.coverage);
+        EXPECT_EQ(record.k, all.mean_vacuity);
+        EXPECT_EQ(record.mean_observed_vacuity, all.mean_observed_vacuity);
+    }
+
+    // A call with nothing new writes nothing and keeps the values.
+    const double before = updated.snapshot().vacuity_sum;
+    updated.refreshSnapshot();
+    EXPECT_EQ(updated.snapshot().cells_written, 0u);
+    EXPECT_EQ(updated.snapshot().vacuity_sum, before);
+}
+
 TEST(HelixSimReplay, CameraFrameAndPathLength) {
     // Camera looking along world +x: x_cam (right) = -y, y_cam (down) = -z,
     // z_cam (forward) = +x. The sensor frame is then the world frame.

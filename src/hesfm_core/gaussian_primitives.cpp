@@ -765,20 +765,18 @@ std::vector<Vector3d> GaussianPrimitiveBuilder::kmeansppInit(
     std::discrete_distribution<size_t> init_dist(weights.begin(), weights.end());
     centroids.push_back(points[indices[init_dist(rng_)]].position);
 
-    // Remaining centroids: K-means++ selection
+    // Remaining centroids: K-means++ selection. min_dists keeps the weighted
+    // distance of every point to its nearest centroid so far; a new centroid
+    // can only lower it, so each round looks at the newest centroid alone.
+    std::vector<double> min_dists(n, std::numeric_limits<double>::max());
     for (int c = 1; c < k; ++c) {
-        std::vector<double> min_dists(n);
-
+        const Vector3d centroid = centroids.back();
         for (size_t i = 0; i < n; ++i) {
             const SemanticPoint& pt = points[indices[i]];
-            double min_d = std::numeric_limits<double>::max();
-            for (const auto& centroid : centroids) {
-                double d = (pt.position - centroid).squaredNorm();
-                // Weight by uncertainty
-                d *= (1.0 + config_.uncertainty_weight_lambda * pt.uncertainty_total);
-                min_d = std::min(min_d, d);
-            }
-            min_dists[i] = min_d;
+            double d = (pt.position - centroid).squaredNorm();
+            // Weight by uncertainty
+            d *= (1.0 + config_.uncertainty_weight_lambda * pt.uncertainty_total);
+            min_dists[i] = std::min(min_dists[i], d);
         }
 
         std::discrete_distribution<size_t> dist(min_dists.begin(), min_dists.end());
@@ -813,21 +811,53 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
     k = static_cast<int>(centroids.size());
     if (k == 0) return assignments;
 
+    // Exact shortcut for the assignment (bounds of Hamerly, SDM 2010). A point
+    // keeps its centroid without a search while `upper`, a bound of the
+    // distance to it, stays below `lower`, a bound of the distance to every
+    // other centroid. The bounds follow the motion of the centroids. The
+    // margin is far above the rounding of the bounds, and every other point
+    // gets the full search, so the assignments are those of the full search.
+    constexpr double kMargin = 1e-9;
+    std::vector<double> upper(indices.size(), std::numeric_limits<double>::max());
+    std::vector<double> lower(indices.size(), 0.0);
+    std::vector<double> moved(k, 0.0);  // [m] by the last update step
+
     // Iterative refinement
     for (int iter = 0; iter < config_.kmeans_max_iter; ++iter) {
+        int far_c = 0;  // the centroid that moved most, and the next motion
+        for (int c = 1; c < k; ++c) {
+            if (moved[c] > moved[far_c]) far_c = c;
+        }
+        double next_moved = 0.0;
+        for (int c = 0; c < k; ++c) {
+            if (c != far_c) next_moved = std::max(next_moved, moved[c]);
+        }
+
         // Assignment step — parallelized, read-only on centroids
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; ++i) {
             const SemanticPoint& pt = points[indices[i]];
+            if (iter > 0) {
+                const int own = assignments[i];
+                upper[i] += moved[own];
+                lower[i] -= own == far_c ? next_moved : moved[far_c];
+                if (upper[i] * (1.0 + kMargin) + kMargin < lower[i]) continue;
+                upper[i] = (pt.position - centroids[own]).norm();
+                if (upper[i] * (1.0 + kMargin) + kMargin < lower[i]) continue;
+            }
             const double w = 1.0 + config_.uncertainty_weight_lambda
                              * pt.uncertainty_total;
             double min_d = std::numeric_limits<double>::max();
+            double second_d = std::numeric_limits<double>::max();
             int best_c = 0;
             for (int c = 0; c < k; ++c) {
                 double d = (pt.position - centroids[c]).squaredNorm() * w;
-                if (d < min_d) { min_d = d; best_c = c; }
+                if (d < min_d) { second_d = min_d; min_d = d; best_c = c; }
+                else if (d < second_d) { second_d = d; }
             }
             assignments[i] = best_c;
+            upper[i] = std::sqrt(min_d / w);
+            lower[i] = std::sqrt(second_d / w);
         }
 
         // Update step (weighted centroids)
@@ -847,8 +877,8 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
         for (int c = 0; c < k; ++c) {
             if (total_weights[c] > EPSILON) {
                 new_centroids[c] /= total_weights[c];
-                max_shift = std::max(max_shift,
-                                    (new_centroids[c] - centroids[c]).norm());
+                moved[c] = (new_centroids[c] - centroids[c]).norm();
+                max_shift = std::max(max_shift, moved[c]);
                 centroids[c] = new_centroids[c];
             } else {
                 // Empty cluster: re-seed from the point furthest from its
@@ -860,6 +890,7 @@ std::vector<int> GaussianPrimitiveBuilder::uncertaintyWeightedKMeans(
                                 - centroids[assignments[i]]).squaredNorm();
                     if (d > best_d) { best_d = d; best_i = i; }
                 }
+                moved[c] = (points[indices[best_i]].position - centroids[c]).norm();
                 centroids[c] = points[indices[best_i]].position;
                 max_shift = std::numeric_limits<double>::max(); // force re-assign
             }

@@ -14,6 +14,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -375,15 +376,32 @@ MapQuery snapshotQuery(const MapSnapshot& snapshot) {
 
 MapQuery semanticMapQuery(const hesfm::SemanticMap& map) {
     return [&map](const Eigen::Vector3d& centre, CellSample& sample) {
-        const auto cell = map.getCell(centre);
-        if (!cell || !cell->state.isObserved()) {
-            return false;
-        }
-        sample.pred_class = cell->state.getPredictedClass();
-        sample.confidence = cell->state.getConfidence();
-        sample.vacuity = cell->vacuity;
-        sample.conflict = cell->conflict;
-        return true;
+        bool observed = false;
+        map.visitCell(centre, [&](const hesfm::MapCell& cell) {
+            observed = cell.state.isObserved();
+            if (observed) {
+                sample.pred_class = cell.state.getPredictedClass();
+                sample.confidence = cell.state.getConfidence();
+                sample.vacuity = cell.vacuity;
+                sample.conflict = cell.conflict;
+            }
+        });
+        return observed;
+    };
+}
+
+MapQuery semanticMapVacuityQuery(const hesfm::SemanticMap& map) {
+    return [&map](const Eigen::Vector3d& centre, CellSample& sample) {
+        bool observed = false;
+        map.visitCell(centre, [&](const hesfm::MapCell& cell) {
+            observed = cell.state.isObserved();
+            if (observed) {
+                sample = CellSample();
+                sample.vacuity = cell.vacuity;
+                sample.conflict = cell.conflict;
+            }
+        });
+        return observed;
     };
 }
 
@@ -468,6 +486,14 @@ MapperAdapter::MapperAdapter(const MapperSettings& settings, const MapBounds& bo
     if (!traversable_.empty()) {
         pipeline_->getMap().setTraversableClasses(traversable_);
         pipeline_->getKernel().setTraversableClasses(traversable_);
+    }
+
+    static std::atomic<uint64_t> adapters{0};
+    id_ = ++adapters;
+    aligned_ = true;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double steps = bounds.origin[axis] / cfg.map.resolution;
+        aligned_ = aligned_ && std::fabs(steps - std::round(steps)) < 1e-6;
     }
 }
 
@@ -599,6 +625,9 @@ InsertStats MapperAdapter::insert(const MapperFrame& frame) {
         }
         view_masks_[key] |= (1u << hesfm::helixViewBin(sensor, centre));
         changed_cells_.push_back(centre);
+        if (snapshot_calls_ > 0) {
+            changed_keys_.insert(key);
+        }
     }
     return stats;
 }
@@ -623,16 +652,86 @@ uint16_t MapperAdapter::frameCount(const MapSnapshot::Key& key) const {
     return it == frame_counts_.end() ? static_cast<uint16_t>(0) : it->second;
 }
 
-void MapperAdapter::snapshot(MapSnapshot& out) const {
+void MapperAdapter::snapshot(MapSnapshot& out) {
     const hesfm::SemanticMap& map = pipeline_->getMap();
     const double resolution = settings_.config.map.resolution;
-    if (std::fabs(out.view.resolution() - resolution) > 1e-12) {
-        out.view = hesfm::HelixMapView(resolution);
+    // Pruned cells are not in the dirty set, so a map at its size limit is
+    // copied as a whole.
+    const bool update = aligned_ && !mayHavePruned() && snapshot_calls_ > 0 &&
+                        out.adapter_id == id_ && out.adapter_call == snapshot_calls_;
+    if (!update) {
+        if (std::fabs(out.view.resolution() - resolution) > 1e-12) {
+            out.view = hesfm::HelixMapView(resolution);
+        }
+        out.view.clear();
+        out.entropy.clear();
+        out.class_top3.clear();
+        records_.clear();
     }
-    out.view.clear();
-    out.entropy.clear();
-    out.class_top3.clear();
-    out.num_cells = 0;
+
+    // The cells to write: those changed since the last snapshot, or all.
+    struct Item {
+        CellRecord record;
+        MapSnapshot::Key key;
+        MapSnapshot::ClassTop3 top3;
+    };
+    std::vector<Item> items;
+    const auto add = [&](const hesfm::MapCell& c) {
+        Item item;
+        item.key = out.view.keyOf(c.position);
+        item.record.packed = packKey(item.key);
+        // The mapper's own counter, for the log only.
+        item.record.mapper_updates = c.state.observation_count;
+        hesfm::HelixCell& cell = item.record.cell;
+        cell.pred_class = static_cast<int8_t>(c.state.getPredictedClass());
+        cell.confidence = static_cast<float>(c.state.getConfidence());
+        cell.vacuity = static_cast<float>(c.vacuity);
+        cell.conflict = static_cast<float>(c.conflict);
+        cell.nav_cost = c.nav_cost;
+        // For the entropy baselines; the top-3 classes are for SSMI.
+        const double h = c.state.getNormalizedEntropy();
+        cell.entropy =
+            static_cast<float>(std::isfinite(h) ? std::min(std::max(h, 0.0), 1.0) : 1.0);
+        item.top3 = classTop3(c.state.getProbabilities());
+        cell.num_obs = frameCount(item.key);  // frames, not the mapper's kernel updates
+        cell.view_mask = viewMask(item.key);  // the sides those frames saw it from
+        items.push_back(item);
+    };
+    if (update) {
+        items.reserve(changed_keys_.size());
+        for (const MapSnapshot::Key& key : changed_keys_) {
+            map.visitCell(out.view.centerOf(key), add);
+        }
+    } else {
+        items.reserve(map.getNumCells());
+        map.visitCells(add);
+    }
+    changed_keys_.clear();
+    std::sort(items.begin(), items.end(),
+              [](const Item& a, const Item& b) { return a.record.packed < b.record.packed; });
+
+    // Put them into the copy and into the sorted records.
+    std::vector<CellRecord> merged;
+    merged.reserve(records_.size() + items.size());
+    std::size_t next = 0;
+    for (const Item& item : items) {
+        out.view.upsert(out.view.centerOf(item.key), item.record.cell);
+        out.entropy[item.key] = item.record.cell.entropy;
+        out.class_top3[item.key] = item.top3;
+        while (next < records_.size() && records_[next].packed < item.record.packed) {
+            merged.push_back(records_[next++]);
+        }
+        if (next < records_.size() && records_[next].packed == item.record.packed) {
+            ++next;  // replaced
+        }
+        merged.push_back(item.record);
+    }
+    merged.insert(merged.end(), records_.begin() + static_cast<std::ptrdiff_t>(next),
+                  records_.end());
+    records_.swap(merged);
+    out.view.finalize();
+
+    // Sums in sorted key order: no hash order reaches them.
     out.vacuity_sum = 0.0;
     out.entropy_sum = 0.0;
     out.num_lethal = 0;
@@ -648,83 +747,24 @@ void MapperAdapter::snapshot(MapSnapshot& out) const {
         return static_cast<std::size_t>(std::min<long long>(
             std::max<long long>(count, 0), static_cast<long long>(MapSnapshot::kObsBins) - 1));
     };
-
-    // Entropy of every cell: a side table, and HelixCell::entropy below.
-    // The top-3 classes of the posterior go to a second side table (SSMI).
-    struct EntropyItem {
-        uint64_t packed;
-        MapSnapshot::Key key;
-        float value;
-        MapSnapshot::ClassTop3 top3;
-    };
-    std::vector<EntropyItem> entropies;
-    {
-        const std::vector<hesfm::MapCell> cells = map.getOccupiedCells();
-        entropies.reserve(cells.size());
-        for (const hesfm::MapCell& cell : cells) {
-            const MapSnapshot::Key key = out.view.keyOf(cell.position);
-            double h = cell.state.getNormalizedEntropy();
-            h = std::isfinite(h) ? std::min(std::max(h, 0.0), 1.0) : 1.0;
-            entropies.push_back({packKey(key), key, static_cast<float>(h),
-                                 classTop3(cell.state.getProbabilities())});
-            // The mapper's own counter, for the log only.
-            const long long updates = cell.state.observation_count;
-            ++out.mapper_obs_hist[bin(updates)];
-            out.mapper_obs_max = std::max(out.mapper_obs_max, updates);
-            out.mapper_obs_sum += updates;
-        }
-    }
-    std::sort(entropies.begin(), entropies.end(),
-              [](const EntropyItem& a, const EntropyItem& b) { return a.packed < b.packed; });
-    out.entropy.reserve(entropies.size());
-    out.class_top3.reserve(entropies.size());
-    for (const EntropyItem& e : entropies) {
-        out.entropy[e.key] = e.value;
-        out.entropy_sum += static_cast<double>(e.value);
-        out.class_top3[e.key] = e.top3;
-    }
-
-    // Cells in sorted key order: no hash order reaches the view or the sums.
-    struct Item {
-        uint64_t packed;
-        std::size_t index;
-    };
-    const std::vector<hesfm::SemanticMap::CellView> views = map.getCellViews();
-    std::vector<Item> order;
-    order.reserve(views.size());
-    for (std::size_t i = 0; i < views.size(); ++i) {
-        const auto& v = views[i];
-        order.push_back({packKey(out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z))), i});
-    }
-    std::sort(order.begin(), order.end(),
-              [](const Item& a, const Item& b) { return a.packed < b.packed; });
-    out.view.clear();
-    for (const Item& item : order) {
-        const auto& v = views[item.index];
-        hesfm::HelixCell cell;
-        cell.pred_class = v.pred_class;
-        cell.confidence = v.confidence;
-        cell.vacuity = v.vacuity;
-        cell.conflict = v.conflict;
-        cell.nav_cost = v.nav_cost;
-        const MapSnapshot::Key key = out.view.keyOf(Eigen::Vector3d(v.x, v.y, v.z));
-        const auto entropy = out.entropy.find(key);
-        if (entropy != out.entropy.end()) {
-            cell.entropy = entropy->second;  // for the entropy baselines
-        }
-        cell.num_obs = frameCount(key);  // frames, not the mapper's kernel updates
-        cell.view_mask = viewMask(key);  // the sides those frames saw it from
+    for (const CellRecord& record : records_) {
+        const hesfm::HelixCell& cell = record.cell;
+        ++out.mapper_obs_hist[bin(record.mapper_updates)];
+        out.mapper_obs_max = std::max(out.mapper_obs_max, record.mapper_updates);
+        out.mapper_obs_sum += record.mapper_updates;
         ++out.num_obs_hist[bin(cell.num_obs)];
         out.num_obs_max = std::max<long long>(out.num_obs_max, cell.num_obs);
         out.num_obs_sum += cell.num_obs;
-        out.view.upsert(Eigen::Vector3d(v.x, v.y, v.z), cell);
-        out.vacuity_sum += static_cast<double>(v.vacuity);
-        out.num_high_vacuity += v.vacuity > 0.25f ? 1U : 0U;
-        out.num_lethal += v.nav_cost >= 90 ? 1U : 0U;
-        out.num_free += (v.nav_cost >= 0 && v.nav_cost <= 50) ? 1U : 0U;
+        out.entropy_sum += static_cast<double>(cell.entropy);
+        out.vacuity_sum += static_cast<double>(cell.vacuity);
+        out.num_high_vacuity += cell.vacuity > 0.25f ? 1U : 0U;
+        out.num_lethal += cell.nav_cost >= 90 ? 1U : 0U;
+        out.num_free += (cell.nav_cost >= 0 && cell.nav_cost <= 50) ? 1U : 0U;
     }
-    out.view.finalize();
     out.num_cells = out.view.size();
+    out.cells_written = items.size();
+    out.adapter_id = id_;
+    out.adapter_call = ++snapshot_calls_;
 }
 
 }  // namespace helix_sim
