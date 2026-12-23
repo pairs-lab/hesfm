@@ -2496,6 +2496,53 @@ TEST(HelixPlannerLattice, RandomOrderIsABaselineOverTheSameViewpoints) {
     EXPECT_FALSE(sameList(a, again.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0)));
 }
 
+TEST(HelixPlannerLattice, SampledLatticeScoresADrawOfTheSamePositions) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.lattice_refine = 1000;  // keep every valid viewpoint
+    HelixPlanner all(config);
+    HelixPlanStats all_stats;
+    std::map<std::tuple<double, double, double>, double> score_of;
+    for (const auto& g : all.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &all_stats)) {
+        score_of[std::make_tuple(g.pose.translation().x(), g.pose.translation().y(), yawOf(g.pose))] = g.score;
+    }
+    const int n = 3;
+    ASSERT_GT(all_stats.num_lattice_positions, static_cast<size_t>(n + 1));
+    config.lattice_sample = n;
+    HelixPlanner sampled(config);
+    sampled.setLatticeSeed(7);
+    HelixPlanStats stats;
+    const auto a = sampled.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    // n positions of the grid and the robot's own one, scored as before.
+    EXPECT_GE(stats.num_lattice_positions, static_cast<size_t>(n));
+    EXPECT_LE(stats.num_lattice_positions, static_cast<size_t>(n + 1));
+    ASSERT_FALSE(a.empty());
+    for (const auto& g : a) {
+        const auto it = score_of.find(
+            std::make_tuple(g.pose.translation().x(), g.pose.translation().y(), yawOf(g.pose)));
+        ASSERT_NE(it, score_of.end());
+        EXPECT_EQ(g.score, it->second);
+    }
+    // The draw is a function of the seed, and the cache does not change it.
+    HelixPlannerConfig cached_config = config;
+    cached_config.lattice_cache = true;
+    HelixPlanner cached(cached_config);
+    cached.setLatticeSeed(7);
+    EXPECT_TRUE(sameList(a, cached.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+    bool differs = false;
+    for (uint64_t seed = 8; seed < 12; ++seed) {
+        cached.setLatticeSeed(seed);
+        differs = differs || !sameList(a, cached.plan(s.view, &s.occ, s.robot, s.landmarks, 1.0));
+    }
+    EXPECT_TRUE(differs);
+    // A draw larger than the lattice changes nothing.
+    config.lattice_sample = 100000;
+    HelixPlanner whole(config);
+    HelixPlanStats whole_stats;
+    whole.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &whole_stats);
+    EXPECT_EQ(whole_stats.num_lattice_positions, all_stats.num_lattice_positions);
+}
+
 TEST(HelixPlannerLattice, OptimisticLatticeAndHitWeight) {
     const Scene s = fullScene();
     HelixPlannerConfig config = latticeConfig();

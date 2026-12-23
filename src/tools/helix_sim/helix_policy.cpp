@@ -276,6 +276,9 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "rate_utility") ok = parseValue(value, p.rate_utility);
     else if (key == "enable_lattice") ok = parseValue(value, p.enable_lattice);
     else if (key == "lattice_random") ok = parseValue(value, p.lattice_random);
+    else if (key == "lattice_sample") {
+        ok = parseValue(value, p.lattice_sample) && p.lattice_sample >= 0;
+    }
     else if (key == "lattice_novelty") {
         ok = parseValue(value, p.lattice_novelty) && p.lattice_novelty >= 0.0;
     }
@@ -484,6 +487,7 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"spacing\": " << fixed(p.lattice_spacing, 3)
       << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine
       << ", \"random\": " << (p.lattice_random ? "true" : "false")
+      << ", \"sample\": " << p.lattice_sample
       << ", \"hit_weight\": " << fixed(p.lattice_hit_weight, 4)
       << ", \"novelty\": " << fixed(p.lattice_novelty, 4) << "}"
       << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)
@@ -652,9 +656,10 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
             planner_.markAllMapChanged();
         }
     }
-    if (config_.planner.lattice_random && input.rng != nullptr) {
-        // The random-order baseline draws one value per plan from the
-        // episode's policy stream.
+    if ((config_.planner.lattice_random || config_.planner.lattice_sample > 0) &&
+        input.rng != nullptr) {
+        // The random baselines draw one value per plan from the episode's
+        // policy stream.
         planner_.setLatticeSeed(input.rng->next());
     }
     if (config_.method.entropy_signal) {

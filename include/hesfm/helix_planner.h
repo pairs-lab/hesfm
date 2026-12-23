@@ -182,6 +182,10 @@ struct HelixPlannerConfig {
     /// (a function of setLatticeSeed() and the viewpoint) instead of by
     /// gain. The same viewpoints, no gain model.
     bool lattice_random = false;
+    /// Baseline: score only this many lattice positions per plan, drawn at
+    /// random (a function of setLatticeSeed() and the position) from those
+    /// that pass the gates, plus the robot's own position. 0 = all.
+    int lattice_sample = 0;
     /// Unknown-space memory (HelixUnknownMemory): an unknown ray counts with
     /// unknown_decay^looks of its region. 1 = off.
     double unknown_decay = 1.0;
@@ -512,7 +516,8 @@ public:
     void blockGoalTarget(const HelixCandidate& candidate);
     /// The remembered P3 and P4 targets.
     const HelixTargetMemory& targetMemory() const { return targets_; }
-    /// Seed of the pseudo-random lattice order (lattice_random); set it
+    /// Seed of the pseudo-random lattice order and draw (lattice_random,
+    /// lattice_sample); set it
     /// before each plan() to draw a new order.
     void setLatticeSeed(uint64_t seed) { lattice_seed_ = seed; }
     /// Looks into unknown space so far (off unless unknown_decay < 1).

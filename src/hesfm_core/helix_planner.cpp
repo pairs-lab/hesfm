@@ -1301,6 +1301,41 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
             }
         }
     }
+    if (config_.lattice_sample > 0) {
+        // Baseline: a random draw of the grid positions that pass the gates,
+        // kept in the order of the grid.
+        std::vector<std::pair<double, size_t>> order;
+        order.reserve(positions.size());
+        for (size_t i = 0; i < positions.size(); ++i) {
+            order.emplace_back(unitHash(lattice_seed_, grid_keys[i].x, grid_keys[i].y, -1), i);
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<size_t> drawn;
+        for (const auto& entry : order) {
+            if (drawn.size() >= static_cast<size_t>(config_.lattice_sample)) {
+                break;
+            }
+            const Eigen::Vector3d& position = positions[entry.second];
+            if (!targets_.blocked(position) &&
+                utility_.viewpointValid(map, occ, position, free_mask) &&
+                utility_.collisionRisk(map, position, robot_pose.translation(), occ, free_mask) <=
+                    config_.risk_gate) {
+                drawn.push_back(entry.second);
+            }
+        }
+        std::sort(drawn.begin(), drawn.end());
+        std::vector<Eigen::Vector3d> kept_positions;
+        std::vector<HelixOccupancy::Key> kept_keys;
+        robot_on_grid = false;
+        for (const size_t i : drawn) {
+            robot_on_grid =
+                robot_on_grid || (positions[i] - robot_pose.translation()).norm() < 0.5 * res;
+            kept_positions.push_back(positions[i]);
+            kept_keys.push_back(grid_keys[i]);
+        }
+        positions = std::move(kept_positions);
+        grid_keys = std::move(kept_keys);
+    }
     const size_t num_grid = positions.size();
     if (!robot_on_grid) {
         positions.push_back(robot_pose.translation());
