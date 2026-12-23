@@ -3370,6 +3370,9 @@ TEST(HelixSimMapper, SnapshotUpdateEqualsANewSnapshot) {
     sampleSurface(room, 0.02, 11, samples);
     VoxelSet voxels;
     buildGtVoxels(samples, 0.05, 0.9, voxels);
+    for (GtVoxel& v : voxels.voxels) {
+        v.flags |= kVoxelObservable;  // V_obs = V_gt in this test
+    }
     SimConfig config = defaultSimConfig();
     config.camera.width = 106;
     config.camera.height = 60;
