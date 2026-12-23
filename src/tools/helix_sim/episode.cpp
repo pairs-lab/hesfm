@@ -476,8 +476,10 @@ const StepRecord& Episode::observe(const Renderer& renderer, const Eigen::Isomet
     // (every in-range hit, and so the mapper input, is the same either way).
     options.max_trace_range = tracesBeyondRange() ? std::numeric_limits<double>::infinity()
                                                   : renderer.camera().range_max;
+    options.measured_range = next_range_.empty() ? nullptr : &next_range_;
     auto t0 = Clock::now();
     renderer.render(body_pose, options, frame_);
+    next_range_.clear();
     rec.ms_render = msSince(t0);
     rec.position = frame_.origin;
     const Eigen::Vector3d boresight = frame_.sensor_rotation.col(0);

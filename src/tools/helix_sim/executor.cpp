@@ -22,6 +22,8 @@ using Clock = std::chrono::steady_clock;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kArcEps = 1e-6;  ///< [m] a frame this close to the end is the end frame
 constexpr double kTimeEps = 1e-9; ///< [s] a budget this close to its end has ended
+/// [m] how far outside the navigable cells a vehicle may stop and still get a path
+constexpr double kLinkSnapRadius = 0.5;
 
 double msSince(const Clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -635,6 +637,69 @@ ExecutorStats Executor::run(const RobotPose& start) {
                          noise_step, noise_frame);
     };
 
+    // Closed loop: the vehicle flies the motion, and what it did replaces the
+    // frames, the duration and the end of the clock's motion. `flown` keeps
+    // the camera pose and the measured ranges of the frames.
+    FlownMotion flown;
+    flight_error_.clear();
+    const auto fly = [&](const char* kind, const RobotPose& from,
+                         const std::vector<Eigen::Vector2d>& waypoints, double turn,
+                         double max_time, MotionPlan& motion) {
+        FlightRequest request;
+        request.kind = kind;
+        request.waypoints = waypoints;
+        if (request.waypoints.empty()) {
+            request.waypoints.emplace_back(from.x, from.y);
+        }
+        request.z = config_.z_flight;
+        request.yaw_from = from.yaw;
+        request.turn = turn;
+        request.start_time = sim_time;
+        request.max_time = max_time;
+        request.model_time = motion.duration;
+        flown = FlownMotion();
+        std::string error;
+        if (!link_->fly(request, flown, &error)) {
+            flight_error_ = error.empty() ? "unknown" : error;
+            return false;
+        }
+        motion.frames.clear();
+        for (const FlownFrame& frame : flown.frames) {
+            MotionFrame f;
+            const Eigen::Vector3d ahead = frame.body_pose.linear().col(0);
+            f.x = frame.body_pose.translation().x();
+            f.y = frame.body_pose.translation().y();
+            f.yaw = std::atan2(ahead.y(), ahead.x());
+            f.arc = frame.arc;
+            f.time = frame.time;
+            motion.frames.push_back(f);
+        }
+        MotionFrame last;
+        last.x = flown.end.x;
+        last.y = flown.end.y;
+        last.yaw = wrapAngle(flown.end.yaw);
+        last.arc = flown.length;
+        last.time = flown.duration;
+        last.observe = false;
+        motion.frames.push_back(last);
+        motion.length = flown.length;
+        motion.turn = flown.turn;
+        motion.truncated = flown.duration > max_time;
+        motion.cut = motion.truncated ? MotionCut::TIME : MotionCut::NONE;
+        motion.duration = std::min(flown.duration, max_time);
+        return true;
+    };
+    // Frame i of the flown motion, with the attitude of the vehicle.
+    const auto observeFlown = [&](std::size_t i, double at_path, double at_time,
+                                  int64_t noise_step, int64_t noise_frame) {
+        const FlownFrame& frame = flown.frames[i];
+        if (estimator_ != nullptr) {
+            episode_.setNextEstimatedPose(frame.body_pose);
+        }
+        episode_.setNextMeasuredRange(frame.range);
+        episode_.observe(renderer_, frame.body_pose, at_path, at_time, noise_step, noise_frame);
+    };
+
     // ---- step 0: one frame at the start pose, and the rest of the start
     // panorama on the spot: yaw offsets 360 k / N, path length 0, then back
     // to the start yaw without a frame. Each of the N turns is one motion on
@@ -650,8 +715,18 @@ ExecutorStats Executor::run(const RobotPose& start) {
     if (panorama > 1) {
         episode_.setNextFrameType("panorama");
     }
-    observeAt(pose, path, sim_time, 0, 0);
+    if (link_ != nullptr) {
+        MotionPlan first;
+        if (!fly("start", pose, {}, 0.0, kNoTimeLimit, first) || flown.frames.empty()) {
+            stats.stop_reason = "flight_failed";
+            return stats;
+        }
+        observeFlown(0, path, sim_time, 0, 0);
+    } else {
+        observeAt(pose, path, sim_time, 0, 0);
+    }
     int panorama_frames = 1;
+    bool flight_failed = false;
     for (int k = 1; k <= panorama && panorama > 1; ++k) {
         if (config_.frame_period > 0.0) {
             // Frames in time: turn k is a rotation by one sector with the
@@ -661,15 +736,24 @@ ExecutorStats Executor::run(const RobotPose& start) {
             RobotPose from = pose;
             from.yaw = wrapAngle(stats.start.yaw + (k - 1) * sector);
             const double max_time = time_budget ? config_.budget_time - sim_time : kNoTimeLimit;
-            const MotionPlan turn = planRotation(from, sector, turn_config, max_time, sim_time);
-            for (const MotionFrame& f : turn.frames) {
+            MotionPlan turn = planRotation(from, sector, turn_config, max_time, sim_time);
+            if (link_ != nullptr && !fly("turn", from, {}, sector, max_time, turn)) {
+                flight_failed = true;
+                break;
+            }
+            for (std::size_t i = 0; i < turn.frames.size(); ++i) {
+                const MotionFrame& f = turn.frames[i];
                 if (!f.observe) {
                     continue;
                 }
                 RobotPose at = pose;
                 at.yaw = f.yaw;
                 episode_.setNextFrameType("panorama");
-                observeAt(at, path, stamp(sim_time + f.time), 0, panorama_frames);
+                if (link_ != nullptr) {
+                    observeFlown(i, path, stamp(sim_time + f.time), 0, panorama_frames);
+                } else {
+                    observeAt(at, path, stamp(sim_time + f.time), 0, panorama_frames);
+                }
                 ++panorama_frames;
             }
             turned += turn.turn;
@@ -710,9 +794,14 @@ ExecutorStats Executor::run(const RobotPose& start) {
     stats.panorama_c_m = episode_.steps().back().c_m;
     stats.panorama_k = episode_.steps().back().k;
     stats.panorama_sim_time = sim_time;
-    stats.stop_reason = panorama_cut ? "budget_time" : "budget_steps";
+    stats.stop_reason = flight_failed ? "flight_failed" : panorama_cut ? "budget_time" : "budget_steps";
+    if (link_ != nullptr && !flight_failed) {
+        pose.x = flown.end.x;
+        pose.y = flown.end.y;
+        pose.yaw = wrapAngle(flown.end.yaw);
+    }
 
-    for (int step = 1; step <= config_.budget_steps && !panorama_cut; ++step) {
+    for (int step = 1; step <= config_.budget_steps && !panorama_cut && !flight_failed; ++step) {
         if (path_budget && path >= config_.budget_path - kArcEps) {
             stats.stop_reason = "budget_path";
             break;
@@ -765,7 +854,15 @@ ExecutorStats Executor::run(const RobotPose& start) {
 
         // ---- filter (ground truth: the navigable grid) ----
         t0 = Clock::now();
-        const GoalSelection sel = selectGoal(grid_, pose, goals, config_);
+        RobotPose from = pose;
+        if (link_ != nullptr) {
+            Eigen::Vector2d inside(pose.x, pose.y);
+            if (snapToNavigable(grid_, inside, kLinkSnapRadius, inside)) {
+                from.x = inside.x();
+                from.y = inside.y();
+            }
+        }
+        const GoalSelection sel = selectGoal(grid_, from, goals, config_);
         rec.ms_select = msSince(t0);
         rec.num_goals = static_cast<int>(goals.size());
         rec.examined = static_cast<int>(sel.rejected.size()) + (sel.index >= 0 ? 1 : 0);
@@ -783,10 +880,14 @@ ExecutorStats Executor::run(const RobotPose& start) {
             // Goal::max_path: fly the first max_path metres of the path, the
             // goal yaw at the end, then plan again.
             const bool capped = sel.goal.max_path < pathLength(sel.path.waypoints) - kArcEps;
-            motion = planMotion(pose,
-                                capped ? pathPrefix(sel.path.waypoints, sel.goal.max_path)
-                                       : sel.path.waypoints,
-                                sel.goal.yaw, input.remaining_path, config_, max_time, sim_time);
+            const std::vector<Eigen::Vector2d> way =
+                capped ? pathPrefix(sel.path.waypoints, sel.goal.max_path) : sel.path.waypoints;
+            motion = planMotion(from, way, sel.goal.yaw, input.remaining_path, config_, max_time,
+                                sim_time);
+            if (link_ != nullptr) {
+                flight_failed = !fly(pathLength(way) > kArcEps ? "path" : "turn", from, way,
+                                     wrapAngle(sel.goal.yaw - pose.yaw), max_time, motion);
+            }
             rec.path_capped = capped;
             rec.type = sel.goal.type;
             rec.score = sel.goal.score;
@@ -798,8 +899,11 @@ ExecutorStats Executor::run(const RobotPose& start) {
         } else if (finished) {
             rec.type = "policy_finished";  // no motion
         } else {
-            motion = planRotation(pose, config_.fallback_turn_deg * kPi / 180.0, config_,
-                                  max_time, sim_time);
+            const double turn = config_.fallback_turn_deg * kPi / 180.0;
+            motion = planRotation(pose, turn, config_, max_time, sim_time);
+            if (link_ != nullptr) {
+                flight_failed = !fly("turn", pose, {}, turn, max_time, motion);
+            }
             rec.type = "fallback_rotation";
             ++consecutive_fallbacks;
         }
@@ -810,6 +914,10 @@ ExecutorStats Executor::run(const RobotPose& start) {
                 window_refused_not_stall =
                     window_refused_not_stall || reason != RejectReason::STALL;
             }
+        }
+        if (flight_failed) {
+            stats.stop_reason = "flight_failed";
+            break;
         }
         // A step that moves 0 m (a fallback rotation, a goal that only turns):
         // its frames are free on the path axis.
@@ -829,8 +937,13 @@ ExecutorStats Executor::run(const RobotPose& start) {
             if (zero_path) {
                 episode_.setNextFrameZeroPath();
             }
-            observeAt(at, path + f.arc, stamp(sim_time + f.time), step,
-                      static_cast<int64_t>(observed));
+            if (link_ != nullptr) {
+                observeFlown(i, path + f.arc, stamp(sim_time + f.time), step,
+                             static_cast<int64_t>(observed));
+            } else {
+                observeAt(at, path + f.arc, stamp(sim_time + f.time), step,
+                          static_cast<int64_t>(observed));
+            }
             ++observed;
         }
         rec.ms_frames = msSince(t0);

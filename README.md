@@ -447,6 +447,18 @@ devel/lib/hesfm/helix_sim_benchmark run --scan corridor_1001 --start-index 0 --s
     --scannet-root <scan root> --cache-root <cache> --budget-time-s 270 --starts <cache>/corridor_1001/starts.yaml
 ```
 
+**Closed-loop flights.** With `--flight-link <folder>` a vehicle flies every motion of an episode. Its flight
+times, its camera poses and the depth of its camera at the ticks of the mission clock replace the simulated
+ones; the mission clock stops while the planner computes. `scripts/flight/helix_flight_node.py` flies the
+motions with the PAIRS UAV stack (PX4 and Gazebo, true state as the estimate) and exchanges files with the
+benchmark, so the benchmark needs no ROS.
+
+```bash
+python3 scripts/flight/helix_flight_node.py /dev/shm/flight &   # next to the running UAV stack
+devel/lib/hesfm/helix_sim_benchmark run <options of the episode> --flight-link /dev/shm/flight
+touch /dev/shm/flight/stop                                      # ends the node
+```
+
 The comparison was registered before it ran: every baseline got up to four configurations on the
 validation buildings (its published defaults among them), HELIX-T none, and the twelve test buildings
 ran once (5 starts x 2 seeds). Coverage AUC over the mission time, mean over the buildings, higher is

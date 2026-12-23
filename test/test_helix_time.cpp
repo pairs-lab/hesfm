@@ -15,6 +15,7 @@
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
 #include "helix_sim/executor.h"
+#include "helix_sim/flight_link.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/layers.h"
 #include "helix_sim/mapper_adapter.h"
@@ -26,13 +27,19 @@
 #include "helix_sim/semantic_model.h"
 #include "helix_sim/sim_config.h"
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace helix_sim;
@@ -191,7 +198,8 @@ struct TimeRun {
 /// < 0 keeps the configuration's number of quality checkpoints.
 TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& policy,
                    const RobotPose& start, uint64_t noise_seed = 1, uint64_t policy_seed = 2,
-                   int checkpoints = -1, SimLayers* layers = nullptr) {
+                   int checkpoints = -1, SimLayers* layers = nullptr,
+                   FlightLink* link = nullptr) {
     TimeRun out;
     OracleModel model(0.1);
     SimConfig cfg = fx.config;
@@ -208,6 +216,7 @@ TimeRun runEpisode(const TimeFixture& fx, const ExecutorConfig& exec, Policy& po
         executor.setPoseEstimator(layers);
         executor.setPlanningLayers(layers);
     }
+    executor.setFlightLink(link);
     out.stats = executor.run(start);
     out.result = episode.finish();
     out.cycles = executor.cycles();
@@ -1740,6 +1749,226 @@ TEST(HelixTimeFrames, AnEpisodeTakesOneFramePerSecondOfTheClock) {
     // taken, and no frame follows the last step: here 0, 1, ..., 28 s.
     EXPECT_EQ(run.frames.size(), 29u);
     EXPECT_DOUBLE_EQ(run.stats.sim_time, 30.0);
+}
+
+// =============================================================================
+// Closed loop (FlightLink)
+// =============================================================================
+
+namespace {
+
+/// A vehicle that flies exactly on the clock. `renderer` != nullptr: it also
+/// measures, noise-free, the range of every pixel, plus `range_offset`.
+class ClockLink : public FlightLink {
+public:
+    ClockLink(const ExecutorConfig& config, const Renderer* renderer = nullptr,
+              float range_offset = 0.0f)
+        : config_(config), renderer_(renderer), range_offset_(range_offset) {}
+
+    std::vector<FlightRequest> requests;
+    int fail_at = -1;  ///< the request that the vehicle refuses
+
+    bool fly(const FlightRequest& r, FlownMotion& flown, std::string* error) override {
+        requests.push_back(r);
+        if (static_cast<int>(requests.size()) - 1 == fail_at) {
+            *error = "refused";
+            return false;
+        }
+        const RobotPose from = makeRobot(r.waypoints.front().x(), r.waypoints.front().y(), r.yaw_from);
+        MotionPlan plan;
+        if (r.kind == "start") {
+            plan.frames.resize(2);
+            plan.frames[0].x = plan.frames[1].x = from.x;
+            plan.frames[0].y = plan.frames[1].y = from.y;
+            plan.frames[0].yaw = plan.frames[1].yaw = from.yaw;
+            plan.frames[1].observe = false;
+        } else if (r.kind == "turn") {
+            plan = planRotation(from, r.turn, config_, kNoTimeLimit, r.start_time);
+        } else {
+            plan = planMotion(from, r.waypoints, r.yaw_from + r.turn, 1e9, config_, kNoTimeLimit,
+                              r.start_time);
+        }
+        flown.duration = plan.duration;
+        flown.length = plan.length;
+        flown.turn = plan.turn;
+        for (const MotionFrame& f : plan.frames) {
+            if (!f.observe) {
+                flown.end = makeRobot(f.x, f.y, f.yaw);
+                continue;
+            }
+            if (f.time > r.max_time + 1e-9) {
+                continue;  // the mission is over
+            }
+            FlownFrame frame;
+            frame.time = f.time;
+            frame.arc = f.arc;
+            frame.body_pose = makeBodyPose(f.x, f.y, r.z, f.yaw);
+            if (renderer_ != nullptr) {
+                RenderOptions options;
+                options.noise.enabled = false;
+                RenderedFrame rendered;
+                renderer_->render(frame.body_pose, options, rendered);
+                frame.range = rendered.range_true;
+                for (float& range : frame.range) {
+                    range += range_offset_;
+                }
+            }
+            flown.frames.push_back(frame);
+        }
+        return true;
+    }
+
+private:
+    ExecutorConfig config_;
+    const Renderer* renderer_;
+    float range_offset_;
+};
+
+std::vector<std::vector<Goal>> linkScript() {
+    return {{makeGoal(1.0, 0.0, 0.0, "a")}, {makeGoal(-1.0, 0.0, 1.0, "a")},
+            {makeGoal(-1.0, 0.0, 2.5, "a")}, {}, {makeGoal(0.5, 0.8, -1.0, "a")}};
+}
+
+}  // namespace
+
+TEST(HelixFlightLink, AVehicleOnTheClockGivesTheEpisodeOfTheClock) {
+    const TimeFixture fx;
+    ExecutorConfig exec = fx.executor(30.0, 4);
+    exec.frame_period = 1.0;
+    const RobotPose start = makeRobot(0.0, 0.0, 0.3);
+    ScriptedPolicy a, b, c;
+    a.script = b.script = c.script = linkScript();
+    const TimeRun clock = runEpisode(fx, exec, a, start);
+    ClockLink link(exec);
+    const TimeRun flown = runEpisode(fx, exec, b, start, 1, 2, -1, nullptr, &link);
+    const Renderer renderer(fx.room, fx.bvh, fx.config.camera);
+    ClockLink sensing(exec, &renderer);
+    const TimeRun sensed = runEpisode(fx, exec, c, start, 1, 2, -1, nullptr, &sensing);
+
+    EXPECT_EQ(clock.stats.stop_reason, "budget_time");
+    ASSERT_GE(clock.step_lines.size(), 20u);
+    EXPECT_EQ(clock.step_lines, flown.step_lines);
+    // The measured range is stored as float: the same frames, points and
+    // coverage, not the same last digits.
+    ASSERT_EQ(clock.frames.size(), sensed.frames.size());
+    for (std::size_t i = 0; i < clock.frames.size(); ++i) {
+        EXPECT_EQ(clock.frames[i].c_s, sensed.frames[i].c_s) << i;
+        EXPECT_NEAR(clock.frames[i].returns, sensed.frames[i].returns, 3) << i;
+        EXPECT_NEAR(clock.frames[i].c_m, sensed.frames[i].c_m, 0.01) << i;
+    }
+    ASSERT_EQ(clock.cycles.size(), flown.cycles.size());
+    for (std::size_t i = 0; i < clock.cycles.size(); ++i) {
+        EXPECT_NEAR(clock.cycles[i].sim_time, flown.cycles[i].sim_time, 1e-9);
+        EXPECT_EQ(clock.cycles[i].type, flown.cycles[i].type);
+        if (i + 1 < clock.cycles.size()) {  // the budget cuts the last motion
+            EXPECT_NEAR(clock.cycles[i].path_length, flown.cycles[i].path_length, 1e-9);
+        }
+    }
+    EXPECT_EQ(flown.stats.stop_reason, "budget_time");
+    EXPECT_DOUBLE_EQ(flown.stats.sim_time, 30.0);
+    // The start pose, four turns of the panorama, then the motions.
+    ASSERT_GE(link.requests.size(), 8u);
+    ASSERT_GE(clock.cycles.size(), 3u);
+    EXPECT_EQ(link.requests[0].kind, "start");
+    EXPECT_EQ(link.requests[4].kind, "turn");
+    EXPECT_NEAR(link.requests[4].turn, kPi / 2.0, 1e-12);
+    EXPECT_EQ(link.requests[5].kind, "path");
+    EXPECT_NEAR(link.requests[5].model_time, kOverhead + 1.0 / kSpeed + 0.3 / kYawRate, 1e-9);
+    EXPECT_NEAR(link.requests[6].start_time, clock.cycles[0].sim_time, 1e-9);
+}
+
+TEST(HelixFlightLink, TheMeasuredRangeMakesTheMap) {
+    const TimeFixture fx;
+    ExecutorConfig exec = fx.executor(20.0, 4);
+    exec.frame_period = 1.0;
+    const Renderer renderer(fx.room, fx.bvh, fx.config.camera);
+    ScriptedPolicy a, b;
+    a.script = b.script = linkScript();
+    ClockLink exact(exec, &renderer), shifted(exec, &renderer, -0.3f);
+    const TimeRun right = runEpisode(fx, exec, a, makeRobot(0.0, 0.0, 0.3), 1, 2, -1, nullptr, &exact);
+    const TimeRun wrong = runEpisode(fx, exec, b, makeRobot(0.0, 0.0, 0.3), 1, 2, -1, nullptr, &shifted);
+    // The coverage reads the geometry at the flown pose, the map the sensor.
+    EXPECT_EQ(right.frames.back().c_s, wrong.frames.back().c_s);
+    EXPECT_GT(right.frames.back().c_m, 0.3);
+    EXPECT_LT(wrong.frames.back().c_m, 0.5 * right.frames.back().c_m);
+}
+
+TEST(HelixFlightLink, AMotionThatCannotBeFlownEndsTheEpisode) {
+    const TimeFixture fx;
+    ExecutorConfig exec = fx.executor(30.0, 4);
+    exec.frame_period = 1.0;
+    for (int at : {0, 2, 6}) {
+        ScriptedPolicy policy;
+        policy.script = linkScript();
+        ClockLink link(exec);
+        link.fail_at = at;
+        const TimeRun run = runEpisode(fx, exec, policy, makeRobot(0.0, 0.0, 0.3), 1, 2, -1, nullptr, &link);
+        EXPECT_EQ(run.stats.stop_reason, "flight_failed") << at;
+        EXPECT_EQ(static_cast<int>(link.requests.size()), at + 1);
+        EXPECT_EQ(run.cycles.size(), at > 5 ? 1u : 0u);
+    }
+}
+
+TEST(HelixFlightLink, TheFolderCarriesRequestsAndAnswers) {
+    namespace fs = std::filesystem;
+    const std::string folder = (fs::temp_directory_path() / ("helix_link_" + std::to_string(::getpid()))).string();
+    CameraModel camera;
+    camera.width = 4;
+    camera.height = 2;
+    FolderFlightLink link(folder, camera, 1.0, 20.0);
+    std::string error;
+    ASSERT_TRUE(link.open(&error)) << error;
+    JsonValue session;
+    ASSERT_TRUE(parseJsonFile(folder + "/session.json", session, &error)) << error;
+    EXPECT_DOUBLE_EQ(session.find("width")->number, 4.0);
+    EXPECT_NEAR(session.find("fx")->number, camera.fx(), 1e-12);
+
+    std::thread vehicle([&] {
+        for (int n = 0; n < 2; ++n) {
+            const std::string id = "_000" + std::to_string(n);
+            while (!fs::exists(folder + "/motion" + id + ".json")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (n == 0) {
+                std::ofstream bin(folder + "/flown" + id + ".bin", std::ios::binary);
+                for (int i = 0; i < 16; ++i) {
+                    const float r = i == 5 ? std::numeric_limits<float>::quiet_NaN() : 0.5f + i;
+                    bin.write(reinterpret_cast<const char*>(&r), sizeof(r));
+                }
+            }
+            std::ofstream(folder + "/part") <<
+                (n == 0 ? "{\"ok\": true, \"duration\": 3.5, \"length\": 1.25, \"turn\": 0.5, \"end\": [1, 2, 1.2, 0.25], "
+                          "\"frames\": [[0.4, 0.1, 1, 2, 1.2, 0, 0, 0, 1], [1.4, 0.9, 1.5, 2, 1.3, 0, 0, 1, 0]]}"
+                        : "{\"ok\": false, \"message\": \"wall ahead\"}");
+            fs::rename(folder + "/part", folder + "/flown" + id + ".json");
+        }
+    });
+    FlightRequest request;
+    request.kind = "path";
+    request.waypoints = {{0.0, 0.0}, {1.0, 2.0}};
+    request.z = 1.2;
+    request.turn = 0.5;
+    request.start_time = 7.6;
+    request.max_time = kNoTimeLimit;
+    FlownMotion flown;
+    ASSERT_TRUE(link.fly(request, flown, &error)) << error;
+    EXPECT_DOUBLE_EQ(flown.duration, 3.5);
+    EXPECT_DOUBLE_EQ(flown.length, 1.25);
+    EXPECT_DOUBLE_EQ(flown.end.yaw, 0.25);
+    ASSERT_EQ(flown.frames.size(), 2u);
+    EXPECT_NEAR(flown.frames[1].body_pose.translation().z(), 1.3, 1e-12);
+    EXPECT_NEAR(flown.frames[1].body_pose.linear()(0, 0), -1.0, 1e-12);  // half a turn
+    EXPECT_FLOAT_EQ(flown.frames[1].range[0], 8.5f);
+    EXPECT_TRUE(std::isnan(flown.frames[0].range[5]));
+    JsonValue sent;
+    ASSERT_TRUE(parseJsonFile(folder + "/motion_0000.json", sent, &error)) << error;
+    EXPECT_EQ(sent.find("kind")->string, "path");
+    EXPECT_TRUE(sent.find("max_time")->isNull());
+    EXPECT_DOUBLE_EQ(sent.find("start_time")->number, 7.6);
+    EXPECT_FALSE(link.fly(request, flown, &error));
+    EXPECT_EQ(error, "wall ahead");
+    vehicle.join();
+    fs::remove_all(folder);
 }
 
 TEST(HelixTimeFrames, PeriodZeroKeepsTheFramesAlongThePath) {

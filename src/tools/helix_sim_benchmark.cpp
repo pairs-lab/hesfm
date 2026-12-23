@@ -62,6 +62,7 @@
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
 #include "helix_sim/executor.h"
+#include "helix_sim/flight_link.h"
 #include "helix_sim/helix_policy.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/layers.h"
@@ -1633,6 +1634,9 @@ int usageRun() {
         "                         when there is no time budget (default: the config's\n"
         "                         metrics.time_horizon_s, 120)\n"
         "  --wall-cap-s <s>       wall-clock cap, 0 = none (1800)\n"
+        "  --flight-link <folder> closed loop: a vehicle flies every motion and its frames,\n"
+        "                         times and poses replace those of the clock; the folder is\n"
+        "                         shared with scripts/flight/helix_flight_node.py\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
@@ -1723,6 +1727,7 @@ int runRun(Args& args) {
     int dump_every = 0;
     std::string dump_error;
     const bool dump_ok = readMapDumpOptions(args, dump_map, dump_every, dump_error);
+    const std::string flight_folder = args.str("flight-link");
     const bool first_hit = args.flag("first-hit");
     const std::string first_hit_close_arg = args.str("first-hit-close");
     std::vector<double> close_ranges;
@@ -2052,6 +2057,20 @@ int runRun(Args& args) {
     Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
     executor.setPoseEstimator(&layers);
     executor.setPlanningLayers(&layers);
+    std::unique_ptr<FolderFlightLink> flight;
+    if (!flight_folder.empty()) {
+        if (!(executor_config.frame_period > 0.0)) {
+            std::fprintf(stderr, "error: --flight-link needs --frame-period-s > 0\n");
+            return 2;
+        }
+        flight = std::make_unique<FolderFlightLink>(flight_folder, config.camera,
+                                                    executor_config.frame_period);
+        if (!flight->open(&error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+        executor.setFlightLink(flight.get());
+    }
     // Map snapshots: registered after the layers, reads the map only.
     std::unique_ptr<MapDumpObserver> map_dumps;
     if (dump_every > 0) {
@@ -2065,6 +2084,9 @@ int runRun(Args& args) {
     }
 
     const ExecutorStats stats = executor.run(start_pose);
+    if (!executor.flightError().empty()) {
+        std::fprintf(stderr, "flight ended: %s\n", executor.flightError().c_str());
+    }
     const EpisodeResult result = episode.finish();
     if (!writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
         return 1;

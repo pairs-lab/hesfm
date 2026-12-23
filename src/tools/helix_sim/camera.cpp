@@ -176,6 +176,10 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
     const uint64_t frame_hash = frameHash(options.key);
     const bool have_labels = scene_.vertex_sun37.size() == scene_.vertices.size();
     const bool have_instances = scene_.vertex_instance.size() == scene_.vertices.size();
+    const std::vector<float>* measured =
+        options.measured_range != nullptr && options.measured_range->size() == n
+            ? options.measured_range
+            : nullptr;
 
     for (std::size_t p = 0; p < n; ++p) {
         const Eigen::Vector3d& ray_sensor = rays_sensor_[p];
@@ -223,22 +227,31 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
         const double cos_incidence = std::fabs(dir.dot(bvh_.triangleNormal(hit.tri)));
         frame.cos_incidence[p] = static_cast<float>(cos_incidence);
 
+        if (range >= camera_.range_min && range <= camera_.range_max) {
+            frame.in_range[p] = 1;
+            ++frame.num_in_range;
+            frame.num_backface += hit.backface ? 1 : 0;
+        }
+
         // ---- simulated measurement ----
-        if (range > camera_.range_max) {
+        const double sensed = measured != nullptr ? static_cast<double>((*measured)[p]) : range;
+        if (std::isnan(sensed)) {
+            frame.status[p] = PixelStatus::DROPOUT_RANDOM;
+            ++frame.num_dropout_random;
+            continue;
+        }
+        if (sensed > camera_.range_max) {
             frame.free_rays.push_back(static_cast<int32_t>(p));  // status stays NO_RETURN
             frame.beyond_range_rays.push_back(static_cast<int32_t>(p));
             continue;
         }
-        if (range < camera_.range_min) {
+        if (sensed < camera_.range_min) {
             frame.status[p] = PixelStatus::TOO_CLOSE;
             ++frame.num_too_close;
             continue;
         }
-        frame.in_range[p] = 1;
-        ++frame.num_in_range;
-        frame.num_backface += hit.backface ? 1 : 0;
 
-        double range_noisy = range;
+        double range_noisy = sensed;
         if (noise.enabled) {
             if (cos_incidence < cos_limit) {
                 frame.status[p] = PixelStatus::DROPOUT_INCIDENCE;
@@ -250,8 +263,9 @@ void Renderer::render(const Eigen::Isometry3d& body_pose, const RenderOptions& o
                 ++frame.num_dropout_random;
                 continue;
             }
+            const double sensed_depth = measured != nullptr ? sensed * cos_boresight : depth;
             const double depth_noisy =
-                depth + noise.sigma(depth) * normalFromFrameHash(frame_hash, p);
+                sensed_depth + noise.sigma(sensed_depth) * normalFromFrameHash(frame_hash, p);
             range_noisy = depth_noisy / cos_boresight;
             if (!(range_noisy >= camera_.range_min && range_noisy <= camera_.range_max)) {
                 frame.status[p] = PixelStatus::NOISE_OUT_OF_RANGE;

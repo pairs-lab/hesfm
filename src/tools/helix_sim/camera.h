@@ -186,6 +186,11 @@ struct RenderOptions {
     /// RenderedFrame::beyond_range_rays. Setting it to range_max is faster and
     /// changes nothing inside the valid range.
     double max_trace_range = std::numeric_limits<double>::infinity();
+    /// Range [m] along every pixel ray as a real or simulated sensor measured
+    /// it (closed loop, FlownFrame::range): it takes the place of the mesh
+    /// range in the measurement (NaN: no measurement, a dropout), the noise
+    /// model comes on top. The noise-free geometry stays that of the mesh.
+    const std::vector<float>* measured_range = nullptr;
     /// Optional BVH traversal counters (profiling), accumulated over the frame.
     BvhStats* bvh_stats = nullptr;
 };

@@ -55,12 +55,19 @@
  *
  * The navigable grid is ground truth. It is used here and nowhere else: a
  * policy never sees it, only which of its goals were rejected and why.
+ *
+ * Closed loop. With a FlightLink a vehicle flies every motion, and its frames,
+ * duration, length and end pose replace those of the clock. The mission clock
+ * stands still while the planner computes. A vehicle that stops just outside
+ * the navigable cells starts its next path at the nearest one. A motion that
+ * the vehicle cannot fly ends the episode ("flight_failed").
  */
 
 #ifndef HESFM_HELIX_SIM_EXECUTOR_H
 #define HESFM_HELIX_SIM_EXECUTOR_H
 
 #include "helix_sim/episode.h"
+#include "helix_sim/flight_link.h"
 #include "helix_sim/navgrid.h"
 
 #include <array>
@@ -287,7 +294,7 @@ std::string cycleJson(const CycleRecord& record);
 struct ExecutorStats {
     std::string policy;
     /// budget_path, budget_time, budget_steps, no_goal, stuck, wall_clock,
-    /// policy_finished (Policy::finished() after an empty plan)
+    /// policy_finished (Policy::finished() after an empty plan), flight_failed
     std::string stop_reason;
     bool stuck = false;          ///< stop_reason == "stuck"
     int steps = 0;               ///< planning steps taken
@@ -364,6 +371,12 @@ public:
     /// replaces setExtra().
     void setPlanningLayers(PlanningLayers* layers) { layers_ = layers; }
 
+    /// Fly every motion with a vehicle (optional; needs frame_period > 0).
+    void setFlightLink(FlightLink* link) { link_ = link; }
+
+    /// Why the vehicle did not fly the last motion (empty: it did).
+    const std::string& flightError() const { return flight_error_; }
+
     /// Run one episode from `start` (one frame at the start pose, the rest of
     /// the start panorama, then planning steps until a budget (path, time,
     /// steps), the wall-clock cap, "no_goal" or "stuck"). Episode::finish()
@@ -382,6 +395,8 @@ private:
     void* extra_ = nullptr;
     PoseEstimator* estimator_ = nullptr;
     PlanningLayers* layers_ = nullptr;
+    FlightLink* link_ = nullptr;
+    std::string flight_error_;
     std::vector<CycleRecord> cycles_;
     std::ofstream cycle_log_;
 };

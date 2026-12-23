@@ -495,6 +495,9 @@ public:
     /// Pose estimate reported with the next frame only (default: the true pose).
     void setNextEstimatedPose(const Eigen::Isometry3d& estimated_body_pose);
 
+    /// RenderOptions::measured_range of the next frame only (closed loop).
+    void setNextMeasuredRange(const std::vector<float>& range) { next_range_ = range; }
+
     /// StepRecord::type of the next frame only (default: empty).
     void setNextFrameType(const std::string& type) { next_type_ = type; }
 
@@ -551,6 +554,7 @@ private:
     bool has_estimate_ = false;
     Eigen::Isometry3d estimate_ = Eigen::Isometry3d::Identity();
     std::string next_type_;
+    std::vector<float> next_range_;  ///< empty: the rendered range
     bool next_zero_path_ = false;
     MapChanges changes_;  ///< since the last takeChanges()
 
