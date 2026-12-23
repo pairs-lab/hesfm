@@ -319,6 +319,7 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     }
     else if (key == "lattice_cache") ok = parseValue(value, p.lattice_cache);
     else if (key == "lattice_cache_check") ok = parseValue(value, p.lattice_cache_check);
+    else if (key == "lattice_free_mask") ok = parseValue(value, p.lattice_free_mask);
     else if (key == "unknown_decay") {
         ok = parseValue(value, p.unknown_decay) && p.unknown_decay > 0.0 && p.unknown_decay <= 1.0;
     }
@@ -763,7 +764,8 @@ std::string HelixPolicy::cycleVolatileJson() const {
     std::ostringstream o;
     o << "{\"lattice\": {\"ms_first\": " << fixed(stats_.ms_lattice_first, 3)
       << ", \"ms_second\": " << fixed(stats_.ms_lattice_second, 3)
-      << ", \"ms_total\": " << fixed(stats_.ms_total, 3);
+      << ", \"ms_total\": " << fixed(stats_.ms_total, 3)
+      << ", \"ms_mask\": " << fixed(stats_.ms_lattice_mask, 3);
     if (config_.planner.lattice_cache) {
         o << ", \"cache\": {\"cleared\": " << (stats_.lattice_cache_cleared ? "true" : "false")
           << ", \"dirty_cells\": " << stats_.lattice_cache_dirty_cells

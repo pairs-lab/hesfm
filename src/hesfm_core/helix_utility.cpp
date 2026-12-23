@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace hesfm {
 
@@ -215,6 +217,110 @@ std::vector<Eigen::Vector3d> HelixMapView::highVacuityCells(double min_vacuity) 
 }
 
 // =============================================================================
+// HelixFreeMask
+// =============================================================================
+
+void HelixFreeMask::clear() {
+    words_.clear();
+    stride_ = 0;
+    for (int a = 0; a < 3; ++a) {
+        lo_[a] = 0;
+        size_[a] = 0;
+    }
+    holds_for_points_ = false;
+}
+
+bool HelixFreeMask::build(const HelixMapView& map, const HelixOccupancy& occupancy,
+                          size_t max_words) {
+    clear();
+    const float threshold = occupancy.config().occupied_threshold;
+    std::vector<HelixVoxelKey> free_keys;
+    free_keys.reserve(occupancy.size());
+    int lo[3], hi[3];
+    std::fill(lo, lo + 3, std::numeric_limits<int>::max());
+    std::fill(hi, hi + 3, std::numeric_limits<int>::min());
+    for (const auto& entry : occupancy.voxels()) {
+        if (entry.second > threshold) {
+            continue;  // OCCUPIED
+        }
+        const int k[3] = {entry.first.x, entry.first.y, entry.first.z};
+        for (int a = 0; a < 3; ++a) {
+            lo[a] = std::min(lo[a], k[a]);
+            hi[a] = std::max(hi[a], k[a]);
+        }
+        free_keys.push_back(entry.first);
+    }
+    if (free_keys.empty()) {
+        return false;
+    }
+
+    // Per axis the map voxels [first, last] whose centre lies in free-space
+    // voxel lo + i, with the arithmetic of the look-up they stand for.
+    const double fine = map.resolution();
+    const double coarse = occupancy.resolution();
+    const auto coarseOf = [&](int k) {
+        HelixVoxelKey key;
+        key.x = k;
+        return helixVoxelKeyOf(helixVoxelCenter(key, fine), coarse).x;
+    };
+    std::vector<std::pair<int, int>> range[3];
+    size_t words = 1;
+    for (int a = 0; a < 3; ++a) {
+        int first = static_cast<int>(std::floor(lo[a] * coarse / fine)) - 2;
+        while (coarseOf(first) < lo[a]) {
+            ++first;
+        }
+        range[a].assign(static_cast<size_t>(hi[a] - lo[a]) + 1, std::make_pair(1, 0));  // empty
+        int last = first - 1;
+        for (int k = first; coarseOf(k) <= hi[a]; ++k) {
+            auto& r = range[a][static_cast<size_t>(coarseOf(k) - lo[a])];
+            r = (r.first > r.second) ? std::make_pair(k - first, k - first)
+                                     : std::make_pair(r.first, k - first);
+            last = k;
+        }
+        lo_[a] = first;
+        size_[a] = static_cast<unsigned>(last - first + 1);
+        words *= (a < 2) ? size_[a] : (static_cast<size_t>(size_[a]) + 63) / 64;
+        if (words == 0 || words > max_words) {
+            clear();
+            return false;
+        }
+    }
+    stride_ = (static_cast<size_t>(size_[2]) + 63) / 64;
+    words_.assign(words, 0);
+    for (const HelixVoxelKey& key : free_keys) {
+        const auto& rx = range[0][static_cast<size_t>(key.x - lo[0])];
+        const auto& ry = range[1][static_cast<size_t>(key.y - lo[1])];
+        const auto& rz = range[2][static_cast<size_t>(key.z - lo[2])];
+        for (int x = rx.first; x <= rx.second; ++x) {
+            for (int y = ry.first; y <= ry.second; ++y) {
+                uint64_t* column = &words_[(static_cast<size_t>(x) * size_[1] +
+                                            static_cast<size_t>(y)) * stride_];
+                for (int z = rz.first; z <= rz.second; ++z) {
+                    column[z >> 6] |= static_cast<uint64_t>(1) << (z & 63);
+                }
+            }
+        }
+    }
+    for (const auto& entry : map.cells()) {
+        const unsigned x = static_cast<unsigned>(entry.first.x) - static_cast<unsigned>(lo_[0]);
+        const unsigned y = static_cast<unsigned>(entry.first.y) - static_cast<unsigned>(lo_[1]);
+        const unsigned z = static_cast<unsigned>(entry.first.z) - static_cast<unsigned>(lo_[2]);
+        if (x < size_[0] && y < size_[1] && z < size_[2]) {
+            words_[(static_cast<size_t>(x) * size_[1] + y) * stride_ + (z >> 6)] &=
+                ~(static_cast<uint64_t>(1) << (z & 63u));
+        }
+    }
+    // With coarse = 2^m fine the two divisions of a coordinate differ by an
+    // exact power of two, so their floors agree for every point.
+    const double ratio = coarse / fine;
+    int exponent = 0;
+    holds_for_points_ = std::frexp(ratio, &exponent) == 0.5 && exponent >= 1 &&
+                        fine * ratio == coarse;
+    return true;
+}
+
+// =============================================================================
 // HelixUtility — construction
 // =============================================================================
 
@@ -279,8 +385,12 @@ Eigen::Isometry3d HelixUtility::sensorPose(const HelixSensorModel& sensor,
 
 HelixUtility::RayStats HelixUtility::castRays(const HelixMapView& map,
                                               const Eigen::Isometry3d& viewpoint,
-                                              const HelixOccupancy* occupancy) const {
+                                              const HelixOccupancy* occupancy,
+                                              const HelixFreeMask* free_mask) const {
     RayStats stats;
+    if (occupancy == nullptr || (free_mask != nullptr && free_mask->empty())) {
+        free_mask = nullptr;
+    }
     stats.num_rays = static_cast<int>(ray_directions_.size());
     stats.hits.reserve(ray_directions_.size());
 
@@ -306,6 +416,9 @@ HelixUtility::RayStats HelixUtility::castRays(const HelixMapView& map,
                 if (own_voxel) {
                     own_voxel = false;  // the sensor does not see its own voxel
                     return true;
+                }
+                if (free_mask != nullptr && free_mask->free(key)) {
+                    return true;  // no cell, known free: what the look-ups below give
                 }
                 const HelixCell* cell = map.at(key);
                 if (cell != nullptr) {
@@ -731,7 +844,12 @@ double HelixUtility::motionCost(const Eigen::Isometry3d& viewpoint,
 
 double HelixUtility::pointRisk(const HelixMapView& map,
                                const Eigen::Vector3d& position,
-                               const HelixOccupancy* occupancy) const {
+                               const HelixOccupancy* occupancy,
+                               const HelixFreeMask* free_mask) const {
+    if (free_mask != nullptr && occupancy != nullptr && free_mask->holdsForPoints() &&
+        free_mask->free(map.keyOf(position))) {
+        return 0.0;  // no cell, known free
+    }
     // An HESFM cell always takes precedence over the free-space layer.
     const HelixCell* cell = map.at(position);
     if (cell != nullptr) {
@@ -755,7 +873,8 @@ double HelixUtility::pointRisk(const HelixMapView& map,
 
 bool HelixUtility::viewpointValid(const HelixMapView& map,
                                   const HelixOccupancy* occupancy,
-                                  const Eigen::Vector3d& position) const {
+                                  const Eigen::Vector3d& position,
+                                  const HelixFreeMask* free_mask) const {
     if (!position.allFinite()) {
         return false;
     }
@@ -772,6 +891,9 @@ bool HelixUtility::viewpointValid(const HelixMapView& map,
         for (key.x = lo.x; key.x <= hi.x; ++key.x) {
             for (key.y = lo.y; key.y <= hi.y; ++key.y) {
                 for (key.z = lo.z; key.z <= hi.z; ++key.z) {
+                    if (free_mask != nullptr && free_mask->free(key)) {
+                        continue;  // no cell
+                    }
                     const HelixCell* cell = map.at(key);
                     if (cell == nullptr) {
                         continue;
@@ -822,9 +944,11 @@ bool HelixUtility::viewpointValid(const HelixMapView& map,
 double HelixUtility::collisionRisk(const HelixMapView& map,
                                    const Eigen::Vector3d& viewpoint_position,
                                    const Eigen::Vector3d& robot_position,
-                                   const HelixOccupancy* occupancy) const {
-    const double rho_max = clearanceRisk(map, viewpoint_position, occupancy);
-    const double rho_path = approachRisk(map, viewpoint_position, robot_position, occupancy);
+                                   const HelixOccupancy* occupancy,
+                                   const HelixFreeMask* free_mask) const {
+    const double rho_max = clearanceRisk(map, viewpoint_position, occupancy, free_mask);
+    const double rho_path =
+        approachRisk(map, viewpoint_position, robot_position, occupancy, free_mask);
     return combineRisk(rho_max, rho_path);
 }
 
@@ -834,7 +958,8 @@ double HelixUtility::combineRisk(double clearance_risk, double approach_risk) {
 
 double HelixUtility::clearanceRisk(const HelixMapView& map,
                                    const Eigen::Vector3d& viewpoint_position,
-                                   const HelixOccupancy* occupancy) const {
+                                   const HelixOccupancy* occupancy,
+                                   const HelixFreeMask* free_mask) const {
     const double resolution = map.resolution();
 
     // Maximum risk over the clearance ball at the viewpoint.
@@ -851,7 +976,8 @@ double HelixUtility::clearanceRisk(const HelixMapView& map,
                     continue;
                 }
                 rho_max = std::max(
-                    rho_max, pointRisk(map, viewpoint_position + offset, occupancy));
+                    rho_max,
+                    pointRisk(map, viewpoint_position + offset, occupancy, free_mask));
             }
         }
     }
@@ -861,7 +987,8 @@ double HelixUtility::clearanceRisk(const HelixMapView& map,
 double HelixUtility::approachRisk(const HelixMapView& map,
                                   const Eigen::Vector3d& viewpoint_position,
                                   const Eigen::Vector3d& robot_position,
-                                  const HelixOccupancy* occupancy) const {
+                                  const HelixOccupancy* occupancy,
+                                  const HelixFreeMask* free_mask) const {
     // Mean risk along the straight approach segment, skipping the 10% of the
     // segment adjacent to each endpoint.
     constexpr int kPathSamples = 20;
@@ -871,14 +998,15 @@ double HelixUtility::approachRisk(const HelixMapView& map,
                                    static_cast<double>(kPathSamples);
         const Eigen::Vector3d sample =
             robot_position + s * (viewpoint_position - robot_position);
-        rho_path_sum += pointRisk(map, sample, occupancy);
+        rho_path_sum += pointRisk(map, sample, occupancy, free_mask);
     }
     return rho_path_sum / static_cast<double>(kPathSamples);
 }
 
 double HelixUtility::costmap3D(const HelixMapView& map,
                                const Eigen::Vector3d& viewpoint_position,
-                               const HelixOccupancy* occupancy) const {
+                               const HelixOccupancy* occupancy,
+                               const HelixFreeMask* free_mask) const {
     const double resolution = map.resolution();
 
     // Mean risk over the robot body ball centred at the viewpoint.
@@ -895,7 +1023,7 @@ double HelixUtility::costmap3D(const HelixMapView& map,
                 if (offset.norm() > config_.robot_radius) {
                     continue;
                 }
-                rho_sum += pointRisk(map, viewpoint_position + offset, occupancy);
+                rho_sum += pointRisk(map, viewpoint_position + offset, occupancy, free_mask);
                 ++count;
             }
         }
@@ -926,7 +1054,8 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
     HelixTerms terms;
 
     // Single ray-cast pass shared by the four gain terms.
-    const RayStats rays = castRays(map, viewpoint, occupancy);
+    const HelixFreeMask* mask = options.free_mask;
+    const RayStats rays = castRays(map, viewpoint, occupancy, mask);
 
     const bool with_path = options.path_frames &&
                            (config_.path_frame_spacing > 0.0 || config_.path_frame_period > 0.0);
@@ -936,7 +1065,7 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
         std::vector<RayStats> frames;
         frames.reserve(poses.size());
         for (size_t i = 0; i + 1 < poses.size(); ++i) {
-            frames.push_back(castRays(map, poses[i], occupancy));
+            frames.push_back(castRays(map, poses[i], occupancy, mask));
         }
         frames.push_back(rays);
         terms.frames = static_cast<int>(frames.size());
@@ -961,8 +1090,8 @@ HelixTerms HelixUtility::evaluate(const HelixMapView& map,
         terms.c3d = options.c3d;
     } else {
         terms.risk = collisionRisk(map, viewpoint.translation(), robot_pose.translation(),
-                                   occupancy);
-        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
+                                   occupancy, mask);
+        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy, mask);
     }
     terms.time = motionTime(viewpoint, robot_pose);
     terms.total = weightedTotal(terms);
@@ -995,8 +1124,8 @@ HelixTerms HelixUtility::evaluateWithFrames(const HelixMapView& map,
         terms.c3d = options.c3d;
     } else {
         terms.risk = collisionRisk(map, viewpoint.translation(), robot_pose.translation(),
-                                   occupancy);
-        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy);
+                                   occupancy, options.free_mask);
+        terms.c3d = costmap3D(map, viewpoint.translation(), occupancy, options.free_mask);
     }
     terms.time = motionTime(viewpoint, robot_pose);
     terms.total = weightedTotal(terms);

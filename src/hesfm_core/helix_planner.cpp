@@ -1182,10 +1182,11 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
 std::vector<Eigen::Vector3d> HelixPlanner::unknownPointsOf(const HelixMapView& map,
                                                            const HelixOccupancy* occ,
                                                            const Eigen::Isometry3d& robot_pose,
-                                                           const Eigen::Isometry3d& viewpoint) const {
+                                                           const Eigen::Isometry3d& viewpoint,
+                                                           const HelixFreeMask* free_mask) const {
     std::vector<HelixUtility::RayStats> frames;
     for (const Eigen::Isometry3d& pose : utility_.pathFrames(robot_pose, viewpoint)) {
-        frames.push_back(utility_.castRays(map, pose, occ));
+        frames.push_back(utility_.castRays(map, pose, occ, free_mask));
     }
     std::vector<Eigen::Vector3d> points;
     utility_.informationGain(frames, map, &unknown_, nullptr, &points);
@@ -1203,6 +1204,12 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         return out;
     }
     const Clock::time_point t_first = Clock::now();
+    HelixFreeMask mask;
+    if (config_.lattice_free_mask) {
+        mask.build(map, *occ);
+    }
+    const HelixFreeMask* free_mask = mask.empty() ? nullptr : &mask;
+    st.ms_lattice_mask = elapsedMs(t_first);
     const double z = robot_pose.translation().z();
     const double res = occ->config().resolution;
     const int step = std::max(1, static_cast<int>(std::lround(config_.lattice_spacing / res)));
@@ -1232,6 +1239,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     first_pass.path_frames = false;
     first_pass.unknown_memory = unknown_.enabled() ? &unknown_ : nullptr;
     first_pass.have_point_costs = true;
+    first_pass.free_mask = free_mask;
     // Search-and-rescue prior: the furniture footprint of this map; where it
     // changed, a cached gain read another weight and is stale.
     if (search_prior_.usesMap()) {
@@ -1394,7 +1402,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
     // only (the ray cast and the gains that follow from it alone).
     const auto localGains = [&](const Eigen::Isometry3d& pose, const HelixEvalOptions& pass,
                                 CacheHeading& h) {
-        const HelixUtility::RayStats rays = utility_.castRays(map, pose, occ);
+        const HelixUtility::RayStats rays = utility_.castRays(map, pose, occ, free_mask);
         h.ig_unknown = 0.0;
         if (pass.unknown_memory != nullptr || pass.search_prior != nullptr) {
             h.ig = utility_.informationGain(rays, map, pass.unknown_memory, &h.ig_unknown,
@@ -1476,27 +1484,29 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
             // Test aid: what is reused must equal a fresh value.
             if (e->has_valid) {
                 ++r.checked;
-                r.mismatches += utility_.viewpointValid(map, occ, position) == e->valid ? 0 : 1;
+                r.mismatches +=
+                    utility_.viewpointValid(map, occ, position, free_mask) == e->valid ? 0 : 1;
             }
             if (e->has_clearance) {
                 ++r.checked;
                 r.mismatches +=
-                    utility_.clearanceRisk(map, position, occ) == e->clearance ? 0 : 1;
+                    utility_.clearanceRisk(map, position, occ, free_mask) == e->clearance ? 0 : 1;
             }
             if (e->has_c3d) {
                 ++r.checked;
-                r.mismatches += utility_.costmap3D(map, position, occ) == e->c3d ? 0 : 1;
+                r.mismatches +=
+                    utility_.costmap3D(map, position, occ, free_mask) == e->c3d ? 0 : 1;
             }
         }
         bool valid = false;
         if (e != nullptr) {
             if (!e->has_valid) {
-                e->valid = utility_.viewpointValid(map, occ, position);
+                e->valid = utility_.viewpointValid(map, occ, position, free_mask);
                 e->has_valid = true;
             }
             valid = e->valid;
         } else {
-            valid = utility_.viewpointValid(map, occ, position);
+            valid = utility_.viewpointValid(map, occ, position, free_mask);
         }
         if (!valid) {
             r.generated += yaws;
@@ -1506,14 +1516,15 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         HelixEvalOptions pass = first_pass;
         if (e != nullptr) {
             if (!e->has_clearance) {
-                e->clearance = utility_.clearanceRisk(map, position, occ);
+                e->clearance = utility_.clearanceRisk(map, position, occ, free_mask);
                 e->has_clearance = true;
             }
             pass.risk = HelixUtility::combineRisk(
                 e->clearance,
-                utility_.approachRisk(map, position, robot_pose.translation(), occ));
+                utility_.approachRisk(map, position, robot_pose.translation(), occ, free_mask));
         } else {
-            pass.risk = utility_.collisionRisk(map, position, robot_pose.translation(), occ);
+            pass.risk =
+                utility_.collisionRisk(map, position, robot_pose.translation(), occ, free_mask);
         }
         if (!(pass.risk <= config_.risk_gate)) {
             r.generated += yaws;
@@ -1522,12 +1533,12 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         }
         if (e != nullptr) {
             if (!e->has_c3d) {
-                e->c3d = utility_.costmap3D(map, position, occ);
+                e->c3d = utility_.costmap3D(map, position, occ, free_mask);
                 e->has_c3d = true;
             }
             pass.c3d = e->c3d;
         } else {
-            pass.c3d = utility_.costmap3D(map, position, occ);
+            pass.c3d = utility_.costmap3D(map, position, occ, free_mask);
         }
         r.positions = 1;
 
@@ -1645,7 +1656,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                 // Cast the frames along the move once, for the gain and for
                 // the unknown regions below (unknownPointsOf casts the same).
                 for (const Eigen::Isometry3d& pose : utility_.pathFrames(robot_pose, c.pose)) {
-                    frames.push_back(utility_.castRays(map, pose, occ));
+                    frames.push_back(utility_.castRays(map, pose, occ, free_mask));
                 }
                 c.terms = utility_.evaluateWithFrames(map, c.pose, robot_pose, occ, second_pass,
                                                       frames);
@@ -1661,7 +1672,7 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
             if (use_cache && refine) {
                 utility_.informationGain(frames, map, &unknown_, nullptr, &c.unknown_points);
             } else {
-                c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose);
+                c.unknown_points = unknownPointsOf(map, occ, robot_pose, c.pose, free_mask);
             }
         }
         if (config_.lattice_novelty > 0.0) {

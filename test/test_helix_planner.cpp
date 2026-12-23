@@ -2819,7 +2819,10 @@ TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
         config.search_beta_hide = variant.second == 2 ? 3.0 : 0.0;
         config.search_z_low = 1.0;   // the hall's unknown space reaches below the robot
         SCOPED_TRACE("prior " + std::to_string(variant.second));
+        config.lattice_free_mask = false;   // the reference reads the hash maps
         HelixPlanner plain(config);
+        config.lattice_free_mask = true;
+        HelixPlanner masked(config);
         config.lattice_cache = true;
         HelixPlanner cached(config);
         config.lattice_cache_check = true;  // and every reused value checked
@@ -2847,6 +2850,10 @@ TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
             const auto off = plain.plan(h.view, &h.occ, h.robot, {}, now, &a);
             const auto on = cached.plan(h.view, &h.occ, h.robot, {}, now, &b);
             const auto on_checked = checked.plan(h.view, &h.occ, h.robot, {}, now, &c);
+            HelixPlanStats m;
+            EXPECT_TRUE(sameGoals(off, masked.plan(h.view, &h.occ, h.robot, {}, now, &m)))
+                << "free mask, step " << step;
+            EXPECT_TRUE(sameStats(a, m)) << "free mask, step " << step;
             ASSERT_FALSE(off.empty());
             if (!optimistic) {
                 first_scores[variant.second].push_back(off.front().score);
@@ -2864,10 +2871,12 @@ TEST(HelixPlannerLatticeCache, SameGoalsAsWithoutItOverASequenceOfMapUpdates) {
             // The robot goes to the best goal: the unknown-space memory and
             // the viewpoint visits change in both planners.
             plain.noteGoalAttempt(off.front());
+            masked.noteGoalAttempt(off.front());
             cached.noteGoalAttempt(on.front());
             checked.noteGoalAttempt(on.front());
             if (step == 2) {
                 plain.blockGoalTarget(off.back());
+                masked.blockGoalTarget(off.back());
                 cached.blockGoalTarget(on.back());
                 checked.blockGoalTarget(on.back());
             }

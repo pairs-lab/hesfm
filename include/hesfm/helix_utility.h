@@ -462,6 +462,51 @@ struct HelixUtilityConfig {
 };
 
 // =============================================================================
+// HelixFreeMask — one bit per map voxel that a ray passes
+// =============================================================================
+
+/**
+ * @brief Bit of map voxel k = no cell in the map view and FREE in the
+ *        free-space layer at the voxel centre: a ray walks on there.
+ *
+ * Speed only. HelixUtility looks a voxel without its bit up in the two hash
+ * maps, as it does without a mask, so every result is the same. The mask is a
+ * copy of both layers: build() it again after either of them changed.
+ */
+class HelixFreeMask {
+public:
+    /// @return false if there is nothing to store or the box of the FREE
+    ///         voxels needs more than max_words words; the mask is then empty.
+    bool build(const HelixMapView& map, const HelixOccupancy& occupancy,
+               size_t max_words = static_cast<size_t>(1) << 26);
+    void clear();
+    bool empty() const { return words_.empty(); }
+
+    bool free(const HelixVoxelKey& key) const {
+        const unsigned x = static_cast<unsigned>(key.x) - static_cast<unsigned>(lo_[0]);
+        const unsigned y = static_cast<unsigned>(key.y) - static_cast<unsigned>(lo_[1]);
+        const unsigned z = static_cast<unsigned>(key.z) - static_cast<unsigned>(lo_[2]);
+        if (x >= size_[0] || y >= size_[1] || z >= size_[2]) {
+            return false;
+        }
+        const size_t column = (static_cast<size_t>(x) * size_[1] + y) * stride_;
+        return ((words_[column + (z >> 6)] >> (z & 63u)) & 1u) != 0u;
+    }
+
+    /// True when the bit also holds for the free-space voxel of any point in
+    /// the map voxel, not only of its centre: the free-space resolution is
+    /// 1, 2, 4, ... times the map resolution, bit for bit.
+    bool holdsForPoints() const { return holds_for_points_; }
+
+private:
+    std::vector<uint64_t> words_;  ///< columns (x, y), stride_ words of z bits each
+    size_t stride_ = 0;
+    int lo_[3] = {0, 0, 0};
+    unsigned size_[3] = {0, 0, 0};
+    bool holds_for_points_ = false;
+};
+
+// =============================================================================
 // Utility evaluation
 // =============================================================================
 
@@ -494,6 +539,8 @@ struct HelixEvalOptions {
     bool have_point_costs = false;
     double risk = 0.0;
     double c3d = 0.0;
+    /// Mask of the same map and free-space layer (speed only), or nullptr.
+    const HelixFreeMask* free_mask = nullptr;
 };
 
 /// What semanticNovelty() reads of one hit: the cell's num_obs and class.
@@ -641,10 +688,14 @@ public:
      * and an OCCUPIED voxel as a blocked ray. The occupancy state is read at
      * the centre of the map voxel, which is exact when the occupancy
      * resolution is an integer multiple of the map resolution.
+     *
+     * Here and below @p free_mask is a mask built from @p map and
+     * @p occupancy, or nullptr. It changes the speed only.
      */
     RayStats castRays(const HelixMapView& map,
                       const Eigen::Isometry3d& viewpoint,
-                      const HelixOccupancy* occupancy = nullptr) const;
+                      const HelixOccupancy* occupancy = nullptr,
+                      const HelixFreeMask* free_mask = nullptr) const;
 
     /// Sensor pose for a body pose: viewpoint * translate(mount_offset) *
     /// Ry(mount_pitch_down).
@@ -722,7 +773,8 @@ public:
     double collisionRisk(const HelixMapView& map,
                          const Eigen::Vector3d& viewpoint_position,
                          const Eigen::Vector3d& robot_position,
-                         const HelixOccupancy* occupancy = nullptr) const;
+                         const HelixOccupancy* occupancy = nullptr,
+                         const HelixFreeMask* free_mask = nullptr) const;
 
     /// The parts of collisionRisk(): the max rho over the clearance ball at
     /// the viewpoint (reads the map near the viewpoint only), the mean rho
@@ -730,11 +782,13 @@ public:
     /// clamp(0.7 clearance + 0.3 approach, 0, 1).
     double clearanceRisk(const HelixMapView& map,
                          const Eigen::Vector3d& viewpoint_position,
-                         const HelixOccupancy* occupancy = nullptr) const;
+                         const HelixOccupancy* occupancy = nullptr,
+                         const HelixFreeMask* free_mask = nullptr) const;
     double approachRisk(const HelixMapView& map,
                         const Eigen::Vector3d& viewpoint_position,
                         const Eigen::Vector3d& robot_position,
-                        const HelixOccupancy* occupancy = nullptr) const;
+                        const HelixOccupancy* occupancy = nullptr,
+                        const HelixFreeMask* free_mask = nullptr) const;
     static double combineRisk(double clearance_risk, double approach_risk);
 
     /// C3D(v) = mean rho over the robot body ball centred at v — the
@@ -742,7 +796,8 @@ public:
     /// mark-up via the functional layer's nav_cost) sampled at the goal.
     double costmap3D(const HelixMapView& map,
                      const Eigen::Vector3d& viewpoint_position,
-                     const HelixOccupancy* occupancy = nullptr) const;
+                     const HelixOccupancy* occupancy = nullptr,
+                     const HelixFreeMask* free_mask = nullptr) const;
 
     /**
      * @brief rho(q) in [0,1]: normalised risk of the point q.
@@ -753,7 +808,8 @@ public:
      */
     double pointRisk(const HelixMapView& map,
                      const Eigen::Vector3d& position,
-                     const HelixOccupancy* occupancy = nullptr) const;
+                     const HelixOccupancy* occupancy = nullptr,
+                     const HelixFreeMask* free_mask = nullptr) const;
 
     /**
      * @brief Can the robot body be at @p position?
@@ -766,7 +822,8 @@ public:
      */
     bool viewpointValid(const HelixMapView& map,
                         const HelixOccupancy* occupancy,
-                        const Eigen::Vector3d& position) const;
+                        const Eigen::Vector3d& position,
+                        const HelixFreeMask* free_mask = nullptr) const;
 
     /**
      * @brief Ray directions of the pinhole frustum in the sensor frame

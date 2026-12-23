@@ -22,6 +22,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <random>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -1809,6 +1810,120 @@ TEST(HelixSearchPrior, InformationGainWeighsEachUnknownRay) {
     // Over frames, a cube counts once with the weight at its centre.
     std::vector<HelixUtility::RayStats> frames{rays, rays};
     EXPECT_DOUBLE_EQ(util.informationGain(frames, view, nullptr, &unknown, nullptr, &prior), 7.0 / 4.0);
+}
+
+// =============================================================================
+// Free mask (HelixFreeMask): speed only
+// =============================================================================
+
+TEST(HelixFreeMask, GivesWhatTheLookUpsGiveBitForBit) {
+    // (map resolution, free-space resolution, bit valid for any point of the voxel)
+    struct Grid { double fine, coarse; bool points; };
+    for (const Grid& g : {Grid{0.05, 0.1, true}, Grid{0.1, 0.1, true}, Grid{0.05, 0.2, true},
+                          Grid{0.05, 0.12, false}, Grid{0.1, 0.05, false}}) {
+        SCOPED_TRACE("resolutions " + std::to_string(g.fine) + " " + std::to_string(g.coarse));
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<double> unit(0.0, 1.0), u(-2.0, 2.0), uz(-0.3, 2.2);
+        HelixOccupancyConfig occ_config;
+        occ_config.resolution = g.coarse;
+        HelixOccupancy occ(occ_config);
+        HelixMapView view(g.fine);
+        HelixFreeMask mask;
+        EXPECT_FALSE(mask.build(view, occ));  // nothing known
+        EXPECT_TRUE(mask.empty());
+        for (int i = 0; i < 500; ++i) {
+            const Eigen::Vector3d a(u(rng), u(rng), uz(rng)), b(u(rng), u(rng), uz(rng));
+            const bool hit = unit(rng) < 0.7;
+            occ.integrateRay(a, b, hit);
+            if (hit || unit(rng) < 0.3) {  // also cells in known-free space
+                HelixCell c = makeCell(i % 12, 0.6f, static_cast<float>(unit(rng)), 0.1f,
+                                       unit(rng) < 0.5 ? 100 : (unit(rng) < 0.5 ? 20 : -1));
+                view.upsert(b, c);
+            }
+        }
+        view.finalize();
+        ASSERT_TRUE(mask.build(view, occ));
+        EXPECT_EQ(mask.holdsForPoints(), g.points);
+
+        // Every voxel, also outside the box of the known ones.
+        const HelixMapView::Key lo = view.keyOf(Eigen::Vector3d(-2.5, -2.5, -0.8));
+        const HelixMapView::Key hi = view.keyOf(Eigen::Vector3d(2.5, 2.5, 2.7));
+        size_t free = 0, wrong = 0;
+        for (int x = lo.x; x <= hi.x; ++x) {
+            for (int y = lo.y; y <= hi.y; ++y) {
+                for (int z = lo.z; z <= hi.z; ++z) {
+                    const HelixMapView::Key k = key(x, y, z);
+                    const bool expected = view.at(k) == nullptr &&
+                                          occ.state(view.centerOf(k)) == HelixOccState::FREE;
+                    wrong += mask.free(k) != expected;
+                    free += expected;
+                }
+            }
+        }
+        EXPECT_EQ(wrong, 0u);
+        EXPECT_GT(free, 1000u);
+        EXPECT_FALSE(mask.free(key(std::numeric_limits<int>::max(), 0, 0)));
+        EXPECT_FALSE(mask.free(key(std::numeric_limits<int>::min(), 0, 0)));
+
+        HelixUtilityConfig config;
+        config.sensor.num_rays = 200;
+        config.sensor.mount_pitch_down = 0.35;
+        config.body_collision = HelixBodyCollision::LETHAL_ONLY;
+        config.robot_radius = 0.15;
+        const HelixUtility util(config);
+        size_t hits = 0, unknown = 0, valid = 0;
+        for (int i = 0; i < 120; ++i) {
+            Eigen::Vector3d p(u(rng), u(rng), 1.2);
+            if (i % 2 == 0) {  // on voxel borders and centres, where rounding decides
+                p = Eigen::Vector3d(std::round(p.x() / g.fine) * g.fine,
+                                    std::round(p.y() / g.fine) * g.fine, 1.2);
+            }
+            const Eigen::Isometry3d pose = poseAt(p.x(), p.y(), p.z(), 3.1 * u(rng));
+            const auto a = util.castRays(view, pose, &occ);
+            const auto b = util.castRays(view, pose, &occ, &mask);
+            ASSERT_EQ(a.hits.size(), b.hits.size());
+            for (size_t j = 0; j < a.hits.size(); ++j) {
+                EXPECT_TRUE(a.hits[j].key == b.hits[j].key);
+                EXPECT_EQ(a.hits[j].view_bin, b.hits[j].view_bin);
+                EXPECT_EQ(a.hits[j].cell.vacuity, b.hits[j].cell.vacuity);
+            }
+            EXPECT_TRUE(a.unknown_keys == b.unknown_keys);
+            EXPECT_EQ(a.num_unknown, b.num_unknown);
+            EXPECT_EQ(a.num_blocked, b.num_blocked);
+            EXPECT_EQ(a.num_free, b.num_free);
+            hits += a.hits.size();
+            unknown += a.unknown_keys.size();
+
+            const Eigen::Vector3d q(u(rng), u(rng), 1.0);
+            EXPECT_EQ(util.pointRisk(view, p, &occ), util.pointRisk(view, p, &occ, &mask));
+            EXPECT_EQ(util.clearanceRisk(view, p, &occ), util.clearanceRisk(view, p, &occ, &mask));
+            EXPECT_EQ(util.approachRisk(view, p, q, &occ), util.approachRisk(view, p, q, &occ, &mask));
+            EXPECT_EQ(util.collisionRisk(view, p, q, &occ),
+                      util.collisionRisk(view, p, q, &occ, &mask));
+            EXPECT_EQ(util.costmap3D(view, p, &occ), util.costmap3D(view, p, &occ, &mask));
+            const bool ok = util.viewpointValid(view, &occ, p);
+            EXPECT_EQ(ok, util.viewpointValid(view, &occ, p, &mask));
+            valid += ok;
+            HelixEvalOptions with, without;
+            with.free_mask = &mask;
+            const HelixTerms ta = util.evaluate(view, pose, poseAt(q.x(), q.y(), 1.2), &occ, without);
+            const HelixTerms tb = util.evaluate(view, pose, poseAt(q.x(), q.y(), 1.2), &occ, with);
+            EXPECT_EQ(ta.total, tb.total);
+            EXPECT_EQ(ta.risk, tb.risk);
+        }
+        EXPECT_GT(hits, 0u);
+        EXPECT_GT(unknown, 0u);
+        EXPECT_GT(valid, 0u);
+
+        // Too large a box: no mask, and nothing else changes.
+        EXPECT_FALSE(mask.build(view, occ, 10));
+        EXPECT_TRUE(mask.empty());
+        EXPECT_FALSE(mask.free(key(0, 0, 10)));
+        const auto a = util.castRays(view, poseAt(0, 0, 1.2), &occ);
+        const auto b = util.castRays(view, poseAt(0, 0, 1.2), &occ, &mask);
+        EXPECT_EQ(a.hits.size(), b.hits.size());
+        EXPECT_TRUE(a.unknown_keys == b.unknown_keys);
+    }
 }
 
 int main(int argc, char** argv) {

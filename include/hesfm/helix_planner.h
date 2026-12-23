@@ -220,6 +220,10 @@ struct HelixPlannerConfig {
     /// (HelixPlanStats::lattice_cache_mismatches); the cached one is used.
     /// As slow as no cache.
     bool lattice_cache_check = false;
+    /// Read the known-free voxels of a lattice plan from a bit mask built
+    /// once per plan (HelixFreeMask) instead of two hash maps. Speed only:
+    /// the goals are the same without it.
+    bool lattice_free_mask = true;
 };
 
 // =============================================================================
@@ -447,6 +451,7 @@ struct HelixPlanStats {
     /// Changed map cells (HelixMapChanges::map_cells) outside every frame's
     /// footprint this cycle (lattice_cache_check): what the frames alone miss.
     size_t lattice_cache_cells_outside_frames = 0;
+    double ms_lattice_mask = 0.0;              ///< [ms] building the free mask (part of the first pass)
     double ms_lattice_first = 0.0;             ///< [ms] first pass (all positions)
     double ms_lattice_second = 0.0;            ///< [ms] second pass (frames along the move)
     double total_map_vacuity = 0.0;     ///< HelixMapView::totalVacuity()
@@ -561,7 +566,8 @@ public:
     std::vector<Eigen::Vector3d> unknownPointsOf(const HelixMapView& map,
                                                  const HelixOccupancy* occ,
                                                  const Eigen::Isometry3d& robot_pose,
-                                                 const Eigen::Isometry3d& viewpoint) const;
+                                                 const Eigen::Isometry3d& viewpoint,
+                                                 const HelixFreeMask* free_mask = nullptr) const;
 
     /**
      * @brief One planning cycle: generate, score, gate, rank, de-duplicate,
