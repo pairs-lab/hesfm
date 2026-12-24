@@ -180,13 +180,11 @@ MapScores::MapScores(const VoxelSet& voxels) : num_observable_(voxels.numObserva
     }
 }
 
-std::vector<MapScores::Score> MapScores::scores(const std::vector<SeenFrame>& frames, std::size_t count,
-                                                const std::vector<HelixPlanarPose>& estimates,
-                                                const std::vector<double>& distances) const {
-    // ---- the map: one point per 2.5 cm cell ----
+std::vector<Eigen::Vector4f> MapScores::points(const std::vector<SeenFrame>& frames, std::size_t count,
+                                               const std::vector<HelixPlanarPose>& estimates) const {
     constexpr float kFine = 0.025F;
     std::unordered_set<uint64_t> taken;
-    std::vector<Eigen::Vector3f> map;
+    std::vector<Eigen::Vector4f> map;
     for (std::size_t i = 0; i < count; ++i) {
         const HelixPlanarPose g = estimates[i].compose(frames[i].pose.inverse());
         const float c = static_cast<float>(std::cos(g.yaw));
@@ -199,9 +197,19 @@ std::vector<MapScores::Score> MapScores::scores(const std::vector<SeenFrame>& fr
                 return static_cast<uint64_t>(static_cast<int64_t>(std::floor(a / kFine)) + (1 << 20));
             };
             if (taken.insert((at(q.x()) << 42) | (at(q.y()) << 21) | at(q.z())).second) {
-                map.push_back(q);
+                map.emplace_back(q.x(), q.y(), q.z(), (q - p).norm());
             }
         }
+    }
+    return map;
+}
+
+std::vector<MapScores::Score> MapScores::scores(const std::vector<SeenFrame>& frames, std::size_t count,
+                                                const std::vector<HelixPlanarPose>& estimates,
+                                                const std::vector<double>& distances) const {
+    std::vector<Eigen::Vector3f> map;
+    for (const Eigen::Vector4f& p : points(frames, count, estimates)) {
+        map.push_back(p.head<3>());
     }
     std::vector<Score> out;
     for (const double distance : distances) {
@@ -439,7 +447,11 @@ std::string LocalizationLayer::resultJson(double time_range) const {
                           r.rmse_final, r.loops_added, r.false_loops);
             out += buf;
             out += ", \"usable_auc\": " + listJson(auc, "%.6f") +
-                   ", \"usable_end\": " + listJson(last, "%.6f") + "}";
+                   ", \"usable_end\": " + listJson(last, "%.6f") + ", \"curve\": [";
+            for (std::size_t j = 0; j < r.usable.size(); ++j) {  // at the times of "curve"
+                out += (j > 0 ? ", " : "") + listJson(r.usable[j], "%.4f");
+            }
+            out += "]}";
         }
         out += "]";
     }

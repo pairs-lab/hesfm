@@ -30,8 +30,9 @@
  *
  * --dump writes the map of the first job for figures, at --dump-time or at the
  * end: PREFIX.voxels.bin (float32 x, y, z, rms displacement [m], -1 where
- * nothing was seen; observable voxels only), PREFIX.poses.tsv (true and
- * estimated poses) and PREFIX.loops.tsv.
+ * nothing was seen; observable voxels only), PREFIX.map.bin (the map as the
+ * robot has it: float32 x, y, z, displacement [m] of every point),
+ * PREFIX.poses.tsv (true and estimated poses) and PREFIX.loops.tsv.
  *
  * --beliefs checks the covariances the planner works with, every 20 s: the
  * expected usable share of the surface against the true one (tolerance: the
@@ -431,6 +432,10 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                     const float row[4] = {c.x(), c.y(), c.z(), moved[v]};
                     vo.write(reinterpret_cast<const char*>(row), sizeof(row));
                 }
+            }
+            std::ofstream mo(dump + ".map.bin", std::ios::binary);
+            for (const Eigen::Vector4f& p : map_scores->points(rec.seen, k + 1, localizer.graph().poses())) {
+                mo.write(reinterpret_cast<const char*>(p.data()), 4 * sizeof(float));
             }
             std::ofstream po(dump + ".poses.tsv");
             po << "time\tx\ty\tyaw\tx_est\ty_est\tyaw_est\n";

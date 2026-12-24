@@ -86,8 +86,12 @@ public:
             return completion + precision > 0.0 ? 2.0 * completion * precision / (completion + precision) : 0.0;
         }
     };
-    /// One score per distance [m]. Map points are the hit voxels, moved by the
-    /// pose error of the keyframe that saw them, one per cell of 2.5 cm.
+    /// The map as the robot has it: the hit voxels, moved by the pose error of
+    /// the keyframe that saw them, one per cell of 2.5 cm. Fourth entry: how
+    /// far the point was moved [m].
+    std::vector<Eigen::Vector4f> points(const std::vector<SeenFrame>& frames, std::size_t count,
+                                        const std::vector<hesfm::HelixPlanarPose>& estimates) const;
+    /// One score per distance [m].
     std::vector<Score> scores(const std::vector<SeenFrame>& frames, std::size_t count,
                               const std::vector<hesfm::HelixPlanarPose>& estimates,
                               const std::vector<double>& distances) const;
