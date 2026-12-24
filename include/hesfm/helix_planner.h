@@ -235,6 +235,8 @@ struct HelixPlannerConfig {
     /// once per plan (HelixFreeMask) instead of two hash maps. Speed only:
     /// the goals are the same without it.
     bool lattice_free_mask = true;
+    /// Keep every scored viewpoint of the first pass for latticeFirstPass().
+    bool lattice_keep_first_pass = false;
 };
 
 // =============================================================================
@@ -569,6 +571,10 @@ public:
                                              const Eigen::Isometry3d& robot_pose,
                                              HelixPlanStats* stats = nullptr) const;
 
+    /// Every valid lattice viewpoint of the last plan() with the score of the
+    /// frame at the viewpoint, best first (lattice_keep_first_pass).
+    const std::vector<HelixCandidate>& latticeFirstPass() const { return first_pass_; }
+
     /// Ranking score of a scored candidate: terms.total + type prior, per
     /// second of motion with rate_utility.
     double rankScore(const HelixCandidate& candidate) const;
@@ -855,6 +861,7 @@ private:
     HelixUnknownMemory unknown_;
     /// Rebuilt from the map at every lattice plan (search_beta_hide > 0).
     mutable HelixSearchPrior search_prior_;
+    mutable std::vector<HelixCandidate> first_pass_;
     uint64_t lattice_seed_ = 0;
     /// (position cell x, y, heading bin) -> visits (lattice_novelty).
     std::map<std::tuple<int, int, int>, int> viewpoint_visits_;

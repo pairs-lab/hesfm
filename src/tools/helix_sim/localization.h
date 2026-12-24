@@ -1,0 +1,188 @@
+/**
+ * @file localization.h
+ * @brief Localisation of a simulated episode: odometry with drift, the pose
+ *        graph back end, and the usable coverage of the map it gives.
+ * @author Anonymous Authors
+ * @date 2026
+ *
+ * Every frame is a keyframe. The odometry is the true motion plus the noise
+ * of OdometryDrift; the back end (hesfm::HelixLocalizer) registers the noisy
+ * depth of the frame to earlier ones. The dense map and the free-space layer
+ * of the simulator keep the true pose, as everywhere in the protocol; a
+ * planner may read the uncertainty of the back end, never the true error.
+ *
+ * Usable coverage. A ground-truth surface voxel of V_obs counts at time t
+ * when a noise-free in-range ray has hit it by t AND the map puts it within
+ * `eps` of its true place: the root mean square, over the keyframes that saw
+ * it, of the planar displacement caused by the pose error of the keyframe.
+ * With perfect poses this is the sensor coverage C_s.
+ */
+
+#ifndef HESFM_HELIX_SIM_LOCALIZATION_H
+#define HESFM_HELIX_SIM_LOCALIZATION_H
+
+#include "helix_sim/camera.h"
+#include "helix_sim/episode.h"
+#include "helix_sim/layers.h"
+#include "helix_sim/prepare.h"
+
+#include "hesfm/helix_localizer.h"
+
+#include <Eigen/Core>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace helix_sim {
+
+/// What a frame saw: its true pose and the V_obs voxels it hit (sorted).
+struct SeenFrame {
+    hesfm::HelixPlanarPose pose;
+    std::vector<int32_t> hits;
+};
+
+/// The V_obs voxels with a noise-free in-range hit, sorted, without repeats.
+std::vector<int32_t> observedVoxels(const RenderedFrame& frame, const VoxelSet& voxels);
+
+/// The surfels of the noisy depth returns in the planar body frame of
+/// `pose` (z = height in the map).
+void frameSurfels(const RenderedFrame& frame, const hesfm::HelixPlanarPose& pose, double z,
+                  const hesfm::HelixSurfelConfig& config, hesfm::HelixSurfelList& out);
+
+/// Usable share of V_obs for a set of keyframes and their pose estimates.
+class UsableCoverage {
+public:
+    explicit UsableCoverage(const VoxelSet& voxels);
+    std::size_t observable() const { return observable_; }
+
+    /// One share per tolerance in `eps` [m]. `estimates` may be longer than
+    /// the first `count` frames that are used.
+    std::vector<double> shares(const std::vector<SeenFrame>& frames, std::size_t count,
+                               const std::vector<hesfm::HelixPlanarPose>& estimates,
+                               const std::vector<double>& eps);
+
+private:
+    std::vector<Eigen::Vector2f> centre_;  ///< of every V_gt voxel
+    std::size_t observable_ = 0;
+    std::vector<double> sum_sq_;
+    std::vector<uint16_t> seen_;
+};
+
+/// The scores of 3D reconstruction, by nearest neighbour, of the map that a
+/// set of keyframes and their pose estimates give. An independent check of
+/// UsableCoverage: a wall that slides along itself is not an error here.
+class MapScores {
+public:
+    explicit MapScores(const VoxelSet& voxels);
+
+    struct Score {
+        double completion = 0.0;  ///< share of V_obs with a map point within the distance
+        double precision = 0.0;   ///< share of the map points within it of a true surface
+        double f() const {
+            return completion + precision > 0.0 ? 2.0 * completion * precision / (completion + precision) : 0.0;
+        }
+    };
+    /// One score per distance [m]. Map points are the hit voxels, moved by the
+    /// pose error of the keyframe that saw them, one per cell of 2.5 cm.
+    std::vector<Score> scores(const std::vector<SeenFrame>& frames, std::size_t count,
+                              const std::vector<hesfm::HelixPlanarPose>& estimates,
+                              const std::vector<double>& distances) const;
+
+private:
+    std::vector<Eigen::Vector3f> centre_;  ///< of every V_gt voxel
+    std::vector<uint8_t> observable_;
+    std::size_t num_observable_ = 0;
+};
+
+/// The seed of odometry noise draw `draw`. The same in a run and in a replay.
+uint64_t odometryDrawSeed(uint64_t draw);
+
+/// Loop closures that are off by more than 0.15 m or 3 degrees and by more
+/// than their covariance explains (99.9 %).
+int countFalseLoops(const hesfm::HelixLocalizer& localizer, const std::vector<SeenFrame>& frames);
+
+struct LocalizationConfig {
+    DriftConfig drift;                   ///< of the odometry
+    uint64_t draw = 0;                   ///< which noise
+    std::vector<double> eps = {0.05, 0.1, 0.2, 0.3, 0.5};  ///< [m]
+    double time_step = 5.0;              ///< [s] between two values of the usable coverage
+    int replays = 0;                     ///< noise draws 0 .. replays-1 on the finished flight
+    hesfm::HelixLocalizerConfig backend;
+    hesfm::HelixSurfelConfig surfels;
+};
+
+/// Apply "key=value;key=value": q_xy, q_psi, draw, sequential, loops,
+/// covariance_scale, max_contradiction, time_step, replays.
+bool parseLocalization(const std::string& text, LocalizationConfig& config, std::string& error);
+
+class LocalizationLayer : public FrameObserver {
+public:
+    /// `voxels` must outlive the layer.
+    LocalizationLayer(const LocalizationConfig& config, const VoxelSet& voxels);
+
+    void onFrame(const FrameObservation& observation) override;
+    /// After the last frame: the value of the usable coverage at the end, and
+    /// the finished flight under the other noise draws (config.replays).
+    void finish();
+
+    struct Keyframe {
+        hesfm::HelixPlanarPose pose;     ///< true
+        double z = 0.0;
+        double path = 0.0;               ///< [m] travelled so far
+        hesfm::HelixSurfelList surfels;  ///< planar body frame
+    };
+    const std::vector<Keyframe>& keyframes() const { return keyframes_; }
+    const hesfm::HelixLocalizer& backend() const { return backend_; }
+    const LocalizationConfig& config() const { return config_; }
+
+    /// Usable coverage AUC over 0 .. `time_range` per tolerance.
+    std::vector<double> usableAuc(double time_range) const;
+
+    std::string cycleJson() const;
+    std::string resultJson(double time_range) const;
+    double ms() const { return ms_; }
+    double time() const { return time_; }  ///< [s] of the last frame
+
+private:
+    /// The flight of this layer under another noise draw.
+    struct Replay {
+        uint64_t draw = 0;
+        std::vector<double> times;
+        std::vector<std::vector<double>> usable;
+        double final_error = 0.0;
+        double rmse_final = 0.0;
+        int loops_added = 0;
+        int false_loops = 0;
+    };
+
+    void add(Keyframe keyframe, SeenFrame seen, double time);
+    void sample();
+    void replay(uint64_t draw);
+    double rmseFinal() const;
+
+    LocalizationConfig config_;
+    const VoxelSet& voxels_;
+    OdometryDrift drift_;
+    hesfm::HelixLocalizer backend_;
+    UsableCoverage coverage_;
+    std::vector<SeenFrame> frames_;
+    std::vector<Keyframe> keyframes_;
+    hesfm::HelixPlanarPose previous_;    ///< last odometry pose
+
+    std::vector<double> frame_times_;    ///< [s] of every keyframe
+    std::vector<Replay> replays_;
+    double time_ = 0.0;
+    double next_sample_ = 0.0;
+    bool sampled_ = false;               ///< the last frame has a value
+    std::vector<double> times_;
+    std::vector<std::vector<double>> usable_;  ///< [tolerance][sample]
+    double error_ = 0.0;                 ///< [m] of the newest pose, online
+    double yaw_error_ = 0.0;             ///< [rad]
+    double error_sum_ = 0.0;
+    double ms_ = 0.0;
+};
+
+}  // namespace helix_sim
+
+#endif  // HESFM_HELIX_SIM_LOCALIZATION_H

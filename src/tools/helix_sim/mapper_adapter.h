@@ -73,6 +73,13 @@ struct MapperSettings {
     /// (benchmark.drop_top_uncertain_pct of the base YAML, or the override
     /// "benchmark.drop_top_uncertain_pct").
     double drop_top_uncertain_pct = 0.0;
+    /// "benchmark.light_map=true": a plain surface map instead of the HESFM
+    /// mapper (about a hundred times faster). A voxel holds the class most
+    /// points voted for, the frames that hit it and the constant vacuity of
+    /// the evidence model. The map metrics (C_m, K, mIoU) are then empty: for
+    /// studies that read the coverage of the sensor only.
+    bool light_map = false;
+    double light_vacuity = 0.1;
     std::string base_config_path;
     OverrideList overrides;
 };
@@ -284,6 +291,18 @@ private:
     // since then, and the two numbers that mark the copy it went to.
     std::vector<CellRecord> records_;
     std::unordered_set<MapSnapshot::Key, MapSnapshot::KeyHash> changed_keys_;
+    /// The surface map of MapperSettings::light_map.
+    struct LightCell {
+        int8_t cls = -1;
+        int votes = 0;        ///< majority vote (Boyer and Moore)
+        uint16_t frames = 0;
+        int last_frame = 0;
+        uint32_t view_mask = 0;
+    };
+    std::unordered_map<MapSnapshot::Key, LightCell, MapSnapshot::KeyHash> light_;
+    void insertLight(const MapperFrame& frame);
+    void snapshotLight(MapSnapshot& out);
+
     uint64_t id_ = 0;
     uint64_t snapshot_calls_ = 0;
     bool aligned_ = false;  ///< without it every snapshot is built anew

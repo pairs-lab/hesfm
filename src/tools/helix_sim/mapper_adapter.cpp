@@ -244,6 +244,13 @@ bool loadMapperSettings(const std::string& base_config_path, const OverrideList&
     }
 
     for (const auto& kv : overrides) {
+        if (kv.first == "benchmark.light_map") {
+            if (kv.second != "true" && kv.second != "false") {
+                return fail("benchmark.light_map wants true or false");
+            }
+            settings.light_map = kv.second == "true";
+            continue;
+        }
         if (kv.first == "benchmark.drop_top_uncertain_pct") {
             char* end = nullptr;
             settings.drop_top_uncertain_pct = std::strtod(kv.second.c_str(), &end);
@@ -499,7 +506,9 @@ MapperAdapter::MapperAdapter(const MapperSettings& settings, const MapBounds& bo
 
 const hesfm::SemanticMap& MapperAdapter::map() const { return pipeline_->getMap(); }
 
-std::size_t MapperAdapter::numCells() const { return pipeline_->getMap().getNumCells(); }
+std::size_t MapperAdapter::numCells() const {
+    return settings_.light_map ? light_.size() : pipeline_->getMap().getNumCells();
+}
 
 void MapperAdapter::buildPoints(const MapperFrame& fr, const std::set<int>& trav_set,
                                 std::vector<hesfm::SemanticPoint>& pts, hesfm::Vector3d& origin) {
@@ -552,8 +561,96 @@ void MapperAdapter::buildPoints(const MapperFrame& fr, const std::set<int>& trav
     }
 }
 
+void MapperAdapter::insertLight(const MapperFrame& frame) {
+    const double resolution = settings_.config.map.resolution;
+    const Eigen::Vector3d sensor(frame.origin[0], frame.origin[1], frame.origin[2]);
+    const int classes = frame.num_classes;
+    for (uint32_t i = 0; i < frame.numPoints(); ++i) {
+        const float* p = &frame.xyz[static_cast<std::size_t>(i) * 3];
+        if (!finite3(p)) {
+            continue;
+        }
+        const float* a = &frame.alpha[static_cast<std::size_t>(i) * static_cast<std::size_t>(classes)];
+        const int8_t cls = static_cast<int8_t>(std::max_element(a, a + classes) - a);
+        const MapSnapshot::Key key =
+            hesfm::helixVoxelKeyOf(Eigen::Vector3d(p[0], p[1], p[2]), resolution);
+        LightCell& cell = light_[key];
+        if (cell.votes == 0) {
+            cell.cls = cls;
+            cell.votes = 1;
+        } else {
+            cell.votes += cell.cls == cls ? 1 : -1;
+        }
+        if (cell.last_frame == num_frames_) {
+            continue;
+        }
+        cell.last_frame = num_frames_;
+        if (cell.frames < std::numeric_limits<uint16_t>::max()) {
+            ++cell.frames;
+        }
+        const Eigen::Vector3d centre((key.x + 0.5) * resolution, (key.y + 0.5) * resolution,
+                                     (key.z + 0.5) * resolution);
+        cell.view_mask |= (1u << hesfm::helixViewBin(sensor, centre));
+        changed_cells_.push_back(centre);
+        if (snapshot_calls_ > 0) {
+            changed_keys_.insert(key);
+        }
+    }
+}
+
+void MapperAdapter::snapshotLight(MapSnapshot& out) {
+    const double resolution = settings_.config.map.resolution;
+    const bool update =
+        snapshot_calls_ > 0 && out.adapter_id == id_ && out.adapter_call == snapshot_calls_;
+    std::vector<MapSnapshot::Key> keys;
+    if (update) {
+        keys.assign(changed_keys_.begin(), changed_keys_.end());
+    } else {
+        if (std::fabs(out.view.resolution() - resolution) > 1e-12) {
+            out.view = hesfm::HelixMapView(resolution);
+        }
+        out.view.clear();
+        out.entropy.clear();
+        out.class_top3.clear();
+        keys.reserve(light_.size());
+        for (const auto& kv : light_) {
+            keys.push_back(kv.first);
+        }
+    }
+    changed_keys_.clear();
+    std::sort(keys.begin(), keys.end(), [](const MapSnapshot::Key& a, const MapSnapshot::Key& b) {
+        return packKey(a) < packKey(b);
+    });
+    for (const MapSnapshot::Key& key : keys) {
+        const LightCell& c = light_.at(key);
+        hesfm::HelixCell cell;
+        cell.pred_class = c.cls;
+        cell.confidence = static_cast<float>(1.0 - settings_.light_vacuity);
+        cell.vacuity = static_cast<float>(settings_.light_vacuity);
+        cell.nav_cost = traversable_.count(c.cls) > 0 ? 0 : 100;
+        cell.num_obs = c.frames;
+        cell.view_mask = c.view_mask;
+        out.view.upsert(out.view.centerOf(key), cell);
+    }
+    out.view.finalize();
+    out.num_cells = out.view.size();
+    out.vacuity_sum = out.view.totalVacuity();
+    out.cells_written = keys.size();
+    out.adapter_id = id_;
+    out.adapter_call = ++snapshot_calls_;
+}
+
 InsertStats MapperAdapter::insert(const MapperFrame& frame) {
     InsertStats stats;
+    if (settings_.light_map) {
+        const auto start = std::chrono::steady_clock::now();
+        ++num_frames_;
+        insertLight(frame);
+        stats.points = static_cast<int>(frame.numPoints());
+        stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                       .count();
+        return stats;
+    }
     hesfm::Vector3d origin;
     buildPoints(frame, traversable_, points_, origin);
     stats.points = static_cast<int>(points_.size());
@@ -653,6 +750,10 @@ uint16_t MapperAdapter::frameCount(const MapSnapshot::Key& key) const {
 }
 
 void MapperAdapter::snapshot(MapSnapshot& out) {
+    if (settings_.light_map) {
+        snapshotLight(out);
+        return;
+    }
     const hesfm::SemanticMap& map = pipeline_->getMap();
     const double resolution = settings_.config.map.resolution;
     // Pruned cells are not in the dirty set, so a map at its size limit is

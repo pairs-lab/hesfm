@@ -3,11 +3,14 @@
 Seeded random furnished worlds for the HELIX benchmark: multi-room buildings built by
 gazebo_model_levels.py from a level spec that this script draws from a seed.
 
-Two families (the layouts of gazebo_levels.layout):
+Four families (the layouts of gazebo_levels.layout):
     corridor  3-6 rooms on both sides of a straight corridor, one door each
     ring      6-8 rooms around a loop corridor (north, south, east rows), neighbours in a row open
               into each other, a dead end off the west side, shelves narrowing the corridor
-Drawn per world: the room types (one room per type, 8 types), their sizes, the corridor width
+    wing      the corridor layout with 14-18 rooms (about 45-60 m long)
+    block     the ring layout with 14-18 rooms (about 40 x 30 m)
+Drawn per world: the room types (corridor and ring: one room per type, 8 types; wing and block: a
+type may repeat, its rooms are named type, type.2, type.3), their sizes, the corridor width
 (1.5-2.2 m), the door width (1.0-1.2 m), at most one dim and one textureless room, the dead end.
 
 The same seed always gives the same spec (numpy default_rng). A world passes its check when every
@@ -54,8 +57,45 @@ def pictures(rng: np.random.Generator, n: int) -> List[str]:
     return pic
 
 
+def repeated_types(rng: np.random.Generator, n: int) -> List[str]:
+    """n room names: every type once in random order, then again, so that no type is rare"""
+    names: List[str] = []
+    k = 1
+    while len(names) < n:
+        names += [str(t) + (f".{k}" if k > 1 else "") for t in rng.permutation(TYPES)]
+        k += 1
+    return names[:n]
+
+
+def sample_large_spec(seed: int, family: str) -> dict:
+    """the spec of one large world (families wing and block)"""
+    rng = np.random.default_rng([seed, 1])
+    corridor = float(round(rng.uniform(1.8, 2.4), 2))
+    door = float(round(rng.uniform(1.0, 1.2), 2))
+    n = int(rng.integers(14, 19))
+    names = repeated_types(rng, n)
+    sizes = {t: (r1(rng.uniform(*SIZE[t.split(".")[0]][0])), r1(rng.uniform(*SIZE[t.split(".")[0]][1]))) for t in names}
+    pic = pictures(rng, n)
+    if family == "wing":
+        north = n // 2
+        rooms = [(t, "south" if i < north else "north", p) for i, (t, p) in enumerate(zip(names, pic))]
+        return {"layout": "corridor", "corridor": corridor, "door": door, "rooms": rooms, "sizes": sizes,
+                "seed": seed, "family": family}
+    east = int(rng.integers(3, 5))
+    rest = n - east
+    north = (rest + int(rng.integers(0, 2))) // 2
+    rows = {"north": list(zip(names[:north], pic[:north])),
+            "south": list(zip(names[north:rest], pic[north:rest])),
+            "east": list(zip(names[rest:], pic[rest:]))}
+    return {"layout": "ring", "corridor": corridor, "door": door,
+            "dead_end": (r1(rng.uniform(2.0, 4.5)), r1(rng.uniform(1.2, 1.6))), "shelf": (2.0, 0.64),
+            **rows, "sizes": sizes, "seed": seed, "family": family}
+
+
 def sample_spec(seed: int, family: str) -> dict:
     """the level spec of one world (the format of gazebo_model_levels.LEVELS)"""
+    if family in ("wing", "block"):
+        return sample_large_spec(seed, family)
     rng = np.random.default_rng(seed)
     corridor = float(round(rng.uniform(1.5, 2.2), 2))
     door = float(round(rng.uniform(1.0, 1.2), 2))
@@ -98,7 +138,7 @@ def check(lv: dict) -> List[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=("corridor", "ring"), required=True)
+    ap.add_argument("--family", choices=("corridor", "ring", "wing", "block"), required=True)
     ap.add_argument("--seeds", type=int, nargs="+", required=True)
     ap.add_argument("--assets", nargs="+", default=[])
     ap.add_argument("--textures", nargs="+", default=[])

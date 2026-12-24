@@ -1684,6 +1684,9 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                    std::make_move_iterator(r.candidates.end()));
     }
     std::sort(out.begin(), out.end(), rankedBefore);
+    if (config_.lattice_keep_first_pass) {
+        first_pass_ = out;
+    }
     st.ms_lattice_first = elapsedMs(t_first);
 
     // Second pass on the best ones: the frames along the move.

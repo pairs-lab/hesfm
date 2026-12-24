@@ -66,6 +66,7 @@
 #include "helix_sim/helix_policy.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/layers.h"
+#include "helix_sim/localization.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -1637,6 +1638,11 @@ int usageRun() {
         "  --flight-link <folder> closed loop: a vehicle flies every motion and its frames,\n"
         "                         times and poses replace those of the clock; the folder is\n"
         "                         shared with scripts/flight/helix_flight_node.py\n"
+        "  --loc <k=v;..>         localise every frame with a pose graph and report the usable\n"
+        "                         coverage: q_xy, q_psi (odometry noise per metre), draw,\n"
+        "                         sequential, loops, covariance_scale, time_step\n"
+        "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
+        "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
@@ -1731,6 +1737,8 @@ int runRun(Args& args) {
     const bool first_hit = args.flag("first-hit");
     const std::string first_hit_close_arg = args.str("first-hit-close");
     std::vector<double> close_ranges;
+    const std::string loc_arg = args.str("loc");
+    const std::string rule_arg = args.str("goal-rule");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1795,7 +1803,37 @@ int runRun(Args& args) {
             return 2;
         }
     }
+    // ---- localisation layer and goal rule ----
+    LocalizationConfig loc_config;
+    hesfm::HelixUsablePlannerConfig rule_config;
+    if (!loc_arg.empty() && !parseLocalization(loc_arg, loc_config, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
+    }
+    if (!rule_arg.empty()) {
+        rule_config.overhead = config.goal_overhead_s;
+        rule_config.speed = config.speed_m_s;
+        rule_config.yaw_rate = config.yaw_rate_rad_s;
+        rule_config.frame_period = config.frame_period_s > 0.0 ? config.frame_period_s : 1.0;
+        rule_config.q_xy = loc_config.drift.q_xy;
+        rule_config.q_psi = loc_config.drift.q_psi;
+        if (loc_arg.empty()) {
+            error = "--goal-rule needs --loc";
+        } else {
+            parseGoalRule(rule_arg, rule_config, error);
+        }
+        if (!error.empty()) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 2;
+        }
+    }
     // ---- shared layers and planner overrides ----
+    if (!loc_arg.empty()) {
+        // The object layer drifts like the odometry of the localisation layer.
+        config.drift_q_xy = loc_config.drift.q_xy;
+        config.drift_q_psi_per_q_xy =
+            loc_config.drift.q_xy > 0.0 ? loc_config.drift.q_psi / loc_config.drift.q_xy : 0.0;
+    }
     if (!drift_arg.empty()) {
         char* end = nullptr;
         const double q = std::strtod(drift_arg.c_str(), &end);
@@ -2054,6 +2092,19 @@ int runRun(Args& args) {
     // The shared layers: every method gets the same ones.
     SimLayers layers(layers_config, drift_seed, &scene);
     episode.addObserver(&layers);
+    std::unique_ptr<LocalizationLayer> localization;
+    if (!loc_arg.empty()) {
+        localization = std::make_unique<LocalizationLayer>(loc_config, voxels);
+        episode.addObserver(localization.get());
+    }
+    if (!rule_arg.empty()) {
+        HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get());
+        if (helix == nullptr) {
+            std::fprintf(stderr, "error: --goal-rule works with the HELIX policies only\n");
+            return 2;
+        }
+        helix->setGoalRule(rule_config, *localization, executor_config.budget_time);
+    }
     Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
     executor.setPoseEstimator(&layers);
     executor.setPlanningLayers(&layers);
@@ -2088,6 +2139,9 @@ int runRun(Args& args) {
         std::fprintf(stderr, "flight ended: %s\n", executor.flightError().c_str());
     }
     const EpisodeResult result = episode.finish();
+    if (localization) {
+        localization->finish();
+    }
     if (!writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
         return 1;
     }
@@ -2206,6 +2260,9 @@ int runRun(Args& args) {
                       static_cast<unsigned long long>(drift_seed));
         js << buf;
         js << "  \"layers\": " << layers.resultJson() << ",\n";
+        if (localization) {
+            js << "  \"localization\": " << localization->resultJson(result.time_range) << ",\n";
+        }
         js << "  \"free_space_footprint\": {\"free_voxels\": " << free_all.free
            << ", \"outside_footprint\": " << free_all.outside
            << ", \"band_free_voxels\": " << free_band.free
@@ -2304,6 +2361,14 @@ int runRun(Args& args) {
                 layers.stats().final_position_error, layers.stats().landmarks_confirmed,
                 layers.stats().max_published_variance, layers.stats().loop_closure_events,
                 layers.stats().robot_corrections);
+    if (localization) {
+        const std::vector<double> auc = localization->usableAuc(result.time_range);
+        std::printf("localization: usable coverage AUC");
+        for (std::size_t j = 0; j < auc.size(); ++j) {
+            std::printf(" %.4f (%.2f m)", auc[j], loc_config.eps[j]);
+        }
+        std::printf(", %.0f ms\n", localization->ms());
+    }
     std::printf("result: %s.json\n", stem.c_str());
     return result.snapshot_matches ? 0 : 1;
 }

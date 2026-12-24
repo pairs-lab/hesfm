@@ -580,6 +580,55 @@ std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
     return o.str();
 }
 
+bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& config,
+                   std::string& error) {
+    std::stringstream in(text);
+    std::string item;
+    while (std::getline(in, item, ';')) {
+        if (item.empty()) {
+            continue;
+        }
+        const std::size_t at = item.find('=');
+        const std::string key = item.substr(0, at);
+        const std::string value = at == std::string::npos ? "" : item.substr(at + 1);
+        if (key == "rule") {
+            if (!hesfm::helixGoalRuleFromName(value, config.rule)) {
+                error = "--goal-rule: unknown rule \"" + value + "\"";
+                return false;
+            }
+            continue;
+        }
+        char* end = nullptr;
+        const double number = std::strtod(value.c_str(), &end);
+        if (value.empty() || *end != '\0' || !std::isfinite(number) || number < 0.0) {
+            error = "--goal-rule wants key=number[;key=number], got \"" + item + "\"";
+            return false;
+        }
+        if (key == "tolerance") config.tolerance = number;
+        else if (key == "max_deviation") config.max_deviation = number;
+        else if (key == "trace_factor") config.trace_factor = number;
+        else if (key == "priority") config.priority = number;
+        else if (key == "refine") config.refine = static_cast<int>(number);
+        else if (key == "revisit_spacing") config.revisit_spacing = number;
+        else if (key == "path_margin") config.path_margin = number;
+        else if (key == "min_overlap") config.min_overlap = number;
+        else if (key == "q_xy") config.q_xy = number;
+        else if (key == "q_psi") config.q_psi = number;
+        else if (key == "path_loops") config.path_loops = number != 0.0;
+        else if (key == "learn_success") config.learn_success = number != 0.0;
+        else if (key == "detour") config.detour = number != 0.0;
+        else if (key == "schedule") config.schedule = number != 0.0;
+        else if (key == "decline") config.decline = std::min(number, 1.0);
+        else if (key == "followers") config.followers = static_cast<int>(number);
+        else if (key == "loop_weight") config.loop_weight = number;
+        else {
+            error = "--goal-rule: unknown key \"" + key + "\"";
+            return false;
+        }
+    }
+    return true;
+}
+
 hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map) {
     std::vector<std::pair<hesfm::HelixMapView::Key, hesfm::HelixCell>> cells(map.cells().begin(),
                                                                              map.cells().end());
@@ -671,6 +720,9 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
         candidates_ =
             planner_.plan(*input.map, occupancy, robot, landmarks, input.sim_time, &stats_);
     }
+    if (rule_ != nullptr && occupancy != nullptr) {
+        applyGoalRule(input, *occupancy);
+    }
 
     goals.reserve(candidates_.size());
     for (const hesfm::HelixCandidate& c : candidates_) {
@@ -706,8 +758,83 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
     return goals;
 }
 
+void HelixPolicy::setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
+                              const LocalizationLayer& localization, double mission_time) {
+    rule_ = std::make_unique<hesfm::HelixUsablePlanner>(rule);
+    localization_ = &localization;
+    mission_time_ = mission_time;
+    // The rule wants every refined goal, and the first pass for its revisits.
+    config_.planner.lattice_keep_first_pass = true;
+    config_.planner.max_goals = config_.planner.lattice_refine;
+    planner_ = hesfm::HelixPlanner(config_.planner);
+}
+
+void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) {
+    using hesfm::HelixMotionGoal;
+    const std::vector<LocalizationLayer::Keyframe>& keyframes = localization_->keyframes();
+    for (std::size_t k = static_cast<std::size_t>(rule_->surface().size()); k < keyframes.size(); ++k) {
+        rule_->addKeyframe(keyframes[k].pose, keyframes[k].path, keyframes[k].surfels);
+    }
+    const auto goalOf = [](const hesfm::HelixCandidate& c) {
+        HelixMotionGoal g;
+        g.pose = hesfm::HelixPlanarPose(c.pose.translation().x(), c.pose.translation().y(), yawOf(c.pose));
+        g.gain = std::max(0.0, c.terms.total);
+        return g;
+    };
+    std::vector<HelixMotionGoal> explorer;
+    for (std::size_t i = 0; i < candidates_.size(); ++i) {
+        explorer.push_back(goalOf(candidates_[i]));
+        explorer.back().source = static_cast<int>(i);
+    }
+    std::vector<HelixMotionGoal> views;
+    if (rule_->config().rule != hesfm::HelixGoalRule::PASSIVE) {
+        // The lattice, thinned to the spacing of the revisit goals, and the
+        // turns on the spot.
+        const int step = std::max(1, static_cast<int>(std::lround(rule_->config().revisit_spacing /
+                                                                  occupancy.resolution())));
+        for (const hesfm::HelixCandidate& c : planner_.latticeFirstPass()) {
+            const hesfm::HelixOccupancy::Key key = occupancy.keyOf(c.pose.translation());
+            const bool here = std::hypot(c.pose.translation().x() - input.pose.x,
+                                         c.pose.translation().y() - input.pose.y) < 0.05;
+            if (here || (key.x % step == 0 && key.y % step == 0)) {
+                views.push_back(goalOf(c));
+            }
+        }
+    }
+    const hesfm::HelixPlanarPose robot(input.pose.x, input.pose.y, input.pose.yaw);
+    ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views,
+                          &rule_stats_, std::max(0.0, mission_time_ - localization_->time()));
+    std::vector<hesfm::HelixCandidate> goals;
+    goals.reserve(ranked_.size());
+    for (const HelixMotionGoal& g : ranked_) {
+        if (g.source >= 0) {
+            goals.push_back(candidates_[static_cast<std::size_t>(g.source)]);
+        } else {
+            hesfm::HelixCandidate c;
+            c.pose = makeBodyPose(g.pose.x, g.pose.y, input.pose.z, g.pose.yaw);
+            c.type = hesfm::HelixGoalType::LOOP_CLOSURE;
+            c.target = c.pose.translation();
+            c.lattice = true;
+            c.terms.total = g.gain;
+            c.terms.time = g.time;
+            for (const hesfm::HelixPlanarPose& f : g.frames) {
+                c.path_poses.push_back(makeBodyPose(f.x, f.y, input.pose.z, f.yaw));
+            }
+            goals.push_back(std::move(c));
+        }
+        goals.back().score = g.score;
+    }
+    candidates_.swap(goals);
+}
+
 void HelixPolicy::onCycle(const CycleFeedback& feedback) {
     executed_ = feedback.executed;
+    if (rule_ != nullptr && executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
+        const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
+        rule_->noteFlown(g);
+        revisits_ += g.source < 0 ? 1 : 0;
+        revisit_time_ += g.source < 0 ? g.time : 0.0;
+    }
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
         ++executed_by_type_[static_cast<std::size_t>(
             candidates_[static_cast<std::size_t>(executed_)].type)];
@@ -763,6 +890,39 @@ std::string HelixPolicy::cycleJson() const {
     } else {
         o << "null";
     }
+    if (rule_ != nullptr) {
+        const hesfm::HelixUsablePlannerStats& s = rule_stats_;
+        o << ", \"goal_rule\": {\"explorer_goals\": " << s.explorer_goals
+          << ", \"revisit_views\": " << s.revisit_views << ", \"revisit_goals\": " << s.revisit_goals
+          << ", \"usable_share\": " << fixed(s.usable_share, 4)
+          << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
+          << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
+          << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
+          << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
+          << ", \"loop_time\": " << fixed(s.loop_time, 2)
+          << ", \"loop_share\": " << fixed(s.loop_share, 4)
+          << ", \"loop_due\": " << fixed(s.loop_due, 1)
+          << ", \"loop_spacing\": " << fixed(s.loop_spacing, 1)
+          << ", \"units\": " << rule_->surface().units()
+          << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
+        if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
+            const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
+            o << "{\"revisit\": " << (g.source < 0 ? "true" : "false")
+              << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
+              << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
+              << ", \"loops\": " << g.loops << ", \"success\": " << fixed(g.success, 3)
+              << ", \"value_new\": " << fixed(g.value_new, 2)
+              << ", \"value_old\": " << fixed(g.value_old, 2)
+              << ", \"value_next\": " << fixed(g.value_next, 2)
+              << ", \"time_next\": " << fixed(g.time_next, 3)
+              << ", \"delay\": " << fixed(g.delay, 3) << ", \"loss\": " << fixed(g.loss, 2)
+              << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
+              << ", \"deviation\": " << fixed(g.deviation, 4) << "}";
+        } else {
+            o << "null";
+        }
+        o << "}";
+    }
     o << "}";
     return o.str();
 }
@@ -787,7 +947,14 @@ std::string HelixPolicy::cycleVolatileJson() const {
         }
         o << "}";
     }
-    o << "}}";
+    o << "}";
+    if (rule_ != nullptr) {
+        o << ", \"goal_rule\": {\"ms_covariance\": " << fixed(rule_stats_.ms_covariance, 3)
+          << ", \"ms_paths\": " << fixed(rule_stats_.ms_paths, 3)
+          << ", \"ms_first\": " << fixed(rule_stats_.ms_first, 3)
+          << ", \"ms_second\": " << fixed(rule_stats_.ms_second, 3) << "}";
+    }
+    o << "}";
     return o.str();
 }
 
@@ -817,7 +984,27 @@ std::string HelixPolicy::describeJson() const {
         o << (i ? ", " : "") << "\"" << helixGoalTypeName(static_cast<hesfm::HelixGoalType>(i))
           << "\": " << executed_by_type_[static_cast<std::size_t>(i)];
     }
-    o << "},\n      \"tiers\": " << tiersJson(totals_) << "}}";
+    o << "},\n      \"tiers\": " << tiersJson(totals_) << "}";
+    if (rule_ != nullptr) {
+        const hesfm::HelixUsablePlannerConfig& r = rule_->config();
+        o << ",\n    \"goal_rule\": {\"rule\": \"" << hesfm::helixGoalRuleName(r.rule)
+          << "\", \"tolerance\": " << fixed(r.tolerance, 4) << ", \"q_xy\": " << fixed(r.q_xy, 8)
+          << ", \"q_psi\": " << fixed(r.q_psi, 8) << ", \"max_deviation\": " << fixed(r.max_deviation, 4)
+          << ", \"trace_factor\": " << fixed(r.trace_factor, 4)
+          << ", \"priority\": " << fixed(r.priority, 4) << ", \"refine\": " << r.refine
+          << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
+          << ", \"path_margin\": " << fixed(r.path_margin, 3)
+          << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
+          << ", \"schedule\": " << (r.schedule ? "true" : "false")
+          << ", \"decline\": " << fixed(r.decline, 3)
+          << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
+          << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
+          << ", \"detour\": " << (r.detour ? "true" : "false")
+          << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
+          << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
+          << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";
+    }
+    o << "}";
     return o.str();
 }
 

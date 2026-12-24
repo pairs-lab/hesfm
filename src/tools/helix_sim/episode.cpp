@@ -723,8 +723,10 @@ EpisodeResult Episode::finish() {
     r.num_observable_labelled = labelled.num_voxels;
     r.c_m_snapshot = via_view.coverage;
     r.k_snapshot = via_view.mean_vacuity;
-    r.snapshot_matches = via_view.num_observed == via_map.num_observed &&
-                         std::fabs(via_view.mean_vacuity - via_map.mean_vacuity) < 1e-6;
+    // A light map has no semantic map to compare with.
+    r.snapshot_matches = mapper_.settings().light_map ||
+                         (via_view.num_observed == via_map.num_observed &&
+                          std::fabs(via_view.mean_vacuity - via_map.mean_vacuity) < 1e-6);
     r.ms_final_eval = msSince(t0);
 
     r.ms_render = stageTiming(steps_, &StepRecord::ms_render);
