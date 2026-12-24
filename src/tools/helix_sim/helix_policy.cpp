@@ -279,6 +279,7 @@ bool applyHelixKey(HelixPolicyConfig& config, const std::string& key, const std:
     else if (key == "lattice_sample") {
         ok = parseValue(value, p.lattice_sample) && p.lattice_sample >= 0;
     }
+    else if (key == "lattice_frontier_views") ok = parseValue(value, p.lattice_frontier_views);
     else if (key == "lattice_novelty") {
         ok = parseValue(value, p.lattice_novelty) && p.lattice_novelty >= 0.0;
     }
@@ -488,6 +489,7 @@ std::string helixPlannerConfigJson(const HelixPolicyConfig& config) {
       << ", \"yaws\": " << p.lattice_yaws << ", \"refine\": " << p.lattice_refine
       << ", \"random\": " << (p.lattice_random ? "true" : "false")
       << ", \"sample\": " << p.lattice_sample
+      << ", \"frontier_views\": " << (p.lattice_frontier_views ? "true" : "false")
       << ", \"hit_weight\": " << fixed(p.lattice_hit_weight, 4)
       << ", \"novelty\": " << fixed(p.lattice_novelty, 4) << "}"
       << ", \"unknown_decay\": " << fixed(p.unknown_decay, 6)

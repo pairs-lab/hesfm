@@ -186,6 +186,13 @@ struct HelixPlannerConfig {
     /// random (a function of setLatticeSeed() and the position) from those
     /// that pass the gates, plus the robot's own position. 0 = all.
     int lattice_sample = 0;
+    /// Baseline: instead of the grid, score the positions that
+    /// frontier-based planners use, num_ring_viewpoints on every circle of
+    /// frontier_standoff_factors around each frontier cluster (at most
+    /// max_clusters of them, 0 = all), plus the robot's own position. The
+    /// headings and the score are those of the lattice. A plan without such
+    /// a position uses the grid.
+    bool lattice_frontier_views = false;
     /// Unknown-space memory (HelixUnknownMemory): an unknown ray counts with
     /// unknown_decay^looks of its region. 1 = off.
     double unknown_decay = 1.0;

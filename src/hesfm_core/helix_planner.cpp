@@ -1336,7 +1336,32 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
         positions = std::move(kept_positions);
         grid_keys = std::move(kept_keys);
     }
-    const size_t num_grid = positions.size();
+    if (config_.lattice_frontier_views) {
+        // Baseline: circles around the frontier clusters, the viewpoints of
+        // frontier-based planners, instead of the grid.
+        const std::vector<double> radii = frontierStandoffRadii();
+        std::vector<Eigen::Vector3d> around;
+        for (const HelixCluster& cluster : clusterFrontiers(map, occ, z)) {
+            for (const double radius : radii) {
+                for (const Eigen::Isometry3d& pose : ringViewpoints(
+                         cluster.centroid, radius, z, config_.num_ring_viewpoints)) {
+                    const Eigen::Vector3d position = pose.translation();
+                    if (!targets_.blocked(position) &&
+                        utility_.viewpointValid(map, occ, position, free_mask) &&
+                        utility_.collisionRisk(map, position, robot_pose.translation(), occ,
+                                               free_mask) <= config_.risk_gate) {
+                        around.push_back(position);
+                    }
+                }
+            }
+        }
+        if (!around.empty()) {
+            positions = std::move(around);
+            grid_keys.clear();  // off the grid, so never cached
+            robot_on_grid = false;
+        }
+    }
+    const size_t num_grid = grid_keys.size();
     if (!robot_on_grid) {
         positions.push_back(robot_pose.translation());
     }

@@ -2543,6 +2543,65 @@ TEST(HelixPlannerLattice, SampledLatticeScoresADrawOfTheSamePositions) {
     EXPECT_EQ(whole_stats.num_lattice_positions, all_stats.num_lattice_positions);
 }
 
+TEST(HelixPlannerLattice, FrontierViewsReplaceTheGridAndKeepTheScore) {
+    const Scene s = fullScene();
+    HelixPlannerConfig config = latticeConfig();
+    config.lattice_refine = 100000;  // keep every valid viewpoint
+    config.max_clusters = 0;
+    HelixPlanner grid(config);
+    const auto on_grid = grid.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0);
+    const auto clusters = grid.clusterFrontiers(s.view, &s.occ, s.robot.translation().z());
+    ASSERT_FALSE(clusters.empty());
+
+    config.lattice_frontier_views = true;
+    HelixPlanner views(config);
+    HelixPlanStats stats;
+    const auto a = views.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0, &stats);
+    ASSERT_FALSE(a.empty());
+    const Eigen::Vector3d robot = s.robot.translation();
+    std::map<double, double> grid_turns;  // yaw -> score at the robot
+    for (const auto& g : on_grid) {
+        if ((g.pose.translation() - robot).norm() < 1e-9) {
+            grid_turns[yawOf(g.pose)] = g.score;
+        }
+    }
+    size_t turns = 0, around = 0;
+    for (const auto& g : a) {
+        const Eigen::Vector3d p = g.pose.translation();
+        if ((p - robot).norm() < 1e-9) {  // the robot's position is in both sets
+            const auto it = grid_turns.find(yawOf(g.pose));
+            ASSERT_NE(it, grid_turns.end());
+            EXPECT_EQ(g.score, it->second);
+            ++turns;
+            continue;
+        }
+        bool on_circle = false;
+        for (const auto& cluster : clusters) {
+            const double d = (p - cluster.centroid).head<2>().norm();
+            for (const double factor : config.frontier_standoff_factors) {
+                on_circle = on_circle || std::fabs(d - factor * config.utility.sensor.range) < 1e-6;
+            }
+        }
+        EXPECT_TRUE(on_circle);
+        EXPECT_TRUE(s.occ.isFree(p));
+        ++around;
+    }
+    EXPECT_EQ(turns, grid_turns.size());
+    EXPECT_GT(around, 0u);
+    EXPECT_GT(stats.num_lattice_positions, 1u);
+
+    // The cache does not change the list.
+    HelixPlannerConfig cached_config = config;
+    cached_config.lattice_cache = true;
+    HelixPlanner cached(cached_config);
+    EXPECT_TRUE(sameList(a, cached.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+
+    // Without a frontier the plan uses the grid.
+    config.min_frontier_cluster = 1000000;
+    HelixPlanner fallback(config);
+    EXPECT_TRUE(sameList(on_grid, fallback.plan(s.view, &s.occ, s.robot, s.landmarks, 0.0)));
+}
+
 TEST(HelixPlannerLattice, OptimisticLatticeAndHitWeight) {
     const Scene s = fullScene();
     HelixPlannerConfig config = latticeConfig();
