@@ -428,14 +428,47 @@ void HelixUsablePlanner::predictLoops(const HelixLocalizer& backend, const Helix
         loop.keyframe = o.keyframe;
         loop.information = helixRegistrationInformation(
             scale * surface_.normalMatrix(view, o.keyframe), rules.registration);
+        if (rules.submap_error) {
+            loop.information = helixAddCovariance(loop.information, submapError(rules, o.keyframe));
+        }
         out.push_back(loop);
     }
+}
+
+const Eigen::Matrix3d& HelixUsablePlanner::submapError(const HelixLocalizerConfig& rules, int index) const {
+    const std::size_t k = static_cast<std::size_t>(index);
+    if (submap_known_[k] == 0) {
+        submap_known_[k] = 1;
+        submap_error_[k].setZero();
+        int members = 0;
+        const int last = std::min(index + rules.submap_keyframes, accuracy_.size() - 1);
+        for (int i = std::max(index - rules.submap_keyframes, 0); i <= last; ++i) {
+            if (std::fabs(surface_.pathLength(i) - surface_.pathLength(index)) <= rules.submap_path) {
+                submap_error_[k] += accuracy_.relativeCovariance(index, i);
+                ++members;
+            }
+        }
+        submap_error_[k] /= static_cast<double>(members);
+    }
+    return submap_error_[k];
+}
+
+void HelixUsablePlanner::forgetSubmapErrors() {
+    submap_error_.assign(static_cast<std::size_t>(surface_.size()), Eigen::Matrix3d::Zero());
+    // Without a covariance nothing is known of the errors: they count as zero.
+    submap_known_.assign(static_cast<std::size_t>(surface_.size()), accuracy_.size() == surface_.size() ? 0 : 1);
 }
 
 std::vector<HelixPredictedLoop> HelixUsablePlanner::expectedLoops(const HelixLocalizer& backend,
                                                                   const HelixPlanarPose& pose,
                                                                   double z, double path) {
     surfels_ = surface_.meanVerticalSurfels();
+    std::vector<HelixPlanarPose> poses;
+    for (int k = 0; k < surface_.size(); ++k) {
+        poses.push_back(surface_.pose(k));
+    }
+    accuracy_.update(backend.graph(), &poses);
+    forgetSubmapErrors();
     std::vector<HelixPredictedLoop> out;
     predictLoops(backend, pose, z, path, 0, out);
     return out;
@@ -757,6 +790,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     accuracy_.setGate(backend.config().max_prior_xy, backend.config().max_prior_yaw);
     const bool accurate = accuracy_.update(backend.graph(), &poses);
+    forgetSubmapErrors();
     if (accurate) {
         std::vector<Eigen::Matrix3d> marginals;
         trace_now_ = log_det_now_ = 0.0;
@@ -861,7 +895,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         }
     }
     if (schedule) {
-        lookAhead(time_left);
+        lookAhead(config_.know_time ? time_left : 0.0);
     }
     st.ms_paths += msSince(t0);
 

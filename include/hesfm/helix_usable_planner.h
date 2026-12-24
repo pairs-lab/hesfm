@@ -127,6 +127,7 @@ struct HelixUsablePlannerConfig {
     bool path_loops = true;          ///< loops of the frames on the way
     bool learn_success = true;       ///< value x share of the loops that came true here
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
+    bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
 
     // ---- baselines ----
@@ -249,6 +250,10 @@ private:
     /// the mission.
     void predictLoops(const HelixLocalizer& backend, const HelixPlanarPose& pose, double z,
                       double path, int frame, std::vector<HelixPredictedLoop>& out) const;
+    /// Errors of the poses in the submap that the back end registers a loop with
+    /// keyframe `index` against, relative to this keyframe (their mean covariance).
+    const Eigen::Matrix3d& submapError(const HelixLocalizerConfig& rules, int index) const;
+    void forgetSubmapErrors();  ///< the covariances changed
     /// Values of a motion from its frames.
     void evaluate(const HelixLocalizer& backend, double z, double path_now,
                   const std::vector<double>& lengths, bool all_frames, HelixMotionGoal& goal) const;
@@ -289,6 +294,8 @@ private:
     HelixUsablePlannerConfig config_;
     HelixSurfaceGrid surface_;
     HelixAccuracyModel accuracy_;
+    mutable std::vector<Eigen::Matrix3d> submap_error_;  ///< of every keyframe,
+    mutable std::vector<char> submap_known_;             ///< when it was needed
     HelixToleranceTable table_;
     HelixFreePaths paths_;
     HelixLoopSchedule schedule_;

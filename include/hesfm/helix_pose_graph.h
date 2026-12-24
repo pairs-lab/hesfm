@@ -139,6 +139,10 @@ private:
     mutable bool solver_ok_ = false;
 };
 
+/// The information of a factor whose error also contains `covariance`:
+/// (L^-1 + C)^-1 = L - L C (I + L C)^-1 L, valid for a singular L too.
+Eigen::Matrix3d helixAddCovariance(const Eigen::Matrix3d& information, const Eigen::Matrix3d& covariance);
+
 }  // namespace hesfm
 
 #endif  // HESFM_HELIX_POSE_GRAPH_H

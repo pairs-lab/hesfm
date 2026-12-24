@@ -195,6 +195,7 @@ TEST(AccuracyModel, PredictionEqualsTheGraphAfterTheLoopsExist) {
         lever << 1.0, 0.0, -(q.y() - t.y), 0.0, 1.0, q.x() - t.x;
         const Eigen::Matrix2d expected = lever * relative * lever.transpose();
         EXPECT_LT((model.relativePointCovariance(from, to, point) - expected).norm(), 1e-9 * expected.norm() + 1e-12);
+        EXPECT_LT((model.relativeCovariance(from, to) - relative).norm(), 1e-9 * relative.norm() + 1e-12);
     }
 
     // Four more frames; loops at frames 1 and 3, one of them without
@@ -546,6 +547,41 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         }
         EXPECT_EQ(order[0].size(), 4U);
         EXPECT_EQ(order[0].front(), order[1].front());
+    }
+    // A predicted loop has the errors of the submap, as in the back end.
+    {
+        HelixLocalizerConfig sharp = rules;
+        sharp.submap_error = false;
+        HelixLocalizer without(sharp);
+        HelixUsablePlanner planner;
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            without.addKeyframe(k == 0 ? poses[0] : poses[k - 1].between(poses[k]),
+                                Eigen::Vector3d(2e-3, 2e-3, 1e-5).asDiagonal(), static_cast<double>(k), seen[k],
+                                poses[k]);
+            planner.addKeyframe(poses[k], static_cast<double>(k), seen[k]);
+        }
+        const HelixPlanarPose again(9.0, 0.0, 0.0);
+        const std::vector<HelixPredictedLoop> on = planner.expectedLoops(backend, again, z, 40.0);
+        const std::vector<HelixPredictedLoop> off = planner.expectedLoops(without, again, z, 40.0);
+        ASSERT_FALSE(on.empty());
+        ASSERT_EQ(on.size(), off.size());
+        for (std::size_t l = 0; l < on.size(); ++l) {
+            ASSERT_EQ(on[l].keyframe, off[l].keyframe);
+            Eigen::Matrix3d inside = Eigen::Matrix3d::Zero();
+            int members = 0;
+            for (int k = 0; k < backend.size(); ++k) {
+                if (std::abs(k - on[l].keyframe) <= rules.submap_keyframes &&
+                    std::abs(k - on[l].keyframe) <= rules.submap_path) {  // one metre per keyframe
+                    Eigen::Matrix3d c;
+                    ASSERT_TRUE(backend.graph().relativeCovariance(on[l].keyframe, k, c));
+                    inside += c;
+                    ++members;
+                }
+            }
+            const Eigen::Matrix3d expected = helixAddCovariance(off[l].information, inside / members);
+            EXPECT_LT((on[l].information - expected).norm(), 1e-6 * expected.norm());
+            EXPECT_LT(on[l].information.trace(), 0.9 * off[l].information.trace());
+        }
     }
     // The baselines on the same motions.
     HelixUsablePlannerStats other;

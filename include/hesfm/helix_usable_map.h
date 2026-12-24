@@ -187,6 +187,8 @@ public:
     /// Covariance of the displacement of `point` relative to keyframe `from`,
     /// for a point that keyframe `to` saw, in the frame of `from`.
     Eigen::Matrix2d relativePointCovariance(int from, int to, const Eigen::Vector2d& point) const;
+    /// Covariance of keyframe `to` relative to keyframe `from`, in its frame.
+    Eigen::Matrix3d relativeCovariance(int from, int to) const;
 
     struct Prediction {
         std::vector<Eigen::Matrix3d> marginals;  ///< of the keyframes, after the motion

@@ -32,13 +32,6 @@ bool signatureKey(int x, int y, int band, int side, uint32_t& key) {
     return true;
 }
 
-/// (L^-1 + C)^-1 = L - L C (I + L C)^-1 L, valid for a singular L too.
-Eigen::Matrix3d addCovariance(const Eigen::Matrix3d& l, const Eigen::Matrix3d& c) {
-    const Eigen::Matrix3d inner = Eigen::Matrix3d::Identity() + l * c;
-    const Eigen::Matrix3d out = l - l * c * inner.partialPivLu().solve(l);
-    return 0.5 * (out + out.transpose());
-}
-
 /// Quadrant of a horizontal direction; 45 degree borders.
 int sideOf(float nx, float ny) {
     if (std::fabs(nx) >= std::fabs(ny)) {
@@ -183,7 +176,7 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
                 inside += r.views[i] * c;
             }
         }
-        information = addCovariance(information, inside);
+        information = helixAddCovariance(information, inside);
     }
     // Is the correction plausible? S = prior + R, only along the directions
     // the registration measured: e^T (prior + R)^-1 e with R = Lambda^-1 is
@@ -191,7 +184,7 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
     // form below stays valid for a singular Lambda.
     const Eigen::Vector3d e(r.measurement.x - predicted.x, r.measurement.y - predicted.y,
                             helixWrapAngle(r.measurement.yaw - predicted.yaw));
-    const double chi2 = e.dot(addCovariance(information, prior) * e);
+    const double chi2 = e.dot(helixAddCovariance(information, prior) * e);
     if (!std::isfinite(chi2) || chi2 > config_.gate_chi2) {
         stats_.rejected_gate += loop ? 1 : 0;
         return false;

@@ -620,6 +620,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "schedule") config.schedule = number != 0.0;
         else if (key == "decline") config.decline = std::min(number, 1.0);
+        else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
         else {
@@ -1003,6 +1004,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"schedule\": " << (r.schedule ? "true" : "false")
           << ", \"decline\": " << fixed(r.decline, 3)
+          << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
           << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")

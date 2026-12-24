@@ -424,6 +424,14 @@ Eigen::Matrix2d HelixAccuracyModel::relativePointCovariance(int from, int to,
     return turn.toRotationMatrix() * world * turn.toRotationMatrix().transpose();
 }
 
+Eigen::Matrix3d HelixAccuracyModel::relativeCovariance(int from, int to) const {
+    Eigen::Matrix3d jf, jt;
+    helixFactorError(pose(from), pose(to), HelixPlanarPose(), &jf, &jt);
+    const Eigen::Matrix3d mixed = jf * covariance_.block<3, 3>(3 * from, 3 * to) * jt.transpose();
+    return jf * marginal(from) * jf.transpose() + jt * marginal(to) * jt.transpose() + mixed +
+           mixed.transpose();
+}
+
 void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
                                  const std::vector<Eigen::Matrix3d>& odometry,
                                  const std::vector<HelixPredictedLoop>& loops,

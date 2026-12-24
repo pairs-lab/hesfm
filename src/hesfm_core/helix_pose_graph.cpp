@@ -7,6 +7,8 @@
 
 #include "hesfm/helix_pose_graph.h"
 
+#include <Eigen/Dense>
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -310,6 +312,13 @@ bool HelixPoseGraph::relativeCovariance(int from, int to, Eigen::Matrix3d& out) 
           jj * ft.transpose() * ji.transpose() + jj * tt * jj.transpose();
     out = 0.5 * (out + out.transpose()).eval();
     return out.allFinite();
+}
+
+Eigen::Matrix3d helixAddCovariance(const Eigen::Matrix3d& information, const Eigen::Matrix3d& covariance) {
+    const Eigen::Matrix3d inner = Eigen::Matrix3d::Identity() + information * covariance;
+    const Eigen::Matrix3d out =
+        information - information * covariance * inner.partialPivLu().solve(information);
+    return 0.5 * (out + out.transpose());
 }
 
 }  // namespace hesfm
