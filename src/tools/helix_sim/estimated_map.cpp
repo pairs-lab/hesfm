@@ -29,6 +29,12 @@ hesfm::HelixOccupancyConfig freeSpaceConfig(double resolution) {
     return config;
 }
 
+/// More than rounding. Noise of 1e-16 must not decide a tie, such as the side
+/// of a half turn: without drift the robot flies as on the true map.
+bool moves(const HelixPlanarPose& t) {
+    return std::hypot(t.x, t.y) > 1e-9 || std::fabs(hesfm::helixWrapAngle(t.yaw)) > 1e-9;
+}
+
 double msSince(const std::chrono::steady_clock::time_point& t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -139,10 +145,11 @@ std::vector<Goal> EstimatedMap::plan(const PolicyInput& input) {
     const HelixPlanarPose since =
         keyframes.back().pose.between(HelixPlanarPose(input.pose.x, input.pose.y, input.pose.yaw));
     const HelixPlanarPose at = frames_.back().fused.compose(since);
-    own.pose.x = at.x;
-    own.pose.y = at.y;
-    // Not across the cut at 180 degrees: its sign decides the side of a half turn.
-    own.pose.yaw = input.pose.yaw + hesfm::helixWrapAngle(at.yaw - input.pose.yaw);
+    if (moves(at.between(HelixPlanarPose(input.pose.x, input.pose.y, input.pose.yaw)))) {
+        own.pose.x = at.x;
+        own.pose.y = at.y;
+        own.pose.yaw = at.yaw;
+    }
     planner_ = *static_cast<const PlannerLayers*>(input.extra);
     planner_.occupancy = &occupancy_;
     planner_.update_box_valid = false;
@@ -169,11 +176,13 @@ std::vector<Goal> EstimatedMap::plan(const PolicyInput& input) {
                 nearest = k;
             }
         }
-        const HelixPlanarPose true_goal =
-            keyframes[nearest].pose.compose(frames_[nearest].fused.between(HelixPlanarPose(g.x, g.y, g.yaw)));
-        g.x = true_goal.x;
-        g.y = true_goal.y;
-        g.yaw = true_goal.yaw;
+        const HelixPlanarPose correction = keyframes[nearest].pose.compose(frames_[nearest].fused.inverse());
+        if (moves(correction)) {
+            const HelixPlanarPose true_goal = correction.compose(HelixPlanarPose(g.x, g.y, g.yaw));
+            g.x = true_goal.x;
+            g.y = true_goal.y;
+            g.yaw = true_goal.yaw;
+        }
     }
     return goals;
 }
