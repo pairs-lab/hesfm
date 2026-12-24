@@ -32,6 +32,8 @@ struct HelixSurfel {
     Eigen::Vector3f position = Eigen::Vector3f::Zero();
     Eigen::Vector3f normal = Eigen::Vector3f::UnitX();  ///< unit, towards the sensor
     float sigma = 0.01F;  ///< [m] standard deviation of the position along the normal
+    float turn = 0.0F;    ///< [rad] and of the heading of the normal
+    int32_t view = 0;     ///< in a submap: which of its views it comes from
 };
 
 using HelixSurfelList = std::vector<HelixSurfel>;
@@ -154,6 +156,10 @@ struct HelixRegistrationConfig {
     /// Undo the pull of the prior: the graph already knows it, and a result
     /// that leans on it where the geometry is weak would count it twice.
     bool independent = true;
+    /// Normals are noisy, and a flat wall with noisy normals seems to hold the
+    /// pose along the wall as well. The information that this noise makes up
+    /// is taken off, times this factor (0: keep it).
+    double normal_noise = 1.0;
     double covariance_scale = 10.0;
     double floor_xy = 0.01;            ///< [m] standard deviation
     double floor_yaw = 0.003;          ///< [rad] standard deviation
@@ -169,6 +175,7 @@ struct HelixRegistration {
     double inlier_ratio = 0.0;
     double rms = 0.0;
     double contradiction = 0.0;        ///< share of surfels in the free space of the other side
+    std::vector<double> views;         ///< share of the pairs with each view of the target
     int iterations = 0;
 };
 

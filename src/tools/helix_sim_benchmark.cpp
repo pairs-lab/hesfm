@@ -61,6 +61,7 @@
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
+#include "helix_sim/estimated_map.h"
 #include "helix_sim/executor.h"
 #include "helix_sim/flight_link.h"
 #include "helix_sim/helix_policy.h"
@@ -1643,6 +1644,8 @@ int usageRun() {
         "                         sequential, loops, covariance_scale, time_step\n"
         "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
         "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
+        "  --estimated-map        the policy plans on a map built with the poses of the back\n"
+        "                         end instead of the true ones (needs --loc and the light map)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
@@ -1739,6 +1742,7 @@ int runRun(Args& args) {
     std::vector<double> close_ranges;
     const std::string loc_arg = args.str("loc");
     const std::string rule_arg = args.str("goal-rule");
+    const bool estimated_map = args.flag("estimated-map");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1826,6 +1830,10 @@ int runRun(Args& args) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 2;
         }
+    }
+    if (estimated_map && loc_arg.empty()) {
+        std::fprintf(stderr, "error: --estimated-map needs --loc\n");
+        return 2;
     }
     // ---- shared layers and planner overrides ----
     if (!loc_arg.empty()) {
@@ -2105,7 +2113,21 @@ int runRun(Args& args) {
         }
         helix->setGoalRule(rule_config, *localization, executor_config.budget_time);
     }
-    Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
+    std::unique_ptr<EstimatedMap> own_map;
+    if (estimated_map) {
+        if (!mapper.light_map) {
+            std::fprintf(stderr, "error: --estimated-map needs benchmark.light_map=true\n");
+            return 2;
+        }
+        own_map = std::make_unique<EstimatedMap>(EstimatedMapConfig(), mapper, bounds, layers_config,
+                                                 *localization, *policy);
+        episode.addObserver(own_map.get());
+        if (HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get())) {
+            helix->setEstimatedMap(*own_map);
+        }
+    }
+    Policy& flying = own_map ? static_cast<Policy&>(*own_map) : *policy;
+    Executor executor(executor_config, grid, episode, renderer, flying, SimRng(policy_seed));
     executor.setPoseEstimator(&layers);
     executor.setPlanningLayers(&layers);
     std::unique_ptr<FolderFlightLink> flight;
@@ -2262,6 +2284,9 @@ int runRun(Args& args) {
         js << "  \"layers\": " << layers.resultJson() << ",\n";
         if (localization) {
             js << "  \"localization\": " << localization->resultJson(result.time_range) << ",\n";
+            if (own_map) {
+                js << "  \"estimated_map\": " << own_map->resultJson() << ",\n";
+            }
         }
         js << "  \"free_space_footprint\": {\"free_voxels\": " << free_all.free
            << ", \"outside_footprint\": " << free_all.outside

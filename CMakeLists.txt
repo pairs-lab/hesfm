@@ -406,6 +406,7 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/policies.cpp
   src/tools/helix_sim/layers.cpp
   src/tools/helix_sim/localization.cpp
+  src/tools/helix_sim/estimated_map.cpp
   src/tools/helix_sim/helix_policy.cpp
   src/tools/helix_sim/baselines.cpp
   src/tools/helix_sim/ssmi_policy.cpp

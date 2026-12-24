@@ -108,6 +108,16 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
     return out;
 }
 
+std::vector<float> UsableCoverage::displacements() const {
+    std::vector<float> out(seen_.size(), -1.0F);
+    for (std::size_t v = 0; v < seen_.size(); ++v) {
+        if (seen_[v] > 0) {
+            out[v] = static_cast<float>(std::sqrt(sum_sq_[v] / seen_[v]));
+        }
+    }
+    return out;
+}
+
 namespace {
 
 /// Points in cubic cells, for "is one within this distance".

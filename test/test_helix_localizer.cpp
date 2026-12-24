@@ -235,6 +235,46 @@ TEST(Registration, TheMeasurementDoesNotRepeatThePrior) {
     EXPECT_LT(std::fabs(helixWrapAngle(r.measurement.yaw - truth.yaw)), 0.004);
 }
 
+TEST(Registration, NoisyNormalsSayNothingAlongAWall) {
+    // One flat wall holds the distance to it and the heading, not the place
+    // along it. Noise turns the normals a little to both sides, which looks
+    // like a hold along the wall.
+    std::mt19937 rng(9);
+    std::normal_distribution<double> noise(0.0, 0.03);
+    HelixSurfelConfig surfels;
+    surfels.max_range = 50.0;
+    const auto wall = [&]() {
+        std::vector<Eigen::Vector3d> points;
+        for (double x = -2.5; x < 2.5; x += 0.04) {
+            for (double z = 0.1; z < 2.0; z += 0.04) {
+                points.emplace_back(x + noise(rng), 2.0 + noise(rng), z);
+            }
+        }
+        HelixSurfelList out;
+        helixExtractSurfels(points, Eigen::Vector3d(0.0, 0.0, 1.2), surfels, out);
+        return out;
+    };
+    Eigen::Matrix3d raw = Eigen::Matrix3d::Zero();
+    Eigen::Matrix3d clean = Eigen::Matrix3d::Zero();
+    HelixRegistrationConfig config;
+    for (int draw = 0; draw < 10; ++draw) {
+        HelixSurfelIndex index;
+        index.build(wall(), 0.15);
+        const HelixSurfelList seen = wall();
+        for (const double factor : {0.0, 1.0}) {
+            config.normal_noise = factor;
+            const HelixRegistration r =
+                helixRegister(seen, index, HelixPlanarPose(0.05, 0.02, 0.01), diagonal(0.01, 0.001), config);
+            ASSERT_TRUE(r.accepted) << r.inliers << " " << r.inlier_ratio << " " << r.rms;
+            (factor > 0.0 ? clean : raw) += 0.1 * r.information;
+        }
+    }
+    EXPECT_GT(raw(0, 0), 25.0);  // it claims less than 20 cm
+    EXPECT_LT(clean(0, 0), 0.2 * raw(0, 0));
+    EXPECT_GT(clean(1, 1), 0.95 * raw(1, 1));
+    EXPECT_GT(clean(2, 2), 0.95 * raw(2, 2));
+}
+
 TEST(Registration, AWidePriorIsSearched) {
     // Farther off than the iteration converges from.
     std::mt19937 rng(4);
@@ -411,9 +451,10 @@ namespace {
 
 /// Walk once around a box in a room and come back. The odometry drifts, the
 /// depth frames do not. Returns the final errors [m] of the localizer and of
-/// the odometry alone.
+/// the odometry alone. `chi2`: squared errors of the loops, normalised with
+/// the information they claim (3 on average when that is honest).
 std::pair<double, double> walkAround(const HelixLocalizerConfig& config, unsigned seed,
-                                     HelixLocalizerStats& stats) {
+                                     HelixLocalizerStats& stats, std::vector<double>* chi2 = nullptr) {
     std::mt19937 rng(seed);
     std::normal_distribution<double> normal(0.0, 1.0);
     HelixLocalizer localizer(config);
@@ -441,6 +482,14 @@ std::pair<double, double> walkAround(const HelixLocalizerConfig& config, unsigne
                               surfelsAt(p, 5.0, 4.5, true, 0.01, rng), p);
     }
     stats = localizer.stats();
+    for (const HelixLoopRecord& l : localizer.loops()) {
+        const HelixPlanarPose t = truth[static_cast<std::size_t>(l.from)].between(truth[static_cast<std::size_t>(l.to)]);
+        const HelixPlanarPose& m = l.registration.measurement;
+        const Eigen::Vector3d e(m.x - t.x, m.y - t.y, helixWrapAngle(m.yaw - t.yaw));
+        if (chi2 != nullptr) {
+            chi2->push_back(e.dot(l.registration.information * e));
+        }
+    }
     return {localizer.pose(16).distanceTo(truth.back()), odometry.distanceTo(truth.back())};
 }
 
@@ -460,6 +509,30 @@ TEST(Localizer, ALoopAgainstOneKeyframeRemovesTheDrift) {
         odometry += e.second / 5.0;
     }
     EXPECT_GT(odometry, 0.1);
+}
+
+TEST(Localizer, ALoopInheritsTheErrorsOfItsSubmap) {
+    // The submap is put together with odometry alone, so it is distorted.
+    HelixLocalizerConfig config;
+    config.sequential = false;
+    config.submap_keyframes = 3;
+    config.loop_min_path = 4.0;
+    double mean[2] = {0.0, 0.0};
+    for (const int on : {0, 1}) {
+        config.submap_error = on != 0;
+        std::vector<double> chi2;
+        for (unsigned seed = 1; seed <= 20; ++seed) {
+            HelixLocalizerStats stats;
+            walkAround(config, seed, stats, &chi2);
+        }
+        ASSERT_GT(chi2.size(), 20u);
+        for (const double c : chi2) {
+            mean[on] += c / static_cast<double>(chi2.size());
+        }
+    }
+    EXPECT_GT(mean[0], 10.0);
+    EXPECT_LT(mean[1], 5.0);
+    EXPECT_GT(mean[1], 0.5);
 }
 
 TEST(Localizer, SequentialRegistrationKeepsTheSubmapsSharp) {

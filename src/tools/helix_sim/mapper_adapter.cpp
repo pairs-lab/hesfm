@@ -562,18 +562,27 @@ void MapperAdapter::buildPoints(const MapperFrame& fr, const std::set<int>& trav
 }
 
 void MapperAdapter::insertLight(const MapperFrame& frame) {
+    const std::size_t classes = static_cast<std::size_t>(frame.num_classes);
+    std::vector<Eigen::Vector3f> points(frame.numPoints());
+    std::vector<uint8_t> labels(frame.numPoints());
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        points[i] = Eigen::Vector3f(frame.xyz[3 * i], frame.xyz[3 * i + 1], frame.xyz[3 * i + 2]);
+        const float* a = &frame.alpha[i * classes];
+        labels[i] = static_cast<uint8_t>(std::max_element(a, a + classes) - a);
+    }
+    insertSurface(Eigen::Vector3d(frame.origin[0], frame.origin[1], frame.origin[2]), points, labels);
+}
+
+void MapperAdapter::insertSurface(const Eigen::Vector3d& sensor, const std::vector<Eigen::Vector3f>& points,
+                                  const std::vector<uint8_t>& labels) {
     const double resolution = settings_.config.map.resolution;
-    const Eigen::Vector3d sensor(frame.origin[0], frame.origin[1], frame.origin[2]);
-    const int classes = frame.num_classes;
-    for (uint32_t i = 0; i < frame.numPoints(); ++i) {
-        const float* p = &frame.xyz[static_cast<std::size_t>(i) * 3];
-        if (!finite3(p)) {
+    ++num_frames_;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        if (!points[i].allFinite()) {
             continue;
         }
-        const float* a = &frame.alpha[static_cast<std::size_t>(i) * static_cast<std::size_t>(classes)];
-        const int8_t cls = static_cast<int8_t>(std::max_element(a, a + classes) - a);
-        const MapSnapshot::Key key =
-            hesfm::helixVoxelKeyOf(Eigen::Vector3d(p[0], p[1], p[2]), resolution);
+        const int8_t cls = static_cast<int8_t>(labels[i]);
+        const MapSnapshot::Key key = hesfm::helixVoxelKeyOf(points[i].cast<double>(), resolution);
         LightCell& cell = light_[key];
         if (cell.votes == 0) {
             cell.cls = cls;
@@ -596,6 +605,14 @@ void MapperAdapter::insertLight(const MapperFrame& frame) {
             changed_keys_.insert(key);
         }
     }
+}
+
+void MapperAdapter::clearSurface() {
+    light_.clear();
+    changed_cells_.clear();
+    changed_keys_.clear();
+    num_frames_ = 0;
+    snapshot_calls_ = 0;
 }
 
 void MapperAdapter::snapshotLight(MapSnapshot& out) {
@@ -644,7 +661,6 @@ InsertStats MapperAdapter::insert(const MapperFrame& frame) {
     InsertStats stats;
     if (settings_.light_map) {
         const auto start = std::chrono::steady_clock::now();
-        ++num_frames_;
         insertLight(frame);
         stats.points = static_cast<int>(frame.numPoints());
         stats.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)

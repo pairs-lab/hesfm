@@ -194,6 +194,9 @@ public:
     /// A new keyframe, in the order of the back end. `pose` is its pose in the
     /// frame of the map the planner works on. Returns the new surface [units].
     int addKeyframe(const HelixPlanarPose& pose, double path_length, const HelixSurfelList& surfels);
+    /// The map was built again with corrected poses: forget the surface. The
+    /// caller adds all keyframes anew; what was learned of them stays.
+    void clearSurface() { surface_ = HelixSurfaceGrid(config_.surface); }
 
     /// The motion that was flown, as rank() returned it. At the next rank()
     /// the surface that arrived since then updates kappa, and the loops that

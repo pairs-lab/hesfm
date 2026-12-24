@@ -226,6 +226,12 @@ public:
     /// update touched gets one more frame in its observation count.
     InsertStats insert(const MapperFrame& frame);
 
+    /// The surface map of MapperSettings::light_map: fuse labelled points seen
+    /// from `sensor` (what insert() does with a frame), and forget all of them.
+    void insertSurface(const Eigen::Vector3d& sensor, const std::vector<Eigen::Vector3f>& points,
+                       const std::vector<uint8_t>& labels);
+    void clearSurface();
+
     /// Build the planner view of the current map. If @p out still holds the
     /// adapter's previous snapshot, only the cells changed since then are
     /// written; the result is the one of a new snapshot in every value (the

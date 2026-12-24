@@ -7,6 +7,7 @@
 
 #include "helix_sim/helix_policy.h"
 
+#include "helix_sim/estimated_map.h"
 #include "helix_sim/executor.h"
 #include "helix_sim/json_min.h"
 
@@ -772,8 +773,13 @@ void HelixPolicy::setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
 void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) {
     using hesfm::HelixMotionGoal;
     const std::vector<LocalizationLayer::Keyframe>& keyframes = localization_->keyframes();
+    if (estimated_ != nullptr && estimated_->builds() != builds_) {
+        builds_ = estimated_->builds();
+        rule_->clearSurface();
+    }
     for (std::size_t k = static_cast<std::size_t>(rule_->surface().size()); k < keyframes.size(); ++k) {
-        rule_->addKeyframe(keyframes[k].pose, keyframes[k].path, keyframes[k].surfels);
+        rule_->addKeyframe(estimated_ != nullptr ? estimated_->pose(static_cast<int>(k)) : keyframes[k].pose,
+                           keyframes[k].path, keyframes[k].surfels);
     }
     const auto goalOf = [](const hesfm::HelixCandidate& c) {
         HelixMotionGoal g;

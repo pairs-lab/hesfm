@@ -32,6 +32,13 @@ bool signatureKey(int x, int y, int band, int side, uint32_t& key) {
     return true;
 }
 
+/// (L^-1 + C)^-1 = L - L C (I + L C)^-1 L, valid for a singular L too.
+Eigen::Matrix3d addCovariance(const Eigen::Matrix3d& l, const Eigen::Matrix3d& c) {
+    const Eigen::Matrix3d inner = Eigen::Matrix3d::Identity() + l * c;
+    const Eigen::Matrix3d out = l - l * c * inner.partialPivLu().solve(l);
+    return 0.5 * (out + out.transpose());
+}
+
 /// Quadrant of a horizontal direction; 45 degree borders.
 int sideOf(float nx, float ny) {
     if (std::fabs(nx) >= std::fabs(ny)) {
@@ -118,7 +125,7 @@ double HelixLocalizer::overlap(int query, int reference) const {
 }
 
 void HelixLocalizer::buildSubmap(int center, int low, int high, HelixSurfelIndex& index,
-                                 HelixFreeSpace& space) const {
+                                 HelixFreeSpace& space, std::vector<int>& members) const {
     const double at = keyframes_[static_cast<std::size_t>(center)].path;
     low = std::max(low, center - config_.submap_keyframes);
     high = std::min(high, center + config_.submap_keyframes);
@@ -131,6 +138,10 @@ void HelixLocalizer::buildSubmap(int center, int low, int high, HelixSurfelIndex
         }
         const HelixPlanarPose pose = graph_.pose(center).between(graph_.pose(i));
         helixTransformSurfels(k.surfels, pose, moved);
+        for (HelixSurfel& s : moved) {
+            s.view = static_cast<int32_t>(members.size());
+        }
+        members.push_back(i);
         all.insert(all.end(), moved.begin(), moved.end());
         space.target.push_back({pose, &k.free});
     }
@@ -149,7 +160,8 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
     loop ? ++stats_.loops_tried : ++stats_.sequential_tried;
     HelixSurfelIndex index;
     HelixFreeSpace space;
-    buildSubmap(from, low, high, index, space);
+    std::vector<int> members;
+    buildSubmap(from, low, high, index, space, members);
     space.source = &keyframes_[static_cast<std::size_t>(to)].free;
     const HelixPlanarPose predicted = graph_.pose(from).between(graph_.pose(to));
     const HelixRegistration r = helixRegister(keyframes_[static_cast<std::size_t>(to)].surfels, index, predicted,
@@ -158,17 +170,28 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
         stats_.rejected_registration += loop ? 1 : 0;
         return false;
     }
+    // A loop also inherits the errors of the poses inside the submap. It
+    // averages over the views, and however these are correlated, their mean
+    // has at most the mean of their covariances. The matches in sequence look
+    // at the same views again and again, so there these errors cancel.
+    Eigen::Matrix3d information = r.information;
+    if (loop && config_.submap_error) {
+        Eigen::Matrix3d inside = Eigen::Matrix3d::Zero();
+        for (std::size_t i = 0; i < r.views.size(); ++i) {
+            Eigen::Matrix3d c;
+            if (r.views[i] > 0.0 && graph_.relativeCovariance(from, members[i], c)) {
+                inside += r.views[i] * c;
+            }
+        }
+        information = addCovariance(information, inside);
+    }
     // Is the correction plausible? S = prior + R, only along the directions
     // the registration measured: e^T (prior + R)^-1 e with R = Lambda^-1 is
     // e^T Lambda (Lambda + Lambda prior Lambda)^+ Lambda e; the information
     // form below stays valid for a singular Lambda.
     const Eigen::Vector3d e(r.measurement.x - predicted.x, r.measurement.y - predicted.y,
                             helixWrapAngle(r.measurement.yaw - predicted.yaw));
-    const Eigen::Matrix3d& l = r.information;
-    // (P + L^-1)^-1 = L - L (L + P^-1)^-1 L = L - L P (I + L P)^-1 L
-    const Eigen::Matrix3d inner = Eigen::Matrix3d::Identity() + l * prior;
-    const Eigen::Matrix3d innovation = l - l * prior * inner.partialPivLu().solve(l);
-    const double chi2 = e.dot(innovation * e);
+    const double chi2 = e.dot(addCovariance(information, prior) * e);
     if (!std::isfinite(chi2) || chi2 > config_.gate_chi2) {
         stats_.rejected_gate += loop ? 1 : 0;
         return false;
@@ -177,7 +200,7 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
     f.from = from;
     f.to = to;
     f.measurement = r.measurement;
-    f.information = r.information;
+    f.information = information;
     f.robust = loop;
     graph_.addFactor(f);
     if (loop) {
@@ -188,6 +211,7 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
         record.overlap = overlap;
         record.prior_xy = std::sqrt(std::max(prior(0, 0), prior(1, 1)));
         record.registration = r;
+        record.registration.information = information;
         loops_.push_back(record);
     } else {
         ++stats_.sequential_added;

@@ -43,6 +43,8 @@ struct HelixLocalizerConfig {
     double submap_path = 2.5;            ///< [m]
     int submap_keyframes = 4;
     double index_cell = 0.15;            ///< [m] cell of the nearest-surfel grid
+    /// A loop with a submap inherits the errors of the poses inside it.
+    bool submap_error = true;
 
     // ---- factors ----
     bool sequential = true;
@@ -120,7 +122,8 @@ private:
     void buildSignature(Keyframe& keyframe) const;
     /// Surfels and views of the keyframes around `center` (indices in
     /// [low, high]) in the frame of `center`.
-    void buildSubmap(int center, int low, int high, HelixSurfelIndex& index, HelixFreeSpace& space) const;
+    void buildSubmap(int center, int low, int high, HelixSurfelIndex& index, HelixFreeSpace& space,
+                     std::vector<int>& members) const;
     bool tryFactor(int from, int to, int low, int high, bool loop, double overlap);
 
     HelixLocalizerConfig config_;

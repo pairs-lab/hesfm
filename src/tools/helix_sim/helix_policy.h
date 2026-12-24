@@ -148,6 +148,8 @@ hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map);
 // Policy
 // =============================================================================
 
+class EstimatedMap;
+
 class HelixPolicy : public Policy {
 public:
     explicit HelixPolicy(const HelixPolicyConfig& config);
@@ -166,6 +168,10 @@ public:
     void setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
                      const LocalizationLayer& localization, double mission_time);
 
+    /// The policy plans on this map (estimated_map.h), not on the one with the
+    /// true poses: the goal rule then takes its poses.
+    void setEstimatedMap(const EstimatedMap& map) { estimated_ = &map; }
+
     const HelixPolicyConfig& config() const { return config_; }
     const hesfm::HelixPlanner& planner() const { return planner_; }
     /// Statistics and ranked candidates of the last plan().
@@ -182,6 +188,8 @@ private:
     // ---- goal rule ----
     std::unique_ptr<hesfm::HelixUsablePlanner> rule_;
     const LocalizationLayer* localization_ = nullptr;
+    const EstimatedMap* estimated_ = nullptr;
+    int builds_ = 0;               ///< of that map, as the rule knows it
     double mission_time_ = 0.0;
     hesfm::HelixUsablePlannerStats rule_stats_;
     std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_

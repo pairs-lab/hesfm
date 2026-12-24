@@ -126,6 +126,20 @@ void helixExtractSurfels(const std::vector<Eigen::Vector3d>& points, const Eigen
         s.normal = normal.cast<float>();
         s.sigma = static_cast<float>(
             std::sqrt(noise * noise / count + config.sigma_floor * config.sigma_floor));
+        // Error of the smallest eigenvector towards the horizontal tangent
+        // (first-order perturbation of the covariance of n points).
+        const double flat = std::hypot(normal.x(), normal.y());
+        if (flat > 1e-6) {
+            const Eigen::Vector3d tangent(-normal.y() / flat, normal.x() / flat, 0.0);
+            const double least = std::max(eigen.eigenvalues()(0), 0.0);
+            double variance = 0.0;
+            for (int i = 1; i < 3; ++i) {
+                const double along = tangent.dot(eigen.eigenvectors().col(i));
+                const double gap = std::max(eigen.eigenvalues()(i) - least, 1e-12);
+                variance += along * along * least * eigen.eigenvalues()(i) / (n * gap * gap);
+            }
+            s.turn = static_cast<float>(std::min(std::sqrt(variance), 1.0));
+        }
         kept.push_back({packKey(c.x, c.y, c.z), s});
     }
     std::sort(kept.begin(), kept.end(),
@@ -149,6 +163,8 @@ void helixTransformSurfels(const HelixSurfelList& in, const HelixPlanarPose& t,
         out[i].position = Eigen::Vector3f(c * p.x() - s * p.y() + tx, s * p.x() + c * p.y() + ty, p.z());
         out[i].normal = Eigen::Vector3f(c * n.x() - s * n.y(), s * n.x() + c * n.y(), n.z());
         out[i].sigma = in[i].sigma;
+        out[i].turn = in[i].turn;
+        out[i].view = in[i].view;
     }
 }
 
@@ -369,6 +385,18 @@ std::vector<const HelixSurfel*> usedSurfels(const HelixSurfelList& source, const
     return used;
 }
 
+/// `h` minus the part that noise makes up, with no direction below zero.
+Eigen::Matrix3d withoutNoise(const Eigen::Matrix3d& h, const Eigen::Matrix3d& noise) {
+    if (noise.trace() <= 0.0) {
+        return h;
+    }
+    // In units where a metre and a radian weigh about the same (lever arm 2 m).
+    const Eigen::Vector3d unit(1.0, 1.0, 0.5);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(unit.asDiagonal() * (h - noise) * unit.asDiagonal());
+    const Eigen::Matrix3d v = unit.cwiseInverse().asDiagonal() * eigen.eigenvectors();
+    return v * eigen.eigenvalues().cwiseMax(0.0).asDiagonal() * v.transpose();
+}
+
 /// The iteration from `start` with a correspondence radius that begins at
 /// `radius`; the prior stays at `initial`.
 HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const HelixSurfelIndex& target,
@@ -389,12 +417,16 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
 
     HelixPlanarPose x = start;
     Eigen::Matrix3d h = Eigen::Matrix3d::Zero();
+    Eigen::Matrix3d h_noise = Eigen::Matrix3d::Zero();  // the part of h that noisy normals make up
+    std::vector<int> pairs;  // with each view of the target
     // One pass over the pairs at pose x: normal equations and inlier count.
     auto accumulate = [&](double r, Eigen::Vector3d& g, int& inliers, double& sum_sq) {
         h.setZero();
+        h_noise.setZero();
         g.setZero();
         inliers = 0;
         sum_sq = 0.0;
+        pairs.clear();
         const double c = std::cos(x.yaw);
         const double s = std::sin(x.yaw);
         const float cf = static_cast<float>(c);
@@ -424,11 +456,20 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
             const Eigen::Vector3d j(normal.x(), normal.y(),
                                     normal.x() * -(q.y() - x.y) + normal.y() * (q.x() - x.x));
             h.selfadjointView<Eigen::Lower>().rankUpdate(j, weight);
+            // The mean of two normals has a quarter of the summed variances.
+            const Eigen::Vector3d k(-normal.y(), normal.x(),
+                                    normal.y() * (q.y() - x.y) + normal.x() * (q.x() - x.x));
+            h_noise.selfadjointView<Eigen::Lower>().rankUpdate(
+                k, 0.25 * weight * (static_cast<double>(surfel->turn) * surfel->turn +
+                                    static_cast<double>(t->turn) * t->turn));
             g += weight * residual * j;
             ++inliers;
             sum_sq += residual * residual;
+            pairs.resize(std::max(pairs.size(), static_cast<std::size_t>(t->view) + 1), 0);
+            ++pairs[static_cast<std::size_t>(t->view)];
         }
         h = h.selfadjointView<Eigen::Lower>();
+        h_noise = h_noise.selfadjointView<Eigen::Lower>();
     };
 
     Eigen::Vector3d g;
@@ -474,6 +515,10 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
         }
     }
 
+    for (const int p : pairs) {
+        out.views.push_back(static_cast<double>(p) / inliers);
+    }
+
     // The common part of the two views.
     int common = 0;
     {
@@ -496,7 +541,7 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
     out.common = common;
     out.inlier_ratio = common > 0 ? static_cast<double>(inliers) / common : 0.0;
     out.rms = inliers > 0 ? std::sqrt(sum_sq / inliers) : 0.0;
-    out.information = helixRegistrationInformation(h, config);
+    out.information = helixRegistrationInformation(withoutNoise(h, config.normal_noise * h_noise), config);
     out.accepted = inliers >= config.min_inliers && out.inlier_ratio >= config.min_inlier_ratio &&
                    out.rms <= config.max_rms;
     return out;

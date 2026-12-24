@@ -285,6 +285,9 @@ HelixUsablePlanner::HelixUsablePlanner(const HelixUsablePlannerConfig& config)
 int HelixUsablePlanner::addKeyframe(const HelixPlanarPose& pose, double path_length,
                                     const HelixSurfelList& surfels) {
     const int added = surface_.addKeyframe(pose, path_length, surfels);
+    if (static_cast<std::size_t>(surface_.size()) <= tried_.size()) {
+        return added;  // an old keyframe, after clearSurface()
+    }
     new_surface_ += added;
     tried_.push_back(0);
     won_.push_back(0);

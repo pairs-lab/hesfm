@@ -19,6 +19,7 @@
  *     [--level name:q_xy:q_psi ...] [--mode odometry|sequential|loops|full ...]
  *     [--eps e1,e2,...] [--time-step 5] [--threads 1] [--factors FILE] --out FILE.tsv
  *     [--predictions FILE] [--beliefs FILE] [--map-scores FILE [--map-step 30]]
+ *     [--dump PREFIX [--dump-time T]]
  *
  * --predictions checks the planner's loop prediction: before frame k is
  * added, the planner (which knows frames 0 .. k-1) says which loops the frame
@@ -26,6 +27,11 @@
  *
  * --map-scores writes the completion ratio and the precision of the map by
  * nearest neighbour, at 5 and 10 cm, every --map-step seconds and at the end.
+ *
+ * --dump writes the map of the first job for figures, at --dump-time or at the
+ * end: PREFIX.voxels.bin (float32 x, y, z, rms displacement [m], -1 where
+ * nothing was seen; observable voxels only), PREFIX.poses.tsv (true and
+ * estimated poses) and PREFIX.loops.tsv.
  *
  * --beliefs checks the covariances the planner works with, every 20 s: the
  * expected usable share of the surface against the true one (tolerance: the
@@ -113,7 +119,7 @@ double number(const helix_sim::JsonValue& object, const char* key) {
 
 // ---- frame cache ------------------------------------------------------------
 
-constexpr uint32_t kMagic = 0x4c4f4333;  // "LOC3"
+constexpr uint32_t kMagic = 0x4c4f4334;  // "LOC4"
 
 template <typename T>
 void put(std::ofstream& out, const T& value) {
@@ -137,7 +143,7 @@ void writeCache(const std::string& path, const std::vector<Frame>& frames) {
             put(out, static_cast<uint32_t>(f.surfels.size()));
             for (const hesfm::HelixSurfel& s : f.surfels) {
                 for (float v : {s.position.x(), s.position.y(), s.position.z(), s.normal.x(),
-                                s.normal.y(), s.normal.z(), s.sigma}) {
+                                s.normal.y(), s.normal.z(), s.sigma, s.turn}) {
                     put(out, v);
                 }
             }
@@ -178,13 +184,14 @@ bool readCache(const std::string& path, std::vector<Frame>& frames) {
         }
         f.surfels.resize(n);
         for (hesfm::HelixSurfel& s : f.surfels) {
-            float a[7];
+            float a[8];
             for (float& x : a) {
                 get(in, x);
             }
             s.position = Eigen::Vector3f(a[0], a[1], a[2]);
             s.normal = Eigen::Vector3f(a[3], a[4], a[5]);
             s.sigma = a[6];
+            s.turn = a[7];
         }
         if (!get(in, n)) {
             return false;
@@ -303,7 +310,8 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                    const std::vector<double>& eps, double budget, double time_step,
                    const hesfm::HelixLocalizerConfig& base, std::vector<FactorRow>* factors,
                    std::vector<PredictionRow>* predictions, std::vector<BeliefRow>* beliefs,
-                   const helix_sim::MapScores* map_scores, double map_step, std::vector<MapRow>* map_rows) {
+                   const helix_sim::MapScores* map_scores, double map_step, std::vector<MapRow>* map_rows,
+                   const std::string& dump, double dump_time) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = rec.frames.size();
     hesfm::HelixLocalizerConfig config = base;
@@ -321,6 +329,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     hesfm::HelixUsablePlanner planner(planner_config);
     double next_belief = 20.0;
     double next_map = map_step;
+    bool dumped = false;
 
     DrawResult out;
     std::vector<double> times;
@@ -410,6 +419,31 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
         if (map_rows != nullptr && (f.time + 1e-9 >= next_map || k + 1 == n)) {
             next_map = f.time + map_step;
             map_rows->push_back({f.time, map_scores->scores(rec.seen, k + 1, localizer.graph().poses(), kMapDistances)});
+        }
+        if (!dump.empty() && !dumped && (f.time + 1e-9 >= dump_time || k + 1 == n)) {
+            dumped = true;
+            coverage.shares(rec.seen, k + 1, localizer.graph().poses(), eps);
+            const std::vector<float> moved = coverage.displacements();
+            std::ofstream vo(dump + ".voxels.bin", std::ios::binary);
+            for (std::size_t v = 0; v < moved.size(); ++v) {
+                if (voxels.voxels[v].observable()) {
+                    const Eigen::Vector3f c = voxels.centre(voxels.voxels[v]).cast<float>();
+                    const float row[4] = {c.x(), c.y(), c.z(), moved[v]};
+                    vo.write(reinterpret_cast<const char*>(row), sizeof(row));
+                }
+            }
+            std::ofstream po(dump + ".poses.tsv");
+            po << "time\tx\ty\tyaw\tx_est\ty_est\tyaw_est\n";
+            for (std::size_t i = 0; i <= k; ++i) {
+                const HelixPlanarPose& e = localizer.pose(static_cast<int>(i));
+                po << rec.frames[i].time << '\t' << rec.frames[i].x << '\t' << rec.frames[i].y << '\t'
+                   << rec.frames[i].yaw << '\t' << e.x << '\t' << e.y << '\t' << e.yaw << "\n";
+            }
+            std::ofstream lo(dump + ".loops.tsv");
+            lo << "from\tto\n";
+            for (const hesfm::HelixLoopRecord& l : localizer.loops()) {
+                lo << l.from << '\t' << l.to << "\n";
+            }
         }
         const HelixPlanarPose& now = localizer.pose(static_cast<int>(k));
         out.final_error = std::hypot(now.x - f.x, now.y - f.y);
@@ -511,6 +545,8 @@ int main(int argc, char** argv) {
     std::string scan, root, cache_root, steps, cache_file, out_path, factor_path, prediction_path;
     std::string belief_path, map_path;
     double map_step = 30.0;
+    std::string dump_path;
+    double dump_time = 1e9;
     uint64_t seed = 1;
     int draws = 10;
     int first_draw = 0;
@@ -546,8 +582,12 @@ int main(int argc, char** argv) {
         else if (key == "--beliefs") belief_path = value;
         else if (key == "--map-scores") map_path = value;
         else if (key == "--map-step") map_step = std::atof(value.c_str());
+        else if (key == "--dump") dump_path = value;
+        else if (key == "--dump-time") dump_time = std::atof(value.c_str());
         else if (key == "--max-contradiction") config.registration.max_contradiction = std::atof(value.c_str());
         else if (key == "--independent") config.registration.independent = std::atoi(value.c_str()) != 0;
+        else if (key == "--normal-noise") config.registration.normal_noise = std::atof(value.c_str());
+        else if (key == "--submap-error") config.submap_error = std::atoi(value.c_str()) != 0;
         else if (key == "--covariance-scale") config.registration.covariance_scale = std::atof(value.c_str());
         else if (key == "--eps") {
             eps.clear();
@@ -673,7 +713,8 @@ int main(int argc, char** argv) {
                              factor_path.empty() ? nullptr : &factors[j],
                              prediction_path.empty() ? nullptr : &predictions[j],
                              belief_path.empty() ? nullptr : &beliefs[j], &map_scores, map_step,
-                             map_path.empty() ? nullptr : &map_rows[j]);
+                             map_path.empty() ? nullptr : &map_rows[j], j == 0 ? dump_path : std::string(),
+                             dump_time);
     }
 
     std::ofstream out(out_path);

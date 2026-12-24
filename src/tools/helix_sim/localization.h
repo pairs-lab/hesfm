@@ -61,6 +61,9 @@ public:
     std::vector<double> shares(const std::vector<SeenFrame>& frames, std::size_t count,
                                const std::vector<hesfm::HelixPlanarPose>& estimates,
                                const std::vector<double>& eps);
+    /// Root mean square displacement of every V_gt voxel in the last shares()
+    /// [m], negative when no keyframe saw it.
+    std::vector<float> displacements() const;
 
 private:
     std::vector<Eigen::Vector2f> centre_;  ///< of every V_gt voxel
