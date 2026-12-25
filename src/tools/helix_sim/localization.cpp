@@ -75,6 +75,7 @@ UsableCoverage::UsableCoverage(const VoxelSet& voxels) : observable_(voxels.numO
 std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames, std::size_t count,
                                            const std::vector<HelixPlanarPose>& estimates,
                                            const std::vector<double>& eps) {
+    sum_.assign(centre_.size(), Eigen::Vector2d::Zero());
     sum_sq_.assign(centre_.size(), 0.0);
     seen_.assign(centre_.size(), 0);
     for (std::size_t i = 0; i < count; ++i) {
@@ -86,6 +87,7 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
             const Eigen::Vector2f& p = centre_[static_cast<std::size_t>(v)];
             const double dx = c1 * p.x() - s * p.y() + g.x;
             const double dy = s * p.x() + c1 * p.y() + g.y;
+            sum_[static_cast<std::size_t>(v)] += Eigen::Vector2d(dx, dy);
             sum_sq_[static_cast<std::size_t>(v)] += dx * dx + dy * dy;
             ++seen_[static_cast<std::size_t>(v)];
         }
@@ -108,11 +110,71 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
     return out;
 }
 
-std::vector<float> UsableCoverage::displacements() const {
+double UsableCoverage::squareAfter(const HelixPlanarPose& motion, double s, double c, std::size_t v) const {
+    // The mean of the points that the keyframes give, moved, and their
+    // variance about it, which a rigid motion does not change.
+    const Eigen::Vector2d mean = sum_[v] / seen_[v];
+    const Eigen::Vector2d p = centre_[v].cast<double>();
+    const Eigen::Vector2d q = p + mean;
+    const double dx = c * q.x() - s * q.y() + motion.x - p.x();
+    const double dy = s * q.x() + c * q.y() + motion.y - p.y();
+    return std::max(sum_sq_[v] / seen_[v] - mean.squaredNorm(), 0.0) + dx * dx + dy * dy;
+}
+
+HelixPlanarPose UsableCoverage::placement(double eps) const {
+    constexpr int kTrims = 10;
+    HelixPlanarPose motion;
+    std::size_t before = 0;
+    for (int trim = 0; trim <= kTrims; ++trim) {
+        const double limit = trim == 0 ? 1e18 : 2.25 * eps * eps;
+        const double c = std::cos(motion.yaw);
+        const double s = std::sin(motion.yaw);
+        std::size_t count = 0;
+        Eigen::Vector2d from = Eigen::Vector2d::Zero();
+        Eigen::Vector2d to = Eigen::Vector2d::Zero();
+        double dot = 0.0;
+        double cross = 0.0;
+        for (std::size_t v = 0; v < seen_.size(); ++v) {
+            if (seen_[v] == 0 || squareAfter(motion, s, c, v) > limit) {
+                continue;
+            }
+            const Eigen::Vector2d p = centre_[v].cast<double>();
+            const Eigen::Vector2d q = p + sum_[v] / seen_[v];
+            ++count;
+            from += q;
+            to += p;
+            dot += q.dot(p);
+            cross += q.x() * p.y() - q.y() * p.x();
+        }
+        if (count < 3 || (trim > 1 && count == before)) {
+            break;
+        }
+        before = count;
+        const double n = static_cast<double>(count);
+        motion.yaw = std::atan2(cross - (from.x() * to.y() - from.y() * to.x()) / n, dot - from.dot(to) / n);
+        motion.x = (to.x() - std::cos(motion.yaw) * from.x() + std::sin(motion.yaw) * from.y()) / n;
+        motion.y = (to.y() - std::sin(motion.yaw) * from.x() - std::cos(motion.yaw) * from.y()) / n;
+    }
+    return motion;
+}
+
+double UsableCoverage::placedShare(const HelixPlanarPose& motion, double eps) const {
+    const double c = std::cos(motion.yaw);
+    const double s = std::sin(motion.yaw);
+    std::size_t good = 0;
+    for (std::size_t v = 0; v < seen_.size(); ++v) {
+        good += seen_[v] > 0 && squareAfter(motion, s, c, v) <= eps * eps ? 1U : 0U;
+    }
+    return static_cast<double>(good) / static_cast<double>(std::max<std::size_t>(observable_, 1));
+}
+
+std::vector<float> UsableCoverage::displacements(const HelixPlanarPose& motion) const {
+    const double c = std::cos(motion.yaw);
+    const double s = std::sin(motion.yaw);
     std::vector<float> out(seen_.size(), -1.0F);
     for (std::size_t v = 0; v < seen_.size(); ++v) {
         if (seen_[v] > 0) {
-            out[v] = static_cast<float>(std::sqrt(sum_sq_[v] / seen_[v]));
+            out[v] = static_cast<float>(std::sqrt(squareAfter(motion, s, c, v)));
         }
     }
     return out;
@@ -284,7 +346,7 @@ bool parseLocalization(const std::string& text, LocalizationConfig& config, std:
 
 LocalizationLayer::LocalizationLayer(const LocalizationConfig& config, const VoxelSet& voxels)
     : config_(config), voxels_(voxels), drift_(config.drift, odometryDrawSeed(config.draw)),
-      backend_(config.backend), coverage_(voxels), usable_(config.eps.size()) {}
+      backend_(config.backend), coverage_(voxels), usable_(config.eps.size()), placed_(config.eps.size()) {}
 
 void LocalizationLayer::onFrame(const FrameObservation& o) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -340,6 +402,7 @@ void LocalizationLayer::sample() {
     times_.push_back(time_);
     for (std::size_t j = 0; j < now.size(); ++j) {
         usable_[j].push_back(now[j]);
+        placed_[j].push_back(coverage_.placedShare(coverage_.placement(config_.eps[j]), config_.eps[j]));
     }
     next_sample_ = time_ + config_.time_step;
     sampled_ = true;
@@ -367,6 +430,7 @@ void LocalizationLayer::replay(uint64_t draw) {
     r.draw = draw;
     r.times = std::move(other.times_);
     r.usable = std::move(other.usable_);
+    r.placed = std::move(other.placed_);
     r.final_error = other.error_;
     r.rmse_final = other.rmseFinal();
     r.loops_added = other.backend_.stats().loops_added;
@@ -383,9 +447,9 @@ double LocalizationLayer::rmseFinal() const {
     return std::sqrt(sq / std::max<double>(1.0, static_cast<double>(frames_.size())));
 }
 
-std::vector<double> LocalizationLayer::usableAuc(double time_range) const {
+std::vector<double> LocalizationLayer::auc(const std::vector<std::vector<double>>& curves, double time_range) const {
     std::vector<double> out;
-    for (const std::vector<double>& u : usable_) {
+    for (const std::vector<double>& u : curves) {
         out.push_back(times_.empty() ? 0.0 : pathAverage(times_, u, time_range, 0.0));
     }
     return out;
@@ -404,10 +468,20 @@ std::string LocalizationLayer::cycleJson() const {
 std::string LocalizationLayer::resultJson(double time_range) const {
     const double n = std::max<double>(1.0, static_cast<double>(frames_.size()));
     const hesfm::HelixLocalizerStats& s = backend_.stats();
-    std::vector<double> end;
-    for (const std::vector<double>& u : usable_) {
-        end.push_back(u.empty() ? 0.0 : u.back());
-    }
+    const auto lasts = [](const std::vector<std::vector<double>>& curves) {
+        std::vector<double> end;
+        for (const std::vector<double>& u : curves) {
+            end.push_back(u.empty() ? 0.0 : u.back());
+        }
+        return end;
+    };
+    const auto curvesJson = [](const std::vector<std::vector<double>>& curves) {
+        std::string all = "[";
+        for (std::size_t j = 0; j < curves.size(); ++j) {
+            all += (j > 0 ? ", " : "") + listJson(curves[j], "%.4f");
+        }
+        return all + "]";
+    };
     char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "{\"q_xy\": %.8f, \"q_psi\": %.8f, \"believed\": %.3f, \"draw\": %llu, \"sequential\": %s, "
@@ -426,34 +500,34 @@ std::string LocalizationLayer::resultJson(double time_range) const {
     std::string out = buf;
     out += ",\n     \"eps\": " + listJson(config_.eps, "%.3f");
     out += ", \"usable_auc\": " + listJson(usableAuc(time_range), "%.6f");
-    out += ", \"usable_end\": " + listJson(end, "%.6f");
-    out += ",\n     \"curve\": {\"time\": " + listJson(times_, "%.2f") + ", \"usable\": [";
-    for (std::size_t j = 0; j < usable_.size(); ++j) {
-        out += (j > 0 ? ", " : "") + listJson(usable_[j], "%.4f");
-    }
-    out += "]}";
+    out += ", \"usable_end\": " + listJson(lasts(usable_), "%.6f");
+    out += ", \"placed_auc\": " + listJson(placedAuc(time_range), "%.6f");
+    out += ", \"placed_end\": " + listJson(lasts(placed_), "%.6f");
+    out += ",\n     \"curve\": {\"time\": " + listJson(times_, "%.2f") + ", \"usable\": " + curvesJson(usable_) +
+           ", \"placed\": " + curvesJson(placed_) + "}";
     if (!replays_.empty()) {
         out += ",\n     \"replays\": [";
         for (std::size_t i = 0; i < replays_.size(); ++i) {
             const Replay& r = replays_[i];
-            std::vector<double> auc;
-            std::vector<double> last;
-            for (const std::vector<double>& u : r.usable) {
-                auc.push_back(pathAverage(r.times, u, time_range, 0.0));
-                last.push_back(u.back());
-            }
+            const auto aucs = [&](const std::vector<std::vector<double>>& curves) {
+                std::vector<double> all;
+                for (const std::vector<double>& u : curves) {
+                    all.push_back(pathAverage(r.times, u, time_range, 0.0));
+                }
+                return all;
+            };
             std::snprintf(buf, sizeof(buf),
                           "%s\n      {\"draw\": %llu, \"final_error\": %.5f, \"rmse_final\": %.5f, "
                           "\"loops_added\": %d, \"false_loops\": %d",
                           i > 0 ? "," : "", static_cast<unsigned long long>(r.draw), r.final_error,
                           r.rmse_final, r.loops_added, r.false_loops);
             out += buf;
-            out += ", \"usable_auc\": " + listJson(auc, "%.6f") +
-                   ", \"usable_end\": " + listJson(last, "%.6f") + ", \"curve\": [";
-            for (std::size_t j = 0; j < r.usable.size(); ++j) {  // at the times of "curve"
-                out += (j > 0 ? ", " : "") + listJson(r.usable[j], "%.4f");
-            }
-            out += "]}";
+            out += ", \"usable_auc\": " + listJson(aucs(r.usable), "%.6f") +
+                   ", \"usable_end\": " + listJson(lasts(r.usable), "%.6f") +
+                   ", \"placed_auc\": " + listJson(aucs(r.placed), "%.6f") +
+                   ", \"placed_end\": " + listJson(lasts(r.placed), "%.6f") +
+                   ", \"curve\": " + curvesJson(r.usable) +  // at the times of "curve"
+                   ", \"placed\": " + curvesJson(r.placed) + "}";
         }
         out += "]";
     }

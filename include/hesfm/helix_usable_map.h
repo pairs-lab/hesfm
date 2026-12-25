@@ -35,6 +35,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -104,6 +105,9 @@ public:
     double weight(int index) const { return keyframes_[static_cast<std::size_t>(index)].weight; }
     /// Centre of that surface, map frame.
     Eigen::Vector2d centre(int index) const;
+    /// Normal matrix of a rigid displacement (x, y, yaw about the origin) that
+    /// is fitted to that surface: sum of T_p^T T_p, T_p = [1 0 -p_y; 0 1 p_x].
+    Eigen::Matrix3d placement(int index) const;
     double pathLength(int index) const { return keyframes_[static_cast<std::size_t>(index)].path; }
     const HelixPlanarPose& pose(int index) const {
         return keyframes_[static_cast<std::size_t>(index)].pose;
@@ -130,6 +134,7 @@ private:
         double path = 0.0;
         double weight = 0.0;
         Eigen::Vector2d moment = Eigen::Vector2d::Zero();
+        double square = 0.0;  ///< second moment about the origin
         int vertical = 0;
     };
     struct Cell {
@@ -178,6 +183,14 @@ public:
     /// Set both directly (tests).
     void set(const std::vector<HelixPlanarPose>& poses, const Eigen::MatrixXd& covariance);
 
+    /// Count all errors from the best place of the whole map instead of from
+    /// the first pose: the rigid displacement that is fitted to the surface is
+    /// taken off, `placement[k]` for the one of keyframe k
+    /// (HelixSurfaceGrid::placement()). What a loop closure measures is the
+    /// same before and after a rigid displacement, so relative covariances and
+    /// predict() stay exact.
+    void place(const std::vector<Eigen::Matrix3d>& placement);
+
     int size() const { return static_cast<int>(poses_.size()); }
     bool empty() const { return poses_.empty(); }
     const HelixPlanarPose& pose(int index) const { return poses_[static_cast<std::size_t>(index)]; }
@@ -224,16 +237,19 @@ private:
 // =============================================================================
 
 /// The flight after now. Nobody knows it, so it is taken to go on like the
-/// mission so far: every sample repeats the motions and the views of the
-/// mission from another keyframe on, and starts again when it reaches the end.
+/// mission so far: every sample repeats the motions, the views and the
+/// accuracy of the mission from another keyframe on, and starts again when it
+/// reaches the end. The accuracy is the one of the graph, so the loops that the
+/// explorer closes on its way anyway are part of it.
 ///
 /// The errors of the poses are written as rigid displacements about the place
-/// of the robot now. The drift of the steps is then independent and adds up,
+/// of the robot now. From the pose now to the one after t seconds the error
+/// grows by D(t), and between t and x by D(t, x),
 ///     P(t) = P(0) + D(t).
 /// Let a loop closure at time x leave the robot with a known covariance H.
-/// What it says about the poses before it follows from the bridge between the
-/// two ends: with G(t) = G(0) + D(t), and G(0) the part of P(0) beyond H,
-///     P(t | x) = H + G(t) - G(t) G(x)^-1 G(t).
+/// What it says about the poses before it follows from the two ends, with G(0)
+/// the part of P(0) beyond H and G = G(0) + D(t),
+///     P(t | x) = H + G - G (G + D(t, x))^-1 G.
 /// The poses near both ends are known well again, those in the middle are not.
 class HelixLookAhead {
 public:
@@ -244,16 +260,23 @@ public:
         Eigen::Vector2d centre = Eigen::Vector2d::Zero();    ///< of the new surface it saw, body frame
         double surface = 0.0;     ///< how much that is [units]
     };
+    /// Covariance of keyframe `to` relative to keyframe `from` < `to`, in the
+    /// frame of `from`. Step k leads from keyframe k to keyframe k + 1.
+    using Relative = std::function<Eigen::Matrix3d(int from, int to)>;
 
     /// Tables with `entries` entries, one for every `step` seconds after now.
-    /// The steps of the mission take `period` seconds each.
-    void build(const std::vector<Step>& mission, double period, double step, int entries);
+    /// The steps of the mission take `period` seconds each. Without `relative`
+    /// the odometry of the steps adds up, as if no loop was ever closed.
+    void build(const std::vector<Step>& mission, double period, double step, int entries,
+               const Relative& relative = Relative());
     void clear() { samples_.clear(); }
     bool empty() const { return samples_.empty(); }
 
     /// Covariance of the pose `i + 1` entries after now for a pose that is known now
     /// (frame of the robot now, about the place where it will be).
     const Eigen::Matrix3d& drift(int i) const { return drift_[static_cast<std::size_t>(i)]; }
+    /// The same `time` seconds after now, linear between the entries.
+    Eigen::Matrix3d driftAfter(double time) const;
     /// Mean distance [m] from here after 0, 1, 2, ... entries.
     const std::vector<double>& away() const { return away_; }
 
@@ -271,13 +294,22 @@ private:
         Eigen::Vector2d at = Eigen::Vector2d::Zero();      ///< the robot, frame of now
         Eigen::Vector2d centre = Eigen::Vector2d::Zero();  ///< what it sees
         Eigen::Matrix3d drift = Eigen::Matrix3d::Zero();   ///< in the middle of the entry
-        Eigen::Matrix3d until = Eigen::Matrix3d::Zero();   ///< at its end
         double surface = 0.0;
     };
-    std::vector<std::vector<View>> samples_;
+    struct Sample {
+        std::vector<View> views;
+        std::vector<Eigen::Matrix3d> rest;  ///< D(t, x) for the views of all closings_, one after another
+    };
+    /// Entries at which `kept` is evaluated, linear in between, and the views it takes.
+    struct Closing {
+        int entry = 0;
+        std::vector<int> views;
+    };
+    std::vector<Sample> samples_;
     std::vector<Eigen::Matrix3d> drift_;
     std::vector<double> away_;
-    std::vector<int> closings_;  ///< entries at which `kept` is evaluated, linear in between
+    std::vector<Closing> closings_;
+    double step_ = 1.0;
 };
 
 /// Covariance of the displacement of a point seen from `pose`.

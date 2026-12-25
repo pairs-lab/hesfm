@@ -216,11 +216,13 @@ int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double path_lengt
             Keyframe& other = keyframes_[static_cast<std::size_t>(k)];
             other.weight -= less;
             other.moment -= less * p;
+            other.square -= less * p.squaredNorm();
         }
         added += seen.empty() ? 1 : 0;
         seen.push_back(index);
         keyframes_.back().weight += 1.0 / (m + 1.0);
         keyframes_.back().moment += p / (m + 1.0);
+        keyframes_.back().square += p.squaredNorm() / (m + 1.0);
     }
 
     // ---- view grid: vertical surfaces only ----
@@ -273,6 +275,13 @@ Eigen::Vector2d HelixSurfaceGrid::centre(int index) const {
         return Eigen::Vector2d(k.pose.x, k.pose.y);
     }
     return k.moment / k.weight;
+}
+
+Eigen::Matrix3d HelixSurfaceGrid::placement(int index) const {
+    const Keyframe& k = keyframes_[static_cast<std::size_t>(index)];
+    Eigen::Matrix3d a;
+    a << k.weight, 0.0, -k.moment.y(), 0.0, k.weight, k.moment.x(), -k.moment.y(), k.moment.x(), k.square;
+    return a;
 }
 
 double HelixSurfaceGrid::meanVerticalSurfels() const {
@@ -407,6 +416,41 @@ void HelixAccuracyModel::set(const std::vector<HelixPlanarPose>& poses,
     covariance_ = covariance;
 }
 
+void HelixAccuracyModel::place(const std::vector<Eigen::Matrix3d>& placement) {
+    const int n = size();
+    Eigen::Matrix3d all = Eigen::Matrix3d::Zero();
+    for (const Eigen::Matrix3d& a : placement) {
+        all += a;
+    }
+    const double held = all(0, 0);
+    if (static_cast<int>(placement.size()) != n || held < 1e-9) {
+        return;
+    }
+    // At least a spread of 0.1 m, so that a single spot does not turn the map.
+    all(2, 2) = std::max(all(2, 2), all.block<2, 1>(0, 2).squaredNorm() / held + 0.01 * held);
+    // A displacement g of the whole map moves pose k by L_k g. Pose errors e
+    // displace the surface of keyframe k by the rigid motion L_k^-1 e_k, and
+    // the fit to all of them is g = all^-1 sum_k placement_k L_k^-1 e_k.
+    const Eigen::Matrix3d inverse = all.inverse();
+    Eigen::Matrix<double, Eigen::Dynamic, 3> lift(3 * n, 3);
+    Eigen::Matrix<double, 3, Eigen::Dynamic> fit(3, 3 * n);
+    for (int k = 0; k < n; ++k) {
+        Eigen::Matrix3d l = Eigen::Matrix3d::Identity();
+        l(0, 2) = -pose(k).y;
+        l(1, 2) = pose(k).x;
+        lift.middleRows<3>(3 * k) = l;
+        l(0, 2) = -l(0, 2);
+        l(1, 2) = -l(1, 2);
+        fit.middleCols<3>(3 * k) = inverse * placement[static_cast<std::size_t>(k)] * l;
+    }
+    // S <- (I - lift fit) S (I - lift fit)^T, as two rank-3 changes.
+    Eigen::Matrix<double, 3, Eigen::Dynamic> g = fit * covariance_;
+    const Eigen::Matrix3d of = g * fit.transpose();
+    g -= 0.5 * of * lift.transpose();
+    covariance_.noalias() -= lift * g;
+    covariance_.noalias() -= g.transpose() * lift.transpose();
+}
+
 Eigen::Matrix2d HelixAccuracyModel::relativePointCovariance(int from, int to,
                                                             const Eigen::Vector2d& point) const {
     const auto lever = [&](const HelixPlanarPose& p) {
@@ -534,64 +578,127 @@ Eigen::Matrix3d turned(double yaw, const Eigen::Matrix3d& covariance) {
 
 }  // namespace
 
-void HelixLookAhead::build(const std::vector<Step>& mission, double period, double step, int entries) {
+void HelixLookAhead::build(const std::vector<Step>& mission, double period, double step, int entries,
+                           const Relative& relative) {
     constexpr std::size_t kSamples = 6;
+    constexpr int kViews = 6;  // of every sample, for one entry of `kept`
     samples_.clear();
     closings_.clear();
+    step_ = step;
     drift_.assign(static_cast<std::size_t>(std::max(entries, 0)), Eigen::Matrix3d::Zero());
     away_.assign(drift_.size() + 1, 0.0);
     if (mission.empty() || entries < 1) {
         return;
     }
     // Every entry at first, later about every fifth of the time.
-    for (int i = 0; i < entries; i = std::max(i + 1, static_cast<int>(1.2 * (i + 1)))) {
-        closings_.push_back(i);
+    for (int i = 0; i < entries; i = std::min(std::max(i + 1, static_cast<int>(1.2 * (i + 1))),
+                                              std::max(entries - 1, i + 1))) {
+        Closing closing;
+        closing.entry = i;
+        const int views = std::min(i + 1, kViews);
+        for (int k = 0; k < views; ++k) {
+            closing.views.push_back((2 * k + 1) * (i + 1) / (2 * views));
+        }
+        closings_.push_back(closing);
     }
-    if (closings_.back() != entries - 1) {
-        closings_.push_back(entries - 1);
-    }
+
+    /// The robot some steps after now. A run is a stretch of the mission that
+    /// is repeated without a break.
+    struct Stop {
+        HelixPlanarPose at;    // frame of now
+        std::size_t run = 0;
+        int keyframe = 0;
+        Eigen::Matrix3d odometry = Eigen::Matrix3d::Zero();  // since now, about the place of now
+    };
     const std::size_t n = mission.size();
     const std::size_t samples = std::min(kSamples, n);
     for (std::size_t c = 0; c < samples; ++c) {
-        std::size_t next = n * c / samples;
+        Stop now;
+        now.keyframe = static_cast<int>(n * c / samples);
+        std::vector<Stop> starts{now}, ends;            // of the runs
+        std::vector<Eigen::Matrix3d> before{now.odometry};  // D from now to the start of a run
+        const auto inRun = [&](const Stop& a, const Stop& b) -> Eigen::Matrix3d {
+            if (a.keyframe == b.keyframe) {
+                return Eigen::Matrix3d::Zero();
+            }
+            const Eigen::Matrix3d back = leverOf(Eigen::Vector2d(-b.at.x, -b.at.y));
+            return back * turned(a.at.yaw, relative(a.keyframe, b.keyframe)) * back.transpose();
+        };
+        const auto between = [&](const Stop& a, const Stop& b) -> Eigen::Matrix3d {
+            if (!relative) {
+                return b.odometry - a.odometry;
+            }
+            if (a.run == b.run) {
+                return inRun(a, b);
+            }
+            return inRun(a, ends[a.run]) + before[b.run] - before[a.run + 1] + inRun(starts[b.run], b);
+        };
+
+        Stop at = now;
         long done = 0;
-        HelixPlanarPose at;
-        View view;
+        double surface = 0.0;
+        Eigen::Vector2d centre = Eigen::Vector2d::Zero();
         const auto fly = [&](double until) {
             for (; done < std::lround(until / period); ++done) {
-                const Step& s = mission[next];
-                next = (next + 1) % n;
-                const Eigen::Matrix3d noise = turned(at.yaw, s.odometry);
-                at = at.compose(s.motion);
-                const Eigen::Matrix3d back = leverOf(Eigen::Vector2d(-at.x, -at.y));
-                view.until += back * noise * back.transpose();
-                view.surface += s.surface;
-                view.at = Eigen::Vector2d(at.x, at.y);
-                view.centre = view.at + Eigen::Rotation2Dd(at.yaw) * s.centre;
+                if (at.keyframe == static_cast<int>(n)) {
+                    ends.push_back(at);
+                    before.push_back(before.back() + (relative ? inRun(starts.back(), at) : Eigen::Matrix3d::Zero().eval()));
+                    at.keyframe = 0;
+                    ++at.run;
+                    starts.push_back(at);
+                }
+                const Step& s = mission[static_cast<std::size_t>(at.keyframe)];
+                const Eigen::Matrix3d noise = turned(at.at.yaw, s.odometry);
+                at.at = at.at.compose(s.motion);
+                ++at.keyframe;
+                const Eigen::Matrix3d back = leverOf(Eigen::Vector2d(-at.at.x, -at.at.y));
+                at.odometry += back * noise * back.transpose();
+                surface += s.surface;
+                centre = Eigen::Vector2d(at.at.x, at.at.y) + Eigen::Rotation2Dd(at.at.yaw) * s.centre;
             }
         };
-        samples_.emplace_back();
+        Sample sample;
+        std::vector<Stop> middle, end;
         for (int i = 0; i < entries; ++i) {
-            view.surface = 0.0;
+            surface = 0.0;
             fly((i + 0.5) * step);
-            View middle = view;
-            middle.drift = view.until;
+            View view;
+            view.at = Eigen::Vector2d(at.at.x, at.at.y);
+            view.centre = centre;
+            middle.push_back(at);
             fly((i + 1.0) * step);
-            middle.until = view.until;
-            middle.surface = view.surface;
-            samples_.back().push_back(middle);
-            const Eigen::Matrix3d there = leverOf(Eigen::Vector2d(at.x, at.y));
-            drift_[static_cast<std::size_t>(i)] +=
-                there * view.until * there.transpose() / static_cast<double>(samples);
-            away_[static_cast<std::size_t>(i) + 1] += std::hypot(at.x, at.y) / static_cast<double>(samples);
+            view.surface = surface;
+            sample.views.push_back(view);
+            end.push_back(at);
+            away_[static_cast<std::size_t>(i) + 1] += std::hypot(at.at.x, at.at.y) / static_cast<double>(samples);
         }
+        ends.push_back(at);  // of the last run, never asked for
+        for (int i = 0; i < entries; ++i) {
+            const std::size_t k = static_cast<std::size_t>(i);
+            sample.views[k].drift = between(now, middle[k]);
+            const Eigen::Matrix3d there = leverOf(Eigen::Vector2d(end[k].at.x, end[k].at.y));
+            drift_[k] += there * between(now, end[k]) * there.transpose() / static_cast<double>(samples);
+        }
+        for (const Closing& closing : closings_) {
+            for (const int i : closing.views) {
+                sample.rest.push_back(between(middle[static_cast<std::size_t>(i)], end[static_cast<std::size_t>(closing.entry)]));
+            }
+        }
+        samples_.push_back(std::move(sample));
     }
+}
+
+Eigen::Matrix3d HelixLookAhead::driftAfter(double time) const {
+    const double at = std::min(std::max(time, 0.0) / step_, static_cast<double>(drift_.size()));
+    const std::size_t i = std::min(static_cast<std::size_t>(at), drift_.size() - 1);
+    const double w = at - static_cast<double>(i);
+    const Eigen::Matrix3d from = i > 0 ? drift_[i - 1] : Eigen::Matrix3d::Zero().eval();
+    return (1.0 - w) * from + w * drift_[i];
 }
 
 void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
                             const HelixToleranceTable& table, std::vector<double>& sure,
                             std::vector<double>& kept) const {
-    constexpr int kViews = 6;  // of every sample, for one entry of `kept`
     constexpr double kSurface = 1e-3;  // a view without new surface still counts a little
     const Eigen::Matrix3d start = turned(-yaw, now);
     const Eigen::Matrix3d end = turned(-yaw, closed);
@@ -602,39 +709,35 @@ void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen:
                                  parts.eigenvectors().transpose();
     const std::size_t entries = drift_.size();
     std::vector<double> sum(entries, 0.0);
-    std::vector<double> kept_sum(entries, 0.0);
-    std::vector<double> kept_total(entries, 0.0);
+    std::vector<double> kept_sum(closings_.size(), 0.0);
+    std::vector<double> kept_total(closings_.size(), 0.0);
     std::vector<double> alone(entries);
-    std::vector<Eigen::Matrix2d> closed_at(entries);
     sure.assign(entries, 0.0);
-    for (const std::vector<View>& sample : samples_) {
+    for (const Sample& sample : samples_) {
         for (std::size_t i = 0; i < entries; ++i) {
-            const View& v = sample[i];
+            const View& v = sample.views[i];
             alone[i] = table(displacement(start + v.drift, v.centre));
-            closed_at[i] = displacement(end, v.centre - v.at);
             sure[i] += (v.surface + kSurface) * alone[i];
             sum[i] += v.surface + kSurface;
         }
-        for (const int x : closings_) {
-            const std::size_t at = static_cast<std::size_t>(x);
-            const Eigen::Matrix3d whole =
-                (open + sample[at].until + 1e-12 * Eigen::Matrix3d::Identity()).inverse();
-            const int views = std::min(x + 1, kViews);
-            for (int k = 0; k < views; ++k) {
-                const std::size_t i = static_cast<std::size_t>((2 * k + 1) * (x + 1) / (2 * views));
-                const View& v = sample[i];
+        std::size_t next = 0;
+        for (std::size_t x = 0; x < closings_.size(); ++x) {
+            for (const int i : closings_[x].views) {
+                const View& v = sample.views[static_cast<std::size_t>(i)];
                 const Eigen::Matrix3d part = open + v.drift;
-                const double both = table(closed_at[i] + displacement(part - part * whole * part, v.centre));
-                kept_sum[at] += (v.surface + kSurface) * std::max(both, alone[i]);
-                kept_total[at] += v.surface + kSurface;
+                const Eigen::Matrix3d whole = part + sample.rest[next++] + 1e-12 * Eigen::Matrix3d::Identity();
+                const double both = table(displacement(end, v.centre - v.at) +
+                                          displacement(part - part * whole.inverse() * part, v.centre));
+                kept_sum[x] += (v.surface + kSurface) * std::max(both, alone[static_cast<std::size_t>(i)]);
+                kept_total[x] += v.surface + kSurface;
             }
         }
     }
     kept.assign(entries, 0.0);
     std::size_t before = 0;
-    for (const int x : closings_) {
-        const std::size_t at = static_cast<std::size_t>(x);
-        kept[at] = kept_sum[at] / kept_total[at];
+    for (std::size_t x = 0; x < closings_.size(); ++x) {
+        const std::size_t at = static_cast<std::size_t>(closings_[x].entry);
+        kept[at] = kept_sum[x] / kept_total[x];
         for (std::size_t i = before + 1; i < at; ++i) {
             kept[i] = kept[before] + (kept[at] - kept[before]) * static_cast<double>(i - before) /
                                          static_cast<double>(at - before);

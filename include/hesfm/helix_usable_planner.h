@@ -109,7 +109,10 @@ const char* helixGoalRuleName(HelixGoalRule rule);
 
 struct HelixUsablePlannerConfig {
     HelixGoalRule rule = HelixGoalRule::USABLE;
-    double tolerance = 0.1;          ///< [m] the map must be this accurate
+    double tolerance = 0.05;         ///< [m] the map must be this accurate
+    /// Errors count from the best place of the map as a whole (all rules);
+    /// false: from the first pose, which is as arbitrary as any other.
+    bool whole_map = true;
 
     // ---- the vehicle ----
     double overhead = 2.12;          ///< [s] per motion
@@ -140,6 +143,8 @@ struct HelixUsablePlannerConfig {
     bool way_back = true;            ///< the price of a later loop grows with the way back
     bool restore = true;             ///< later loops can restore what this motion gives
     bool steady_rate = true;         ///< surface to come from the mean rate of the last motions
+    bool own_loops = true;           ///< later surface is as accurate as that of the mission so far,
+                                     ///< false: as if the explorer closed no loop on its way
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
@@ -266,6 +271,8 @@ public:
     double kappa() const { return kappa_gain_ > 0.0 ? kappa_surface_ / kappa_gain_ : 0.0; }
 
 private:
+    /// The covariances of the back end, for the poses the surface is kept with.
+    bool takeCovariance(const HelixLocalizer& backend);
     /// What came of the motion of noteFlown().
     void settle(const HelixLocalizer& backend);
     /// Probability that a motion which promises a loop with the place of

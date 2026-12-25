@@ -34,9 +34,13 @@
  * robot has it: float32 x, y, z, displacement [m] of every point),
  * PREFIX.poses.tsv (true and estimated poses) and PREFIX.loops.tsv.
  *
+ * The columns auc_E and end_E are in the frame of the first pose, placed_auc_E
+ * and placed_end_E after the whole map has been laid over the building
+ * (UsableCoverage::placement()). The maps, beliefs and map scores are placed.
+ *
  * --beliefs checks the covariances the planner works with, every 20 s: the
  * expected usable share of the surface against the true one (tolerance: the
- * second of --eps), the normalised squared pose errors (3 expected), and for
+ * first of --eps), the normalised squared pose errors (3 expected), and for
  * ten bins of the probability of a keyframe the surface in the bin, its
  * expected and its true usable part.
  */
@@ -261,6 +265,7 @@ struct DrawResult {
     double rmse_final = 0.0;       ///< [m] all keyframes in the final graph
     std::vector<double> auc;       ///< usable coverage AUC per eps
     std::vector<double> end;       ///< usable coverage at the end per eps
+    std::vector<double> placed_auc, placed_end;  ///< after the map has been laid over the building
     hesfm::HelixLocalizerStats stats;
     int false_loops = 0;           ///< see helix_sim::countFalseLoops()
     double ms = 0.0;
@@ -326,7 +331,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     helix_sim::OdometryDrift drift(drift_config, helix_sim::odometryDrawSeed(draw));
     helix_sim::UsableCoverage coverage(voxels);
     hesfm::HelixUsablePlannerConfig planner_config;
-    planner_config.tolerance = eps[std::min<std::size_t>(1, eps.size() - 1)];
+    planner_config.tolerance = eps.front();
     hesfm::HelixUsablePlanner planner(planner_config);
     double next_belief = 20.0;
     double next_map = map_step;
@@ -335,6 +340,17 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     DrawResult out;
     std::vector<double> times;
     std::vector<std::vector<double>> usable(eps.size());
+    std::vector<std::vector<double>> placed(eps.size());
+    // The estimates after the whole map of the first `count` frames has been laid over the building.
+    const auto placedPoses = [&](std::size_t count, double tolerance) {
+        coverage.shares(rec.seen, count, localizer.graph().poses(), {});
+        const HelixPlanarPose motion = coverage.placement(tolerance);
+        std::vector<HelixPlanarPose> out_poses;
+        for (const HelixPlanarPose& e : localizer.graph().poses()) {
+            out_poses.push_back(motion.compose(e));
+        }
+        return out_poses;
+    };
     HelixPlanarPose previous;
     double next_sample = 0.0;
     double error_sum = 0.0;
@@ -392,14 +408,15 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
             BeliefRow b;
             b.time = f.time;
             b.expected = planner.expectedShare(localizer);
-            b.actual = coverage.shares(rec.seen, k + 1, localizer.graph().poses(),
-                                       {planner_config.tolerance}).front() / std::max(f.c_s, 1e-9);
+            const std::vector<HelixPlanarPose> estimates = placedPoses(k + 1, planner_config.tolerance);
+            b.actual = coverage.shares(rec.seen, k + 1, estimates, {planner_config.tolerance}).front() /
+                       std::max(f.c_s, 1e-9);
             b.head_nees = b.mean_nees = 0.0;
             const hesfm::HelixToleranceTable table(planner_config.tolerance);
             for (std::size_t i = 1; i <= k; ++i) {
                 const int index = static_cast<int>(i);
                 const HelixPlanarPose& t = rec.seen[i].pose;
-                const HelixPlanarPose& p = localizer.pose(index);
+                const HelixPlanarPose& p = estimates[i];
                 const Eigen::Vector3d err(p.x - t.x, p.y - t.y, hesfm::helixWrapAngle(p.yaw - t.yaw));
                 Eigen::Matrix3d s = planner.accuracy().marginal(index);
                 const Eigen::Vector2d c = planner.surface().centre(index);
@@ -419,11 +436,12 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
         }
         if (map_rows != nullptr && (f.time + 1e-9 >= next_map || k + 1 == n)) {
             next_map = f.time + map_step;
-            map_rows->push_back({f.time, map_scores->scores(rec.seen, k + 1, localizer.graph().poses(), kMapDistances)});
+            map_rows->push_back({f.time, map_scores->scores(rec.seen, k + 1, placedPoses(k + 1, kMapDistances.front()), kMapDistances)});
         }
         if (!dump.empty() && !dumped && (f.time + 1e-9 >= dump_time || k + 1 == n)) {
             dumped = true;
-            coverage.shares(rec.seen, k + 1, localizer.graph().poses(), eps);
+            const std::vector<HelixPlanarPose> estimates = placedPoses(k + 1, planner_config.tolerance);
+            coverage.shares(rec.seen, k + 1, estimates, {});
             const std::vector<float> moved = coverage.displacements();
             std::ofstream vo(dump + ".voxels.bin", std::ios::binary);
             for (std::size_t v = 0; v < moved.size(); ++v) {
@@ -434,13 +452,13 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                 }
             }
             std::ofstream mo(dump + ".map.bin", std::ios::binary);
-            for (const Eigen::Vector4f& p : map_scores->points(rec.seen, k + 1, localizer.graph().poses())) {
+            for (const Eigen::Vector4f& p : map_scores->points(rec.seen, k + 1, estimates)) {
                 mo.write(reinterpret_cast<const char*>(p.data()), 4 * sizeof(float));
             }
             std::ofstream po(dump + ".poses.tsv");
             po << "time\tx\ty\tyaw\tx_est\ty_est\tyaw_est\n";
             for (std::size_t i = 0; i <= k; ++i) {
-                const HelixPlanarPose& e = localizer.pose(static_cast<int>(i));
+                const HelixPlanarPose& e = estimates[i];
                 po << rec.frames[i].time << '\t' << rec.frames[i].x << '\t' << rec.frames[i].y << '\t'
                    << rec.frames[i].yaw << '\t' << e.x << '\t' << e.y << '\t' << e.yaw << "\n";
             }
@@ -465,6 +483,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
         times.push_back(f.time);
         for (std::size_t j = 0; j < eps.size(); ++j) {
             usable[j].push_back(now_usable[j]);
+            placed[j].push_back(coverage.placedShare(coverage.placement(eps[j]), eps[j]));
         }
     }
     out.mean_error = error_sum / static_cast<double>(n);
@@ -477,6 +496,8 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     for (std::size_t j = 0; j < eps.size(); ++j) {
         out.auc.push_back(timeAverage(times, usable[j], budget));
         out.end.push_back(usable[j].back());
+        out.placed_auc.push_back(timeAverage(times, placed[j], budget));
+        out.placed_end.push_back(placed[j].back());
     }
     out.stats = localizer.stats();
     out.false_loops = helix_sim::countFalseLoops(localizer, rec.seen);
@@ -727,7 +748,7 @@ int main(int argc, char** argv) {
            "final_yaw_deg\tmean_error\trmse_final\tseq_tried\tseq_added\tloops_tried\tloops_added\t"
            "false_loops\trej_reg\trej_gate\tms";
     for (double e : eps) {
-        out << "\tauc_" << e << "\tend_" << e;
+        out << "\tauc_" << e << "\tend_" << e << "\tplaced_auc_" << e << "\tplaced_end_" << e;
     }
     out << "\n";
     for (std::size_t j = 0; j < jobs.size(); ++j) {
@@ -741,7 +762,7 @@ int main(int argc, char** argv) {
             << r.stats.loops_tried << '\t' << r.stats.loops_added << '\t' << r.false_loops << '\t'
             << r.stats.rejected_registration << '\t' << r.stats.rejected_gate << '\t' << r.ms;
         for (std::size_t e = 0; e < eps.size(); ++e) {
-            out << '\t' << r.auc[e] << '\t' << r.end[e];
+            out << '\t' << r.auc[e] << '\t' << r.end[e] << '\t' << r.placed_auc[e] << '\t' << r.placed_end[e];
         }
         out << "\n";
     }

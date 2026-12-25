@@ -16,6 +16,10 @@
  * `eps` of its true place: the root mean square, over the keyframes that saw
  * it, of the planar displacement caused by the pose error of the keyframe.
  * With perfect poses this is the sensor coverage C_s.
+ *
+ * The frame of a map is arbitrary, so the map as a whole is first laid over
+ * the building ("placed"), as maps and trajectories are before they are
+ * scored. The same in the frame of the first pose ("usable") is kept as well.
  */
 
 #ifndef HESFM_HELIX_SIM_LOCALIZATION_H
@@ -61,13 +65,24 @@ public:
     std::vector<double> shares(const std::vector<SeenFrame>& frames, std::size_t count,
                                const std::vector<hesfm::HelixPlanarPose>& estimates,
                                const std::vector<double>& eps);
+    /// The rigid motion that lays the whole map of the last shares() over the
+    /// building: least squares over all of its voxels, then up to ten times
+    /// over those that it leaves within 1.5 `eps`, as in trimmed ICP.
+    hesfm::HelixPlanarPose placement(double eps) const;
+    /// The usable share of that map after a rigid motion.
+    double placedShare(const hesfm::HelixPlanarPose& motion, double eps) const;
     /// Root mean square displacement of every V_gt voxel in the last shares()
-    /// [m], negative when no keyframe saw it.
-    std::vector<float> displacements() const;
+    /// after a rigid motion [m], negative when no keyframe saw it.
+    std::vector<float> displacements(const hesfm::HelixPlanarPose& motion = hesfm::HelixPlanarPose()) const;
 
 private:
+    /// Mean square distance of a seen voxel from its true place after a rigid
+    /// motion (`s` and `c`: sine and cosine of its yaw).
+    double squareAfter(const hesfm::HelixPlanarPose& motion, double s, double c, std::size_t voxel) const;
+
     std::vector<Eigen::Vector2f> centre_;  ///< of every V_gt voxel
     std::size_t observable_ = 0;
+    std::vector<Eigen::Vector2d> sum_;     ///< of the displacements
     std::vector<double> sum_sq_;
     std::vector<uint16_t> seen_;
 };
@@ -145,7 +160,8 @@ public:
     const LocalizationConfig& config() const { return config_; }
 
     /// Usable coverage AUC over 0 .. `time_range` per tolerance.
-    std::vector<double> usableAuc(double time_range) const;
+    std::vector<double> usableAuc(double time_range) const { return auc(usable_, time_range); }
+    std::vector<double> placedAuc(double time_range) const { return auc(placed_, time_range); }
 
     std::string cycleJson() const;
     std::string resultJson(double time_range) const;
@@ -158,6 +174,7 @@ private:
         uint64_t draw = 0;
         std::vector<double> times;
         std::vector<std::vector<double>> usable;
+        std::vector<std::vector<double>> placed;
         double final_error = 0.0;
         double rmse_final = 0.0;
         int loops_added = 0;
@@ -168,6 +185,7 @@ private:
     void sample();
     void replay(uint64_t draw);
     double rmseFinal() const;
+    std::vector<double> auc(const std::vector<std::vector<double>>& curves, double time_range) const;
 
     LocalizationConfig config_;
     const VoxelSet& voxels_;
@@ -184,7 +202,8 @@ private:
     double next_sample_ = 0.0;
     bool sampled_ = false;               ///< the last frame has a value
     std::vector<double> times_;
-    std::vector<std::vector<double>> usable_;  ///< [tolerance][sample]
+    std::vector<std::vector<double>> usable_;  ///< [tolerance][sample], frame of the first pose
+    std::vector<std::vector<double>> placed_;  ///< the same after placement()
     double error_ = 0.0;                 ///< [m] of the newest pose, online
     double yaw_error_ = 0.0;             ///< [rad]
     double error_sum_ = 0.0;

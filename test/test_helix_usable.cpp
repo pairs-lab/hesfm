@@ -242,6 +242,49 @@ TEST(AccuracyModel, PredictionEqualsTheGraphAfterTheLoopsExist) {
     EXPECT_LT(trueError(out.marginals, truth), 1e-9);
     EXPECT_LT((out.head - truth.bottomRightCorner<3, 3>()).cwiseAbs().maxCoeff(), 1e-9);
 
+    // The same with the errors counted from the best place of the whole map,
+    // here fitted to what the first 26 keyframes hold.
+    std::vector<Eigen::Matrix3d> hold;
+    Eigen::Matrix3d all = Eigen::Matrix3d::Zero();
+    for (int k = 0; k < 26; ++k) {
+        const double w = 1.0 + k % 3;
+        const Eigen::Vector2d c(poses[static_cast<std::size_t>(k)].x + 1.0, poses[static_cast<std::size_t>(k)].y - 0.5);
+        Eigen::Matrix3d a;
+        a << w, 0.0, -w * c.y(), 0.0, w, w * c.x(), -w * c.y(), w * c.x(), w * (c.squaredNorm() + 0.3);
+        hold.push_back(a);
+        all += a;
+    }
+    const auto lift = [](const HelixPlanarPose& q) {
+        Eigen::Matrix3d l = Eigen::Matrix3d::Identity();
+        l(0, 2) = -q.y;
+        l(1, 2) = q.x;
+        return l;
+    };
+    const long n = truth.rows();
+    Eigen::MatrixXd project = Eigen::MatrixXd::Identity(n, n);
+    for (int i = 0; i < graph.size(); ++i) {
+        for (int k = 0; k < 26; ++k) {
+            project.block<3, 3>(3 * i, 3 * k) -= lift(graph.pose(i)) * all.inverse() * hold[static_cast<std::size_t>(k)] *
+                                                 lift(graph.pose(k)).inverse();
+        }
+    }
+    const Eigen::MatrixXd placed = project * truth * project.transpose();
+    HelixAccuracyModel whole = model;
+    whole.place(hold);
+    HelixAccuracyModel::Prediction after;
+    whole.predict(frames, steps, loops, after);
+    EXPECT_EQ(after.loops, 3);
+    EXPECT_LT(trueError(after.marginals, placed), 1e-9);
+    EXPECT_LT((after.head - placed.bottomRightCorner<3, 3>()).cwiseAbs().maxCoeff(), 1e-9);
+    // Relative covariances stay, a second fit replaces the first one, and the
+    // first pose is no better known than others.
+    EXPECT_LT((whole.relativeCovariance(3, 17) - model.relativeCovariance(3, 17)).norm(), 1e-12);
+    HelixAccuracyModel twice = model;
+    twice.place(std::vector<Eigen::Matrix3d>(26, hold.front()));
+    twice.place(hold);
+    EXPECT_LT((twice.marginal(25) - whole.marginal(25)).norm(), 1e-9);
+    EXPECT_GT(whole.marginal(0).trace(), 1e-4);
+
     // Outside the gate nothing changes.
     model.setGate(1e-4, 1e-4);
     model.predict(frames, steps, loops, out);
@@ -450,6 +493,49 @@ TEST(LookAhead, MatchesTheGraph) {
     HelixLookAhead ahead;
     ahead.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6);
     ASSERT_FALSE(ahead.empty());
+    // The same from the relative covariances of a graph without loops, and
+    // across the end of the mission, where it starts again.
+    {
+        HelixPoseGraph so_far;
+        so_far.addPose(HelixPlanarPose(3.0, 1.0, -0.4));
+        for (int k = 0; k < 9; ++k) {
+            so_far.addPose(so_far.pose(k).compose(step.motion));
+            HelixPoseFactor f;
+            f.from = k;
+            f.to = k + 1;
+            f.measurement = step.motion;
+            f.information = step.odometry.inverse();
+            so_far.addFactor(f);
+        }
+        HelixAccuracyModel accuracy;
+        ASSERT_TRUE(accuracy.update(so_far));
+        const auto known = [&](int from, int to) { return accuracy.relativeCovariance(from, to); };
+        HelixLookAhead same;
+        same.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6, known);
+        std::vector<double> a, b, c, d;
+        ahead.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, a, b);
+        same.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, c, d);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_LT((same.drift(i) - ahead.drift(i)).norm(), 1e-9) << i;
+            EXPECT_NEAR(c[static_cast<std::size_t>(i)], a[static_cast<std::size_t>(i)], 1e-6);
+            EXPECT_NEAR(d[static_cast<std::size_t>(i)], b[static_cast<std::size_t>(i)], 1e-6);
+        }
+        EXPECT_LT((same.driftAfter(10.0) - 0.5 * (same.drift(1) + same.drift(2))).norm(), 1e-12);
+        // Loops that the mission closed on its way keep the later surface in place.
+        for (int k = 3; k < 9; ++k) {
+            HelixPoseFactor f;
+            f.from = k - 3;
+            f.to = k;
+            f.measurement = so_far.pose(f.from).between(so_far.pose(f.to));
+            f.information = Eigen::Vector3d(1e6, 1e6, 1e7).asDiagonal();
+            so_far.addFactor(f);
+        }
+        ASSERT_TRUE(accuracy.update(so_far));
+        same.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6, known);
+        same.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, c, d);
+        EXPECT_GT(c[1], a[1] + 0.05);
+        EXPECT_GT(d[5], b[5] + 0.05);
+    }
     std::vector<double> sure, kept;
     ahead.shares(yaw, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), table, sure, kept);
     ASSERT_EQ(sure.size(), 6U);
@@ -698,6 +784,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         return planner;
     };
     HelixUsablePlannerConfig base;
+    base.tolerance = 0.1;
     base.q_xy = 2e-3;
     base.q_psi = 1e-5;
     HelixPlanarPose place;
@@ -718,7 +805,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     };
     for (const Case& c : {Case{HelixGoalRule::TIMER, &HelixUsablePlannerConfig::interval, 22.0, 21.0},  // 21 keyframes
                           Case{HelixGoalRule::DETOUR, &HelixUsablePlannerConfig::max_delay, 1.0, 100.0},
-                          Case{HelixGoalRule::THRESHOLD, &HelixUsablePlannerConfig::max_deviation, 0.5, 0.15},
+                          Case{HelixGoalRule::THRESHOLD, &HelixUsablePlannerConfig::max_deviation, 0.5, 0.05},
                           Case{HelixGoalRule::TRACE, &HelixUsablePlannerConfig::trace_factor, 0.0, 1e9},
                           Case{HelixGoalRule::PARETO, &HelixUsablePlannerConfig::priority, 0.0, 1.0}}) {
         for (const bool look_back : {false, true}) {

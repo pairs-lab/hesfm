@@ -314,6 +314,34 @@ void HelixUsablePlanner::noteFlown(const HelixMotionGoal& goal) {
     flown_open_ = true;
 }
 
+bool HelixUsablePlanner::takeCovariance(const HelixLocalizer& backend) {
+    std::vector<HelixPlanarPose> poses;
+    for (int k = 0; k < surface_.size(); ++k) {
+        poses.push_back(surface_.pose(k));
+    }
+    if (!accuracy_.update(backend.graph(), &poses)) {
+        return false;
+    }
+    if (config_.whole_map) {
+        // First the place that fits all of the surface, then the one that fits
+        // what is expected to be usable there.
+        std::vector<Eigen::Matrix3d> all;
+        for (int k = 0; k < surface_.size(); ++k) {
+            all.push_back(surface_.placement(k));
+        }
+        accuracy_.place(all);
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<Eigen::Matrix3d> sure;
+            for (int k = 0; k < surface_.size(); ++k) {
+                sure.push_back(table_(helixPointCovariance(surface_.pose(k), accuracy_.marginal(k), surface_.centre(k))) *
+                               all[static_cast<std::size_t>(k)]);
+            }
+            accuracy_.place(sure);
+        }
+    }
+    return true;
+}
+
 void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
     const std::vector<HelixLoopRecord>& loops = backend.loops();
     const std::size_t first = std::min(loops_seen_, loops.size());
@@ -476,11 +504,7 @@ std::vector<HelixPredictedLoop> HelixUsablePlanner::expectedLoops(const HelixLoc
                                                                   const HelixPlanarPose& pose,
                                                                   double z, double path) {
     surfels_ = surface_.meanVerticalSurfels();
-    std::vector<HelixPlanarPose> poses;
-    for (int k = 0; k < surface_.size(); ++k) {
-        poses.push_back(surface_.pose(k));
-    }
-    accuracy_.update(backend.graph(), &poses);
+    takeCovariance(backend);
     forgetSubmapErrors();
     std::vector<HelixPredictedLoop> out;
     predictLoops(backend, pose, z, path, 0, out);
@@ -516,7 +540,11 @@ void HelixUsablePlanner::lookAhead(const HelixLocalizerConfig& rules, double tim
         step.surface = surface_.weight(k);
         mission.push_back(step);
     }
-    ahead_.build(mission, config_.frame_period, later_step_, entries);
+    HelixLookAhead::Relative known;
+    if (config_.own_loops) {
+        known = [this](int from, int to) { return accuracy_.relativeCovariance(from, to); };
+    }
+    ahead_.build(mission, config_.frame_period, later_step_, entries, known);
 }
 
 void HelixUsablePlanner::lookLater(const HelixMotionGoal& loop) {
@@ -582,7 +610,12 @@ Eigen::Matrix3d HelixUsablePlanner::carry(const HelixMotionGoal& goal, const Eig
     j(1, 2) = goal.pose_next.x - goal.pose.x;
     Eigen::Matrix3d there = j * head * j.transpose();
     const double l = goal.length_next;
-    there.diagonal() += Eigen::Vector3d(config_.q_xy * l, config_.q_xy * l, config_.q_psi * l);
+    Eigen::Vector3d drift(config_.q_xy * l, config_.q_xy * l, config_.q_psi * l);
+    if (config_.own_loops && !ahead_.empty()) {
+        const Eigen::Matrix3d so_far = ahead_.driftAfter(goal.time_next);
+        drift << 0.5 * (so_far(0, 0) + so_far(1, 1)), 0.5 * (so_far(0, 0) + so_far(1, 1)), so_far(2, 2);
+    }
+    there.diagonal() += drift;
     return there;
 }
 
@@ -740,11 +773,7 @@ void HelixUsablePlanner::judge(HelixMotionGoal& goal) const {
 }
 
 double HelixUsablePlanner::expectedShare(const HelixLocalizer& backend) {
-    std::vector<HelixPlanarPose> poses;
-    for (int k = 0; k < surface_.size(); ++k) {
-        poses.push_back(surface_.pose(k));
-    }
-    if (!accuracy_.update(backend.graph(), &poses)) {
+    if (!takeCovariance(backend)) {
         return 1.0;
     }
     std::vector<Eigen::Matrix3d> marginals;
@@ -914,18 +943,15 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     HelixUsablePlannerStats& st = stats != nullptr ? *stats : local;
     st = HelixUsablePlannerStats();
     explained_.clear();
+    ahead_.clear();
     schedule_ = HelixLoopSchedule();
     std::vector<HelixMotionGoal> goals = explorer;
     st.explorer_goals = static_cast<int>(goals.size());
 
     // ---- what is known now ----
     Clock::time_point t0 = Clock::now();
-    std::vector<HelixPlanarPose> poses;
-    for (int k = 0; k < surface_.size(); ++k) {
-        poses.push_back(surface_.pose(k));
-    }
     accuracy_.setGate(backend.config().max_prior_xy, backend.config().max_prior_yaw);
-    const bool accurate = accuracy_.update(backend.graph(), &poses);
+    const bool accurate = takeCovariance(backend);
     forgetSubmapErrors();
     if (accurate) {
         std::vector<Eigen::Matrix3d> marginals;
@@ -949,7 +975,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     paths_.build(occupancy, Eigen::Vector2d(robot.x, robot.y), z, config_.path_margin);
     st.ms_paths = msSince(t0);
     // The newest keyframe was taken up to one frame period ago.
-    const double since = accurate ? std::hypot(robot.x - poses.back().x, robot.y - poses.back().y) : 0.0;
+    const double since = accurate ? robot.distanceTo(surface_.pose(surface_.size() - 1)) : 0.0;
     const double path_now = accurate ? surface_.pathLength(surface_.size() - 1) : 0.0;
 
     // All frames of a motion and what they bring.
