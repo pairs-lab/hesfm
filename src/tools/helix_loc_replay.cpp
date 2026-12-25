@@ -19,7 +19,7 @@
  *     [--level name:q_xy:q_psi[:q_turn] ...] [--mode odometry|sequential|loops|full ...]
  *     [--eps e1,e2,...] [--time-step 5] [--threads 1] [--factors FILE] --out FILE.tsv
  *     [--predictions FILE] [--beliefs FILE] [--map-scores FILE [--map-step 30]]
- *     [--dump PREFIX [--dump-time T]]
+ *     [--dump PREFIX [--dump-time T]] [--covariances PREFIX]
  *
  * --predictions checks the planner's loop prediction: before frame k is
  * added, the planner (which knows frames 0 .. k-1) says which loops the frame
@@ -328,7 +328,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                    const hesfm::HelixLocalizerConfig& base, std::vector<FactorRow>* factors,
                    std::vector<PredictionRow>* predictions, std::vector<AheadRow>* aheads, std::vector<BeliefRow>* beliefs,
                    const helix_sim::MapScores* map_scores, double map_step, std::vector<MapRow>* map_rows,
-                   const std::string& dump, double dump_time) {
+                   const std::string& dump, double dump_time, const std::string& covariances) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = rec.frames.size();
     hesfm::HelixLocalizerConfig config = base;
@@ -458,6 +458,17 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                 }
             }
         }
+        if (!covariances.empty()) {
+            // What is known of every frame when it is taken: time, pose, new surface and its centre, covariance.
+            planner.expectedShare(localizer);
+            const HelixPlanarPose& p = planner.accuracy().pose(static_cast<int>(k));
+            const Eigen::Vector2d c = planner.surface().centre(static_cast<int>(k));
+            const Eigen::Matrix3d s = planner.accuracy().marginal(static_cast<int>(k));
+            std::ofstream(covariances + ".heads", k == 0 ? std::ios::trunc : std::ios::app)
+                << f.time << ' ' << p.x << ' ' << p.y << ' ' << p.yaw << ' ' << planner.surface().weight(static_cast<int>(k)) << ' '
+                << c.x() << ' ' << c.y() << ' ' << s(0, 0) << ' ' << s(0, 1) << ' ' << s(0, 2) << ' ' << s(1, 1) << ' ' << s(1, 2)
+                << ' ' << s(2, 2) << '\n';
+        }
         if (beliefs != nullptr && (f.time + 1e-9 >= next_belief || k + 1 == n)) {
             next_belief += 20.0;
             BeliefRow b;
@@ -488,6 +499,20 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                 b.mean_nees += b.head_nees / static_cast<double>(k);
             }
             beliefs->push_back(b);
+            if (!covariances.empty()) {
+                // The joint covariance of the placed map: frames, then time, pose, weight, centre of each, then 3n x 3n floats.
+                std::ofstream co(covariances + "." + std::to_string(k) + ".cov", std::ios::binary);
+                const int count = static_cast<int>(k) + 1;
+                co.write(reinterpret_cast<const char*>(&count), sizeof(count));
+                for (int i = 0; i < count; ++i) {
+                    const HelixPlanarPose& p = planner.accuracy().pose(i);
+                    const Eigen::Vector2d c = planner.surface().centre(i);
+                    const double row[7] = {rec.frames[static_cast<std::size_t>(i)].time, p.x, p.y, p.yaw, planner.surface().weight(i), c.x(), c.y()};
+                    co.write(reinterpret_cast<const char*>(row), sizeof(row));
+                }
+                const Eigen::MatrixXf s = planner.accuracy().covariance().cast<float>();
+                co.write(reinterpret_cast<const char*>(s.data()), static_cast<std::streamsize>(sizeof(float) * static_cast<std::size_t>(s.size())));
+            }
         }
         if (map_rows != nullptr && (f.time + 1e-9 >= next_map || k + 1 == n)) {
             next_map = f.time + map_step;
@@ -626,7 +651,7 @@ int main(int argc, char** argv) {
     std::string scan, root, cache_root, steps, cache_file, out_path, factor_path, prediction_path, ahead_path;
     std::string belief_path, map_path;
     double map_step = 30.0;
-    std::string dump_path;
+    std::string dump_path, covariance_path;
     double dump_time = 1e9;
     uint64_t seed = 1;
     int draws = 10;
@@ -661,6 +686,7 @@ int main(int argc, char** argv) {
         else if (key == "--factors") factor_path = value;
         else if (key == "--predictions") prediction_path = value;
         else if (key == "--ahead") ahead_path = value;
+        else if (key == "--covariances") covariance_path = value;
         else if (key == "--beliefs") belief_path = value;
         else if (key == "--map-scores") map_path = value;
         else if (key == "--map-step") map_step = std::atof(value.c_str());
@@ -799,7 +825,7 @@ int main(int argc, char** argv) {
                              ahead_path.empty() ? nullptr : &aheads[j],
                              belief_path.empty() ? nullptr : &beliefs[j], &map_scores, map_step,
                              map_path.empty() ? nullptr : &map_rows[j], j == 0 ? dump_path : std::string(),
-                             dump_time);
+                             dump_time, j == 0 ? covariance_path : std::string());
     }
 
     std::ofstream out(out_path);

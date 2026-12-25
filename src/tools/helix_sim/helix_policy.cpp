@@ -617,12 +617,13 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "q_xy") config.q_xy = number;
         else if (key == "q_turn") config.q_turn = number;
         else if (key == "q_psi") config.q_psi = number;
+        else if (key == "revisit") config.revisit = number != 0.0;
         else if (key == "path_loops") config.path_loops = number != 0.0;
         else if (key == "side_view") config.side_view = number != 0.0;
         else if (key == "glance") config.glance = number != 0.0;
         else if (key == "glance_all") config.glance_all = number != 0.0;
-        else if (key == "learn_success") config.learn_success = number != 0.0;
-        else if (key == "by_overlap") config.by_overlap = number != 0.0;
+        else if (key == "may_fail") config.may_fail = number != 0.0;
+        else if (key == "same_clock") config.same_clock = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
         else if (key == "offers") config.offers = number != 0.0;
@@ -958,6 +959,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"loop_spacing\": " << fixed(s.loop_spacing, 1)
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
+          << ", \"comes_alone\": " << fixed(s.comes_alone, 1)
           << ", \"came_old\": " << fixed(s.came_old, 1)
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
@@ -966,8 +968,8 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"glance\": " << (g.glance_time >= 0.0 ? "true" : "false")
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
-              << ", \"loops\": " << g.loops << ", \"places\": " << g.places_seen.size()
-              << ", \"success\": " << fixed(g.success, 3)
+              << ", \"loops\": " << g.loops << ", \"views\": " << g.promised.size()
+              << ", \"success\": " << fixed(g.success, 3) << ", \"repaired\": " << fixed(g.repaired, 3)
               << ", \"value_new\": " << fixed(g.value_new, 2)
               << ", \"sure\": " << fixed(g.sure, 4)
               << ", \"value_old\": " << fixed(g.value_old, 2)
@@ -1061,9 +1063,10 @@ std::string HelixPolicy::describeJson() const {
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
+          << ", \"revisit\": " << (r.revisit ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
-          << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
-          << ", \"by_overlap\": " << (r.by_overlap ? "true" : "false")
+          << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
+          << ", \"same_clock\": " << (r.same_clock ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"offers\": " << (r.offers ? "true" : "false")

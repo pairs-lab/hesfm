@@ -55,6 +55,16 @@ void addWall(const HelixPlanarPose& pose, const Eigen::Vector2d& a, const Eigen:
     }
 }
 
+/// The same poses and factors.
+void copyGraph(const HelixPoseGraph& from, HelixPoseGraph& to) {
+    for (const HelixPlanarPose& p : from.poses()) {
+        to.addPose(p);
+    }
+    for (const HelixPoseFactor& f : from.factors()) {
+        to.addFactor(f);
+    }
+}
+
 double trueError(const std::vector<Eigen::Matrix3d>& a, const Eigen::MatrixXd& b) {
     double worst = 0.0;
     for (std::size_t k = 0; k < a.size(); ++k) {
@@ -225,6 +235,42 @@ TEST(SurfaceGrid, OverlapAsInTheBackEnd) {
     EXPECT_GT(view.overlaps[0].share, 0.8);
 }
 
+TEST(SurfaceGrid, PreparedViewsAreTheSame) {
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    HelixSurfaceGrid grid;
+    for (int k = 0; k < 6; ++k) {
+        const HelixPlanarPose pose(1.5 * k, 2.0 * u(rng), 2.0 * M_PI * u(rng));
+        HelixSurfelList surfels;
+        for (int w = 0; w < 4; ++w) {
+            const Eigen::Vector2d a(pose.x + 6.0 * u(rng) - 3.0, pose.y + 6.0 * u(rng) - 3.0);
+            const double angle = 2.0 * M_PI * u(rng);
+            addWall(pose, a, a + (0.5 + 2.0 * u(rng)) * Eigen::Vector2d(std::cos(angle), std::sin(angle)), surfels);
+        }
+        grid.addKeyframe(pose, 1.2, 6.0 * k, surfels);
+    }
+    HelixSurfaceGrid prepared = grid;
+    prepared.prepareViews();
+    HelixPredictedView a, b;
+    int shown = 0;
+    for (int i = 0; i < 300; ++i) {
+        // Some of the views start outside of all that was seen.
+        const HelixPlanarPose pose(14.0 * u(rng) - 3.0, 9.0 * u(rng) - 3.0, 2.0 * M_PI * u(rng));
+        grid.predictView(pose, 1.2, 25.0, 0.05, a);
+        prepared.predictView(pose, 1.2, 25.0, 0.05, b);
+        ASSERT_EQ(a.ends, b.ends);
+        ASSERT_EQ(a.unknown, b.unknown);
+        ASSERT_EQ(a.total, b.total);
+        ASSERT_EQ(a.overlaps.size(), b.overlaps.size());
+        for (std::size_t o = 0; o < a.overlaps.size(); ++o) {
+            ASSERT_EQ(a.overlaps[o].keyframe, b.overlaps[o].keyframe);
+            ASSERT_EQ(a.overlaps[o].share, b.overlaps[o].share);
+        }
+        shown += a.overlaps.empty() ? 0 : 1;
+    }
+    EXPECT_GT(shown, 60);
+}
+
 TEST(SurfaceGrid, TheFloorEndsARay) {
     // A wall 3 m ahead and a floor in front of it: nothing is unknown, and the
     // rays to the floor count for no overlap.
@@ -257,28 +303,15 @@ TEST(SurfaceGrid, TheFloorEndsARay) {
     EXPECT_GT(view.overlaps[0].share, 0.9);
 }
 
-TEST(PromiseCurve, StartsFromRecordedFlightsAndFollowsTheMission) {
-    HelixPromiseCurve curve;
-    EXPECT_NEAR(curve(0.3), 0.41, 0.03);
-    EXPECT_NEAR(curve(0.95), 0.86, 0.03);
-    // One failure moves it a little.
-    const double before = curve(0.9);
-    curve.note(0.9, false);
-    EXPECT_LT(curve(0.9), before);
-    EXPECT_GT(curve(0.9), before - 0.1);
-    // Many promises decide: here a place closes a loop from an overlap of about 0.6 on.
-    std::mt19937 rng(5);
-    std::uniform_real_distribution<double> u(0.0, 1.0);
-    HelixPromiseCurve other;
-    const auto truth = [](double q) { return 1.0 / (1.0 + std::exp(-8.0 * (q - 0.6))); };
-    for (int i = 0; i < 3000; ++i) {
-        const double q = 0.3 + 0.7 * u(rng);
-        other.note(q, u(rng) < truth(q));
+TEST(LoopChance, GrowsWithTheOverlap) {
+    // Recorded flights: one frame at one old place closed a loop in 0.34 to
+    // 0.41 of the cases, two frames in 0.78 to 0.81, at an overlap of about 0.5.
+    EXPECT_NEAR(helixLoopChance(0.5), 0.47, 0.01);
+    EXPECT_NEAR(1.0 - std::pow(1.0 - helixLoopChance(0.55), 2), 0.76, 0.03);
+    for (double q = 0.3; q < 1.0; q += 0.1) {
+        EXPECT_LT(helixLoopChance(q), helixLoopChance(q + 0.1));
     }
-    EXPECT_EQ(other.noted(), 3000);
-    for (const double q : {0.35, 0.5, 0.6, 0.7, 0.95}) {
-        EXPECT_NEAR(other(q), truth(q), 0.06) << q;
-    }
+    EXPECT_LT(helixLoopChance(1.0), 0.85);  // one frame alone is never sure
 }
 
 TEST(AccuracyModel, PredictionEqualsTheGraphAfterTheLoopsExist) {
@@ -371,6 +404,45 @@ TEST(AccuracyModel, PredictionEqualsTheGraphAfterTheLoopsExist) {
     ASSERT_TRUE(graph.covariance(truth));
     EXPECT_LT(trueError(out.marginals, truth), 1e-9);
     EXPECT_LT((out.head - truth.bottomRightCorner<3, 3>()).cwiseAbs().maxCoeff(), 1e-9);
+
+    // What the exploration adds about the newest keyframe and about the last
+    // frame, as measurements against the first pose. The second one is known
+    // only later: it counts for the keyframes, not for the robot.
+    HelixAccuracyModel::Around around;
+    around.before = Eigen::Vector3d(900.0, 700.0, 3e4).asDiagonal();
+    around.before(0, 1) = around.before(1, 0) = 200.0;
+    around.after << 2e3, 100.0, 50.0, 100.0, 1e3, -80.0, 50.0, -80.0, 4e4;
+    HelixAccuracyModel::Prediction more;
+    model.predict(frames, steps, loops, more, around);
+    for (const bool later : {false, true}) {
+        HelixPoseGraph with;
+        copyGraph(graph, with);
+        for (const int to : later ? std::vector<int>{25, 29} : std::vector<int>{25}) {
+            HelixPoseFactor f;
+            f.from = 0;
+            f.to = to;
+            f.measurement = with.pose(0).between(with.pose(to));
+            f.information = to == 25 ? around.before : around.after;
+            with.addFactor(f);
+        }
+        Eigen::MatrixXd known;
+        ASSERT_TRUE(with.covariance(known));
+        if (later) {
+            EXPECT_LT(trueError(more.marginals, known), 1e-9);
+        } else {
+            EXPECT_LT((more.head - known.bottomRightCorner<3, 3>()).cwiseAbs().maxCoeff(), 1e-9);
+        }
+    }
+    // An error that is gone when the motion starts tells nothing about the past.
+    around = HelixAccuracyModel::Around();
+    around.keep.setZero();
+    std::vector<Eigen::Matrix3d> lost = steps;
+    lost.front() += 1e6 * Eigen::Matrix3d::Identity();
+    std::vector<HelixPredictedLoop> one(1, loops[1]);
+    model.predict(frames, lost, one, more, around);
+    for (int k = 0; k < 26; ++k) {
+        EXPECT_LT((more.marginals[static_cast<std::size_t>(k)] - model.marginal(k)).norm(), 1e-6);
+    }
 
     // The same with the errors counted from the best place of the whole map,
     // here fitted to what the first 26 keyframes hold.
@@ -490,8 +562,9 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
     now.lost = 17.0;
     now.recent = 4.0;
     using Offers = std::vector<HelixLoopSchedule::Offer>;
-    double same = 0.0;
-    for (const Offers& offers : {Offers{{5.0, 1.0}}, Offers{{5.0, 0.3}, {10.0, 0.5}}, Offers{{0.0, 0.4}, {5.0, 0.2}, {10.0, 0.4}}, Offers()}) {
+    double same = 0.0, soon = 0.0;
+    for (const Offers& offers : {Offers{{5.0, 1.0}}, Offers{{5.0, 0.3}, {10.0, 0.5}}, Offers{{0.0, 0.4}, {5.0, 0.2}, {10.0, 0.4}}, Offers{{5.0, 1.0, 4.0}},
+                                 Offers{{0.0, 0.4, 7.0}, {10.0, 0.4, 2.0}}, Offers()}) {
         for (const double decline : {0.0, 1.0}) {
             in.decline = decline;
             in.offers = offers;
@@ -525,7 +598,8 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
                         const int steps = std::min(static_cast<int>(std::lround(o.price / 5.0)), 10 - k);
                         const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
                         const double stay = gone + open * (1.0 - kept) + (first ? now.stays[i] : 0.0);
-                        value += o.chance * std::max(5.0 * steps * (surface(e) - lost) +
+                        const double late = std::min(o.late, 5.0 * (10 - k - steps));  // what comes back is still lost then
+                        value += o.chance * std::max(5.0 * steps * (surface(e) - lost) - late * std::max(lost - stay, 0.0) +
                                                          most(k + steps, 0, false, e, stay, 0.0, stay) - on, 0.0);
                     }
                     return value;
@@ -539,8 +613,31 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
             ASSERT_EQ(limits.size(), 10U);
             EXPECT_GT(limits.front().second, 0.0);
             EXPECT_LT(limits.back().second, 5.0);
-            if (decline == 0.0 && offers.size() == 1) {
+            {
+                const double price = limits.front().second;
+                ASSERT_LT(price, 45.0);
+                double late = 0.0, chances = 1e-12;
+                for (const HelixLoopSchedule::Offer& o : offers) {
+                    late += o.chance * o.late;
+                    chances += o.chance;
+                }
+                const double stay = now.recent * (1.0 - now.kept[0]) + now.stays[0];
+                HelixLoopSchedule::State after;
+                after.sure = in.fresh;
+                after.kept = in.kept;
+                after.behind = price;
+                const double taken = price * now.lost + schedule.delayLoss(price, 50.0) + (50.0 - price) * stay +
+                                     late / chances * (now.lost - stay) + schedule.best(after, 50.0 - price).loss;
+                const double out = surface(5.0) * (1.0 - now.sure[0]);
+                const double waiting = area(50.0) - (area(5.0) - 5.0 * (now.lost + 0.5 * out) +
+                                                     most(1, 1, true, 5.0, now.lost + out, now.recent + surface(5.0), 0.0));
+                EXPECT_NEAR(taken, waiting, (decline > 0.0 ? 0.03 : 0.01) * waiting) << offers.size() << " " << decline;
+            }
+            if (decline == 0.0 && offers.size() == 1 && offers[0].late > 0.0) {
+                EXPECT_GT(best.loss, soon);  // it brings back the same later
+            } else if (decline == 0.0 && offers.size() == 1) {
                 same = limits.front().second;
+                soon = best.loss;
             } else if (decline == 0.0 && offers.size() == 3) {
                 EXPECT_LT(limits.front().second, same);  // same mean, but a cheap one may come
             }
@@ -604,81 +701,69 @@ TEST(LoopSchedule, SquareRootLaw) {
     EXPECT_NEAR(none.when, 80.0, 1e-9);
 }
 
-TEST(LookAhead, MatchesTheGraph) {
+namespace {
+
+/// The mission of a graph for HelixLookAhead, every pose sees `surface` at `centre` (body frame).
+struct FlownMission {
+    HelixLookAhead::Mission mission;
+    Eigen::MatrixXd covariance;
+    FlownMission(const HelixPoseGraph& graph, const Eigen::Vector2d& centre, double surface) {
+        EXPECT_TRUE(graph.covariance(covariance));
+        mission.poses = graph.poses();
+        for (const HelixPlanarPose& p : graph.poses()) {
+            mission.centres.push_back(p.apply(Eigen::Vector3d(centre.x(), centre.y(), 0.0)).head<2>());
+            mission.surface.push_back(surface);
+        }
+        mission.covariance = [this](int i, int j) -> Eigen::Matrix3d { return covariance.block<3, 3>(3 * i, 3 * j); };
+    }
+};
+
+Eigen::Matrix3d turnedBy(double yaw, const Eigen::Matrix3d& c) {
+    Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+    turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(yaw).toRotationMatrix();
+    return turn * c * turn.transpose();
+}
+
+}  // namespace
+
+TEST(LookAhead, WithoutLoopsTheErrorsAreARandomWalk) {
     // A flight on a curve that goes on for 24 steps, as a graph without and
     // with an exact loop closure at its end.
-    HelixLookAhead::Step step;
-    step.motion = HelixPlanarPose(0.6, 0.1, 0.12);
-    step.odometry = Eigen::Vector3d(4e-4, 2e-4, 6e-5).asDiagonal();
-    step.centre = Eigen::Vector2d(2.0, 0.5);
-    step.surface = 3.0;
+    const HelixPlanarPose motion(0.6, 0.1, 0.12);
+    const Eigen::Matrix3d odometry = Eigen::Vector3d(4e-4, 2e-4, 6e-5).asDiagonal();
+    const Eigen::Vector2d centre(2.0, 0.5);
+    const auto extend = [&](HelixPoseGraph& graph, int steps) {
+        for (int k = 0; k < steps; ++k) {
+            const int last = graph.size() - 1;
+            graph.addPose(graph.pose(last).compose(motion));
+            HelixPoseFactor f;
+            f.from = last;
+            f.to = last + 1;
+            f.measurement = motion;
+            f.information = odometry.inverse();
+            graph.addFactor(f);
+        }
+    };
     const double yaw = 0.7;
     const HelixToleranceTable table(0.1);
+    // The mission so far has nine steps: it starts again after its end.
+    HelixPoseGraph so_far;
+    so_far.addPose(HelixPlanarPose(3.0, 1.0, -0.4));
+    extend(so_far, 9);
+    const FlownMission flown(so_far, centre, 3.0);
     HelixLookAhead ahead;
-    ahead.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6);
+    ahead.build(flown.mission, 1.0, 4.0, 6);
     ASSERT_FALSE(ahead.empty());
-    // The same from the relative covariances of a graph without loops, and
-    // across the end of the mission, where it starts again.
-    {
-        HelixPoseGraph so_far;
-        so_far.addPose(HelixPlanarPose(3.0, 1.0, -0.4));
-        for (int k = 0; k < 9; ++k) {
-            so_far.addPose(so_far.pose(k).compose(step.motion));
-            HelixPoseFactor f;
-            f.from = k;
-            f.to = k + 1;
-            f.measurement = step.motion;
-            f.information = step.odometry.inverse();
-            so_far.addFactor(f);
-        }
-        HelixAccuracyModel accuracy;
-        ASSERT_TRUE(accuracy.update(so_far));
-        const auto known = [&](int from, int to) { return accuracy.relativeCovariance(from, to); };
-        HelixLookAhead same;
-        same.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6, known);
-        std::vector<double> a, b, c, d;
-        ahead.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, a, b);
-        same.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, c, d);
-        for (int i = 0; i < 6; ++i) {
-            EXPECT_LT((same.drift(i) - ahead.drift(i)).norm(), 1e-9) << i;
-            EXPECT_NEAR(c[static_cast<std::size_t>(i)], a[static_cast<std::size_t>(i)], 1e-6);
-            EXPECT_NEAR(d[static_cast<std::size_t>(i)], b[static_cast<std::size_t>(i)], 1e-6);
-        }
-        EXPECT_LT((same.driftAfter(10.0) - 0.5 * (same.drift(1) + same.drift(2))).norm(), 1e-12);
-        // Loops that the mission closed on its way keep the later surface in place.
-        for (int k = 3; k < 9; ++k) {
-            HelixPoseFactor f;
-            f.from = k - 3;
-            f.to = k;
-            f.measurement = so_far.pose(f.from).between(so_far.pose(f.to));
-            f.information = Eigen::Vector3d(1e6, 1e6, 1e7).asDiagonal();
-            so_far.addFactor(f);
-        }
-        ASSERT_TRUE(accuracy.update(so_far));
-        same.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6, known);
-        same.shares(0.2, Eigen::Matrix3d(1e-4 * Eigen::Matrix3d::Identity()), Eigen::Matrix3d::Zero(), table, c, d);
-        EXPECT_GT(c[1], a[1] + 0.05);
-        EXPECT_GT(d[5], b[5] + 0.05);
-    }
     std::vector<double> sure, kept;
     ahead.shares(yaw, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), table, sure, kept);
     ASSERT_EQ(sure.size(), 6U);
     ASSERT_EQ(kept.size(), 6U);
-
     for (const int entries : {1, 3, 6}) {
         std::vector<double> shares[2];
         for (const bool closed : {false, true}) {
             HelixPoseGraph graph;
             graph.addPose(HelixPlanarPose(1.0, -2.0, yaw));
-            for (int k = 0; k < 4 * entries; ++k) {
-                graph.addPose(graph.pose(k).compose(step.motion));
-                HelixPoseFactor f;
-                f.from = k;
-                f.to = k + 1;
-                f.measurement = step.motion;
-                f.information = step.odometry.inverse();
-                graph.addFactor(f);
-            }
+            extend(graph, 4 * entries);
             if (closed) {
                 HelixPoseFactor f;
                 f.to = 4 * entries;
@@ -691,24 +776,25 @@ TEST(LookAhead, MatchesTheGraph) {
             const auto at = [&](int k) { return Eigen::Matrix3d(covariance.block<3, 3>(3 * k, 3 * k)); };
             for (int i = 0; i < entries; ++i) {
                 const HelixPlanarPose& p = graph.pose(4 * i + 2);
-                const Eigen::Vector2d c = Eigen::Vector2d(p.x, p.y) + Eigen::Rotation2Dd(p.yaw) * step.centre;
+                const Eigen::Vector2d c = Eigen::Vector2d(p.x, p.y) + Eigen::Rotation2Dd(p.yaw) * centre;
                 shares[closed ? 1 : 0].push_back(table(helixPointCovariance(p, at(4 * i + 2), c)));
             }
             if (!closed) {
-                // The drift is given in the frame of the first pose.
-                Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
-                turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(yaw).toRotationMatrix();
-                const Eigen::Matrix3d drift = turn * ahead.drift(entries - 1) * turn.transpose();
-                EXPECT_LT((drift - at(4 * entries)).norm(), 1e-9) << drift << "\n\n" << at(4 * entries);
+                const HelixLookAhead::Later later = ahead.later(4.0 * entries);
+                const Eigen::Matrix3d there = at(4 * entries);
+                EXPECT_NEAR(later.keep_xy, 1.0, 1e-3);
+                EXPECT_NEAR(later.keep_yaw, 1.0, 1e-3);
+                EXPECT_NEAR(later.add_xy, 0.5 * (there(0, 0) + there(1, 1)), 0.01 * later.add_xy);
+                EXPECT_NEAR(later.add_yaw, there(2, 2), 0.01 * later.add_yaw);
             }
         }
         double mean = 0.0;
         for (int i = 0; i < entries; ++i) {
-            EXPECT_NEAR(sure[static_cast<std::size_t>(i)], shares[0][static_cast<std::size_t>(i)], 1e-9);
+            EXPECT_NEAR(sure[static_cast<std::size_t>(i)], shares[0][static_cast<std::size_t>(i)], 1e-3);
             EXPECT_GE(shares[1][static_cast<std::size_t>(i)], shares[0][static_cast<std::size_t>(i)] - 1e-9);
             mean += shares[1][static_cast<std::size_t>(i)] / entries;
         }
-        EXPECT_NEAR(kept[static_cast<std::size_t>(entries - 1)], mean, 1e-4) << entries;
+        EXPECT_NEAR(kept[static_cast<std::size_t>(entries - 1)], mean, 2e-3) << entries;
     }
     // The longer the interval, the less comes back.
     EXPECT_LT(kept[5], kept[2]);
@@ -721,6 +807,116 @@ TEST(LookAhead, MatchesTheGraph) {
         EXPECT_LT(sure_worse[i], sure[i]);
         EXPECT_LT(kept_worse[i], kept[i]);
     }
+}
+
+TEST(LookAhead, LoopsOnTheWayAsInTheMissionSoFar) {
+    // A mission that closed loops on its way. The surface that is seen from now
+    // on, against the joint covariance of the mission worked out by hand.
+    std::mt19937 rng(8);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    HelixPoseGraph graph;
+    graph.addPose(HelixPlanarPose(0.5, -1.0, 0.3));
+    const auto link = [&](int from, int to, const Eigen::Vector3d& information) {
+        HelixPoseFactor f;
+        f.from = from;
+        f.to = to;
+        f.measurement = graph.pose(from).between(graph.pose(to));
+        f.information = information.asDiagonal();
+        graph.addFactor(f);
+    };
+    for (int k = 1; k <= 36; ++k) {
+        graph.addPose(graph.pose(k - 1).compose(HelixPlanarPose(0.7, 0.1 * normal(rng), 0.25 + 0.1 * normal(rng))));
+        link(k - 1, k, Eigen::Vector3d(2.5e3, 4e3, 2e4));
+    }
+    HelixPoseGraph alone;
+    copyGraph(graph, alone);
+    for (const auto& [from, to] : {std::pair<int, int>{0, 14}, {6, 21}, {9, 30}, {17, 36}}) {
+        link(from, to, Eigen::Vector3d(4e4, 2e4, 3e5));
+    }
+    const Eigen::Vector2d centre(1.8, -0.3);
+    FlownMission flown(graph, centre, 2.0);
+    // The covariances when the keyframes were new were larger than today.
+    for (int k = 0; k <= 36; ++k) {
+        flown.mission.first.push_back(flown.mission.covariance(k, k) + Eigen::Vector3d(3e-3, 2e-3, 2e-4).asDiagonal().toDenseMatrix());
+    }
+    flown.mission.newest = {4, 11, 19, 28, 36};
+    const HelixToleranceTable table(0.05);
+    HelixLookAhead ahead;
+    ahead.build(flown.mission, 1.0, 2.0, 3);
+    // What later frames add makes the mean of the covariances then the mean of today.
+    Eigen::Matrix3d then = Eigen::Matrix3d::Zero(), today = Eigen::Matrix3d::Zero();
+    for (const int k : flown.mission.newest) {
+        then += turnedBy(-graph.pose(k).yaw, flown.mission.first[static_cast<std::size_t>(k)]) / 5.0;
+        today += turnedBy(-graph.pose(k).yaw, flown.mission.covariance(k, k)) / 5.0;
+    }
+    EXPECT_LT((ahead.settled(0.9, turnedBy(0.9, then)) - turnedBy(0.9, today)).norm(), 1e-6 * today.norm());
+
+    const double yaw = -1.1;
+    Eigen::Matrix3d now = Eigen::Vector3d(6e-3, 9e-3, 7e-4).asDiagonal();
+    now(0, 1) = now(1, 0) = 2e-3;
+    const Eigen::Matrix3d closed = Eigen::Vector3d(4e-5, 5e-5, 4e-6).asDiagonal();
+    std::vector<double> sure, kept;
+    ahead.shares(yaw, now, closed, table, sure, kept);
+    ASSERT_EQ(sure.size(), 3U);
+    double sure_sum[3] = {0.0, 0.0, 0.0};
+    double kept_sum[3] = {0.0, 0.0, 0.0};
+    double add_yaw = 0.0, keep_yaw = 0.0;
+    for (int s = 0; s < 36; s += 6) {  // the six samples, none of which reaches the end
+        // The whole map may be off by a tenth of a millimetre, so the first pose is not exactly known.
+        const auto lever = [&](int k) {
+            Eigen::Matrix3d j = Eigen::Matrix3d::Identity();
+            j(0, 2) = -(graph.pose(k).y - graph.pose(s).y);
+            j(1, 2) = graph.pose(k).x - graph.pose(s).x;
+            return j;
+        };
+        const auto block = [&](int i, int j) -> Eigen::Matrix3d {
+            return flown.mission.covariance(i, j) + lever(i) * Eigen::Vector3d(1e-8, 1e-8, 1e-10).asDiagonal() * lever(j).transpose();
+        };
+        const Eigen::Matrix3d start = turnedBy(graph.pose(s).yaw - yaw, ahead.settled(yaw, now));
+        const Eigen::Matrix3d inverse = block(s, s).inverse();
+        const auto part = [&](int k) { return Eigen::Matrix3d(block(k, s) * inverse); };
+        const auto joint = [&](int a, int b) {
+            return Eigen::Matrix3d(part(a) * start * part(b).transpose() + block(a, b) - part(a) * block(s, b));
+        };
+        const auto share = [&](int k, const Eigen::Matrix3d& c) {
+            const HelixPlanarPose& p = graph.pose(k);
+            return table(helixPointCovariance(p, c, p.apply(Eigen::Vector3d(centre.x(), centre.y(), 0.0)).head<2>()));
+        };
+        for (int x = 0; x < 3; ++x) {
+            const int end = s + 2 * (x + 1);
+            sure_sum[x] += share(s + 2 * x + 1, joint(s + 2 * x + 1, s + 2 * x + 1)) / 6.0;
+            // A loop that leaves the robot with `closed` is a measurement of its pose.
+            const Eigen::Matrix3d before = joint(end, end);
+            const Eigen::Matrix3d after = turnedBy(graph.pose(s).yaw - yaw, closed);
+            const Eigen::Matrix3d gain = before.inverse() * (before - after) * before.inverse();
+            for (int i = 0; i <= x; ++i) {
+                const int k = s + 2 * i + 1;
+                kept_sum[x] += share(k, joint(k, k) - joint(k, end) * gain * joint(end, k)) / (6.0 * (x + 1));
+            }
+        }
+        // For later(): the error now as a displacement about the later place.
+        const double keep = std::min(std::max((part(s + 6) * lever(s + 6).inverse())(2, 2), 0.0), 1.0);
+        keep_yaw += keep / 6.0;
+        add_yaw += (flown.mission.first[static_cast<std::size_t>(s + 6)](2, 2) - keep * keep * flown.mission.first[static_cast<std::size_t>(s)](2, 2)) / 6.0;
+    }
+    for (int x = 0; x < 3; ++x) {
+        EXPECT_NEAR(sure[static_cast<std::size_t>(x)], sure_sum[x], 4e-3) << x;
+        EXPECT_NEAR(kept[static_cast<std::size_t>(x)], kept_sum[x], 4e-3) << x;
+        EXPECT_GT(kept_sum[x], sure_sum[x]);
+    }
+    EXPECT_NEAR(ahead.later(6.0).add_yaw, add_yaw, 0.02 * add_yaw);
+    EXPECT_LT(ahead.later(6.0).keep_yaw, 1.0);
+    EXPECT_NEAR(ahead.later(6.0).keep_yaw, keep_yaw, 1e-3);
+    // Without the loops the later surface is worse.
+    const FlownMission plain(alone, centre, 2.0);
+    HelixLookAhead walk;
+    walk.build(plain.mission, 1.0, 2.0, 12);
+    ahead.build(flown.mission, 1.0, 2.0, 12);
+    std::vector<double> sure_walk, kept_walk;
+    walk.shares(yaw, now, closed, table, sure_walk, kept_walk);
+    ahead.shares(yaw, now, closed, table, sure, kept);
+    EXPECT_GT(sure[11], sure_walk[11] + 0.02);
+    EXPECT_GT(kept[11], kept_walk[11]);
 }
 
 TEST(UsablePlanner, FramesOfAMotion) {
@@ -791,8 +987,9 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     ahead.source = 0;
 
     const auto choose = [&](HelixGoalRule rule, double tolerance, HelixUsablePlannerStats& stats,
-                            double time_left = 0.0) {
+                            double time_left = 0.0, bool own_loops = true) {
         HelixUsablePlannerConfig config;
+        config.own_loops = own_loops;
         config.rule = rule;
         config.tolerance = tolerance;
         config.q_xy = 2e-3;
@@ -831,11 +1028,12 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_GT(late.loop_time, 10.0);  // there and back
     EXPECT_GT(late.loop_share, late.usable_share);
     EXPECT_LT(late.loop_due, 10.0);
-    // A wider tolerance needs fewer loops.
-    HelixUsablePlannerStats wide;
-    choose(HelixGoalRule::USABLE, 0.25, wide, 200.0);
-    EXPECT_GT(late.loop_spacing, 0.0);
-    EXPECT_GT(wide.loop_spacing, late.loop_spacing);
+    // When the errors grow like a random walk, a wider tolerance needs fewer loops.
+    HelixUsablePlannerStats narrow, wide;
+    choose(HelixGoalRule::USABLE, 0.1, narrow, 200.0, false);
+    choose(HelixGoalRule::USABLE, 0.25, wide, 200.0, false);
+    EXPECT_GT(narrow.loop_spacing, 0.0);
+    EXPECT_GT(wide.loop_spacing, narrow.loop_spacing);
     // Every decision adds what a loop costs then. Later loops are drawn from all
     // of them, or cost what the one at hand does.
     for (const bool offers : {true, false}) {
@@ -871,7 +1069,6 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         config.q_xy = 2e-3;
         config.q_psi = 1e-5;
         config.q_turn = 1e-6;
-        config.own_loops = false;
         HelixUsablePlanner planner(config);
         for (std::size_t k = 0; k < poses.size(); ++k) {
             planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
@@ -920,46 +1117,188 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         EXPECT_EQ(order[0].size(), 4U);
         EXPECT_EQ(order[0].front(), order[1].front());
     }
-    // A promise that was not kept makes the same places less likely, and one
-    // place out of several is enough.
+    // Every frame that sees an old place is a try of its own. A promise that
+    // was not kept changes this little, some of them in a row show that the
+    // back end finds no loops here, and one loop takes the doubt back.
     {
         HelixUsablePlannerConfig config;
         config.q_xy = 2e-3;
         config.q_psi = 1e-5;
         config.judged = 1000;  // keep every revisit in the list
+        HelixLocalizer flown(rules);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            flown.addKeyframe(k == 0 ? poses[0] : poses[k - 1].between(poses[k]),
+                              Eigen::Vector3d(2e-3, 2e-3, 1e-5).asDiagonal(), static_cast<double>(k), seen[k], poses[k]);
+        }
         HelixUsablePlanner planner(config);
         for (std::size_t k = 0; k < poses.size(); ++k) {
             planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
         }
-        const HelixMotionGoal first = planner.rank(backend, map, poses.back(), z, {ahead}, views).front();
+        const HelixMotionGoal first = planner.rank(flown, map, poses.back(), z, {ahead}, views).front();
         ASSERT_LT(first.source, 0);
-        ASSERT_GT(first.places_seen.size(), 0U);
-        EXPECT_GE(first.loops, static_cast<int>(first.places_seen.size()));
-        HelixPromiseCurve curve;
-        const auto one = [&](double before) {  // `before` motions got no loop with these places
-            double none = 1.0;
-            for (const auto& [keyframe, overlap] : first.places_seen) {
-                EXPECT_GE(overlap, config.min_overlap);
-                none *= 1.0 - curve(overlap) / (before + 1.0);
-            }
-            return 1.0 - none;
+        ASSERT_GT(first.promised.size(), 0U);
+        // The average over every set of loops that may close: what they bring back, and when.
+        struct Average {
+            double none = 1.0, value = 0.0, when = 0.0, all = 0.0;
         };
-        EXPECT_NEAR(first.success, one(0.0), 1e-12);
-        planner.noteFlown(first);  // but the back end got no loop
-        for (const auto& [keyframe, overlap] : first.places_seen) {
-            curve.note(overlap, false);
-        }
-        const double expected = one(1.0);
-        bool again = false;
-        for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, {ahead}, views)) {
-            if (g.source < 0 && g.pose.x == first.pose.x && g.pose.yaw == first.pose.yaw) {
-                again = true;
-                EXPECT_EQ(g.places_seen, first.places_seen);
-                EXPECT_NEAR(g.success, expected, 1e-9);
-                EXPECT_NEAR(g.value_old, expected / first.success * first.value_old, 1e-6 * first.value_old);
+        const HelixToleranceTable table(config.tolerance);
+        const auto average = [&](const HelixMotionGoal& g) {
+            const std::size_t n = g.promised.size();
+            const auto with = [&](const std::vector<HelixPredictedLoop>& closed) {
+                HelixAccuracyModel::Prediction out;
+                planner.accuracy().predict(g.frames, g.odometry, closed, out);
+                double sum = 0.0;
+                for (int k = 0; k < planner.surface().size(); ++k) {
+                    sum += planner.surface().weight(k) *
+                           table(helixPointCovariance(planner.surface().pose(k), out.marginals[static_cast<std::size_t>(k)],
+                                                      planner.surface().centre(k)));
+                }
+                return sum;
+            };
+            const double now = with({});
+            Average out;
+            out.all = with(g.promised) - now;
+            for (const HelixPredictedLoop& l : g.promised) {
+                EXPECT_GE(l.overlap, config.min_overlap);
+                out.none *= 1.0 - helixLoopChance(l.overlap);
+            }
+            for (unsigned set = 1; set < 1U << n; ++set) {
+                double chance = 1.0, before = now, when = 0.0, parts = 0.0;
+                std::vector<HelixPredictedLoop> closed;
+                for (std::size_t l = 0; l < n; ++l) {
+                    const double p = helixLoopChance(g.promised[l].overlap);
+                    chance *= (set >> l) & 1U ? p : 1.0 - p;
+                    if ((set >> l) & 1U) {
+                        closed.push_back(g.promised[l]);
+                        const double after = with(closed);
+                        when += std::max(after - before, 0.0) * g.times[static_cast<std::size_t>(g.promised[l].frame)];
+                        parts += std::max(after - before, 0.0);
+                        before = after;
+                    }
+                }
+                out.value += chance * (before - now);
+                out.when += parts > 0.0 ? chance * (before - now) * when / parts : 0.0;
+            }
+            out.when /= out.value;
+            return out;
+        };
+        ASSERT_GT(first.promised.size(), 5U);
+        ASSERT_LE(first.promised.size(), 13U);
+        const Average of = average(first);
+        std::printf("%zu loops promised: %.0f of %.0f units come back after %.2f s, the planner says %.0f after %.2f s\n",
+                    first.promised.size(), of.value, of.all, of.when, first.value_old, first.repaired);
+        EXPECT_NEAR(first.success, (1.0 - of.none) / 1.001, 1e-12);
+        EXPECT_NEAR(first.value_old, of.value, 0.05 * of.value);  // from 32 draws
+        EXPECT_NEAR(first.repaired, of.when, 0.05 * of.when);
+        EXPECT_LT(first.value_old, 0.98 * of.all);
+        int few = 0;
+        for (const HelixMotionGoal& g : planner.rank(flown, map, poses.back(), z, {ahead}, views)) {
+            if (g.loops > 0) {
+                // A loop never makes the pose at the goal less certain.
+                const Eigen::Matrix3d gained = g.head - g.head_loops;
+                EXPECT_GT(Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(gained).eigenvalues().minCoeff(), -1e-9);
+            }
+            if (g.loops > 1 && g.promised.size() <= 4 && g.value_old > 1.0 && few < 20) {
+                const Average exact = average(g);
+                EXPECT_NEAR(g.value_old, exact.value / 1.001, 1e-6 * exact.value + 1e-3);
+                EXPECT_NEAR(g.repaired, exact.when, 1e-3);
+                ++few;
             }
         }
-        EXPECT_TRUE(again);
+        EXPECT_GT(few, 3);
+        {
+            // A loop that is sure brings back all of it.
+            HelixUsablePlannerConfig certain = config;
+            certain.may_fail = false;
+            HelixUsablePlanner sure(certain);
+            for (std::size_t k = 0; k < poses.size(); ++k) {
+                sure.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+            }
+            bool found = false;
+            for (const HelixMotionGoal& g : sure.rank(flown, map, poses.back(), z, {ahead}, views)) {
+                if (g.source < 0 && g.pose.x == first.pose.x && g.pose.yaw == first.pose.yaw) {
+                    EXPECT_NEAR(g.value_old, of.all, 1e-6 * of.all);
+                    found = true;
+                }
+            }
+            EXPECT_TRUE(found);
+        }
+        ASSERT_EQ(first.times.size(), first.frames.size());
+        EXPECT_NEAR(first.times.front(), 1.0, 1e-9);
+        const auto again = [&]() {
+            const std::vector<HelixMotionGoal> ranked = planner.rank(flown, map, poses.back(), z, {ahead}, views);
+            const auto g = std::find_if(ranked.begin(), ranked.end(), [&](const HelixMotionGoal& r) {
+                return r.source < 0 && r.pose.x == first.pose.x && r.pose.yaw == first.pose.yaw;
+            });
+            EXPECT_TRUE(g != ranked.end());
+            return g != ranked.end() ? *g : first;
+        };
+        HelixMotionGoal g = first;
+        double odds = 1e-3;
+        for (int failed = 1; failed <= 4; ++failed) {
+            planner.noteFlown(g);  // but the back end got no loop
+            odds /= std::max(of.none, 1e-3);
+            g = again();
+            EXPECT_NEAR(g.success, (1.0 - of.none) / (1.0 + odds), 1e-6) << failed;
+            EXPECT_NEAR(g.value_old, g.success / first.success * first.value_old, 1e-6 * first.value_old);
+        }
+        EXPECT_LT(g.success, 0.1);
+        planner.noteFlown(g);
+        flown.addKeyframe(poses.back().between(HelixPlanarPose(2.0, 0.0, M_PI)), Eigen::Vector3d(4e-2, 4e-2, 2e-4).asDiagonal(), 40.0,
+                          seen[0], HelixPlanarPose(2.0, 0.0, M_PI));
+        ASSERT_EQ(flown.loops().size(), 1U);
+        planner.addKeyframe(HelixPlanarPose(2.0, 0.0, M_PI), z, 40.0, seen[0]);
+        config.may_fail = false;
+        for (const HelixMotionGoal& r : planner.rank(flown, map, poses.back(), z, {ahead}, views)) {
+            EXPECT_TRUE(r.loops == 0 || r.success > 0.3);  // one view of it alone is worth a try again
+        }
+        HelixUsablePlanner sure(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            sure.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+        }
+        for (const HelixMotionGoal& r : sure.rank(backend, map, poses.back(), z, {ahead}, views)) {
+            EXPECT_EQ(r.success, 1.0);
+        }
+    }
+    // A loop at hand and one later are measured with the same clock: when it is
+    // closed counts, not when the motion ends. So a loop costs less.
+    {
+        HelixUsablePlannerConfig config;
+        config.tolerance = 0.1;
+        config.q_xy = 2e-3;
+        config.q_psi = 1e-5;
+        double loss[2] = {0.0, 0.0};
+        for (const bool same : {false, true}) {
+            config.same_clock = same;
+            HelixUsablePlanner planner(config);
+            for (std::size_t k = 0; k < poses.size(); ++k) {
+                planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+            }
+            HelixUsablePlannerStats st;
+            const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {ahead}, views, &st, 200.0);
+            ASSERT_EQ(planner.schedule().input().offers.size(), 1U);
+            const double late = planner.schedule().input().offers[0].late;
+            const auto r = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
+            ASSERT_TRUE(r != ranked.end());
+            loss[same ? 1 : 0] = r->loss;
+            EXPECT_GE(late, 0.0);
+            EXPECT_LE(late, r->time);
+            if (!same) {
+                EXPECT_EQ(late, 0.0);
+            }
+        }
+        EXPECT_LT(loss[1], loss[0]);
+    }
+    // Without revisits only the explorer's goals are left.
+    {
+        HelixUsablePlannerConfig config;
+        config.tolerance = 0.1;
+        config.revisit = false;
+        HelixUsablePlanner planner(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+        }
+        EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {ahead}, views).size(), 1U);
     }
     // The baselines look back when their own rule says so, whatever the new
     // surface is worth, and at most once between two goals of the explorer.
@@ -1232,7 +1571,9 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     // Between loops the pose drifts as much as in the same time of the mission
     // so far, here one step a second, and not by the metre of this motion.
     {
-        HelixUsablePlanner planner = start(base);
+        HelixUsablePlannerConfig config = base;
+        config.own_loops = false;
+        HelixUsablePlanner planner = start(config);
         const std::vector<HelixMotionGoal> ranked =
             planner.rank(backend, map, poses.back(), z, {ahead}, {}, nullptr, 200.0);
         ASSERT_EQ(ranked.size(), 1U);

@@ -82,10 +82,11 @@ void HelixLoopSchedule::walk(const State& state, double left, std::vector<Decisi
     }
 }
 
-double HelixLoopSchedule::withLoop(const Decision& at, double price, double behind) const {
+double HelixLoopSchedule::withLoop(const Decision& at, double price, double late, double behind) const {
     const double loop = std::min(price, at.left);
     const double then = at.left - loop;
-    double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * then;
+    double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * then +
+                  std::max(at.lost - at.stays, 0.0) * std::min(late, then);
     if (then > 1e-9) {
         // The table is for an exploration that is not late, with a lower rate.
         // Compared at two thirds of the time: the mean, weighted with the time left.
@@ -105,7 +106,7 @@ HelixLoopSchedule::Best HelixLoopSchedule::best(const State& state, double left)
     for (std::size_t i = path.size() - 1; i-- > 0;) {
         Best now = out;
         for (const Offer& offer : input_.offers) {
-            const double loss = withLoop(path[i], offer.price, state.behind);
+            const double loss = withLoop(path[i], offer.price, offer.late, state.behind);
             if (loss < out.loss) {
                 now.loss += offer.chance * (loss - out.loss);
                 now.when += offer.chance * (path.front().left - path[i].left - out.when);
@@ -120,20 +121,26 @@ std::vector<std::pair<double, double>> HelixLoopSchedule::limits(const State& st
     std::vector<Decision> path;
     walk(state, left, path);
     std::vector<std::pair<double, double>> out(path.size() - 1);
+    double chances = 0.0, late = 0.0;
+    for (const Offer& offer : input_.offers) {
+        late += offer.chance * offer.late;
+        chances += offer.chance;
+    }
+    late /= std::max(chances, 1e-9);
     double later = path.back().total;
     for (std::size_t i = path.size() - 1; i-- > 0;) {
         // The price at which taking the loop and going on are worth the same.
         double low = 0.0, high = path[i].left;
-        if (withLoop(path[i], 0.0, state.behind) < later) {
+        if (withLoop(path[i], 0.0, late, state.behind) < later) {
             for (int k = 0; k < 30; ++k) {
                 const double middle = 0.5 * (low + high);
-                (withLoop(path[i], middle, state.behind) < later ? low : high) = middle;
+                (withLoop(path[i], middle, late, state.behind) < later ? low : high) = middle;
             }
         }
         out[i] = {path.front().left - path[i].left, low};
         double now = later;
         for (const Offer& offer : input_.offers) {
-            now += offer.chance * std::min(withLoop(path[i], offer.price, state.behind) - later, 0.0);
+            now += offer.chance * std::min(withLoop(path[i], offer.price, offer.late, state.behind) - later, 0.0);
         }
         later = now;
     }

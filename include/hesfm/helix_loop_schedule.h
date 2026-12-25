@@ -10,7 +10,8 @@
  * the poses halfway between two loop closures are not. Only a share k(x) of
  * the surface seen in the x seconds between them is usable afterwards, and
  * the rest is lost for good. A loop also delays the exploration by its price
- * in seconds, and with it all the surface that is still to come.
+ * in seconds, and with it all the surface that is still to come. And it is
+ * closed only when the robot sees the old place, some time after it decided to.
  *
  * The price changes along the way. An old place may lie next to the path or
  * far behind the robot. So at every decision the robot gets an offer, a loop
@@ -48,6 +49,7 @@ public:
     struct Offer {
         double price = 0.0;   ///< [s] by which it delays the exploration
         double chance = 1.0;  ///< that a later decision has this offer
+        double late = 0.0;    ///< [s] from the end of this delay until the loop is closed
     };
 
     struct Input {
@@ -103,8 +105,8 @@ private:
         double stays = 0.0;  ///< still so after a loop now
     };
     void walk(const State& state, double left, std::vector<Decision>& out) const;
-    /// Loss of the mission when a loop of this price is taken at `at`.
-    double withLoop(const Decision& at, double price, double behind) const;
+    /// Loss of the mission when this loop is taken at `at`.
+    double withLoop(const Decision& at, double price, double late, double behind) const;
 
     double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
     double rateAt(double left) const;
