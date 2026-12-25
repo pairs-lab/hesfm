@@ -46,6 +46,7 @@ void HelixLoopSchedule::set(const Input& input) {
     State fresh;
     fresh.sure = input_.fresh;
     fresh.kept = input_.kept;
+    fresh.price = input_.price;
     const std::size_t n = static_cast<std::size_t>(
         std::max(std::ceil(input_.time_left / input_.step - 1e-9), 1.0));
     // Entry by entry; infinity keeps an entry from using the ones after it.
@@ -61,6 +62,7 @@ HelixLoopSchedule::Best HelixLoopSchedule::best(const State& state, double left,
     Best out;
     out.loss = std::numeric_limits<double>::infinity();
     const double start = std::min(std::max(left, 0.0), input_.time_left);
+    const std::vector<double>& price = state.price.empty() ? input_.price : state.price;
     double t = start;          // time left
     double total = 0.0;        // loss so far
     double lost = state.lost;  // surface out of tolerance
@@ -69,7 +71,7 @@ HelixLoopSchedule::Best HelixLoopSchedule::best(const State& state, double left,
         more = t > 1e-9;
         // The next loop now; at the end of the mission this is none at all.
         const double x = start - t;
-        const double loop = std::min(input_.loop_time, t);
+        const double loop = std::min(price.empty() ? 0.0 : entry(price, x / input_.step), t);
         const double then = t - loop;
         const double kept = state.kept.empty() ? 1.0 : entry(state.kept, x / input_.step - 1.0);
         const double stays = (state.stays.empty() ? 0.0 : entry(state.stays, x / input_.step)) + seen * (1.0 - kept);

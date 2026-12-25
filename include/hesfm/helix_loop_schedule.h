@@ -9,17 +9,18 @@
  * brings most of it back, but not all: the pose of the robot is known again,
  * the poses halfway between two loop closures are not. Only a share k(x) of
  * the surface seen in the x seconds between them is usable afterwards, and
- * the rest is lost for good. A loop also delays the exploration by loop_time
- * seconds, and with it all the surface that is still to come.
+ * the rest is lost for good. A loop also delays the exploration by its price
+ * in seconds, and with it all the surface that is still to come. The longer the
+ * robot has explored, the longer is the way back, so the price grows with x.
  *
  * Against a flight that never stops exploring and loses nothing, the loss of a
  * schedule in usable surface x time is
  *     the surface that has been seen and is not usable, integrated over time,
- *   + loop_time x surface still to come, for every loop,
+ *   + price x surface still to come, for every loop,
  * and the least one follows from a dynamic program over the time left. When
- * every loop brings back everything and a constant share q of the new surface
- * is lost before it, the next loop is due about
- *     sqrt(2 loop_time time_left / q)
+ * every loop has the same price and brings back everything, and a constant
+ * share q of the new surface is lost before it, the next loop is due about
+ *     sqrt(2 price time_left / q)
  * seconds after the last one, a square-root law as for checkpoints of a long
  * computation. With much time left this interval would be longer than the
  * time after which a loop cannot repair the map any more, and that time sets
@@ -42,8 +43,9 @@ public:
         double decline = 1.0;     ///< share of the rate that is gone when the mission ends
 
         // ---- the later loops, all alike ----
-        double loop_time = 0.0;   ///< [s] by which a loop delays the exploration
         double step = 1.0;        ///< [s] between the entries of the tables
+        std::vector<double> price;  ///< [s] by which a loop 0, step, 2 step, ... after the last one
+                                    ///< delays the exploration
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
         std::vector<double> kept;   ///< k(x) for x = step, 2 step, ...
     };
@@ -57,6 +59,7 @@ public:
         std::vector<double> sure;   ///< as Input::fresh, from now on
         std::vector<double> kept;   ///< as Input::kept, for a loop x seconds from now
         std::vector<double> stays;  ///< older surface still lost after a loop 0, step, 2 step, ... from now
+        std::vector<double> price;  ///< of a loop 0, step, 2 step, ... from now; empty: Input::price
     };
 
     struct Best {

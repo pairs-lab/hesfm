@@ -619,6 +619,9 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "learn_success") config.learn_success = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
+        else if (key == "way_back") config.way_back = number != 0.0;
+        else if (key == "restore") config.restore = number != 0.0;
+        else if (key == "steady_rate") config.steady_rate = number != 0.0;
         else if (key == "schedule") config.schedule = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
@@ -1022,6 +1025,9 @@ std::string HelixPolicy::describeJson() const {
           << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
+          << ", \"way_back\": " << (r.way_back ? "true" : "false")
+          << ", \"restore\": " << (r.restore ? "true" : "false")
+          << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
           << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";

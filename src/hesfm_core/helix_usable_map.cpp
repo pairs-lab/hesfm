@@ -539,6 +539,7 @@ void HelixLookAhead::build(const std::vector<Step>& mission, double period, doub
     samples_.clear();
     closings_.clear();
     drift_.assign(static_cast<std::size_t>(std::max(entries, 0)), Eigen::Matrix3d::Zero());
+    away_.assign(drift_.size() + 1, 0.0);
     if (mission.empty() || entries < 1) {
         return;
     }
@@ -582,6 +583,7 @@ void HelixLookAhead::build(const std::vector<Step>& mission, double period, doub
             const Eigen::Matrix3d there = leverOf(Eigen::Vector2d(at.x, at.y));
             drift_[static_cast<std::size_t>(i)] +=
                 there * view.until * there.transpose() / static_cast<double>(samples);
+            away_[static_cast<std::size_t>(i) + 1] += std::hypot(at.x, at.y) / static_cast<double>(samples);
         }
     }
 }

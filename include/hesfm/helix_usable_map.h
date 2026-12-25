@@ -254,6 +254,8 @@ public:
     /// Covariance of the pose `i + 1` entries after now for a pose that is known now
     /// (frame of the robot now, about the place where it will be).
     const Eigen::Matrix3d& drift(int i) const { return drift_[static_cast<std::size_t>(i)]; }
+    /// Mean distance [m] from here after 0, 1, 2, ... entries.
+    const std::vector<double>& away() const { return away_; }
 
     /// Usable shares of the surface that is seen after a pose with heading
     /// `yaw` and covariance `now` (map axes).
@@ -274,6 +276,7 @@ private:
     };
     std::vector<std::vector<View>> samples_;
     std::vector<Eigen::Matrix3d> drift_;
+    std::vector<double> away_;
     std::vector<int> closings_;  ///< entries at which `kept` is evaluated, linear in between
 };
 

@@ -305,7 +305,6 @@ TEST(LoopSchedule, LeastLossOfAllSchedules) {
     HelixLoopSchedule::Input in;
     in.time_left = 60.0;
     in.rate = 3.0;
-    in.loop_time = 5.0;
     in.step = 5.0;
     HelixLoopSchedule::State now;
     for (int i = 0; i < 12; ++i) {
@@ -317,8 +316,17 @@ TEST(LoopSchedule, LeastLossOfAllSchedules) {
     }
     now.lost = 17.0;
     now.recent = 4.0;
-    for (const double decline : {0.0, 1.0}) {
+    for (const int setting : {0, 1, 2, 3}) {
+        const double decline = setting % 2 == 1 ? 1.0 : 0.0;
+        const bool farther = setting >= 2;
         in.decline = decline;
+        // One price for all loops, or a longer way back after 15 s of exploring.
+        in.price = farther ? std::vector<double>{5.0, 5.0, 5.0, 10.0} : std::vector<double>{5.0};
+        now.price = farther ? std::vector<double>{10.0, 5.0, 10.0} : std::vector<double>();
+        const auto stepsOf = [&](bool first, int since) {
+            const std::vector<double>& price = first && farther ? now.price : in.price;
+            return static_cast<int>(std::lround(price[std::min(static_cast<std::size_t>(since), price.size() - 1)] / 5.0));
+        };
         HelixLoopSchedule schedule;
         schedule.set(in);
         EXPECT_NEAR(schedule.surfaceLeft(60.0), in.rate * 60.0 * (1.0 - 0.5 * decline), 1e-9);
@@ -336,7 +344,9 @@ TEST(LoopSchedule, LeastLossOfAllSchedules) {
             bool first = true;
             for (int k = 0; k < 12; ++k) {
                 if ((loops >> k) & 1) {
-                    total -= 5.0 * (surface(e) - lost);
+                    const int steps = std::min(stepsOf(first, since), 12 - k);
+                    total -= 5.0 * steps * (surface(e) - lost);
+                    k += steps - 1;
                     const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
                     good += open * (1.0 - kept) + (first ? now.stays[static_cast<std::size_t>(since)] : 0.0);
                     lost = good;
@@ -371,14 +381,20 @@ TEST(LoopSchedule, LeastLossOfAllSchedules) {
         const HelixLoopSchedule::Best next = schedule.best(now, 60.0);
         int flown = 0;
         double left = 60.0 - next.when;
+        int since = static_cast<int>(std::lround(next.when / 5.0));
+        bool first = true;
         while (left > 1e-9) {
             flown |= 1 << static_cast<int>(std::lround((60.0 - left) / 5.0));
-            left -= 5.0;
-            left -= schedule.best(after, left).when;
+            left -= 5.0 * stepsOf(first, since);
+            first = false;
+            const double wait = left > 1e-9 ? schedule.best(after, left).when : 0.0;
+            since = static_cast<int>(std::lround(wait / 5.0));
+            left -= wait;
         }
         EXPECT_GT(best, 0);
-        // With a constant rate the program is exact; a falling one is followed closely.
-        EXPECT_NEAR(next.loss, least, (decline > 0.0 ? 0.025 : 1e-9) * least);
+        // With a constant rate the program is exact; a falling one is followed closely,
+        // less so the more time the loops take in all.
+        EXPECT_NEAR(next.loss, least, (decline > 0.0 ? (farther ? 0.035 : 0.025) : 1e-9) * least);
         EXPECT_NEAR(lossOf(flown), least, (decline > 0.0 ? 0.005 : 1e-9) * least) << flown << " " << best;
     }
 }
@@ -389,7 +405,7 @@ TEST(LoopSchedule, SquareRootLaw) {
         in.time_left = time_left;
         in.rate = 1.0;
         in.decline = 0.0;
-        in.loop_time = loop_time;
+        in.price = {loop_time};
         in.step = 2.0;
         in.fresh = {1.0 - lost_share};
         for (double x = in.step; per_second * x < 1.0 && x <= time_left; x += in.step) {

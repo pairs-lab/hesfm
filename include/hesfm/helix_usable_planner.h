@@ -15,10 +15,13 @@
  * costs a short stop, a place behind the robot the way there and back.
  *
  * When? Every loop delays the rest of the mission, and a later loop serves
- * more surface at once. But it brings back less of it: the poses halfway
- * between two loops stay uncertain. helix_loop_schedule.h gives the least loss
- * of usable surface over the time left, for the state after each motion. The
- * motion with the least total loss is flown,
+ * more surface at once. But it brings back less of it, because the poses
+ * halfway between two loops stay uncertain, and the way back gets longer.
+ * helix_loop_schedule.h gives the least loss of usable surface over the time
+ * left, for the state after each motion. The loops after the motion either do
+ * later what can be done now, or lead back to where the motion ended and
+ * restore the certainty that it gave. The motion with the least total loss is
+ * flown,
  *     score = -(delay x surface still to come + loss) / time left,
  * where the delay is the time that the new surface of the motion does not pay
  * for at the best rate of the explorer's goals. So without drift the explorer's
@@ -134,6 +137,9 @@ struct HelixUsablePlannerConfig {
     bool rerank = true;              ///< false: the explorer's own order among its goals
     bool path_loops = true;          ///< loops of the frames on the way
     bool learn_success = true;       ///< false: every promised loop counts as sure
+    bool way_back = true;            ///< the price of a later loop grows with the way back
+    bool restore = true;             ///< later loops can restore what this motion gives
+    bool steady_rate = true;         ///< surface to come from the mean rate of the last motions
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
@@ -301,6 +307,10 @@ private:
     struct LaterLoop {
         double success = 1.0;
         double gain = 0.0;      ///< old surface it would bring back now [units]
+        double delay = 0.0;     ///< [s] what it costs from `from`
+        double length = 0.0;    ///< [m] the way to it from `from`
+        Eigen::Vector2d from = Eigen::Vector2d::Zero();
+        Eigen::Vector2d place = Eigen::Vector2d::Zero();
         Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the robot after it
     };
     /// Covariance of the odometry over this path length [m].
@@ -312,6 +322,11 @@ private:
     void lookLater(const HelixMotionGoal& loop);
     /// Old surface that is usable after `loop`, made `later` seconds from now [units].
     double usableAfter(const LaterLoop& loop, double later) const;
+    /// Schedule of a robot that has just closed a loop which left it with the
+    /// covariance `head`: every later loop leads back to this place.
+    HelixLoopSchedule scheduleFrom(double yaw, const Eigen::Matrix3d& head) const;
+    /// A stop with a quarter turn, the least that a loop costs [s].
+    double stopTime() const { return motionTime(0.0, 0.5 * M_PI); }
     /// Input of the schedule for a robot at `at` with this covariance and
     /// `usable_then` units of the old surface usable, `later` seconds from now.
     HelixLoopSchedule::State stateAt(const HelixPlanarPose& at, const Eigen::Matrix3d& covariance,
@@ -352,6 +367,7 @@ private:
     int kept_ = 0;
 
     // ---- of the current rank() ----
+    HelixPlanarPose robot_;
     double usable_now_ = 0.0;
     double trace_now_ = 0.0;
     double log_det_now_ = 0.0;
@@ -359,6 +375,8 @@ private:
     double success_ = 1.0;         ///< share of all promised loops that came true
     double surfels_ = 0.0;
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
+    double rate_sum_ = 0.0;        ///< the same over the last decisions, with forgetting
+    double rate_count_ = 0.0;
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
     HelixLookAhead ahead_;
