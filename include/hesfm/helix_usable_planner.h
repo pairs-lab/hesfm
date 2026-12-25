@@ -182,7 +182,7 @@ struct HelixUsablePlannerConfig {
 /// A goal of the explorer, or of the revisit search (`source` < 0).
 struct HelixMotionGoal {
     HelixPlanarPose pose;
-    double gain = 0.0;     ///< the explorer's gain, its own unit (a revisit: 0)
+    double gain = 0.0;     ///< the explorer's gain, its own unit (a revisit: 0); negative: rank() counts it
     int source = -1;       ///< index in the explorer's list
     /// A look at an old place on the way: the camera points to `glance_yaw`
     /// this many seconds after the start, then turns to the goal. Negative: none.

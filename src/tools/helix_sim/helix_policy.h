@@ -161,6 +161,7 @@ public:
     std::string describeJson() const override;
     std::string cycleJson() const override;
     std::string cycleVolatileJson() const override;
+    bool finished() const override { return host_ != nullptr && host_->finished(); }
 
     /// Rank the goals by usable map per second, or by one of its baselines
     /// (hesfm::HelixUsablePlanner), with the uncertainty of this localisation
@@ -168,6 +169,11 @@ public:
     /// `mission_time` [s] is the time budget (0: none).
     void setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
                      const LocalizationLayer& localization, double mission_time);
+
+    /// Another explorer of the simulator chooses the goals. The goal rule looks
+    /// back on the way to the first one of them, the others wait behind it in
+    /// their own order. Call it after setGoalRule().
+    void setHost(std::unique_ptr<Policy> host) { host_ = std::move(host); }
 
     /// The policy plans on this map (estimated_map.h), not on the one with the
     /// true poses: the goal rule then takes its poses.
@@ -182,6 +188,10 @@ public:
     const std::vector<hesfm::HelixCandidate>& lastCandidates() const { return candidates_; }
 
 private:
+    /// The goals of the host as candidates_.
+    void askHost(const PolicyInput& input);
+    /// Pass on what became of the goals of the host.
+    void tellHost(const CycleFeedback& feedback);
     /// Replace candidates_ by the ranking of the goal rule.
     void applyGoalRule(const PolicyInput& input, const hesfm::HelixMapView& map,
                        const hesfm::HelixOccupancy& occupancy);
@@ -201,6 +211,9 @@ private:
     int revisits_ = 0;                            ///< executed goals of the revisit search
     int glances_ = 0;                             ///< and those that look at an old place on the way
     double revisit_time_ = 0.0;                   ///< [s] predicted time of those
+    std::unique_ptr<Policy> host_;
+    std::vector<Goal> host_goals_;                ///< of the last planning step
+    std::vector<int> host_index_;                 ///< of candidates_ in host_goals_, -1 for a revisit
 
     // ---- last planning step ----
     hesfm::HelixPlanStats stats_;

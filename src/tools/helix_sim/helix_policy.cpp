@@ -797,9 +797,44 @@ void HelixPolicy::setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
     planner_ = hesfm::HelixPlanner(config_.planner);
 }
 
+void HelixPolicy::askHost(const PolicyInput& input) {
+    host_goals_ = host_->plan(input);
+    candidates_.clear();
+    host_index_.clear();
+    for (const Goal& g : host_goals_) {
+        hesfm::HelixCandidate c;
+        c.pose = makeBodyPose(g.x, g.y, input.pose.z, g.yaw);
+        c.type = hesfm::HelixGoalType::FRONTIER;
+        c.target = c.pose.translation();
+        c.score = g.score;
+        host_index_.push_back(static_cast<int>(candidates_.size()));
+        candidates_.push_back(std::move(c));
+    }
+}
+
+void HelixPolicy::tellHost(const CycleFeedback& feedback) {
+    // What happened to its goals, in its order. A look aside on the way to a
+    // goal and the goal itself are the same to it, a revisit is none of its goals.
+    CycleFeedback own = feedback;
+    own.num_goals = static_cast<int>(host_goals_.size());
+    own.executed = -1;
+    own.examined.clear();
+    for (std::size_t i = 0; i < feedback.examined.size() && i < host_index_.size(); ++i) {
+        if (const int h = host_index_[i]; h >= 0) {
+            own.examined.resize(std::max<std::size_t>(own.examined.size(), static_cast<std::size_t>(h) + 1));
+            own.examined[static_cast<std::size_t>(h)] = feedback.examined[i];
+            own.executed = feedback.executed == static_cast<int>(i) ? h : own.executed;
+        }
+    }
+    host_->onCycle(own);
+}
+
 void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapView& map,
                                 const hesfm::HelixOccupancy& occupancy) {
     using hesfm::HelixMotionGoal;
+    if (host_ != nullptr) {
+        askHost(input);
+    }
     const std::vector<LocalizationLayer::Keyframe>& keyframes = localization_->keyframes();
     if (estimated_ != nullptr && estimated_->builds() != builds_) {
         builds_ = estimated_->builds();
@@ -816,9 +851,10 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
         return g;
     };
     std::vector<HelixMotionGoal> explorer;
-    for (std::size_t i = 0; i < candidates_.size(); ++i) {
+    for (std::size_t i = 0; i < std::min(candidates_.size(), host_ != nullptr ? 1 : candidates_.size()); ++i) {
         explorer.push_back(goalOf(candidates_[i]));
         explorer.back().source = static_cast<int>(i);
+        explorer.back().gain = host_ != nullptr ? -1.0 : explorer.back().gain;
     }
     std::vector<HelixMotionGoal> views;
     if (rule_->config().rule != hesfm::HelixGoalRule::PASSIVE) {
@@ -856,6 +892,28 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
                   << fixed(robot.y, 4) << ", " << fixed(robot.yaw, 5) << "], \"decision\": " << rule_->explainJson(ranked_)
                   << "}\n";
     }
+    if (host_ != nullptr) {
+        // Its own goal is next when the first choice cannot be flown, then its other ones.
+        const auto own = std::find_if(ranked_.begin(), ranked_.end(), [](const HelixMotionGoal& g) {
+            return g.source == 0 && g.glance_time < 0.0;
+        });
+        std::vector<HelixMotionGoal> list;
+        if (own != ranked_.end()) {
+            if (own != ranked_.begin()) {
+                list.push_back(ranked_.front());
+            }
+            list.push_back(*own);
+        }
+        for (std::size_t i = 1; i < candidates_.size(); ++i) {
+            list.push_back(goalOf(candidates_[i]));
+            list.back().source = static_cast<int>(i);
+        }
+        ranked_ = std::move(list);
+        host_index_.clear();
+        for (const HelixMotionGoal& g : ranked_) {
+            host_index_.push_back(g.source);
+        }
+    }
     std::vector<hesfm::HelixCandidate> goals;
     goals.reserve(ranked_.size());
     for (const HelixMotionGoal& g : ranked_) {
@@ -892,6 +950,10 @@ void HelixPolicy::onCycle(const CycleFeedback& feedback) {
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
         ++executed_by_type_[static_cast<std::size_t>(
             candidates_[static_cast<std::size_t>(executed_)].type)];
+    }
+    if (host_ != nullptr) {
+        tellHost(feedback);
+        return;
     }
     // Target memory: the two rules every frontier consumer follows.
     for (std::size_t i = 0; i < feedback.examined.size() && i < candidates_.size(); ++i) {
@@ -1057,7 +1119,8 @@ std::string HelixPolicy::describeJson() const {
     if (rule_ != nullptr) {
         const hesfm::HelixUsablePlannerConfig& r = rule_->config();
         o << ",\n    \"goal_rule\": {\"rule\": \"" << hesfm::helixGoalRuleName(r.rule)
-          << "\", \"tolerance\": " << fixed(r.tolerance, 4) << ", \"q_xy\": " << fixed(r.q_xy, 8)
+          << "\", \"host\": " << (host_ != nullptr ? "{\"name\": " + jsonString(host_->name()) + ", \"policy\": " + host_->describeJson() + "}" : "null")
+          << ", \"tolerance\": " << fixed(r.tolerance, 4) << ", \"q_xy\": " << fixed(r.q_xy, 8)
           << ", \"q_psi\": " << fixed(r.q_psi, 8) << ", \"max_deviation\": " << fixed(r.max_deviation, 4)
           << ", \"trace_factor\": " << fixed(r.trace_factor, 4)
           << ", \"priority\": " << fixed(r.priority, 4) << ", \"max_views\": " << r.max_views

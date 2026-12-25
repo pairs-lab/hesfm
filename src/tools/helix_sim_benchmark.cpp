@@ -1644,6 +1644,9 @@ int usageRun() {
         "                         sequential, loops, covariance_scale, time_step\n"
         "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
         "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
+        "  --host <policy>        with --goal-rule: this policy explores, the rule only looks back\n"
+        "                         on the way to its goals (fuel_style, nearest_frontier, ...)\n"
+        "  --host-set <k=v,..>    parameters of that policy, as in --policy-set\n"
         "  --explain <jsonl>      write what stands behind every decision of the goal rule\n"
         "  --estimated-map        the policy plans on a map built with the poses of the back\n"
         "                         end instead of the true ones (needs --loc and the light map)\n"
@@ -1745,6 +1748,8 @@ int runRun(Args& args) {
     const std::string rule_arg = args.str("goal-rule");
     const bool estimated_map = args.flag("estimated-map");
     const std::string explain_path = args.str("explain");
+    const std::string host_arg = args.str("host");
+    const std::string host_set = args.str("host-set");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1950,25 +1955,27 @@ int runRun(Args& args) {
         config.semantic.pool_seed = seed;
     }
 
-    PolicyOptions policy_options;
-    policy_options.config = &config;
-    {
-        std::stringstream all(policy_set);
+    PolicyOptions policy_options, host_options;
+    policy_options.config = host_options.config = &config;
+    const auto readParams = [](const char* option, const std::string& text, PolicyOptions& options) {
+        std::stringstream all(text);
         std::string item;
         while (std::getline(all, item, ',')) {
             const std::size_t eq = item.find('=');
             if (eq == std::string::npos || eq == 0) {
-                std::fprintf(stderr, "error: --policy-set wants key=value, got \"%s\"\n",
-                             item.c_str());
-                return 2;
+                std::fprintf(stderr, "error: %s wants key=value, got \"%s\"\n", option, item.c_str());
+                return false;
             }
-            if (policy_options.params.count(item.substr(0, eq)) != 0) {
-                std::fprintf(stderr, "error: --policy-set sets %s twice\n",
-                             item.substr(0, eq).c_str());
-                return 2;
+            if (options.params.count(item.substr(0, eq)) != 0) {
+                std::fprintf(stderr, "error: %s sets %s twice\n", option, item.substr(0, eq).c_str());
+                return false;
             }
-            policy_options.params[item.substr(0, eq)] = item.substr(eq + 1);
+            options.params[item.substr(0, eq)] = item.substr(eq + 1);
         }
+        return true;
+    };
+    if (!readParams("--policy-set", policy_set, policy_options) || !readParams("--host-set", host_set, host_options)) {
+        return 2;
     }
     std::unique_ptr<Policy> policy = makePolicy(policy_name, policy_options, &error);
     if (!policy) {
@@ -2117,6 +2124,14 @@ int runRun(Args& args) {
             return 2;
         }
         helix->setGoalRule(rule_config, *localization, executor_config.budget_time);
+        if (!host_arg.empty()) {
+            std::unique_ptr<Policy> host = makePolicy(host_arg, host_options, &error);
+            if (host == nullptr) {
+                std::fprintf(stderr, "error: --host: %s\n", error.c_str());
+                return 2;
+            }
+            helix->setHost(std::move(host));
+        }
         if (rule_config.explain) {
             explain.open(explain_path);
             helix->setExplain(explain);

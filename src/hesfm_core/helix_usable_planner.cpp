@@ -1361,6 +1361,12 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             g.times.push_back(l * g.time);
             l = since_length + g.length * l;
         }
+        if (g.gain < 0.0) {
+            // An explorer that has another gain, or none.
+            std::vector<HelixPlanarPose> views = g.frames;
+            views.push_back(g.pose);
+            g.gain = gain ? gain(views) : 0.0;
+        }
         if (!accurate) {
             g.value_new = g.gain;
             return;
