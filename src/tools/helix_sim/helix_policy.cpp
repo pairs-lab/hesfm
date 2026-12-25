@@ -623,6 +623,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "glance") config.glance = number != 0.0;
         else if (key == "glance_all") config.glance_all = number != 0.0;
         else if (key == "may_fail") config.may_fail = number != 0.0;
+        else if (key == "twice") config.twice = number != 0.0;
         else if (key == "same_clock") config.same_clock = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
@@ -636,7 +637,6 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
-        else if (key == "order_share") config.order_share = number;
         else if (key == "offer_stay") config.offer_stay = number;
         else if (key == "offer_prior") config.offer_prior = number;
         else if (key == "offer_typical") config.offer_typical = number;
@@ -813,6 +813,29 @@ void HelixPolicy::askHost(const PolicyInput& input) {
     }
 }
 
+int HelixPolicy::nextOfHost(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) const {
+    // The executor refuses a goal where the robot already is, and one without a
+    // path, and flies the next one of the list.
+    const ExecutorConfig executor;
+    const Eigen::Vector2d from(input.pose.x, input.pose.y);
+    hesfm::HelixFreePaths paths;
+    paths.build(occupancy, from, input.pose.z, rule_->config().path_margin);
+    int apart = -1;
+    for (std::size_t i = 0; i < host_goals_.size(); ++i) {
+        const Goal& g = host_goals_[i];
+        const Eigen::Vector2d to(g.x, g.y);
+        if ((to - from).norm() < executor.min_move &&
+            std::fabs(wrapAngle(g.yaw - input.pose.yaw)) < executor.min_turn_deg * M_PI / 180.0) {
+            continue;
+        }
+        if (std::isfinite(paths.distance(to))) {
+            return static_cast<int>(i);
+        }
+        apart = apart < 0 ? static_cast<int>(i) : apart;
+    }
+    return std::max(apart, 0);
+}
+
 void HelixPolicy::tellHost(const CycleFeedback& feedback) {
     // What happened to its goals, in its order. A look aside on the way to a
     // goal and the goal itself are the same to it, a revisit is none of its goals.
@@ -822,7 +845,9 @@ void HelixPolicy::tellHost(const CycleFeedback& feedback) {
     own.examined.clear();
     for (std::size_t i = 0; i < feedback.examined.size() && i < host_index_.size(); ++i) {
         if (const int h = host_index_[i]; h >= 0) {
-            own.examined.resize(std::max<std::size_t>(own.examined.size(), static_cast<std::size_t>(h) + 1));
+            // The ones before it were left out as places where the robot already is.
+            own.examined.resize(std::max<std::size_t>(own.examined.size(), static_cast<std::size_t>(h) + 1),
+                                rejectReasonName(RejectReason::STALL));
             own.examined[static_cast<std::size_t>(h)] = feedback.examined[i];
             own.executed = feedback.executed == static_cast<int>(i) ? h : own.executed;
         }
@@ -852,7 +877,11 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
         return g;
     };
     std::vector<HelixMotionGoal> explorer;
-    for (std::size_t i = 0; i < std::min(candidates_.size(), host_ != nullptr ? 1 : candidates_.size()); ++i) {
+    const int next = host_ != nullptr ? nextOfHost(input, occupancy) : -1;
+    for (std::size_t i = 0; i < candidates_.size(); ++i) {
+        if (host_ != nullptr && static_cast<int>(i) != next) {
+            continue;
+        }
         explorer.push_back(goalOf(candidates_[i]));
         explorer.back().source = static_cast<int>(i);
         explorer.back().gain = host_ != nullptr ? -1.0 : explorer.back().gain;
@@ -894,19 +923,16 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
                   << "}\n";
     }
     if (host_ != nullptr) {
-        // Its own goal is next when the first choice cannot be flown, then its other ones.
-        const auto own = std::find_if(ranked_.begin(), ranked_.end(), [](const HelixMotionGoal& g) {
-            return g.source == 0 && g.glance_time < 0.0;
-        });
+        // First what is flown instead of its own goal, then all its goals in its order.
         std::vector<HelixMotionGoal> list;
-        if (own != ranked_.end()) {
-            if (own != ranked_.begin()) {
-                list.push_back(ranked_.front());
-            }
-            list.push_back(*own);
+        if (!ranked_.empty() && (ranked_.front().source < 0 || ranked_.front().glance_time >= 0.0)) {
+            list.push_back(ranked_.front());
         }
-        for (std::size_t i = 1; i < candidates_.size(); ++i) {
-            list.push_back(goalOf(candidates_[i]));
+        const auto own = std::find_if(ranked_.begin(), ranked_.end(), [&](const HelixMotionGoal& g) {
+            return g.source == next && g.glance_time < 0.0;
+        });
+        for (std::size_t i = 0; i < candidates_.size(); ++i) {
+            list.push_back(static_cast<int>(i) == next && own != ranked_.end() ? *own : goalOf(candidates_[i]));
             list.back().source = static_cast<int>(i);
         }
         ranked_ = std::move(list);
@@ -1133,11 +1159,12 @@ std::string HelixPolicy::describeJson() const {
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
-          << ", \"look_share\": " << fixed(r.look_share, 3) << ", \"order_share\": " << fixed(r.order_share, 3)
+          << ", \"look_share\": " << fixed(r.look_share, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"revisit\": " << (r.revisit ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
           << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
+          << ", \"twice\": " << (r.twice ? "true" : "false")
           << ", \"same_clock\": " << (r.same_clock ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")

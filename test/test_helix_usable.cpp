@@ -1432,6 +1432,44 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         EXPECT_TRUE(helixGoalRuleFromName(helixGoalRuleName(c.rule), named));
         EXPECT_EQ(named, c.rule);
     }
+    // The rules that only say when to look back expect no later loop when they
+    // choose the place. Between two goals of the explorer they look back once,
+    // and so does HELIX when told to.
+    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TIMER, HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD}) {
+        HelixUsablePlannerConfig config = base;
+        config.rule = rule;
+        config.interval = 1.0;
+        config.max_delay = 100.0;
+        config.max_deviation = 0.01;
+        for (const bool twice : {true, false}) {
+            config.twice = twice;
+            HelixUsablePlanner planner = start(config);
+            planner.rank(backend, map, poses.back(), z, {much}, views);
+            planner.noteFlown(much);
+            HelixUsablePlannerStats st;
+            const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much}, views, &st);
+            EXPECT_EQ(planner.schedule().input().offers.empty(), rule != HelixGoalRule::USABLE);
+            const auto look = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
+            ASSERT_TRUE(look != ranked.end());
+            EXPECT_TRUE(st.due);
+            planner.noteFlown(*look);
+            planner.rank(backend, map, poses.back(), z, {much}, views, &st);
+            EXPECT_EQ(st.due, rule == HelixGoalRule::USABLE && twice);
+        }
+    }
+    // Without the schedule a loop is still credited only with what the explorer
+    // does not bring back by itself.
+    {
+        HelixUsablePlannerStats st[2];
+        for (const bool schedule : {false, true}) {
+            HelixUsablePlannerConfig config = base;
+            config.schedule = schedule;
+            HelixUsablePlanner planner = start(config);
+            planner.rank(backend, map, poses.back(), z, {much}, views, &st[schedule ? 1 : 0]);
+        }
+        EXPECT_EQ(st[0].comes_alone, st[1].comes_alone);
+        EXPECT_EQ(st[0].usable_share, st[1].usable_share);
+    }
     // Between the ends the compromise moves along the front.
     {
         double delay = -1.0;
@@ -1485,8 +1523,8 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
             EXPECT_NEAR(st.loop_time, weight > 1.0 ? 40.0 : own, 1e-6);
         }
     }
-    // A goal that is not the best one delays the exploration by a share of the
-    // time that it takes longer for the same surface.
+    // A goal that is not the best one delays the exploration by the time that it
+    // takes longer for the same surface.
     {
         std::vector<HelixMotionGoal> goals;
         for (const auto& [x, gain] : {std::pair<double, double>{12.0, 0.4}, {23.0, 0.5}, {8.0, 0.1}, {16.0, 0.2}, {10.0, 0.001}}) {
@@ -1495,25 +1533,21 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
             goals.back().gain = gain;
             goals.back().source = static_cast<int>(goals.size()) - 1;
         }
-        for (const double share : {1.0, 0.5}) {
-            HelixUsablePlannerConfig config = base;
-            config.order_share = share;
-            HelixUsablePlanner planner = start(config);
-            HelixUsablePlannerStats st;
-            int seen_goals = 0;
-            for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views, &st)) {
-                if (g.source >= 0 && g.glance_time < 0.0) {
-                    EXPECT_NEAR(g.delay, share * (g.time - g.gain / st.gain_rate), 1e-9);
-                    EXPECT_GE(g.delay, -1e-9);
-                    ++seen_goals;
-                }
+        HelixUsablePlanner planner = start(base);
+        HelixUsablePlannerStats st;
+        int seen_goals = 0;
+        for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views, &st)) {
+            if (g.source >= 0 && g.glance_time < 0.0) {
+                EXPECT_NEAR(g.delay, g.time - g.gain / st.gain_rate, 1e-9);
+                EXPECT_GE(g.delay, -1e-9);
+                ++seen_goals;
             }
-            EXPECT_EQ(seen_goals, 5);
         }
+        EXPECT_EQ(seen_goals, 5);
     }
     // New surface that a revisit shows shortens its delay, as the explorer
     // counts it: here every metre with a frame that looks to the left.
-    for (const double share : {1.0, 0.33}) {
+    for (const double share : {1.0, 0.5}) {
         const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
             std::set<int> rooms;
             for (const HelixPlanarPose& f : frames) {

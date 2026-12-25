@@ -153,6 +153,7 @@ struct HelixUsablePlannerConfig {
     bool glance = true;              ///< on the way to an explorer goal the camera may turn to an old place
     bool glance_all = false;         ///< the same for the other rules, which were published without it
     bool may_fail = true;            ///< false: every promised loop counts as sure
+    bool twice = true;               ///< it may look back several times in a row; false: once between two goals of the explorer, as the other rules
     bool offers = true;              ///< later loops cost what they did so far; false: what the one at hand costs
     double offer_stay = 0.0;         ///< [s] for which the price at hand stays on average, before a new one is drawn;
                                      ///< 0: every decision has a new one
@@ -165,19 +166,17 @@ struct HelixUsablePlannerConfig {
     bool own_loops = true;           ///< the explorer goes on to close loops on its way as it did so far;
                                      ///< false: it closes none
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
-    /// A motion that wastes time does not delay all the rest by as much: the
-    /// explorer goes on from another place and makes up for a part. What it loses
-    /// (all rules, measured) of the time to look back, and of the time that a
-    /// goal takes longer than the best one would for the same surface.
-    double look_share = 0.33;
-    double order_share = 0.64;
+    /// A flight to an old place also shows new surface, more than the explorer's
+    /// gain says, so a second of it delays the exploration only by this much [s],
+    /// measured (all rules).
+    double look_share = 0.5;
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
 
     // ---- baselines ----
     double interval = 45.0;          ///< TIMER [s]
-    double max_delay = 1.3;          ///< DETOUR [s], as `delay` below; one more motion costs `look_share * overhead` or more
+    double max_delay = 2.0;          ///< DETOUR [s], as `delay` below; one more motion costs `look_share * overhead` or more
     double max_deviation = 0.15;     ///< THRESHOLD [m]
     double trace_factor = 6.0;       ///< TRACE
     double priority = 0.5;           ///< PARETO: 0 = time, 1 = accuracy

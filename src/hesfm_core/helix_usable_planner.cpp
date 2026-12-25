@@ -780,7 +780,7 @@ Eigen::Matrix3d HelixUsablePlanner::drifted(const Eigen::Matrix3d& covariance, c
 }
 
 double HelixUsablePlanner::behind(double time, double surface) const {
-    return config_.order_share * (time - (rate_ > 0.0 ? surface / rate_ : 0.0));
+    return time - (rate_ > 0.0 ? surface / rate_ : 0.0);
 }
 
 void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Follower>& followers) const {
@@ -887,7 +887,7 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
     goal.surface += surface;
     goal.value_new += surface * goal.sure;
     goal.delay = behind(straight, seen) +
-                 config_.look_share * (goal.time + goal.time_next - straight - (rate_ > 0.0 ? surface / rate_ : 0.0));
+                 (goal.source < 0 ? config_.look_share : 1.0) * behind(goal.time + goal.time_next - straight, surface);
 }
 
 bool HelixUsablePlanner::nextOnTour(const HelixMotionGoal& goal, const std::vector<Follower>& followers) const {
@@ -1022,7 +1022,14 @@ bool HelixUsablePlanner::plan(const std::vector<HelixMotionGoal>& revisits, Heli
         return false;
     }
     lookLater(*most);
-    later_offers_ = laterOffers(offer_now_);
+    if (config_.rule == HelixGoalRule::USABLE) {
+        later_offers_ = laterOffers(offer_now_);
+    } else {
+        // The other rules say when to look back, and plan nothing after it. With
+        // later loops in mind the best place would often be a cheap one for now.
+        later_offers_.clear();
+        offer_now_ = HelixLoopSchedule::kNone;
+    }
     const int last = accuracy_.size() - 1;
     // Later loops do what the best one to be had now does, the one after which
     // the rest of the mission loses least. Their price is another matter.
@@ -1152,8 +1159,7 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     goal.sure = sureOf(end, head);
     goal.surface = newSurface(goal);
     goal.value_new = goal.surface * goal.sure;
-    const double straight = goal.source >= 0 ? motionTime(goal.length, helixWrapAngle(end.yaw - robot_.yaw)) : 0.0;
-    goal.delay = config_.look_share * (goal.time - straight) + behind(straight, goal.surface);
+    goal.delay = goal.source < 0 ? config_.look_share * goal.time : behind(goal.time, goal.surface);
     goal.loops = 0;
     goal.success = 1.0;
     goal.value_old = goal.repaired = 0.0;
@@ -1196,7 +1202,7 @@ bool HelixUsablePlanner::due() const {
         case HelixGoalRule::PASSIVE:
             return false;
         case HelixGoalRule::USABLE:
-            return true;
+            return config_.twice || explored;
         case HelixGoalRule::TIMER:
             return explored && (surface_.size() - looked_back_) * config_.frame_period >= config_.interval;
         case HelixGoalRule::THRESHOLD:
@@ -1367,9 +1373,10 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     t0 = Clock::now();
     const bool ours = config_.rule == HelixGoalRule::USABLE;
     const bool by_graph = config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO;
-    const bool schedule = !by_graph && config_.rule != HelixGoalRule::PASSIVE && config_.schedule && accurate;
+    const bool judged = !by_graph && config_.rule != HelixGoalRule::PASSIVE && accurate;
+    const bool schedule = judged && config_.schedule;
     usable_alone_ = usable_now_;
-    if (schedule) {
+    if (judged) {
         lookAhead(backend, config_.know_time ? time_left : 0.0);
         if (!ahead_.empty()) {
             HelixAccuracyModel::Prediction prediction;
