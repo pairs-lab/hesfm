@@ -165,15 +165,19 @@ struct HelixUsablePlannerConfig {
     bool own_loops = true;           ///< the explorer goes on to close loops on its way as it did so far;
                                      ///< false: it closes none
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
-    bool exchange = true;            ///< a motion that shows new surface delays only what comes at a higher rate
-                                     ///< (all rules); false: all that is still to come
+    /// A motion that wastes time does not delay all the rest by as much: the
+    /// explorer goes on from another place and makes up for a part. What it loses
+    /// (all rules, measured) of the time to look back, and of the time that a
+    /// goal takes longer than the best one would for the same surface.
+    double look_share = 0.33;
+    double order_share = 0.64;
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
 
     // ---- baselines ----
     double interval = 45.0;          ///< TIMER [s]
-    double max_delay = 4.0;          ///< DETOUR [s]; one more motion costs at least `overhead`
+    double max_delay = 1.3;          ///< DETOUR [s], as `delay` below; one more motion costs `look_share * overhead` or more
     double max_deviation = 0.15;     ///< THRESHOLD [m]
     double trace_factor = 6.0;       ///< TRACE
     double priority = 0.5;           ///< PARETO: 0 = time, 1 = accuracy
@@ -202,7 +206,7 @@ struct HelixMotionGoal {
     double time_next = 0.0;  ///< [s]
     double value_next = 0.0; ///< its expected usable new surface [units]
     double surface = 0.0;    ///< new surface it shows, with its follower [units]
-    double delay = 0.0;      ///< [s] a stop of this length costs the exploration as much
+    double delay = 0.0;      ///< [s] by which it delays the exploration
     double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
     double score = 0.0;    ///< of the rule
     double sure = 1.0;     ///< probability that new surface seen at the end is usable
@@ -351,11 +355,9 @@ private:
     double surfacePerGain() const { return kappa_gain_ > 0.0 ? kappa() : kappa_surface_; }
     /// New surface that a motion is expected to show [units].
     double newSurface(const HelixMotionGoal& goal) const { return surfacePerGain() * goal.gain; }
-    /// What a motion of this length [s] that shows this new surface [units] costs
-    /// the exploration, as the length of a stop [s]. A stop delays all that is to
-    /// come. A motion with new surface only changes the order: it delays what
-    /// comes at a higher rate than its own.
-    double delayOf(double time, double surface) const;
+    /// The time [s] by which a motion of the explorer leaves it behind one that
+    /// always shows new surface at the best rate of now.
+    double behind(double time, double surface) const;
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;

@@ -1054,7 +1054,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_GT(d.pose.x, 15.0);
     EXPECT_LT(e.source, 0);
     EXPECT_LT(e.pose.x, 6.0);
-    EXPECT_GT(late.loop_time, 10.0);  // there and back
+    EXPECT_GT(late.loop_time, 10.0 * HelixUsablePlannerConfig().look_share);  // there and back
     EXPECT_GT(late.loop_share, late.usable_share);
     EXPECT_LT(late.loop_due, 10.0);
     // When the errors grow like a random walk, a wider tolerance needs fewer loops.
@@ -1485,9 +1485,9 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
             EXPECT_NEAR(st.loop_time, weight > 1.0 ? 40.0 : own, 1e-6);
         }
     }
-    // A goal that is not the best one costs the exploration only what waits for
-    // it: all that comes at a higher rate than its own.
-    for (const double decline : {1.0, 0.5, 0.0}) {
+    // A goal that is not the best one delays the exploration by a share of the
+    // time that it takes longer for the same surface.
+    {
         std::vector<HelixMotionGoal> goals;
         for (const auto& [x, gain] : {std::pair<double, double>{12.0, 0.4}, {23.0, 0.5}, {8.0, 0.1}, {16.0, 0.2}, {10.0, 0.001}}) {
             goals.push_back(ahead);
@@ -1495,38 +1495,25 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
             goals.back().gain = gain;
             goals.back().source = static_cast<int>(goals.size()) - 1;
         }
-        std::vector<double> delays[2];
-        std::vector<double> times(goals.size());
-        for (const bool exchange : {false, true}) {
+        for (const double share : {1.0, 0.5}) {
             HelixUsablePlannerConfig config = base;
-            config.decline = decline;
-            config.exchange = exchange;
+            config.order_share = share;
             HelixUsablePlanner planner = start(config);
-            delays[exchange ? 1 : 0].resize(goals.size());
-            for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views)) {
+            HelixUsablePlannerStats st;
+            int seen_goals = 0;
+            for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views, &st)) {
                 if (g.source >= 0 && g.glance_time < 0.0) {
-                    delays[exchange ? 1 : 0][static_cast<std::size_t>(g.source)] = g.delay;
-                    times[static_cast<std::size_t>(g.source)] = g.time;
+                    EXPECT_NEAR(g.delay, share * (g.time - g.gain / st.gain_rate), 1e-9);
+                    EXPECT_GE(g.delay, -1e-9);
+                    ++seen_goals;
                 }
             }
+            EXPECT_EQ(seen_goals, 5);
         }
-        for (std::size_t i = 0; i < goals.size(); ++i) {
-            const double own = 1.0 - delays[0][i] / times[i];  // its rate, the best one is 1
-            double waits = 0.0, all = 0.0;
-            for (int k = 0; k < 20000; ++k) {
-                const double rate = 1.0 - decline * (k + 0.5) / 20000.0;
-                waits += std::max(rate - own, 0.0);
-                all += rate;
-            }
-            EXPECT_NEAR(delays[1][i], times[i] * waits / all, 1e-6);
-            EXPECT_LE(delays[1][i], delays[0][i] + 1e-12);
-        }
-        EXPECT_NEAR(*std::min_element(delays[1].begin(), delays[1].end()), 0.0, 1e-12);
     }
     // New surface that a revisit shows shortens its delay, as the explorer
-    // counts it: here every metre with a frame that looks to the left. What
-    // comes at a lower rate than this surface does not wait for it either.
-    for (const bool exchange : {false, true}) {
+    // counts it: here every metre with a frame that looks to the left.
+    for (const double share : {1.0, 0.33}) {
         const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
             std::set<int> rooms;
             for (const HelixPlanarPose& f : frames) {
@@ -1540,7 +1527,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         HelixUsablePlannerConfig config = base;
         config.judged = 1000;
         config.glance = false;
-        config.exchange = exchange;
+        config.look_share = share;
         for (const bool counted : {false, true}) {
             HelixUsablePlanner planner = start(config);
             lists[counted ? 1 : 0] = planner.rank(backend, map, poses.back(), z, {ahead}, views, nullptr, 0.0, 0.0,
@@ -1561,15 +1548,14 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
                 continue;
             }
             ASSERT_EQ(g.next, 0);
-            EXPECT_NEAR(plain->delay, g.time + g.time_next - own->time, 1e-9);
+            EXPECT_NEAR(plain->delay, share * (g.time + g.time_next - own->time), 1e-9);
             // With the way on to the explorer's goal; that goal alone shows no room.
             std::vector<HelixPlanarPose> frames = g.frames;
             for (const HelixPlanarPose& f : planner.motionFrames({Eigen::Vector2d(g.pose.x, g.pose.y), Eigen::Vector2d(23.0, 0.0)},
                                                                  g.pose.yaw, 0.0, std::fmod(g.time, 1.0))) {
                 frames.push_back(f);
             }
-            const double unpaid = plain->delay - gain(frames) / ahead.gain * own->time;
-            EXPECT_NEAR(g.delay, exchange && unpaid > 0.0 ? unpaid * unpaid / plain->delay : unpaid, 1e-6);
+            EXPECT_NEAR(g.delay, plain->delay - share * gain(frames) / ahead.gain * own->time, 1e-6);
             credited += gain(frames) > 0.0 ? 1 : 0;
         }
         EXPECT_GT(credited, 5);
@@ -1597,6 +1583,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD}) {
             HelixUsablePlannerConfig config = base;
             config.rule = rule;
+            config.look_share = 1.0;  // delays in plain seconds
             HelixUsablePlanner planner(config);
             for (std::size_t k = 0; k < places.size(); ++k) {
                 planner.addKeyframe(places[k], z, static_cast<double>(k), shown[k]);
