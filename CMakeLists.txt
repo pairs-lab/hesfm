@@ -531,8 +531,6 @@ install(PROGRAMS
 catkin_install_python(PROGRAMS
   scripts/exploration_goal_relay.py
   scripts/semantic_segmentation_node.py
-  scripts/evaluation_node.py
-  scripts/dataset_loader.py
   scripts/fps_monitor.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
