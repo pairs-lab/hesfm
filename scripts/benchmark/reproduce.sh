@@ -47,7 +47,7 @@ method_flags() {
   # Every method has the threshold that is best for it on eight other scenes (HESFM: in the config).
   local occupied=
   if [ "${SET:-}" = stone ]; then
-    case $1 in no_kernel | s_bki) occupied=1 ;; s_bki_tuned) occupied=10 ;; ebs) occupied=40 ;; esac
+    case $1 in no_kernel | s_bki) occupied=1 ;; s_bki_tuned) occupied=10 ;; ebs) occupied=40 ;; no_dilution) occupied=5 ;; fixed_reach) occupied=20 ;; esac
     occupied=${occupied:+map.occupied_weight=$occupied}
   fi
   case $1 in
@@ -59,8 +59,8 @@ method_flags() {
     ebs)              echo "$(constant 4.0775) $classic drop=0.1 $occupied" ;;  # leaves out the 10 % most uncertain points
     ebs_all)          echo "$(constant 4.0775) $classic $occupied" ;;           # keeps them
     # HESFM with one part changed
-    fixed_reach)      constant 2.5 ;;
-    no_dilution)      echo "map.reach_dilution=0" ;;
+    fixed_reach)      echo "$(constant 2.5) $occupied" ;;
+    no_dilution)      echo "map.reach_dilution=0 $occupied" ;;
     log_odds)         echo "map.fusion=log_odds" ;;
     evidence)         echo "map.fusion=evidence" ;;
     counts)           echo "map.fusion=counts map.dirichlet_prior=0.001" ;;    # prior of S-BKI
