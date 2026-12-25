@@ -609,13 +609,15 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "max_deviation") config.max_deviation = number;
         else if (key == "trace_factor") config.trace_factor = number;
         else if (key == "priority") config.priority = number;
-        else if (key == "refine") config.refine = static_cast<int>(number);
+        else if (key == "max_views") config.max_views = static_cast<int>(number);
+        else if (key == "judged") config.judged = static_cast<int>(number);
         else if (key == "revisit_spacing") config.revisit_spacing = number;
         else if (key == "path_margin") config.path_margin = number;
         else if (key == "min_overlap") config.min_overlap = number;
         else if (key == "q_xy") config.q_xy = number;
         else if (key == "q_psi") config.q_psi = number;
         else if (key == "path_loops") config.path_loops = number != 0.0;
+        else if (key == "side_view") config.side_view = number != 0.0;
         else if (key == "learn_success") config.learn_success = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
@@ -817,10 +819,11 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccu
         }
     }
     const hesfm::HelixPlanarPose robot(input.pose.x, input.pose.y, input.pose.yaw);
-    ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views,
-                          &rule_stats_, std::max(0.0, mission_time_ - localization_->time()));
+    const double now = input.sim_time;
+    ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views, &rule_stats_,
+                          std::max(0.0, mission_time_ - now), now - localization_->time());
     if (explain_ != nullptr) {
-        *explain_ << "{\"time\": " << fixed(localization_->time(), 3) << ", \"robot\": [" << fixed(robot.x, 4) << ", "
+        *explain_ << "{\"time\": " << fixed(now, 3) << ", \"robot\": [" << fixed(robot.x, 4) << ", "
                   << fixed(robot.y, 4) << ", " << fixed(robot.yaw, 5) << "], \"decision\": " << rule_->explainJson(ranked_)
                   << "}\n";
     }
@@ -917,6 +920,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"usable_share\": " << fixed(s.usable_share, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
           << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
+          << ", \"side_share\": " << fixed(s.side_share, 3) << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
           << ", \"loop_time\": " << fixed(s.loop_time, 2)
@@ -1014,7 +1018,8 @@ std::string HelixPolicy::describeJson() const {
           << "\", \"tolerance\": " << fixed(r.tolerance, 4) << ", \"q_xy\": " << fixed(r.q_xy, 8)
           << ", \"q_psi\": " << fixed(r.q_psi, 8) << ", \"max_deviation\": " << fixed(r.max_deviation, 4)
           << ", \"trace_factor\": " << fixed(r.trace_factor, 4)
-          << ", \"priority\": " << fixed(r.priority, 4) << ", \"refine\": " << r.refine
+          << ", \"priority\": " << fixed(r.priority, 4) << ", \"max_views\": " << r.max_views
+          << ", \"judged\": " << r.judged
           << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
@@ -1031,6 +1036,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"own_loops\": " << (r.own_loops ? "true" : "false")
+          << ", \"side_view\": " << (r.side_view ? "true" : "false")
           << ", \"whole_map\": " << (r.whole_map ? "true" : "false")
           << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)

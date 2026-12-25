@@ -154,6 +154,16 @@ long HelixSurfaceGrid::locate(int x, int y, int z) const {
     return (static_cast<long>(z) * dims_.y() + y) * dims_.x() + x;
 }
 
+int32_t HelixSurfaceGrid::placeAt(int x, int y, int band, int side) {
+    const auto pack = [](int v, int bits) { return static_cast<uint64_t>(v + (1 << (bits - 1))) & ((1ULL << bits) - 1); };
+    const uint64_t key = (pack(x, 24) << 34) | (pack(y, 24) << 10) | (pack(band, 8) << 2) | static_cast<uint64_t>(side);
+    const auto entry = place_index_.emplace(key, static_cast<int32_t>(places_.size()));
+    if (entry.second) {
+        places_.emplace_back();
+    }
+    return entry.first->second;
+}
+
 void HelixSurfaceGrid::grow(const Eigen::Vector3i& low, const Eigen::Vector3i& high) {
     Eigen::Vector3i new_low = low;
     Eigen::Vector3i new_high = high;
@@ -247,15 +257,23 @@ int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double path_lengt
         return added;
     }
     grow(low, high);
+    const auto placeOf = [&](double v) { return static_cast<int>(std::floor(v / config_.place)); };
+    std::vector<std::array<int, 4>> shown;
     for (const HelixSurfel* s : vertical) {
-        const long at = locate(static_cast<int>(std::floor(s->position.x() * inverse)),
-                               static_cast<int>(std::floor(s->position.y() * inverse)),
-                               static_cast<int>(std::floor(s->position.z() * inverse)));
-        int32_t& slot = grid_[static_cast<std::size_t>(at)]
-                             [static_cast<std::size_t>(quadrantOf(s->normal.x(), s->normal.y()))];
+        const int side = quadrantOf(s->normal.x(), s->normal.y());
+        shown.push_back({{placeOf(s->position.x()), placeOf(s->position.y()),
+                          static_cast<int>(std::floor(s->position.z())), side}});
+        const Eigen::Vector3i cell_index(static_cast<int>(std::floor(s->position.x() * inverse)),
+                                         static_cast<int>(std::floor(s->position.y() * inverse)),
+                                         static_cast<int>(std::floor(s->position.z() * inverse)));
+        const long at = locate(cell_index.x(), cell_index.y(), cell_index.z());
+        int32_t& slot = grid_[static_cast<std::size_t>(at)][static_cast<std::size_t>(side)];
         if (slot < 0) {
             slot = static_cast<int32_t>(cells_.size());
             cells_.emplace_back();
+            const Eigen::Vector3d middle = (cell_index.cast<double>().array() + 0.5) * config_.cell;
+            cells_.back().place = placeAt(placeOf(middle.x()), placeOf(middle.y()),
+                                          static_cast<int>(std::floor(middle.z())), side);
         }
         Cell& cell = cells_[static_cast<std::size_t>(slot)];
         cell.normal += s->normal;
@@ -264,6 +282,18 @@ int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double path_lengt
         ++cell.count;
         if (cell.seen.empty() || cell.seen.back() != index) {
             cell.seen.push_back(index);
+        }
+    }
+    std::sort(shown.begin(), shown.end());
+    shown.erase(std::unique(shown.begin(), shown.end()), shown.end());
+    for (const std::array<int, 4>& s : shown) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                std::vector<int>& by = places_[static_cast<std::size_t>(placeAt(s[0] + dx, s[1] + dy, s[2], s[3]))];
+                if (by.empty() || by.back() != index) {
+                    by.push_back(index);
+                }
+            }
         }
     }
     return added;
@@ -351,21 +381,21 @@ void HelixSurfaceGrid::predictView(const HelixPlanarPose& pose, double z, double
     if (out.ends.size() < rays_.size() / 20) {
         return;
     }
-    count_.assign(static_cast<std::size_t>(size()), 0);
-    touched_.clear();
+    out.count.assign(static_cast<std::size_t>(size()), 0);
+    out.touched.clear();
     for (const int32_t c : out.ends) {
-        for (const int k : cells_[static_cast<std::size_t>(c)].seen) {
+        for (const int k : places_[static_cast<std::size_t>(cells_[static_cast<std::size_t>(c)].place)]) {
             if (k > newest) {
                 break;
             }
-            if (count_[static_cast<std::size_t>(k)]++ == 0) {
-                touched_.push_back(k);
+            if (out.count[static_cast<std::size_t>(k)]++ == 0) {
+                out.touched.push_back(k);
             }
         }
     }
     const double total = static_cast<double>(out.ends.size());
-    for (const int k : touched_) {
-        const double share = count_[static_cast<std::size_t>(k)] / total;
+    for (const int k : out.touched) {
+        const double share = out.count[static_cast<std::size_t>(k)] / total;
         if (share >= min_overlap) {
             out.overlaps.push_back({k, share});
         }
@@ -376,14 +406,16 @@ void HelixSurfaceGrid::predictView(const HelixPlanarPose& pose, double z, double
               });
 }
 
-Eigen::Matrix3d HelixSurfaceGrid::normalMatrix(const HelixPredictedView& view, int keyframe) const {
+Eigen::Matrix3d HelixSurfaceGrid::normalMatrix(const HelixPredictedView& view, int keyframe, int first,
+                                               int last) const {
     Eigen::Matrix3d h = Eigen::Matrix3d::Zero();
     const HelixPlanarPose& from = keyframes_[static_cast<std::size_t>(keyframe)].pose;
     const double c = std::cos(from.yaw);
     const double s = std::sin(from.yaw);
     for (const int32_t e : view.ends) {
         const Cell& cell = cells_[static_cast<std::size_t>(e)];
-        if (!std::binary_search(cell.seen.begin(), cell.seen.end(), keyframe)) {
+        const auto by = std::lower_bound(cell.seen.begin(), cell.seen.end(), first);
+        if (by == cell.seen.end() || *by > last) {
             continue;
         }
         const Eigen::Vector3d n = cell.normal.cast<double>().normalized();

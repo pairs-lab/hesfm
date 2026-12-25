@@ -76,6 +76,10 @@ struct HelixSurfaceGridConfig {
     int rays_h = 24;
     int rays_v = 10;
     double min_horizontal_normal = 0.35;  ///< only these surfaces register a view
+    /// [m] An old keyframe shows a surface again when it saw one with the same
+    /// side in this cell or in one next to it, and in the same metre of height:
+    /// the measure by which the back end picks the old places it tries.
+    double place = 0.4;
 };
 
 /// What a camera would show of the known vertical surfaces.
@@ -87,6 +91,7 @@ struct HelixPredictedView {
     HelixPlanarPose pose;
     std::vector<int32_t> ends;      ///< cells the rays end on, one entry per ray
     std::vector<Overlap> overlaps;  ///< largest share first
+    std::vector<int> count, touched;  ///< scratch
 };
 
 class HelixSurfaceGrid {
@@ -123,8 +128,8 @@ public:
 
     /// Normal matrix of a registration of the view (pose `to`) in the frame of
     /// a keyframe (pose `from`), for one surfel per ray that ends on a surface
-    /// the keyframe has seen.
-    Eigen::Matrix3d normalMatrix(const HelixPredictedView& view, int keyframe) const;
+    /// that one of the keyframes first .. last (its submap) has seen.
+    Eigen::Matrix3d normalMatrix(const HelixPredictedView& view, int keyframe, int first, int last) const;
 
     const HelixSurfaceGridConfig& config() const { return config_; }
 
@@ -142,12 +147,15 @@ private:
         Eigen::Vector3f position = Eigen::Vector3f::Zero();  ///< sum
         float precision = 0.0F;                              ///< sum of 1 / sigma^2
         int count = 0;
+        int32_t place = -1;     ///< index into places_
         std::vector<int> seen;  ///< keyframes, ascending
     };
 
     /// Index of a grid cell, growing the grid when `grow`; -1 outside.
     long locate(int x, int y, int z) const;
     void grow(const Eigen::Vector3i& low, const Eigen::Vector3i& high);
+    /// The keyframes that show this place, an empty list when it is new.
+    int32_t placeAt(int x, int y, int band, int side);
 
     HelixSurfaceGridConfig config_;
     std::vector<Eigen::Vector3f> rays_;  ///< body frame, yaw 0
@@ -159,8 +167,8 @@ private:
     Eigen::Vector3i low_ = Eigen::Vector3i::Zero();
     Eigen::Vector3i dims_ = Eigen::Vector3i::Zero();
     std::vector<std::array<int32_t, 4>> grid_;
-    mutable std::vector<int> count_;    ///< scratch of predictView
-    mutable std::vector<int> touched_;
+    std::unordered_map<uint64_t, int32_t> place_index_;
+    std::vector<std::vector<int>> places_;  ///< keyframes, ascending
 };
 
 // =============================================================================
