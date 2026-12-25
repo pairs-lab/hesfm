@@ -229,9 +229,14 @@ constexpr double kNoTimeLimit = std::numeric_limits<double>::infinity();
 /// has frames too and no extra frame is taken at the goal. A time budget
 /// cuts the motion at the share of it that fits. The last entry of
 /// MotionPlan::frames is where the robot stops (observe = false).
+///
+/// With frames in time and a `glance_time` >= 0 the yaw turns evenly to
+/// `glance_yaw`, which it reaches after `glance_time` seconds, and evenly to
+/// the goal yaw over the rest. Both turns count for the clock.
 MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
                       double goal_yaw, double max_length, const ExecutorConfig& config,
-                      double max_time = kNoTimeLimit, double start_time = 0.0);
+                      double max_time = kNoTimeLimit, double start_time = 0.0,
+                      double glance_time = -1.0, double glance_yaw = 0.0);
 
 /// One frame after turning `turn` radians in place; cut by `max_time` as a
 /// pure turn of planMotion(). With frames in time: the frames of that turn.

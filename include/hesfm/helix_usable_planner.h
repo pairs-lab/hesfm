@@ -16,19 +16,20 @@
  *
  * When? Every loop delays the rest of the mission, and a later loop serves
  * more surface at once. But it brings back less of it, because the poses
- * halfway between two loops stay uncertain, and the way back gets longer.
- * helix_loop_schedule.h gives the least loss of usable surface over the time
- * left, for the state after each motion. The loops after the motion either do
- * later what can be done now, or lead back to where the motion ended and
- * restore the certainty that it gave. The motion with the least total loss is
- * flown,
+ * halfway between two loops stay uncertain. And its price changes, because an
+ * old place may lie next to the path or far behind the robot. So the planner
+ * notes at every decision what a loop would cost, and takes the prices of
+ * later loops to be drawn from those. helix_loop_schedule.h gives the least
+ * expected loss of usable surface over the time left, for the state after each
+ * motion. The loops after the motion either do later what can be done now, or
+ * restore the certainty that the motion gave. The motion with the least total
+ * loss is flown,
  *     score = -(delay x surface still to come + loss) / time left,
  * where the delay is the time that the new surface of the motion does not pay
  * for at the best rate of the explorer's goals. So without drift the explorer's
  * own choice remains. Nothing is weighted: the surface per unit of the
- * explorer's gain, the new surface that revisits show on their way, the detours,
- * the noise of a step and how often a promised loop comes true at a place are
- * measured during the mission.
+ * explorer's gain, the prices of the loops, the noise of a step and how often a
+ * promised loop comes true at a place are measured during the mission.
  *
  * The other rules of HelixGoalRule are baselines. They see the same motions
  * with the same goals after them, the same predicted loops with the same
@@ -49,6 +50,7 @@
 #include <Eigen/Core>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -143,8 +145,11 @@ struct HelixUsablePlannerConfig {
     bool rerank = true;              ///< false: the explorer's own order among its goals
     bool path_loops = true;          ///< loops of the frames on the way
     bool side_view = true;           ///< a revisit is credited with the new surface it shows
+    bool glance = true;              ///< on the way to an explorer goal the camera may turn to an old place
+    bool glance_all = false;         ///< the same for the other rules, which were published without it
     bool learn_success = true;       ///< false: every promised loop counts as sure
-    bool way_back = true;            ///< the price of a later loop grows with the way back
+    bool offers = true;              ///< later loops cost what they did so far, drawn again at every decision;
+                                     ///< false: what the one at hand costs
     bool restore = true;             ///< later loops can restore what this motion gives
     bool steady_rate = true;         ///< surface to come from the mean rate of the last motions
     bool own_loops = true;           ///< later surface is as accurate as that of the mission so far,
@@ -167,11 +172,15 @@ struct HelixMotionGoal {
     HelixPlanarPose pose;
     double gain = 0.0;     ///< the explorer's gain, its own unit (a revisit: 0)
     int source = -1;       ///< index in the explorer's list
+    /// A look at an old place on the way: the camera points to `glance_yaw`
+    /// this many seconds after the start, then turns to the goal. Negative: none.
+    double glance_time = -1.0;
+    double glance_yaw = 0.0;
 
     // ---- filled by rank() ----
     double length = 0.0;   ///< [m]
     double time = 0.0;     ///< [s]
-    double value_new = 0.0;  ///< expected usable new surface [units]
+    double value_new = 0.0;  ///< expected usable new surface [units]; with a follower: what both show more than that one
     double value_old = 0.0;  ///< expected change of the usable old surface [units]
     double usable_loops = 0.0;  ///< usable old surface if the loops come true [units]
     int next = -1;           ///< the explorer goal that follows a revisit
@@ -182,6 +191,7 @@ struct HelixMotionGoal {
     double delay = 0.0;      ///< [s] that the new surface does not pay for
     double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
     double score = 0.0;    ///< of the rule
+    double sure = 1.0;     ///< probability that new surface seen at the end is usable
     int loops = 0;         ///< predicted loop closures
     int places = 0;        ///< old places they are with
     double success = 1.0;  ///< probability that at least one place closes a loop
@@ -201,17 +211,20 @@ struct HelixUsablePlannerStats {
     int explorer_goals = 0;
     int revisit_views = 0;        ///< goals evaluated with all their frames
     int revisit_goals = 0;        ///< of these, with a loop that brings something
+    int glance_views = 0;         ///< looks at an old place on the way to an explorer goal
+    int glance_goals = 0;         ///< of these, with a loop that brings something
     double usable_share = 0.0;    ///< expected usable share of the surface now
     double head_deviation = 0.0;  ///< [m]
     double kappa = 0.0;           ///< [units of surface per unit of gain]
     double gain_rate = 0.0;       ///< best gain per second of the explorer's goals
     double trace_drop = 0.0;      ///< largest of the revisit goals
-    double loop_time = 0.0;       ///< [s] that later loops cost, 0 when there is none to be had
+    double loop_offer = 0.0;      ///< [s] what a loop costs now, 0 when there is none to be had
+    double loop_time = 0.0;       ///< [s] the same, mean of the mission so far
+    double loop_limit = 0.0;      ///< [s] the most that it may cost now
     double loop_share = 0.0;      ///< usable share of the surface after it
-    double loop_due = 0.0;        ///< [s] until the next loop, best schedule from now
+    double loop_due = 0.0;        ///< [s] until the next loop, expected
     double loop_spacing = 0.0;    ///< [s] and from this loop to the one after it
     double success = 1.0;         ///< share of the promised loops that came true so far
-    double side_share = 0.0;      ///< new surface that a revisit shows, share of the best rate
     double step_share = 1.0;      ///< variance of a step after the matches / of its odometry
     bool due = false;             ///< the rule wants to look back, if there is a loop to be had
     double ms_covariance = 0.0;
@@ -222,6 +235,9 @@ struct HelixUsablePlannerStats {
 
 class HelixUsablePlanner {
 public:
+    /// Gain of these camera poses together, as the explorer counts it.
+    using FramesGain = std::function<double(const std::vector<HelixPlanarPose>&)>;
+
     explicit HelixUsablePlanner(const HelixUsablePlannerConfig& config = HelixUsablePlannerConfig());
 
     /// A new keyframe, in the order of the back end. `pose` is its pose in the
@@ -239,22 +255,26 @@ public:
     /// Rank the explorer's goals and the revisit goals, best first. `views`
     /// are the poses a revisit may use (known free, reachable or not).
     /// `time_left` [s] until the mission ends, 0 when nobody knows (then as
-    /// long as it has lasted). `since` [s] after the newest keyframe.
+    /// long as it has lasted). `since` [s] after the newest keyframe. Without
+    /// `gain` a revisit counts as showing nothing new, and there are no glances.
     std::vector<HelixMotionGoal> rank(const HelixLocalizer& backend, const HelixOccupancy& occupancy,
                                       const HelixPlanarPose& robot, double z,
                                       const std::vector<HelixMotionGoal>& explorer,
                                       const std::vector<HelixMotionGoal>& views,
                                       HelixUsablePlannerStats* stats = nullptr,
-                                      double time_left = 0.0, double since = 0.0);
+                                      double time_left = 0.0, double since = 0.0,
+                                      const FramesGain& gain = nullptr);
 
     /// Time of a motion [s].
     double motionTime(double length, double turn) const;
     /// The frames of a motion along a path that starts `since` seconds after
     /// the last one, and the share of the motion done at each. The executor
-    /// spreads the motion evenly over its whole time.
+    /// spreads the motion evenly over its whole time. With a `glance_time` >= 0
+    /// the camera first turns to `glance_yaw`, then to `yaw_to`.
     std::vector<HelixPlanarPose> motionFrames(const std::vector<Eigen::Vector2d>& path, double yaw_from,
                                               double yaw_to, double since = 0.0,
-                                              std::vector<double>* shares = nullptr) const;
+                                              std::vector<double>* shares = nullptr,
+                                              double glance_time = -1.0, double glance_yaw = 0.0) const;
 
     /// Loops the back end is expected to find in a frame at `pose`, `path`
     /// metres into the mission (as inside rank(); for checks).
@@ -308,41 +328,48 @@ private:
     /// New surface per unit of the explorer's gain [units].
     double surfacePerGain() const { return kappa_gain_ > 0.0 ? kappa() : kappa_surface_; }
     /// New surface that a motion is expected to show [units].
-    double newSurface(const HelixMotionGoal& goal) const {
-        return goal.source >= 0 ? surfacePerGain() * goal.gain : sideShare() * rate_ * goal.time;
-    }
-    /// New surface per second of a revisit, share of the best rate of the
-    /// explorer. The start value counts like one revisit. With a follower it
-    /// counts only for the time that the way round takes longer: on the way
-    /// the explorer's goal shows the same.
-    double sideShare() const { return config_.side_view ? side_sum_ / side_count_ : 0.0; }
+    double newSurface(const HelixMotionGoal& goal) const { return surfacePerGain() * goal.gain; }
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
         HelixPlanarPose pose;
         double surface = 0.0;  ///< new surface it shows [units]
-        double time = 0.0;     ///< [s] straight from the robot
+        double alone = 0.0;    ///< gain of its frames, straight from the robot
         HelixFreePaths paths;
     };
     /// Give a revisit the follower that delays the exploration least, or
     /// (greedy) the one with the best value per second of both.
     void follow(HelixMotionGoal& goal, const std::vector<Follower>& followers) const;
+    /// The motion to `goal` with a look aside: at every frame of it, in eight
+    /// directions.
+    std::vector<HelixMotionGoal> glancesOf(const HelixMotionGoal& goal, const HelixPlanarPose& robot,
+                                           double since) const;
+    /// Count the new surface that the frames of a revisit (with the way to its
+    /// follower) or of a glance show more, or less, than the explorer goal alone.
+    void credit(HelixMotionGoal& goal, const std::vector<Follower>& followers, double since,
+                const FramesGain& gain) const;
+    /// Covariance at `to` of a robot that is at `from` with `covariance` and gets
+    /// there in `time` seconds over `length` metres. It drifts as much as it did
+    /// in the same time of the mission so far.
+    Eigen::Matrix3d drifted(const Eigen::Matrix3d& covariance, const HelixPlanarPose& from,
+                            const HelixPlanarPose& to, double time, double length) const;
     /// The covariance `head` of a revisit goal, carried on to its follower.
-    Eigen::Matrix3d carry(const HelixMotionGoal& goal, const Eigen::Matrix3d& head) const;
+    Eigen::Matrix3d carry(const HelixMotionGoal& goal, const Eigen::Matrix3d& head) const {
+        return goal.next < 0 ? head : drifted(head, goal.pose, goal.pose_next, goal.time_next, goal.length_next);
+    }
     /// PARETO: the loop costs least before the next goal of the explorer, not
     /// between two later ones of a tour through the followers or at its end.
     bool nextOnTour(const HelixMotionGoal& goal, const std::vector<Follower>& followers) const;
 
-    /// A loop closure some time from now: like one that is to be had now.
+    /// What a loop closure some time from now does: like one that is to be had now.
     struct LaterLoop {
-        double success = 1.0;
         double gain = 0.0;      ///< old surface it would bring back now [units]
-        double delay = 0.0;     ///< [s] what it costs from `from`
-        double length = 0.0;    ///< [m] the way to it from `from`
-        Eigen::Vector2d from = Eigen::Vector2d::Zero();
-        Eigen::Vector2d place = Eigen::Vector2d::Zero();
         Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the robot after it
     };
+    /// Note what a loop closure costs now, among the motions of both lists.
+    void noteOffer(const std::vector<HelixMotionGoal>& goals, const std::vector<HelixMotionGoal>& others);
+    /// The prices for the schedule.
+    std::vector<HelixLoopSchedule::Offer> laterOffers() const;
     /// Covariance of a step of this length [m] to a new frame, matched with the one before it.
     Eigen::Matrix3d stepCovariance(const HelixLocalizerConfig& rules, double length) const;
     /// Fill ahead_ from the mission so far, for the time that is left.
@@ -353,11 +380,9 @@ private:
     /// Old surface that is usable after `loop`, made `later` seconds from now [units].
     double usableAfter(const LaterLoop& loop, double later) const;
     /// Schedule of a robot that has just closed a loop which left it with the
-    /// covariance `head`: every later loop leads back to this place.
+    /// covariance `head`: every later loop does so again.
     HelixLoopSchedule scheduleFrom(double yaw, const Eigen::Matrix3d& head) const;
-    /// A stop with a quarter turn, the least that a loop costs [s].
-    double stopTime() const { return motionTime(0.0, 0.5 * M_PI); }
-    /// Input of the schedule for a robot at `at` with this covariance and
+    /// State of the schedule for a robot at `at` with this covariance and
     /// `usable_then` units of the old surface usable, `later` seconds from now.
     HelixLoopSchedule::State stateAt(const HelixPlanarPose& at, const Eigen::Matrix3d& covariance,
                                      double usable_then, double later, const LaterLoop& loop) const;
@@ -387,12 +412,13 @@ private:
     double kappa_surface_ = 0.0;
     double kappa_gain_ = 0.0;
     int new_surface_ = 0;          ///< since the last settle()
-    double side_sum_ = 0.25;       ///< see sideShare()
-    double side_count_ = 1.0;
     HelixMotionGoal flown_;
     bool flown_open_ = false;      ///< flown_ is not settled yet
     std::size_t loops_seen_ = 0;   ///< records of the back end settled so far
     int looked_back_ = 0;          ///< keyframes there were after the last revisit
+    /// Price of a loop closure at every decision so far [s] (infinity: none to
+    /// be had) and the share of the surface that was out of tolerance then.
+    std::vector<std::pair<double, double>> offers_;
     /// Per keyframe: motions that promised a loop with its place, and those
     /// that kept it. The same over all places of the mission.
     std::vector<int> tried_;
@@ -416,6 +442,7 @@ private:
     HelixLookAhead ahead_;
     std::vector<double> fade_;     ///< after 0, later_step_, 2 later_step_, ... [s]
     LaterLoop later_;              ///< the loops after the motion that is judged
+    std::vector<HelixLoopSchedule::Offer> later_offers_;  ///< and what they cost
     HelixLoopSchedule::State now_;
     HelixLoopSchedule::Best plan_;  ///< from now_
     std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion

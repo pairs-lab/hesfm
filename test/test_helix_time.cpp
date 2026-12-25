@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "hesfm/helix_usable_planner.h"
 #include "helix_sim/baselines.h"
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
@@ -1678,6 +1679,56 @@ TEST(HelixTimeFrames, AMoveHasAFrameAtEveryTickOfTheClock) {
     EXPECT_NEAR(m.length, 4.0, 1e-12);
     EXPECT_NEAR(m.turn, pi / 2.0, 1e-12);
     EXPECT_EQ(m.cut, MotionCut::NONE);
+}
+
+TEST(HelixTimeFrames, TheCameraLooksAsideOnTheWay) {
+    const ExecutorConfig c = timedConfig();
+    const RobotPose from;
+    const std::vector<Eigen::Vector2d> path = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(3.0, 0.0),
+                                               Eigen::Vector2d(3.0, 3.0)};
+    const double far = std::numeric_limits<double>::infinity();
+    // To yaw 2.5 after 2.75 s, then 3.0 rad back to yaw -0.5.
+    const double duration = 2.0 + 6.0 / 2.0 + (2.5 + 3.0) / 2.0;  // 7.75 s
+    const auto yawAt = [&](double tau) {
+        return tau <= 2.75 ? 2.5 * tau / 2.75 : 2.5 - 3.0 * (tau - 2.75) / (duration - 2.75);
+    };
+    const MotionPlan m = planMotion(from, path, -0.5, far, c, kNoTimeLimit, 10.25, 2.75, 2.5);
+    EXPECT_NEAR(m.duration, duration, 1e-12);
+    EXPECT_NEAR(m.turn, 5.5, 1e-12);
+    EXPECT_NEAR(m.length, 6.0, 1e-12);
+    ASSERT_EQ(m.frames.size(), 9u);  // 0.75, 1.75, ..., 7.75 s and where the robot stops
+    for (int i = 0; i < 8; ++i) {
+        const double tau = 0.75 + i;
+        EXPECT_TRUE(m.frames[i].observe);
+        EXPECT_NEAR(m.frames[i].time, tau, 1e-9);
+        EXPECT_NEAR(m.frames[i].arc, 6.0 * tau / duration, 1e-9);
+        EXPECT_NEAR(wrapAngle(m.frames[i].yaw - yawAt(tau)), 0.0, 1e-9) << i;
+    }
+    EXPECT_NEAR(m.frames[2].yaw, 2.5, 1e-9);  // a frame just when it looks there
+    EXPECT_NEAR(m.frames.back().yaw, -0.5, 1e-12);
+    // The budget ends during the second turn, and during the first.
+    const MotionPlan late = planMotion(from, path, -0.5, far, c, 4.0, 10.25, 2.75, 2.5);
+    EXPECT_NEAR(late.turn, 2.5 + 3.0 * 1.25 / 5.0, 1e-9);
+    EXPECT_NEAR(late.frames.back().yaw, yawAt(4.0), 1e-9);
+    const MotionPlan early = planMotion(from, path, -0.5, far, c, 1.1, 10.25, 2.75, 2.5);
+    EXPECT_NEAR(early.turn, 2.5 * 1.1 / 2.75, 1e-9);
+    EXPECT_NEAR(early.length, 6.0 * 1.1 / duration, 1e-9);
+    // The planner counts with the frames that the executor takes.
+    hesfm::HelixUsablePlannerConfig rule;
+    rule.overhead = 2.0;
+    rule.speed = 2.0;
+    rule.yaw_rate = 2.0;
+    const hesfm::HelixUsablePlanner planner(rule);
+    for (const double glance : {2.75, -1.0}) {
+        const MotionPlan flown = planMotion(from, path, -0.5, far, c, kNoTimeLimit, 10.25, glance, 2.5);
+        const std::vector<hesfm::HelixPlanarPose> frames = planner.motionFrames(path, 0.0, -0.5, 0.25, nullptr, glance, 2.5);
+        ASSERT_EQ(frames.size() + 1, flown.frames.size());
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            EXPECT_NEAR(frames[i].x, flown.frames[i].x, 1e-9);
+            EXPECT_NEAR(frames[i].y, flown.frames[i].y, 1e-9);
+            EXPECT_NEAR(wrapAngle(frames[i].yaw - flown.frames[i].yaw), 0.0, 1e-9);
+        }
+    }
 }
 
 TEST(HelixTimeFrames, ATurnOnTheSpotHasFramesAndTheBudgetCutsItsShare) {

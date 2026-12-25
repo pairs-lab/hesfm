@@ -579,6 +579,13 @@ public:
     /// second of motion with rate_utility.
     double rankScore(const HelixCandidate& candidate) const;
 
+    /// Gain of these camera poses together, counted as the frames of a move
+    /// are in the second pass of the lattice (without the bonus for places
+    /// not visited yet).
+    double framesGain(const HelixMapView& map, const HelixOccupancy* occ,
+                      const std::vector<Eigen::Isometry3d>& poses,
+                      const HelixFreeMask* free_mask = nullptr) const;
+
     /// Centres of the regions of unknown space that the frames of the move
     /// robot -> viewpoint look into (the input of the unknown-space memory).
     std::vector<Eigen::Vector3d> unknownPointsOf(const HelixMapView& map,

@@ -1,6 +1,6 @@
 /**
  * @file helix_loop_schedule.cpp
- * @brief When is the next loop closure due?
+ * @brief When is the next loop closure due, and what may it cost?
  * @author Anonymous Authors
  * @date 2026
  */
@@ -46,7 +46,6 @@ void HelixLoopSchedule::set(const Input& input) {
     State fresh;
     fresh.sure = input_.fresh;
     fresh.kept = input_.kept;
-    fresh.price = input_.price;
     const std::size_t n = static_cast<std::size_t>(
         std::max(std::ceil(input_.time_left / input_.step - 1e-9), 1.0));
     // Entry by entry; infinity keeps an entry from using the ones after it.
@@ -57,48 +56,86 @@ void HelixLoopSchedule::set(const Input& input) {
     }
 }
 
-HelixLoopSchedule::Best HelixLoopSchedule::best(const State& state, double left,
-                                                std::vector<std::pair<double, double>>* curve) const {
-    Best out;
-    out.loss = std::numeric_limits<double>::infinity();
+void HelixLoopSchedule::walk(const State& state, double left, std::vector<Decision>& out) const {
+    out.clear();
     const double start = std::min(std::max(left, 0.0), input_.time_left);
-    const std::vector<double>& price = state.price.empty() ? input_.price : state.price;
-    double t = start;          // time left
-    double total = 0.0;        // loss so far
-    double lost = state.lost;  // surface out of tolerance
+    Decision at;
+    at.left = start;
+    at.lost = state.lost;
     double seen = state.recent;
-    for (bool more = true; more;) {
-        more = t > 1e-9;
-        // The next loop now; at the end of the mission this is none at all.
-        const double x = start - t;
-        const double loop = std::min(price.empty() ? 0.0 : entry(price, x / input_.step), t);
-        const double then = t - loop;
-        const double kept = state.kept.empty() ? 1.0 : entry(state.kept, x / input_.step - 1.0);
-        const double stays = (state.stays.empty() ? 0.0 : entry(state.stays, x / input_.step)) + seen * (1.0 - kept);
-        double with_loop = total + lost * loop + delayLoss(loop, t, state.behind) + stays * then;
-        if (then > 1e-9) {
-            // The table is for an exploration that is not late, with a lower rate.
-            // Compared at two thirds of the time: the mean, weighted with the time left.
-            const double centre = 2.0 / 3.0 * then;
-            with_loop += entry(loss_, then / input_.step) * rateAt(centre + loop + state.behind) / rateAt(centre);
+    for (;;) {
+        const double x = (start - at.left) / input_.step;
+        const double kept = state.kept.empty() ? 1.0 : entry(state.kept, x - 1.0);
+        at.stays = (state.stays.empty() ? 0.0 : entry(state.stays, x)) + seen * (1.0 - kept);
+        out.push_back(at);
+        if (at.left <= 1e-9) {
+            return;
         }
-        if (curve != nullptr) {
-            curve->emplace_back(x, with_loop);
+        const double next = input_.step * std::max(std::ceil(at.left / input_.step - 1.0 - 1e-9), 0.0);
+        const double dt = at.left - next;
+        const double fresh = surfaceLeft(at.left + state.behind) - surfaceLeft(next + state.behind);
+        const double sure = state.sure.empty() ? 1.0 : entry(state.sure, x + 0.5 * dt / input_.step - 0.5);
+        at.total += dt * (at.lost + 0.5 * fresh * (1.0 - sure));
+        at.lost += fresh * (1.0 - sure);
+        seen += fresh;
+        at.left = next;
+    }
+}
+
+double HelixLoopSchedule::withLoop(const Decision& at, double price, double behind) const {
+    const double loop = std::min(price, at.left);
+    const double then = at.left - loop;
+    double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * then;
+    if (then > 1e-9) {
+        // The table is for an exploration that is not late, with a lower rate.
+        // Compared at two thirds of the time: the mean, weighted with the time left.
+        const double centre = 2.0 / 3.0 * then;
+        loss += entry(loss_, then / input_.step) * rateAt(centre + loop + behind) / rateAt(centre);
+    }
+    return loss;
+}
+
+HelixLoopSchedule::Best HelixLoopSchedule::best(const State& state, double left) const {
+    static thread_local std::vector<Decision> path;
+    walk(state, left, path);
+    // Backwards from the end, where no loop is any use.
+    Best out;
+    out.loss = path.back().total;
+    out.when = path.front().left;
+    for (std::size_t i = path.size() - 1; i-- > 0;) {
+        Best now = out;
+        for (const Offer& offer : input_.offers) {
+            const double loss = withLoop(path[i], offer.price, state.behind);
+            if (loss < out.loss) {
+                now.loss += offer.chance * (loss - out.loss);
+                now.when += offer.chance * (path.front().left - path[i].left - out.when);
+            }
         }
-        if (with_loop < out.loss) {
-            out.loss = with_loop;
-            out.when = x;
+        out = now;
+    }
+    return out;
+}
+
+std::vector<std::pair<double, double>> HelixLoopSchedule::limits(const State& state, double left) const {
+    std::vector<Decision> path;
+    walk(state, left, path);
+    std::vector<std::pair<double, double>> out(path.size() - 1);
+    double later = path.back().total;
+    for (std::size_t i = path.size() - 1; i-- > 0;) {
+        // The price at which taking the loop and going on are worth the same.
+        double low = 0.0, high = path[i].left;
+        if (withLoop(path[i], 0.0, state.behind) < later) {
+            for (int k = 0; k < 30; ++k) {
+                const double middle = 0.5 * (low + high);
+                (withLoop(path[i], middle, state.behind) < later ? low : high) = middle;
+            }
         }
-        if (more) {
-            const double next = input_.step * std::max(std::ceil(t / input_.step - 1.0 - 1e-9), 0.0);
-            const double dt = t - next;
-            const double fresh = surfaceLeft(t + state.behind) - surfaceLeft(next + state.behind);
-            const double sure = state.sure.empty() ? 1.0 : entry(state.sure, (x + 0.5 * dt) / input_.step - 0.5);
-            total += dt * (lost + 0.5 * fresh * (1.0 - sure));
-            lost += fresh * (1.0 - sure);
-            seen += fresh;
-            t = next;
+        out[i] = {path.front().left - path[i].left, low};
+        double now = later;
+        for (const Offer& offer : input_.offers) {
+            now += offer.chance * std::min(withLoop(path[i], offer.price, state.behind) - later, 0.0);
         }
+        later = now;
     }
     return out;
 }

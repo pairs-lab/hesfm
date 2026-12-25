@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <random>
+#include <set>
 #include <vector>
 
 using namespace hesfm;
@@ -391,15 +393,15 @@ TEST(FreePaths, GoAroundAWall) {
     EXPECT_FALSE(std::isfinite(paths.distance(Eigen::Vector2d(1.0, 9.0))));
 }
 
-TEST(LoopSchedule, LeastLossOfAllSchedules) {
-    // Every subset of the steps of the mission as loops, flown second by
-    // second, against the dynamic program.
+TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
+    // Every choice at every decision of a mission, for every offer that may
+    // come, against the dynamic program.
     HelixLoopSchedule::Input in;
-    in.time_left = 60.0;
+    in.time_left = 50.0;
     in.rate = 3.0;
     in.step = 5.0;
     HelixLoopSchedule::State now;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 10; ++i) {
         in.fresh.push_back(0.95 * std::exp(-0.03 * (i + 0.5) * in.step));
         in.kept.push_back(0.97 - 0.004 * (i + 1) * in.step);
         now.sure.push_back(0.8 * in.fresh.back());
@@ -408,86 +410,80 @@ TEST(LoopSchedule, LeastLossOfAllSchedules) {
     }
     now.lost = 17.0;
     now.recent = 4.0;
-    for (const int setting : {0, 1, 2, 3}) {
-        const double decline = setting % 2 == 1 ? 1.0 : 0.0;
-        const bool farther = setting >= 2;
-        in.decline = decline;
-        // One price for all loops, or a longer way back after 15 s of exploring.
-        in.price = farther ? std::vector<double>{5.0, 5.0, 5.0, 10.0} : std::vector<double>{5.0};
-        now.price = farther ? std::vector<double>{10.0, 5.0, 10.0} : std::vector<double>();
-        const auto stepsOf = [&](bool first, int since) {
-            const std::vector<double>& price = first && farther ? now.price : in.price;
-            return static_cast<int>(std::lround(price[std::min(static_cast<std::size_t>(since), price.size() - 1)] / 5.0));
-        };
-        HelixLoopSchedule schedule;
-        schedule.set(in);
-        EXPECT_NEAR(schedule.surfaceLeft(60.0), in.rate * 60.0 * (1.0 - 0.5 * decline), 1e-9);
-        // A stop costs more the longer it is, up to the end of the mission.
-        for (double delay = 5.0; delay < 90.0; delay += 5.0) {
-            EXPECT_GE(schedule.delayLoss(delay, 40.0), schedule.delayLoss(delay - 5.0, 40.0));
-        }
-        // New surface after e seconds of exploring, and its integral.
-        const auto surface = [&](double e) { return in.rate * (e - 0.5 * decline * e * e / 60.0); };
-        const auto area = [&](double e) { return in.rate * (0.5 * e * e - decline * e * e * e / 360.0); };
-        // Usable surface x time that is missing against a flight without drift.
-        const auto lossOf = [&](int loops) {
-            double e = 0.0, total = area(60.0), lost = now.lost, open = now.recent, good = 0.0;
-            int since = 0;
-            bool first = true;
-            for (int k = 0; k < 12; ++k) {
-                if ((loops >> k) & 1) {
-                    const int steps = std::min(stepsOf(first, since), 12 - k);
-                    total -= 5.0 * steps * (surface(e) - lost);
-                    k += steps - 1;
-                    const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
-                    good += open * (1.0 - kept) + (first ? now.stays[static_cast<std::size_t>(since)] : 0.0);
-                    lost = good;
-                    open = 0.0;
-                    since = 0;
-                    first = false;
-                    continue;
-                }
-                const double fresh = surface(e + 5.0) - surface(e);
-                const double gone = fresh * (1.0 - (first ? now.sure : in.fresh)[static_cast<std::size_t>(since)]);
-                total -= area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * gone);
-                e += 5.0;
-                lost += gone;
-                open += fresh;
-                ++since;
+    using Offers = std::vector<HelixLoopSchedule::Offer>;
+    double same = 0.0;
+    for (const Offers& offers : {Offers{{5.0, 1.0}}, Offers{{5.0, 0.3}, {10.0, 0.5}}, Offers{{0.0, 0.4}, {5.0, 0.2}, {10.0, 0.4}}, Offers()}) {
+        for (const double decline : {0.0, 1.0}) {
+            in.decline = decline;
+            in.offers = offers;
+            HelixLoopSchedule schedule;
+            schedule.set(in);
+            EXPECT_NEAR(schedule.surfaceLeft(50.0), in.rate * 50.0 * (1.0 - 0.5 * decline), 1e-9);
+            // A stop costs more the longer it is, up to the end of the mission.
+            for (double delay = 5.0; delay < 90.0; delay += 5.0) {
+                EXPECT_GE(schedule.delayLoss(delay, 40.0), schedule.delayLoss(delay - 5.0, 40.0));
             }
-            return total;
-        };
-        double least = 1e18;
-        int best = 0;
-        for (int loops = 0; loops < (1 << 12); ++loops) {
-            const double loss = lossOf(loops);
-            if (loss < least) {
-                least = loss;
-                best = loops;
+            // New surface after e seconds of exploring, and its integral.
+            const auto surface = [&](double e) { return in.rate * (e - 0.5 * decline * e * e / 50.0); };
+            const auto area = [&](double e) { return in.rate * (0.5 * e * e - decline * e * e * e / 300.0); };
+            // Most usable surface x time from step k on, `since` steps after the
+            // last loop and after e seconds of exploring.
+            std::function<double(int, int, bool, double, double, double, double)> most =
+                [&](int k, int since, bool first, double e, double lost, double open, double gone) {
+                    if (k == 10) {
+                        return 0.0;
+                    }
+                    const std::size_t i = static_cast<std::size_t>(since);
+                    const double fresh = surface(e + 5.0) - surface(e);
+                    const double out = fresh * (1.0 - (first ? now.sure : in.fresh)[i]);
+                    const double on = area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * out) +
+                                      most(k + 1, since + 1, first, e + 5.0, lost + out, open + fresh, gone);
+                    double value = on;
+                    for (const HelixLoopSchedule::Offer& o : offers) {
+                        if (o.price <= 0.0 && since == 0 && !first) {
+                            continue;  // a second loop at the same place
+                        }
+                        const int steps = std::min(static_cast<int>(std::lround(o.price / 5.0)), 10 - k);
+                        const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
+                        const double stay = gone + open * (1.0 - kept) + (first ? now.stays[i] : 0.0);
+                        value += o.chance * std::max(5.0 * steps * (surface(e) - lost) +
+                                                         most(k + steps, 0, false, e, stay, 0.0, stay) - on, 0.0);
+                    }
+                    return value;
+                };
+            const double least = area(50.0) - most(0, 0, true, 0.0, now.lost, now.recent, 0.0);
+            // With a constant rate the program is exact, a falling one is followed closely.
+            const HelixLoopSchedule::Best best = schedule.best(now, 50.0);
+            EXPECT_NEAR(best.loss, least, (decline > 0.0 ? 0.03 : 1e-9) * least) << offers.size() << " " << decline;
+            // The limit is the price at which the loop and waiting are worth the same.
+            const std::vector<std::pair<double, double>> limits = schedule.limits(now, 50.0);
+            ASSERT_EQ(limits.size(), 10U);
+            EXPECT_GT(limits.front().second, 0.0);
+            EXPECT_LT(limits.back().second, 5.0);
+            if (decline == 0.0 && offers.size() == 1) {
+                same = limits.front().second;
+            } else if (decline == 0.0 && offers.size() == 3) {
+                EXPECT_LT(limits.front().second, same);  // same mean, but a cheap one may come
+            }
+            if (offers.empty()) {
+                EXPECT_EQ(best.when, 50.0);
             }
         }
-        // The schedule of the program, loop by loop.
-        HelixLoopSchedule::State after;
-        after.sure = in.fresh;
-        after.kept = in.kept;
-        const HelixLoopSchedule::Best next = schedule.best(now, 60.0);
-        int flown = 0;
-        double left = 60.0 - next.when;
-        int since = static_cast<int>(std::lround(next.when / 5.0));
-        bool first = true;
-        while (left > 1e-9) {
-            flown |= 1 << static_cast<int>(std::lround((60.0 - left) / 5.0));
-            left -= 5.0 * stepsOf(first, since);
-            first = false;
-            const double wait = left > 1e-9 ? schedule.best(after, left).when : 0.0;
-            since = static_cast<int>(std::lround(wait / 5.0));
-            left -= wait;
-        }
-        EXPECT_GT(best, 0);
-        // With a constant rate the program is exact; a falling one is followed closely,
-        // less so the more time the loops take in all.
-        EXPECT_NEAR(next.loss, least, (decline > 0.0 ? (farther ? 0.035 : 0.025) : 1e-9) * least);
-        EXPECT_NEAR(lossOf(flown), least, (decline > 0.0 ? 0.005 : 1e-9) * least) << flown << " " << best;
+    }
+    // Loops that repair everything, early in a long mission: just after one
+    // only a free one is worth it, later one that costs more and more.
+    in.decline = 0.0;
+    in.time_left = 1500.0;
+    in.kept.clear();
+    in.offers = {{2.0, 0.3}, {8.0, 0.7}};
+    HelixLoopSchedule schedule;
+    schedule.set(in);
+    HelixLoopSchedule::State after;
+    after.sure = in.fresh;
+    const std::vector<std::pair<double, double>> limits = schedule.limits(after, 1500.0);
+    EXPECT_NEAR(limits.front().second, 0.0, 1e-6);
+    for (int i = 1; i < 10; ++i) {
+        EXPECT_GT(limits[static_cast<std::size_t>(i)].second, limits[static_cast<std::size_t>(i - 1)].second);
     }
 }
 
@@ -497,7 +493,7 @@ TEST(LoopSchedule, SquareRootLaw) {
         in.time_left = time_left;
         in.rate = 1.0;
         in.decline = 0.0;
-        in.price = {loop_time};
+        in.offers = {{loop_time, 1.0}};
         in.step = 2.0;
         in.fresh = {1.0 - lost_share};
         for (double x = in.step; per_second * x < 1.0 && x <= time_left; x += in.step) {
@@ -761,6 +757,34 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     choose(HelixGoalRule::USABLE, 0.25, wide, 200.0);
     EXPECT_GT(late.loop_spacing, 0.0);
     EXPECT_GT(wide.loop_spacing, late.loop_spacing);
+    // Every decision adds what a loop costs then. Later loops are drawn from all
+    // of them, or cost what the one at hand does.
+    for (const bool offers : {true, false}) {
+        HelixUsablePlannerConfig config;
+        config.tolerance = 0.1;
+        config.q_xy = 2e-3;
+        config.q_psi = 1e-5;
+        config.offers = offers;
+        HelixUsablePlanner planner(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            planner.addKeyframe(poses[k], static_cast<double>(k), seen[k]);
+        }
+        HelixUsablePlannerStats far, near;
+        planner.rank(backend, map, poses.back(), z, {ahead}, views, &far, 200.0);
+        ASSERT_EQ(planner.schedule().input().offers.size(), 1U);
+        EXPECT_NEAR(planner.schedule().input().offers[0].price, far.loop_offer, 1e-9);
+        EXPECT_NEAR(planner.schedule().input().offers[0].chance, 1.0, 1e-9);
+        planner.rank(backend, map, HelixPlanarPose(8.0, 0.0, 0.0), z, {ahead}, views, &near, 200.0);  // if it stood here
+        EXPECT_LT(near.loop_offer, far.loop_offer - 2.0);
+        double chance = 0.0;
+        for (const HelixLoopSchedule::Offer& o : planner.schedule().input().offers) {
+            chance += o.chance;
+        }
+        EXPECT_NEAR(chance, 1.0, 1e-9);
+        EXPECT_EQ(planner.schedule().input().offers.size(), offers ? 2U : 1U);
+        EXPECT_NEAR(near.loop_time, offers ? 0.5 * (near.loop_offer + far.loop_offer) : near.loop_offer, 0.3);
+        EXPECT_GT(far.loop_limit, 0.0);
+    }
     // Without drift the explorer's own order remains.
     {
         HelixLocalizer exact(rules);
@@ -943,36 +967,96 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         }
         EXPECT_EQ(order, (std::vector<int>{1, 0, 2}));
     }
-    // New surface that revisits show on their way shortens their delay, and a
-    // step is as accurate as the back end makes it.
+    // New surface that a revisit shows shortens its delay, as the explorer
+    // counts it: here every metre with a frame that looks to the left.
+    {
+        const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
+            std::set<int> rooms;
+            for (const HelixPlanarPose& f : frames) {
+                if (std::sin(f.yaw) > 0.8) {
+                    rooms.insert(static_cast<int>(std::floor(f.x)));
+                }
+            }
+            return 0.004 * static_cast<double>(rooms.size());
+        };
+        std::vector<HelixMotionGoal> lists[2];
+        HelixUsablePlannerConfig config = base;
+        config.judged = 1000;
+        config.glance = false;
+        for (const bool counted : {false, true}) {
+            HelixUsablePlanner planner = start(config);
+            lists[counted ? 1 : 0] = planner.rank(backend, map, poses.back(), z, {ahead}, views, nullptr, 0.0, 0.0,
+                                                  counted ? HelixUsablePlanner::FramesGain(gain) : nullptr);
+        }
+        const HelixUsablePlanner planner(config);
+        ASSERT_EQ(lists[0].size(), lists[1].size());
+        const auto own = std::find_if(lists[0].begin(), lists[0].end(), [](const HelixMotionGoal& g) { return g.source == 0; });
+        ASSERT_TRUE(own != lists[0].end());
+        int credited = 0;
+        for (const HelixMotionGoal& g : lists[1]) {
+            const auto plain = std::find_if(lists[0].begin(), lists[0].end(), [&](const HelixMotionGoal& o) {
+                return o.source == g.source && o.pose.x == g.pose.x && o.pose.yaw == g.pose.yaw;
+            });
+            ASSERT_TRUE(plain != lists[0].end());
+            if (g.source >= 0) {
+                EXPECT_EQ(g.delay, plain->delay);
+                continue;
+            }
+            ASSERT_EQ(g.next, 0);
+            EXPECT_NEAR(plain->delay, g.time + g.time_next - own->time, 1e-9);
+            // With the way on to the explorer's goal; that goal alone shows no room.
+            std::vector<HelixPlanarPose> frames = g.frames;
+            for (const HelixPlanarPose& f : planner.motionFrames({Eigen::Vector2d(g.pose.x, g.pose.y), Eigen::Vector2d(23.0, 0.0)},
+                                                                 g.pose.yaw, 0.0, std::fmod(g.time, 1.0))) {
+                frames.push_back(f);
+            }
+            EXPECT_NEAR(plain->delay - g.delay, gain(frames) / ahead.gain * own->time, 1e-6);
+            credited += gain(frames) > 0.0 ? 1 : 0;
+        }
+        EXPECT_GT(credited, 5);
+    }
+    // On the way to a goal the camera turns to the end wall, which only the
+    // first keyframe saw: cheaper than a stop, as good as one from there.
+    {
+        HelixMotionGoal there = ahead;
+        there.pose = HelixPlanarPose(1.0, 0.0, 0.0);
+        there.gain = 0.5;
+        const auto gain = [](const std::vector<HelixPlanarPose>& frames) { return frames.empty() ? 0.0 : 0.5; };
+        for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD}) {
+            HelixUsablePlannerConfig config = base;
+            config.rule = rule;
+            HelixUsablePlanner planner = start(config);
+            planner.noteFlown(there);
+            HelixUsablePlannerStats st;
+            const std::vector<HelixMotionGoal> ranked =
+                planner.rank(backend, map, poses.back(), z, {there}, views, &st, 200.0, 0.0, gain);
+            const HelixMotionGoal& g = ranked.front();
+            EXPECT_EQ(st.glance_goals > 0, rule == HelixGoalRule::USABLE);  // the other rules stay as published
+            if (rule != HelixGoalRule::USABLE) {
+                continue;
+            }
+            EXPECT_EQ(g.source, 0);
+            ASSERT_GE(g.glance_time, 0.0);
+            EXPECT_LT(std::cos(g.glance_yaw), -0.5);  // the end wall is behind the robot, in view from a little aside too
+            EXPECT_NEAR(g.time, planner.motionTime(21.0, 2.0 * std::fabs(g.glance_yaw)), 1e-6);
+            EXPECT_NEAR(g.gain, there.gain, 1e-12);
+            EXPECT_NE(std::find(g.loop_keyframes.begin(), g.loop_keyframes.end(), 0), g.loop_keyframes.end());
+            const auto look = std::find_if(g.frames.begin(), g.frames.end(), [&](const HelixPlanarPose& f) {
+                return std::fabs(helixWrapAngle(f.yaw - g.glance_yaw)) < 1e-6;
+            });
+            ASSERT_TRUE(look != g.frames.end());
+            EXPECT_LT(look->x, 4.0);  // the end wall is within the range of the camera
+            const auto stop = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& r) { return r.source < 0; });
+            ASSERT_TRUE(stop != ranked.end());
+            EXPECT_LT(g.delay + 1.5, stop->delay);
+        }
+    }
+    // A step is as accurate as the back end makes it.
     {
         HelixUsablePlanner planner = start(base);
         HelixUsablePlannerStats st;
-        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
-        const HelixMotionGoal& first = ranked.front();
-        ASSERT_LT(first.source, 0);
-        const auto own = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source == 0; });
-        ASSERT_TRUE(own != ranked.end());
-        EXPECT_DOUBLE_EQ(st.side_share, 0.25);
-        EXPECT_NEAR(first.delay, 0.75 * first.time + first.time_next - own->time, 1e-9);
-        EXPECT_NEAR(st.step_share, 1.0, 1e-6);
-        // On the way to the goal the surface is the goal's: the stop costs time.
-        HelixUsablePlanner same = start(base);
-        int on_the_way = 0;
-        for (const HelixMotionGoal& g : same.rank(backend, map, poses.back(), z, {behind}, views)) {
-            on_the_way += g.source < 0 && g.next == 0 && g.delay < 2.0 * base.overhead ? 1 : 0;
-            EXPECT_TRUE(g.source >= 0 || g.next < 0 || g.delay >= 0.75 * base.overhead - 1e-9) << g.delay;
-        }
-        EXPECT_GT(on_the_way, 0);
-        const double rate = static_cast<double>(planner.surface().units()) / planner.surface().size() * ahead.gain / own->time;
-        planner.noteFlown(first);
-        HelixSurfelList few;
-        addWall(poses.back(), Eigen::Vector2d(22.0, 5.0), Eigen::Vector2d(22.3, 5.0), few);
-        const int added = planner.addKeyframe(poses.back(), 21.0, few);
-        ASSERT_GT(added, 0);
         planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
-        EXPECT_NEAR(st.side_share, 0.5 * (0.25 + std::min(added / (rate * first.time), 1.0)), 1e-9);
-
+        EXPECT_NEAR(st.step_share, 1.0, 1e-6);
         HelixLocalizerConfig matched = rules;
         matched.sequential = true;
         HelixLocalizer with(matched);
@@ -984,6 +1068,19 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         other.rank(with, map, poses.back(), z, {ahead}, views, &st);
         EXPECT_GT(st.step_share, 0.2);
         EXPECT_LT(st.step_share, 0.9);
+    }
+    // Between loops the pose drifts as much as in the same time of the mission
+    // so far, here one step a second, and not by the metre of this motion.
+    {
+        HelixUsablePlanner planner = start(base);
+        const std::vector<HelixMotionGoal> ranked =
+            planner.rank(backend, map, poses.back(), z, {ahead}, {}, nullptr, 200.0);
+        ASSERT_EQ(ranked.size(), 1U);
+        ASSERT_EQ(ranked[0].loops, 0);
+        EXPECT_NEAR(ranked[0].length, 1.0, 0.2);
+        EXPECT_GT(ranked[0].time, 2.4);
+        const Eigen::Matrix3d now = planner.accuracy().marginal(planner.accuracy().size() - 1);
+        EXPECT_NEAR(ranked[0].head(2, 2) - now(2, 2), 1e-5 * ranked[0].time, 2e-6);
     }
     // A predicted loop has the errors of the submap, as in the back end.
     {

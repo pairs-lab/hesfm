@@ -618,10 +618,12 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "q_psi") config.q_psi = number;
         else if (key == "path_loops") config.path_loops = number != 0.0;
         else if (key == "side_view") config.side_view = number != 0.0;
+        else if (key == "glance") config.glance = number != 0.0;
+        else if (key == "glance_all") config.glance_all = number != 0.0;
         else if (key == "learn_success") config.learn_success = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
-        else if (key == "way_back") config.way_back = number != 0.0;
+        else if (key == "offers") config.offers = number != 0.0;
         else if (key == "restore") config.restore = number != 0.0;
         else if (key == "steady_rate") config.steady_rate = number != 0.0;
         else if (key == "own_loops") config.own_loops = number != 0.0;
@@ -728,12 +730,15 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
     if (config_.method.entropy_signal) {
         const hesfm::HelixMapView view = entropySignalView(*input.map);
         candidates_ = planner_.plan(view, occupancy, robot, landmarks, input.sim_time, &stats_);
+        if (rule_ != nullptr && occupancy != nullptr) {
+            applyGoalRule(input, view, *occupancy);
+        }
     } else {
         candidates_ =
             planner_.plan(*input.map, occupancy, robot, landmarks, input.sim_time, &stats_);
-    }
-    if (rule_ != nullptr && occupancy != nullptr) {
-        applyGoalRule(input, *occupancy);
+        if (rule_ != nullptr && occupancy != nullptr) {
+            applyGoalRule(input, *input.map, *occupancy);
+        }
     }
 
     goals.reserve(candidates_.size());
@@ -745,6 +750,10 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
         g.yaw = yawOf(c.pose);
         g.type = helixGoalTypeName(c.type);
         g.score = c.score;
+        if (rule_ != nullptr && goals.size() < ranked_.size()) {
+            g.glance_time = ranked_[goals.size()].glance_time;
+            g.glance_yaw = ranked_[goals.size()].glance_yaw;
+        }
         goals.push_back(g);
     }
 
@@ -781,7 +790,8 @@ void HelixPolicy::setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
     planner_ = hesfm::HelixPlanner(config_.planner);
 }
 
-void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) {
+void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapView& map,
+                                const hesfm::HelixOccupancy& occupancy) {
     using hesfm::HelixMotionGoal;
     const std::vector<LocalizationLayer::Keyframe>& keyframes = localization_->keyframes();
     if (estimated_ != nullptr && estimated_->builds() != builds_) {
@@ -820,8 +830,20 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccu
     }
     const hesfm::HelixPlanarPose robot(input.pose.x, input.pose.y, input.pose.yaw);
     const double now = input.sim_time;
+    hesfm::HelixFreeMask mask;
+    mask.build(map, occupancy);
+    const auto posesOf = [&](const std::vector<hesfm::HelixPlanarPose>& frames) {
+        std::vector<Eigen::Isometry3d> poses;
+        for (const hesfm::HelixPlanarPose& f : frames) {
+            poses.push_back(makeBodyPose(f.x, f.y, input.pose.z, f.yaw));
+        }
+        return poses;
+    };
     ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views, &rule_stats_,
-                          std::max(0.0, mission_time_ - now), now - localization_->time());
+                          std::max(0.0, mission_time_ - now), now - localization_->time(),
+                          [&](const std::vector<hesfm::HelixPlanarPose>& frames) {
+                              return planner_.framesGain(map, &occupancy, posesOf(frames), mask.empty() ? nullptr : &mask);
+                          });
     if (explain_ != nullptr) {
         *explain_ << "{\"time\": " << fixed(now, 3) << ", \"robot\": [" << fixed(robot.x, 4) << ", "
                   << fixed(robot.y, 4) << ", " << fixed(robot.yaw, 5) << "], \"decision\": " << rule_->explainJson(ranked_)
@@ -832,6 +854,9 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccu
     for (const HelixMotionGoal& g : ranked_) {
         if (g.source >= 0) {
             goals.push_back(candidates_[static_cast<std::size_t>(g.source)]);
+            if (g.glance_time >= 0.0) {
+                goals.back().path_poses = posesOf(g.frames);
+            }
         } else {
             hesfm::HelixCandidate c;
             c.pose = makeBodyPose(g.pose.x, g.pose.y, input.pose.z, g.pose.yaw);
@@ -840,9 +865,7 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccu
             c.lattice = true;
             c.terms.total = g.gain;
             c.terms.time = g.time;
-            for (const hesfm::HelixPlanarPose& f : g.frames) {
-                c.path_poses.push_back(makeBodyPose(f.x, f.y, input.pose.z, f.yaw));
-            }
+            c.path_poses = posesOf(g.frames);
             goals.push_back(std::move(c));
         }
         goals.back().score = g.score;
@@ -856,6 +879,7 @@ void HelixPolicy::onCycle(const CycleFeedback& feedback) {
         const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
         rule_->noteFlown(g);
         revisits_ += g.source < 0 ? 1 : 0;
+        glances_ += g.glance_time >= 0.0 ? 1 : 0;
         revisit_time_ += g.source < 0 ? g.time : 0.0;
     }
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
@@ -920,9 +944,12 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"usable_share\": " << fixed(s.usable_share, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
           << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
-          << ", \"side_share\": " << fixed(s.side_share, 3) << ", \"step_share\": " << fixed(s.step_share, 3)
+          << ", \"glance_views\": " << s.glance_views << ", \"glance_goals\": " << s.glance_goals
+          << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
+          << ", \"loop_offer\": " << fixed(s.loop_offer, 2)
+          << ", \"loop_limit\": " << fixed(s.loop_limit, 2)
           << ", \"loop_time\": " << fixed(s.loop_time, 2)
           << ", \"loop_share\": " << fixed(s.loop_share, 4)
           << ", \"loop_due\": " << fixed(s.loop_due, 1)
@@ -933,6 +960,7 @@ std::string HelixPolicy::cycleJson() const {
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
             const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
             o << "{\"revisit\": " << (g.source < 0 ? "true" : "false")
+              << ", \"glance\": " << (g.glance_time >= 0.0 ? "true" : "false")
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
               << ", \"loops\": " << g.loops << ", \"places\": " << g.places
@@ -1032,11 +1060,13 @@ std::string HelixPolicy::describeJson() const {
           << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
-          << ", \"way_back\": " << (r.way_back ? "true" : "false")
+          << ", \"offers\": " << (r.offers ? "true" : "false")
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"own_loops\": " << (r.own_loops ? "true" : "false")
           << ", \"side_view\": " << (r.side_view ? "true" : "false")
+          << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")
+          << ", \"glances\": " << glances_
           << ", \"whole_map\": " << (r.whole_map ? "true" : "false")
           << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)

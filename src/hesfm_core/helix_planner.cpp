@@ -1179,6 +1179,23 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
 // Viewpoint lattice
 // =============================================================================
 
+double HelixPlanner::framesGain(const HelixMapView& map, const HelixOccupancy* occ,
+                                const std::vector<Eigen::Isometry3d>& poses,
+                                const HelixFreeMask* free_mask) const {
+    std::vector<HelixUtility::RayStats> frames;
+    frames.reserve(poses.size());
+    for (const Eigen::Isometry3d& pose : poses) {
+        frames.push_back(utility_.castRays(map, pose, occ, free_mask));
+    }
+    double unknown = 0.0;
+    const double ig =
+        frames.empty() ? 0.0
+                       : utility_.informationGain(frames, map, unknown_.enabled() ? &unknown_ : nullptr, &unknown, nullptr,
+                                                  search_prior_.enabled() ? &search_prior_ : nullptr);
+    return utility_.config().weights.w_ig * ((config_.enable_p4 ? unknown : 0.0) +
+                                             (config_.enable_p3 ? config_.lattice_hit_weight * (ig - unknown) : 0.0));
+}
+
 std::vector<Eigen::Vector3d> HelixPlanner::unknownPointsOf(const HelixMapView& map,
                                                            const HelixOccupancy* occ,
                                                            const Eigen::Isometry3d& robot_pose,

@@ -217,6 +217,11 @@ struct Goal {
     /// the goal yaw at the end), then plan again, as FUEL's far-goal rule.
     /// Infinity (the default): the whole path.
     double max_path = std::numeric_limits<double>::infinity();
+    /// A look aside on the way: the camera points to `glance_yaw` this many
+    /// seconds after the start and only then turns to the goal yaw. Frames in
+    /// time only; negative (the default) for none.
+    double glance_time = -1.0;
+    double glance_yaw = 0.0;
 };
 
 /// Everything a policy may look at. No ground truth is reachable from here.

@@ -291,11 +291,16 @@ MotionPlan noMotion(double max_time) {
 /// signed turn `dyaw_full`; `end` metres of the path are flown.
 MotionPlan timedMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
                        double end, double dyaw, bool path_cut, bool exact_goal, double goal_yaw,
-                       const ExecutorConfig& config, double max_time, double start_time) {
+                       const ExecutorConfig& config, double max_time, double start_time,
+                       double glance_time = -1.0, double glance_yaw = 0.0) {
     MotionPlan plan;
     plan.truncated = path_cut;
     plan.cut = path_cut ? MotionCut::PATH : MotionCut::NONE;
-    const double full_duration = stepDuration(end, std::fabs(dyaw), config);
+    // First turn, up to the look aside, and second turn, on to the final yaw.
+    const bool glance = glance_time >= 0.0;
+    const double there = glance ? wrapAngle(glance_yaw - from.yaw) : dyaw;
+    const double back = glance ? wrapAngle(from.yaw + dyaw - glance_yaw) : 0.0;
+    const double full_duration = stepDuration(end, std::fabs(there) + std::fabs(back), config);
     const double moving = full_duration - config.plan_time;
     // Share of the motion done at step time tau.
     const auto shareAt = [&](double tau) {
@@ -304,6 +309,10 @@ MotionPlan timedMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>
         }
         return std::min(std::max((tau - config.plan_time) / moving, 0.0), 1.0);
     };
+    const double aside = glance ? shareAt(glance_time) : 1.0;
+    // Shares of the two turns that are done with this share of the motion.
+    const auto firstTurn = [&](double share) { return share < aside ? share / aside : 1.0; };
+    const auto secondTurn = [&](double share) { return share > aside ? (share - aside) / (1.0 - aside) : 0.0; };
     double duration = full_duration;
     double done = 1.0;
     if (max_time < full_duration - kTimeEps) {
@@ -319,7 +328,7 @@ MotionPlan timedMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>
         f.x = p.x();
         f.y = p.y();
         f.arc = share * end;
-        f.yaw = wrapAngle(from.yaw + share * dyaw);
+        f.yaw = wrapAngle(from.yaw + firstTurn(share) * there + secondTurn(share) * back);
         return f;
     };
     // Ticks of the mission clock inside (start_time, start_time + duration].
@@ -345,7 +354,7 @@ MotionPlan timedMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>
     }
     plan.frames.push_back(last);
     plan.length = done * end;
-    plan.turn = done * std::fabs(dyaw);
+    plan.turn = firstTurn(done) * std::fabs(there) + secondTurn(done) * std::fabs(back);
     plan.duration = duration;
     return plan;
 }
@@ -354,7 +363,7 @@ MotionPlan timedMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>
 
 MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>& waypoints,
                       double goal_yaw, double max_length, const ExecutorConfig& config,
-                      double max_time, double start_time) {
+                      double max_time, double start_time, double glance_time, double glance_yaw) {
     if (config.frame_period > 0.0) {
         const double full = pathLength(waypoints);
         const double dyaw = wrapAngle(goal_yaw - from.yaw);
@@ -367,7 +376,7 @@ MotionPlan planMotion(const RobotPose& from, const std::vector<Eigen::Vector2d>&
             path_cut = true;
         }
         return timedMotion(from, waypoints, end, turn, path_cut, true, goal_yaw, config, max_time,
-                           start_time);
+                           start_time, glance_time, glance_yaw);
     }
     // Spent before the robot moves.
     const double before = config.plan_time + config.goal_overhead;
@@ -883,7 +892,7 @@ ExecutorStats Executor::run(const RobotPose& start) {
             const std::vector<Eigen::Vector2d> way =
                 capped ? pathPrefix(sel.path.waypoints, sel.goal.max_path) : sel.path.waypoints;
             motion = planMotion(from, way, sel.goal.yaw, input.remaining_path, config_, max_time,
-                                sim_time);
+                                sim_time, sel.goal.glance_time, sel.goal.glance_yaw);
             if (link_ != nullptr) {
                 flight_failed = !fly(pathLength(way) > kArcEps ? "path" : "turn", from, way,
                                      wrapAngle(sel.goal.yaw - pose.yaw), max_time, motion);

@@ -183,7 +183,8 @@ public:
 
 private:
     /// Replace candidates_ by the ranking of the goal rule.
-    void applyGoalRule(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy);
+    void applyGoalRule(const PolicyInput& input, const hesfm::HelixMapView& map,
+                       const hesfm::HelixOccupancy& occupancy);
 
     HelixPolicyConfig config_;
     hesfm::HelixPlanner planner_;
@@ -198,6 +199,7 @@ private:
     hesfm::HelixUsablePlannerStats rule_stats_;
     std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_
     int revisits_ = 0;                            ///< executed goals of the revisit search
+    int glances_ = 0;                             ///< and those that look at an old place on the way
     double revisit_time_ = 0.0;                   ///< [s] predicted time of those
 
     // ---- last planning step ----
