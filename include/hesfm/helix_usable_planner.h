@@ -21,8 +21,8 @@
  *     score = new surface - rate time - expected loss / exploring time left,
  * where rate is the best new surface per second of the explorer's goals, so
  * without drift the explorer's own choice remains. Nothing is weighted: the
- * surface per unit of the explorer's gain, the detours and the share of the
- * promised loops that come true are measured during the mission.
+ * surface per unit of the explorer's gain, the detours and how often a promised
+ * loop comes true at a place are measured during the mission.
  *
  * The other rules of HelixGoalRule are baselines: they see the same motions,
  * the same predicted covariances and the same back end, and differ only in
@@ -125,7 +125,7 @@ struct HelixUsablePlannerConfig {
     bool schedule = true;            ///< false: greedy, usable surface per second of the motion
     bool detour = true;              ///< a revisit is ranked with the goal that follows it
     bool path_loops = true;          ///< loops of the frames on the way
-    bool learn_success = true;       ///< value x share of the loops that came true here
+    bool learn_success = true;       ///< false: every promised loop counts as sure
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
@@ -157,7 +157,8 @@ struct HelixMotionGoal {
     double loss = 0.0;       ///< expected loss of usable map after the motion [units]
     double score = 0.0;    ///< of the rule
     int loops = 0;         ///< predicted loop closures
-    double success = 1.0;  ///< expected share of them that comes true
+    int places = 0;        ///< old places they are with
+    double success = 1.0;  ///< probability that at least one place closes a loop
     double deviation = 0.0;  ///< [m] largest planar deviation of the last pose
     double head_drop = 0.0;  ///< trace of the covariance of the last pose: now minus after
     double trace_drop = 0.0; ///< the same summed over all keyframes, by the loops
@@ -241,7 +242,8 @@ public:
 private:
     /// What came of the motion of noteFlown().
     void settle(const HelixLocalizer& backend);
-    /// Expected share of the loops with keyframe `index` that come true.
+    /// Probability that a motion which promises a loop with the place of
+    /// keyframe `index` gets one there.
     double successOf(int index) const {
         const std::size_t k = static_cast<std::size_t>(index);
         return config_.learn_success ? (won_[k] + success_) / (tried_[k] + 1.0) : 1.0;

@@ -695,7 +695,7 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     const HelixPlanarPose& end = goal.frames.back();
     double sure = sureOf(end, head);
     goal.head = goal.head_loops = head;
-    goal.loops = 0;
+    goal.loops = goal.places = 0;
     goal.success = 1.0;
     goal.value_old = 0.0;
     goal.usable_loops = usable_now_;
@@ -706,12 +706,21 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
         goal.loops = prediction_.loops;
     }
     if (goal.loops > 0) {
-        double success = 0.0;
+        // The loops with one place come true or fail together, and one place
+        // is enough to bring back most of what is lost.
+        std::vector<double> places;
+        double none = 1.0;
         for (const HelixPredictedLoop& l : loops) {
             goal.loop_keyframes.push_back(l.keyframe);
-            success += successOf(l.keyframe);
+            const double at = surface_.pathLength(l.keyframe);
+            if (std::none_of(places.begin(), places.end(),
+                             [&](double p) { return std::fabs(p - at) <= rules.submap_path; })) {
+                places.push_back(at);
+                none *= 1.0 - successOf(l.keyframe);
+            }
         }
-        goal.success = success / static_cast<double>(loops.size());
+        goal.places = static_cast<int>(places.size());
+        goal.success = 1.0 - none;
         goal.usable_loops = usable(prediction_.marginals);
         goal.value_old = goal.success * (goal.usable_loops - usable_now_);
         sure += goal.success * (sureOf(end, prediction_.head) - sure);

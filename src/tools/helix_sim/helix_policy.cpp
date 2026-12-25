@@ -917,7 +917,8 @@ std::string HelixPolicy::cycleJson() const {
             o << "{\"revisit\": " << (g.source < 0 ? "true" : "false")
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
-              << ", \"loops\": " << g.loops << ", \"success\": " << fixed(g.success, 3)
+              << ", \"loops\": " << g.loops << ", \"places\": " << g.places
+              << ", \"success\": " << fixed(g.success, 3)
               << ", \"value_new\": " << fixed(g.value_new, 2)
               << ", \"value_old\": " << fixed(g.value_old, 2)
               << ", \"value_next\": " << fixed(g.value_next, 2)

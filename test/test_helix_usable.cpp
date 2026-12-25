@@ -548,6 +548,36 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         EXPECT_EQ(order[0].size(), 4U);
         EXPECT_EQ(order[0].front(), order[1].front());
     }
+    // A promise that was not kept makes the same places less likely, and one
+    // place out of several is enough.
+    {
+        HelixUsablePlannerConfig config;
+        config.q_xy = 2e-3;
+        config.q_psi = 1e-5;
+        config.refine = 1000;  // keep every revisit in the list
+        HelixUsablePlanner planner(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            planner.addKeyframe(poses[k], static_cast<double>(k), seen[k]);
+        }
+        const HelixMotionGoal first = planner.rank(backend, map, poses.back(), z, {ahead}, views).front();
+        ASSERT_LT(first.source, 0);
+        ASSERT_GT(first.places, 0);
+        EXPECT_GE(first.loops, first.places);
+        EXPECT_DOUBLE_EQ(first.success, 1.0);
+        planner.noteFlown(first);  // but the back end got no loop
+        const double all = 4.0 / (first.places + 4.0);
+        const double expected = 1.0 - std::pow(1.0 - 0.5 * all, first.places);
+        bool again = false;
+        for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, {ahead}, views)) {
+            if (g.source < 0 && g.pose.x == first.pose.x && g.pose.yaw == first.pose.yaw) {
+                again = true;
+                EXPECT_EQ(g.places, first.places);
+                EXPECT_NEAR(g.success, expected, 1e-9);
+                EXPECT_NEAR(g.value_old, expected * first.value_old, 1e-6 * first.value_old);
+            }
+        }
+        EXPECT_TRUE(again);
+    }
     // A predicted loop has the errors of the submap, as in the back end.
     {
         HelixLocalizerConfig sharp = rules;
