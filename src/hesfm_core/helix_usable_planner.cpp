@@ -24,6 +24,8 @@ namespace hesfm {
 namespace {
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
+/// Puts a motion behind all others and keeps the order among such motions.
+constexpr double kBehind = 1e9;
 
 using Clock = std::chrono::steady_clock;
 
@@ -48,8 +50,8 @@ double logDet(const Eigen::Matrix3d& c) {
 }  // namespace
 
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule) {
-    for (const HelixGoalRule r : {HelixGoalRule::PASSIVE, HelixGoalRule::USABLE,
-                                  HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE,
+    for (const HelixGoalRule r : {HelixGoalRule::PASSIVE, HelixGoalRule::USABLE, HelixGoalRule::TIMER,
+                                  HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE,
                                   HelixGoalRule::PARETO}) {
         if (name == helixGoalRuleName(r)) {
             rule = r;
@@ -65,6 +67,10 @@ const char* helixGoalRuleName(HelixGoalRule rule) {
             return "passive";
         case HelixGoalRule::USABLE:
             return "usable";
+        case HelixGoalRule::TIMER:
+            return "timer";
+        case HelixGoalRule::DETOUR:
+            return "detour";
         case HelixGoalRule::THRESHOLD:
             return "threshold";
         case HelixGoalRule::TRACE:
@@ -283,7 +289,7 @@ std::vector<Eigen::Vector2d> HelixFreePaths::path(const Eigen::Vector2d& to) con
 
 HelixUsablePlanner::HelixUsablePlanner(const HelixUsablePlannerConfig& config)
     : config_(config), surface_(config.surface), table_(config.tolerance) {
-    config_.schedule = config_.schedule && config_.interval <= 0.0;
+    config_.schedule = config_.schedule || config_.rule != HelixGoalRule::USABLE;
 }
 
 int HelixUsablePlanner::addKeyframe(const HelixPlanarPose& pose, double path_length,
@@ -785,43 +791,74 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     goal.delay = goal.time - (rate_ > 0.0 ? surface / rate_ : 0.0);
 }
 
-void HelixUsablePlanner::score(HelixMotionGoal& g, double best_gain_rate) const {
-    const double time = std::max(g.time, 1e-6);
+bool HelixUsablePlanner::due() const {
+    const bool explored = flown_.source >= 0;  // at most one loop between two goals of the explorer
     switch (config_.rule) {
         case HelixGoalRule::PASSIVE:
-            g.score = g.source >= 0 ? g.gain / time : -kInfinity;
-            break;
+            return false;
         case HelixGoalRule::USABLE:
-            if (config_.interval > 0.0 && g.source >= 0) {
-                g.score = g.gain / time - (due_ ? 1e6 : 0.0);
-                break;
-            }
-            // Greedy; the schedule needs the whole list, see judge().
-            g.score = (g.value_new + config_.loop_weight * g.value_old + g.value_next) / (time + g.time_next);
-            break;
+            return true;
+        case HelixGoalRule::TIMER:
+            return explored && (surface_.size() - looked_back_) * config_.frame_period >= config_.interval;
         case HelixGoalRule::THRESHOLD:
-            // Uncertain: the loops, by their reduction per second; else the
-            // explorer. The other kind stays in the list behind them.
-            if (head_deviation_ > config_.max_deviation) {
-                g.score = g.source < 0 ? g.head_drop / time : g.gain / time - 1e6;
-            } else {
-                g.score = g.source >= 0 ? g.gain / time : g.head_drop / time - 1e6;
-            }
-            break;
+            return explored && head_deviation_ > config_.max_deviation;
+        case HelixGoalRule::DETOUR:
         case HelixGoalRule::TRACE:
-            // The best loop goes first when factor * reduction beats the best
-            // cost-benefit index of the explorer.
-            if (g.source >= 0) {
-                g.score = g.gain / time;
-            } else {
-                // At most one loop between two goals of the explorer.
-                g.score = config_.trace_factor * g.trace_drop > best_gain_rate && flown_.source >= 0
-                              ? 1e6 + g.trace_drop
-                              : g.trace_drop - 1e6;
-            }
-            break;
         case HelixGoalRule::PARETO:
-            break;  // needs the whole list, see rank()
+            return explored;
+    }
+    return false;
+}
+
+void HelixUsablePlanner::score(HelixMotionGoal& g) const {
+    if (config_.rule == HelixGoalRule::USABLE) {
+        // Greedy; the schedule needs the whole list, see judge().
+        g.score = (g.value_new + config_.loop_weight * g.value_old + g.value_next) /
+                  std::max(g.time + g.time_next, 1e-6);
+    } else {
+        g.score = g.source >= 0 ? g.gain / std::max(g.time, 1e-6)
+                                : g.success * g.trace_drop / std::max(g.delay, 1.0);
+    }
+}
+
+void HelixUsablePlanner::compromise(std::vector<HelixMotionGoal>& goals) const {
+    // Two objectives, the delay of the exploration and the expected drop of the
+    // graph's uncertainty, scaled to [0, 1] over their Pareto front. The motion
+    // of the front nearest to the point at `priority` along it is taken.
+    std::vector<Eigen::Vector2d> at;
+    for (const HelixMotionGoal& g : goals) {
+        at.emplace_back(g.delay, -g.success * g.log_det_drop);
+    }
+    std::vector<std::size_t> front;
+    for (std::size_t i = 0; i < at.size(); ++i) {
+        const bool dominated = std::any_of(at.begin(), at.end(), [&](const Eigen::Vector2d& o) {
+            return o.x() <= at[i].x() && o.y() <= at[i].y() && o != at[i];
+        });
+        if (!dominated) {
+            front.push_back(i);
+        }
+    }
+    std::sort(front.begin(), front.end(), [&](std::size_t i, std::size_t j) {
+        return at[i].x() != at[j].x() ? at[i].x() < at[j].x() : i < j;
+    });
+    const Eigen::Vector2d low(at[front.front()].x(), at[front.back()].y());
+    const Eigen::Vector2d span = (Eigen::Vector2d(at[front.back()].x(), at[front.front()].y()) - low).cwiseMax(1e-12);
+    for (Eigen::Vector2d& p : at) {
+        p = (p - low).cwiseQuotient(span);
+    }
+    double left = 0.0;
+    for (std::size_t i = 1; i < front.size(); ++i) {
+        left += config_.priority * (at[front[i]] - at[front[i - 1]]).norm();
+    }
+    Eigen::Vector2d target = at[front.front()];
+    for (std::size_t i = 1; i < front.size() && left > 0.0; ++i) {
+        const Eigen::Vector2d step = at[front[i]] - at[front[i - 1]];
+        target = at[front[i - 1]] + std::min(left / std::max(step.norm(), 1e-12), 1.0) * step;
+        left -= step.norm();
+    }
+    for (std::size_t i = 0; i < goals.size(); ++i) {
+        const bool chosen = std::find(front.begin(), front.end(), i) != front.end();
+        goals[i].score = -(at[i] - target).norm() - (chosen ? 0.0 : kBehind);
     }
 }
 
@@ -904,9 +941,10 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
 
     // ---- the explorer's goals ----
     t0 = Clock::now();
-    const bool timed = config_.rule == HelixGoalRule::USABLE && config_.interval > 0.0;
-    const bool schedule = config_.rule == HelixGoalRule::USABLE && config_.schedule && accurate;
-    due_ = !timed || (surface_.size() - looked_back_) * config_.frame_period >= config_.interval;
+    const bool ours = config_.rule == HelixGoalRule::USABLE;
+    const bool by_graph = config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO;
+    const bool schedule = !by_graph && config_.schedule && accurate;
+    st.due = accurate && due();
     double best_gain_rate = 0.0;
     for (HelixMotionGoal& g : goals) {
         complete(g);
@@ -917,11 +955,11 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     double best = -kInfinity;
     for (HelixMotionGoal& g : goals) {
         g.delay = g.time - (rate_ > 0.0 ? surfacePerGain() * g.gain / rate_ : 0.0);
-        score(g, best_gain_rate);
+        score(g);
         best = std::max(best, g.score);
     }
     st.ms_second = msSince(t0);
-    if (config_.rule == HelixGoalRule::PASSIVE || !accurate || !due_) {
+    if (!st.due) {
         std::stable_sort(goals.begin(), goals.end(),
                          [](const HelixMotionGoal& a, const HelixMotionGoal& b) { return a.score > b.score; });
         return goals;
@@ -930,7 +968,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     // ---- the explorer goals that may follow a revisit ----
     t0 = Clock::now();
     std::vector<Follower> followers;
-    if (config_.rule == HelixGoalRule::USABLE && config_.detour) {
+    if (config_.detour) {
         std::vector<int> order;
         for (std::size_t i = 0; i < goals.size(); ++i) {
             order.push_back(static_cast<int>(i));
@@ -998,7 +1036,12 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         }
         return most;
     };
-    const bool greedy = config_.rule == HelixGoalRule::USABLE && !schedule;
+    const bool greedy = ours && !schedule;
+    const auto worthOf = [&](const HelixMotionGoal& g) {
+        return config_.rule == HelixGoalRule::TRACE    ? g.trace_drop
+               : config_.rule == HelixGoalRule::PARETO ? g.log_det_drop
+                                                       : g.value_old;
+    };
     std::vector<HelixMotionGoal> kept;
     double first_best = best;
     for (auto& entry : revisit) {
@@ -1011,26 +1054,28 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         if (g.loops == 0) {
             continue;
         }
-        const double worth = config_.rule == HelixGoalRule::USABLE      ? g.value_old
-                             : config_.rule == HelixGoalRule::PARETO    ? g.log_det_drop
-                             : config_.rule == HelixGoalRule::THRESHOLD ? g.head_drop
-                                                                        : g.trace_drop;
-        if (worth <= 0.0) {
+        if (worthOf(g) <= 0.0) {
             continue;
         }
-        g.score = worth / g.time;
-        if (config_.rule == HelixGoalRule::USABLE) {
-            follow(g, followers);
+        follow(g, followers);
+        if (config_.rule == HelixGoalRule::DETOUR && g.delay > config_.max_delay) {
+            continue;
         }
-        if (greedy) {
-            score(g, best_gain_rate);
-            first_best = std::max(first_best, g.score);
-        }
+        score(g);
+        first_best = greedy ? std::max(first_best, g.score) : first_best;
         kept.push_back(std::move(g));
     }
     if (schedule && plan(kept, st)) {
         for (HelixMotionGoal& g : kept) {
             judge(g);
+        }
+    }
+    if (config_.rule == HelixGoalRule::PARETO) {
+        // The front first, then the one behind it, and so on.
+        for (HelixMotionGoal& g : kept) {
+            g.score = -static_cast<double>(std::count_if(kept.begin(), kept.end(), [&](const HelixMotionGoal& o) {
+                return o.delay <= g.delay && o.success * o.log_det_drop > g.success * g.log_det_drop;
+            }));
         }
     }
     const std::size_t keep = static_cast<std::size_t>(std::max(config_.refine, 1));
@@ -1045,77 +1090,78 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     t0 = Clock::now();
     for (HelixMotionGoal& g : kept) {
         complete(g);
-        if (config_.rule == HelixGoalRule::USABLE) {
-            follow(g, followers);
-        }
-        score(g, best_gain_rate);
+        follow(g, followers);
+        score(g);
         st.trace_drop = std::max(st.trace_drop, g.trace_drop);
         ++st.revisit_goals;
     }
     // With all frames the best loop is known better, and with it the schedule.
     // Without a loop to be had the explorer's order holds.
     const bool planned = schedule && plan(kept, st);
-    for (HelixMotionGoal& g : goals) {
-        if (planned) {
-            judge(g);
-        } else if (schedule) {
-            g.score = -rate_ * g.delay;
+    if (ours) {
+        const auto own = std::max_element(goals.begin(), goals.end(), [](const HelixMotionGoal& a, const HelixMotionGoal& b) {
+            return a.delay > b.delay;
+        });
+        for (auto g = goals.begin(); g != goals.end(); ++g) {
+            if (planned && (config_.rerank || g == own)) {
+                judge(*g);
+            } else if (schedule) {
+                g->score = -rate_ * g->delay - (planned ? kBehind : 0.0);
+            }
+        }
+        for (HelixMotionGoal& g : kept) {
+            if (planned) {
+                judge(g);
+            } else if (schedule) {
+                g.score = -kInfinity;
+            }
+        }
+    } else if (config_.rule == HelixGoalRule::PARETO) {
+        // On the front only what the explorer would fly as well.
+        for (HelixMotionGoal& g : goals) {
+            g.score -= 2.0 * kBehind;
+        }
+        std::vector<HelixMotionGoal> pool = kept;
+        std::vector<std::size_t> from;
+        for (std::size_t i = 0; i < goals.size(); ++i) {
+            if (goals[i].gain / std::max(goals[i].time, 1e-6) >= 0.9 * best_gain_rate) {
+                pool.push_back(goals[i]);
+                from.push_back(i);
+            }
+        }
+        if (!pool.empty()) {
+            compromise(pool);
+        }
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            kept[i].score = pool[i].score;
+        }
+        for (std::size_t i = 0; i < from.size(); ++i) {
+            goals[from[i]].score = pool[kept.size() + i].score;
+        }
+    } else {
+        // The revisits go first when the rule looks back, else last.
+        bool back = planned;
+        if (config_.rule == HelixGoalRule::TRACE) {
+            const auto top = std::max_element(kept.begin(), kept.end(), [](const HelixMotionGoal& a, const HelixMotionGoal& b) {
+                return a.score < b.score;
+            });
+            back = top != kept.end() && config_.trace_factor * top->success * top->trace_drop > best_gain_rate;
+        }
+        for (HelixMotionGoal& g : kept) {
+            if (planned) {
+                judge(g);
+            }
+            if (config_.rule == HelixGoalRule::DETOUR && g.delay > config_.max_delay) {
+                g.score -= 2.0 * kBehind;  // seen with all its frames
+            }
+            g.score -= back ? 0.0 : 2.0 * kBehind;
+        }
+        for (HelixMotionGoal& g : goals) {
+            g.score -= back ? kBehind : 0.0;
         }
     }
     for (HelixMotionGoal& g : kept) {
-        if (planned) {
-            judge(g);
-        } else if (schedule) {
-            g.score = -kInfinity;
-        }
         goals.push_back(std::move(g));
-    }
-    if (config_.rule == HelixGoalRule::PARETO && !goals.empty()) {
-        // Two objectives, scaled to [0, 1] over the list: loss of gain rate
-        // and graph uncertainty. The goal nearest to the point at `priority`
-        // along the front is taken; the rest follow by their distance to it.
-        double low = kInfinity, high = -kInfinity;
-        for (const HelixMotionGoal& g : goals) {
-            low = std::min(low, -g.log_det_drop / g.time);
-            high = std::max(high, -g.log_det_drop / g.time);
-        }
-        std::vector<Eigen::Vector2d> at;
-        for (const HelixMotionGoal& g : goals) {
-            at.emplace_back(best_gain_rate > 0.0 ? 1.0 - (g.gain / g.time) / best_gain_rate : 0.0,
-                            high > low ? (-g.log_det_drop / g.time - low) / (high - low) : 0.0);
-        }
-        std::vector<Eigen::Vector2d> front;
-        for (std::size_t i = 0; i < at.size(); ++i) {
-            bool dominated = false;
-            for (std::size_t j = 0; j < at.size() && !dominated; ++j) {
-                dominated = j != i && at[j].x() <= at[i].x() && at[j].y() <= at[i].y() &&
-                            (at[j].x() < at[i].x() || at[j].y() < at[i].y());
-            }
-            if (!dominated) {
-                front.push_back(at[i]);
-            }
-        }
-        std::sort(front.begin(), front.end(), [](const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
-            return a.x() != b.x() ? a.x() < b.x() : a.y() < b.y();
-        });
-        double total = 0.0;
-        for (std::size_t i = 1; i < front.size(); ++i) {
-            total += (front[i] - front[i - 1]).norm();
-        }
-        double left = config_.priority * total;
-        Eigen::Vector2d target = front.front();
-        for (std::size_t i = 1; i < front.size(); ++i) {
-            const double span = (front[i] - front[i - 1]).norm();
-            if (left <= span) {
-                target = front[i - 1] + (span > 1e-12 ? left / span : 0.0) * (front[i] - front[i - 1]);
-                break;
-            }
-            left -= span;
-            target = front[i];
-        }
-        for (std::size_t i = 0; i < goals.size(); ++i) {
-            goals[i].score = -(at[i] - target).norm();
-        }
     }
     std::stable_sort(goals.begin(), goals.end(),
                      [](const HelixMotionGoal& a, const HelixMotionGoal& b) { return a.score > b.score; });

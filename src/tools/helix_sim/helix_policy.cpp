@@ -618,8 +618,10 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "path_loops") config.path_loops = number != 0.0;
         else if (key == "learn_success") config.learn_success = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
+        else if (key == "rerank") config.rerank = number != 0.0;
         else if (key == "schedule") config.schedule = number != 0.0;
         else if (key == "interval") config.interval = number;
+        else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
@@ -916,6 +918,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"loop_share\": " << fixed(s.loop_share, 4)
           << ", \"loop_due\": " << fixed(s.loop_due, 1)
           << ", \"loop_spacing\": " << fixed(s.loop_spacing, 1)
+          << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
@@ -931,6 +934,7 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"delay\": " << fixed(g.delay, 3) << ", \"loss\": " << fixed(g.loss, 2)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
+              << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
               << ", \"deviation\": " << fixed(g.deviation, 4) << "}";
         } else {
             o << "null";
@@ -1011,11 +1015,13 @@ std::string HelixPolicy::describeJson() const {
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"schedule\": " << (r.schedule ? "true" : "false")
           << ", \"interval\": " << fixed(r.interval, 1)
+          << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
           << ", \"learn_success\": " << (r.learn_success ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
+          << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
           << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";

@@ -12,6 +12,7 @@
 
 #include <Eigen/Dense>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -668,27 +669,103 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         }
         EXPECT_TRUE(again);
     }
-    // With an interval the best revisit is due once per interval, even when new
-    // surface is worth more, and in between the explorer chooses alone.
+    // The baselines look back when their own rule says so, whatever the new
+    // surface is worth, and at most once between two goals of the explorer.
+    // Those that fix only the time go where HELIX would go.
     HelixMotionGoal much = ahead;
     much.gain = 50.0;
-    for (const double interval : {0.0, 22.0, 21.0}) {
-        HelixUsablePlannerConfig config;
-        config.q_xy = 2e-3;
-        config.q_psi = 1e-5;
-        config.schedule = false;
-        config.interval = interval;
+    const auto start = [&](const HelixUsablePlannerConfig& config) {
         HelixUsablePlanner planner(config);
         for (std::size_t k = 0; k < poses.size(); ++k) {
             planner.addKeyframe(poses[k], static_cast<double>(k), seen[k]);
         }
-        const HelixMotionGoal g = planner.rank(backend, map, poses.back(), z, {much}, views).front();
-        EXPECT_EQ(g.source < 0, interval == 21.0);  // 21 keyframes, one per second
-        if (g.source < 0) {
-            EXPECT_GT(g.loops, 0);
-            planner.noteFlown(g);
+        return planner;
+    };
+    HelixUsablePlannerConfig base;
+    base.q_xy = 2e-3;
+    base.q_psi = 1e-5;
+    HelixPlanarPose place;
+    {
+        HelixUsablePlanner planner = start(base);
+        planner.rank(backend, map, poses.back(), z, {much}, views);
+        planner.noteFlown(much);
+        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much}, views);
+        const auto first = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
+        ASSERT_TRUE(first != ranked.end());
+        place = first->pose;
+    }
+    struct Case {
+        HelixGoalRule rule;
+        double HelixUsablePlannerConfig::*key;
+        double no;   // too patient to look back here
+        double yes;
+    };
+    for (const Case& c : {Case{HelixGoalRule::TIMER, &HelixUsablePlannerConfig::interval, 22.0, 21.0},  // 21 keyframes
+                          Case{HelixGoalRule::DETOUR, &HelixUsablePlannerConfig::max_delay, 1.0, 100.0},
+                          Case{HelixGoalRule::THRESHOLD, &HelixUsablePlannerConfig::max_deviation, 0.5, 0.15},
+                          Case{HelixGoalRule::TRACE, &HelixUsablePlannerConfig::trace_factor, 0.0, 1e9},
+                          Case{HelixGoalRule::PARETO, &HelixUsablePlannerConfig::priority, 0.0, 1.0}}) {
+        for (const bool look_back : {false, true}) {
+            HelixUsablePlannerConfig config = base;
+            config.rule = c.rule;
+            config.*c.key = look_back ? c.yes : c.no;
+            HelixUsablePlanner planner = start(config);
+            // Nothing explored yet.
             EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {much}, views).front().source, 0);
+            planner.noteFlown(much);
+            const HelixMotionGoal g = planner.rank(backend, map, poses.back(), z, {much}, views).front();
+            EXPECT_EQ(g.source < 0, look_back) << helixGoalRuleName(c.rule);
+            if (g.source < 0) {
+                EXPECT_GT(g.loops, 0);
+                EXPECT_EQ(g.next, 0);  // and on to the explorer's goal
+                if (c.rule != HelixGoalRule::TRACE && c.rule != HelixGoalRule::PARETO) {
+                    EXPECT_EQ(g.pose.x, place.x);
+                    EXPECT_EQ(g.pose.yaw, place.yaw);
+                }
+                planner.noteFlown(g);
+                EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {much}, views).front().source, 0);
+            }
         }
+        HelixGoalRule named = HelixGoalRule::PASSIVE;
+        EXPECT_TRUE(helixGoalRuleFromName(helixGoalRuleName(c.rule), named));
+        EXPECT_EQ(named, c.rule);
+    }
+    // Between the ends the compromise moves along the front.
+    {
+        double delay = -1.0;
+        double drop = -1.0;
+        for (const double priority : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+            HelixUsablePlannerConfig config = base;
+            config.rule = HelixGoalRule::PARETO;
+            config.priority = priority;
+            HelixUsablePlanner planner = start(config);
+            planner.noteFlown(much);
+            const HelixMotionGoal g = planner.rank(backend, map, poses.back(), z, {much}, views).front();
+            EXPECT_GE(g.delay, delay);
+            EXPECT_GE(g.success * g.log_det_drop, drop);
+            delay = g.delay;
+            drop = g.success * g.log_det_drop;
+        }
+    }
+    // With the explorer's own order only its best goal competes with a revisit.
+    {
+        HelixUsablePlannerConfig config = base;
+        config.rerank = false;
+        HelixUsablePlanner planner = start(config);
+        std::vector<HelixMotionGoal> goals;
+        for (const auto& [x, gain] : {std::pair<double, double>{12.0, 0.4}, {23.0, 0.5}, {8.0, 0.1}}) {
+            goals.push_back(ahead);
+            goals.back().pose.x = x;
+            goals.back().gain = gain;
+            goals.back().source = static_cast<int>(goals.size()) - 1;
+        }
+        std::vector<int> order;
+        for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views)) {
+            if (g.source >= 0) {
+                order.push_back(g.source);
+            }
+        }
+        EXPECT_EQ(order, (std::vector<int>{1, 0, 2}));
     }
     // A predicted loop has the errors of the submap, as in the back end.
     {
@@ -725,9 +802,6 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
             EXPECT_LT(on[l].information.trace(), 0.9 * off[l].information.trace());
         }
     }
-    // The baselines on the same motions.
-    HelixUsablePlannerStats other;
-    EXPECT_LT(choose(HelixGoalRule::THRESHOLD, 0.1, other).source, 0);  // 0.2 m > 0.15 m
     // A revisit costs its detour: little when the next goal of the explorer
     // lies on the other side of the old place, the way there and back when
     // the goal lies ahead.
@@ -795,8 +869,6 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         EXPECT_LT(revisits, 60);
     }
     HelixGoalRule rule = HelixGoalRule::PASSIVE;
-    EXPECT_TRUE(helixGoalRuleFromName("trace", rule));
-    EXPECT_EQ(rule, HelixGoalRule::TRACE);
     EXPECT_FALSE(helixGoalRuleFromName("best", rule));
 }
 

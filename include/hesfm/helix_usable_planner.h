@@ -26,9 +26,12 @@
  * explorer's gain, the detours and how often a promised loop comes true at a
  * place are measured during the mission.
  *
- * The other rules of HelixGoalRule are baselines: they see the same motions,
- * the same predicted covariances and the same back end, and differ only in
- * how they decide between exploring and closing a loop.
+ * The other rules of HelixGoalRule are baselines. They see the same motions
+ * with the same goals after them, the same predicted loops with the same
+ * success and the same back end, and fly at most one loop between two goals of
+ * the explorer. TIMER, DETOUR and THRESHOLD fix only when to look back and
+ * leave the place to the rule above. TRACE and PARETO also choose the place, by
+ * the uncertainty of the graph.
  */
 
 #ifndef HESFM_HELIX_USABLE_PLANNER_H
@@ -90,12 +93,14 @@ private:
 enum class HelixGoalRule {
     PASSIVE,    ///< never fly for a loop closure
     USABLE,     ///< least loss of usable map over the mission (ours)
-    THRESHOLD,  ///< close a loop when the pose is less certain than max_deviation
-    TRACE,      ///< insert the best loop when factor * trace reduction of the graph > gain / time
-    PARETO,     ///< compromise between gain rate and graph uncertainty (priority)
+    TIMER,      ///< look back `interval` after the last time
+    DETOUR,     ///< look back whenever it delays the exploration by less than max_delay
+    THRESHOLD,  ///< look back when the pose is less certain than max_deviation
+    TRACE,      ///< when factor * trace reduction of the graph > gain / time of the explorer
+    PARETO,     ///< compromise between delay and graph uncertainty (priority)
 };
 
-/// "passive", "usable", "threshold", "trace", "pareto".
+/// "passive", "usable", "timer", "detour", "threshold", "trace", "pareto".
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule);
 const char* helixGoalRuleName(HelixGoalRule rule);
 
@@ -125,9 +130,8 @@ struct HelixUsablePlannerConfig {
 
     // ---- parts of USABLE, for ablations ----
     bool schedule = true;            ///< false: greedy, usable surface per second of the motion
-    double interval = 0.0;           ///< [s] > 0: instead of the schedule, the best revisit once per
-                                     ///< interval and the explorer's own choice in between
-    bool detour = true;              ///< a revisit is ranked with the goal that follows it
+    bool detour = true;              ///< a revisit is ranked with the goal that follows it (all rules)
+    bool rerank = true;              ///< false: the explorer's own order among its goals
     bool path_loops = true;          ///< loops of the frames on the way
     bool learn_success = true;       ///< false: every promised loop counts as sure
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
@@ -136,6 +140,8 @@ struct HelixUsablePlannerConfig {
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
 
     // ---- baselines ----
+    double interval = 45.0;          ///< TIMER [s]
+    double max_delay = 4.0;          ///< DETOUR [s]; one more motion costs at least `overhead`
     double max_deviation = 0.15;     ///< THRESHOLD [m]
     double trace_factor = 6.0;       ///< TRACE
     double priority = 0.5;           ///< PARETO: 0 = time, 1 = accuracy
@@ -190,6 +196,7 @@ struct HelixUsablePlannerStats {
     double loop_due = 0.0;        ///< [s] until the next loop, best schedule from now
     double loop_spacing = 0.0;    ///< [s] and from this loop to the one after it
     double success = 1.0;         ///< share of the promised loops that came true so far
+    bool due = false;             ///< the rule wants to look back, if there is a loop to be had
     double ms_covariance = 0.0;
     double ms_paths = 0.0;
     double ms_first = 0.0;
@@ -313,7 +320,13 @@ private:
     bool plan(const std::vector<HelixMotionGoal>& revisits, HelixUsablePlannerStats& stats);
     /// Expected loss and score of a motion (with its follower) under schedule_.
     void judge(HelixMotionGoal& goal) const;
-    void score(HelixMotionGoal& goal, double best_gain_rate) const;
+    /// The rule may look back now.
+    bool due() const;
+    /// Score of a motion on its own: the explorer's (gain per second), the
+    /// greedy one of USABLE, or the place of TRACE.
+    void score(HelixMotionGoal& goal) const;
+    /// Scores of PARETO over the whole list.
+    void compromise(std::vector<HelixMotionGoal>& goals) const;
 
     HelixUsablePlannerConfig config_;
     HelixSurfaceGrid surface_;
@@ -346,7 +359,6 @@ private:
     double success_ = 1.0;         ///< share of all promised loops that came true
     double surfels_ = 0.0;
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
-    bool due_ = true;              ///< a revisit may be flown (with an interval: must)
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
     HelixLookAhead ahead_;
