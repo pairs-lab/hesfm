@@ -16,7 +16,7 @@
  * Usage:
  *   helix_loc_replay --scan S --scannet-root D --cache-root D --steps F.steps.jsonl
  *     --budget-time T [--seed 1] [--frames-cache FILE] [--draws 10] [--first-draw 0]
- *     [--level name:q_xy:q_psi ...] [--mode odometry|sequential|loops|full ...]
+ *     [--level name:q_xy:q_psi[:q_turn] ...] [--mode odometry|sequential|loops|full ...]
  *     [--eps e1,e2,...] [--time-step 5] [--threads 1] [--factors FILE] --out FILE.tsv
  *     [--predictions FILE] [--beliefs FILE] [--map-scores FILE [--map-step 30]]
  *     [--dump PREFIX [--dump-time T]]
@@ -90,8 +90,7 @@ struct Frame {
 
 struct Level {
     std::string name;
-    double q_xy = 0.0;
-    double q_psi = 0.0;
+    helix_sim::DriftConfig drift;
 };
 
 struct Recording {
@@ -279,6 +278,18 @@ struct PredictionRow {
     double log_det, log_det_found; ///< of the information of those two
 };
 
+/// An old place in a view that was predicted `ahead` frames before it was taken, and what the back end then found.
+struct AheadRow {
+    int frame, ahead;
+    int rays, known, unknown;      ///< rays on known vertical surface, and into unknown space
+    int rank, keyframe;            ///< 0 the best old place, 1 the second one
+    double share;                  ///< predicted overlap
+    double overlap;                ///< the same by the back end
+    int vertical;                  ///< vertical surfels of the frame
+    int tried, added;              ///< loops of the frame
+    int closed;                    ///< one of them is with this place
+};
+
 struct BeliefRow {
     double time, expected, actual;
     double head_nees, mean_nees;
@@ -315,7 +326,7 @@ double timeAverage(const std::vector<double>& t, const std::vector<double>& v, d
 DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, const Level& level, const Mode& mode, uint64_t draw,
                    const std::vector<double>& eps, double budget, double time_step,
                    const hesfm::HelixLocalizerConfig& base, std::vector<FactorRow>* factors,
-                   std::vector<PredictionRow>* predictions, std::vector<BeliefRow>* beliefs,
+                   std::vector<PredictionRow>* predictions, std::vector<AheadRow>* aheads, std::vector<BeliefRow>* beliefs,
                    const helix_sim::MapScores* map_scores, double map_step, std::vector<MapRow>* map_rows,
                    const std::string& dump, double dump_time) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -325,10 +336,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     config.loops = mode.loops;
     hesfm::HelixLocalizer localizer(config);
 
-    helix_sim::DriftConfig drift_config;
-    drift_config.q_xy = level.q_xy;
-    drift_config.q_psi = level.q_psi;
-    helix_sim::OdometryDrift drift(drift_config, helix_sim::odometryDrawSeed(draw));
+    helix_sim::OdometryDrift drift(level.drift, helix_sim::odometryDrawSeed(draw));
     helix_sim::UsableCoverage coverage(voxels);
     hesfm::HelixUsablePlannerConfig planner_config;
     planner_config.tolerance = eps.front();
@@ -355,6 +363,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     double next_sample = 0.0;
     double error_sum = 0.0;
     double odometry_path = 0.0;
+    std::vector<AheadRow> open;  // predicted views that are still to be taken
     for (std::size_t k = 0; k < n; ++k) {
         const Frame& f = rec.frames[k];
         helix_sim::RobotPose truth;
@@ -366,8 +375,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
         const HelixPlanarPose odometry(e.x, e.y, e.yaw);
         const double ds = k == 0 ? 0.0 : f.path - odometry_path;
         odometry_path = f.path;
-        Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
-        covariance.diagonal() << level.q_xy * ds, level.q_xy * ds, level.q_psi * ds;
+        const HelixPlanarPose step = k == 0 ? HelixPlanarPose() : previous.between(odometry);
         std::vector<hesfm::HelixPredictedLoop> expected;
         const hesfm::HelixLocalizerStats stats_before = localizer.stats();
         const std::size_t loops_before = localizer.loops().size();
@@ -379,8 +387,8 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                                           f.path - config.loop_min_path, 0.0, view);
             share = view.overlaps.empty() ? 0.0 : view.overlaps.front().share;
         }
-        localizer.addKeyframe(k == 0 ? HelixPlanarPose() : previous.between(odometry), covariance,
-                              f.path, f.surfels, HelixPlanarPose(f.x, f.y, f.yaw), f.z);
+        localizer.addKeyframe(step, level.drift.step(ds, step.yaw), f.path, f.surfels,
+                              HelixPlanarPose(f.x, f.y, f.yaw), f.z);
         previous = odometry;
         if (predictions != nullptr) {
             const auto logDet = [](const Eigen::Matrix3d& information) {
@@ -400,8 +408,55 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
             r.log_det_found = any ? logDet(localizer.loops()[loops_before].registration.information) : 0.0;
             predictions->push_back(r);
         }
-        if (predictions != nullptr || beliefs != nullptr) {
-            planner.addKeyframe(HelixPlanarPose(f.x, f.y, f.yaw), f.path, f.surfels);
+        if (predictions != nullptr || aheads != nullptr || beliefs != nullptr) {
+            planner.addKeyframe(HelixPlanarPose(f.x, f.y, f.yaw), f.z, f.path, f.surfels);
+        }
+        if (aheads != nullptr) {
+            for (auto r = open.begin(); r != open.end();) {
+                if (r->frame != static_cast<int>(k)) {
+                    ++r;
+                    continue;
+                }
+                r->overlap = localizer.overlap(r->frame, r->keyframe);
+                r->vertical = static_cast<int>(std::count_if(f.surfels.begin(), f.surfels.end(), [&](const hesfm::HelixSurfel& s) {
+                    return std::hypot(s.normal.x(), s.normal.y()) >= config.registration.min_horizontal_normal;
+                }));
+                r->tried = localizer.stats().loops_tried - stats_before.loops_tried;
+                r->added = localizer.stats().loops_added - stats_before.loops_added;
+                const double at = rec.frames[static_cast<std::size_t>(r->keyframe)].path;
+                r->closed = std::any_of(localizer.loops().begin() + static_cast<std::ptrdiff_t>(loops_before), localizer.loops().end(),
+                                        [&](const hesfm::HelixLoopRecord& l) {
+                                            return std::fabs(rec.frames[static_cast<std::size_t>(l.from)].path - at) <= config.submap_path;
+                                        });
+                aheads->push_back(*r);
+                r = open.erase(r);
+            }
+            for (const int ahead : {2, 4, 6}) {
+                if (k % 3 != 0 || k + static_cast<std::size_t>(ahead) >= n) {
+                    continue;
+                }
+                const Frame& g = rec.frames[k + static_cast<std::size_t>(ahead)];
+                const HelixPlanarPose there(g.x, g.y, g.yaw);
+                hesfm::HelixPredictedView view;
+                planner.surface().predictView(there, g.z, g.path - config.loop_min_path, 0.05, view);
+                AheadRow r{};
+                r.frame = static_cast<int>(k) + ahead;
+                r.ahead = ahead;
+                r.rays = planner.surface().config().rays_h * planner.surface().config().rays_v;
+                r.known = static_cast<int>(view.ends.size());
+                r.unknown = view.unknown;
+                double first = -1e9;
+                for (const hesfm::HelixPredictedView::Overlap& o : view.overlaps) {  // the places that the planner would promise
+                    const double at = rec.frames[static_cast<std::size_t>(o.keyframe)].path;
+                    if (r.rank < 2 && std::fabs(at - first) >= config.loop_min_path) {
+                        r.share = o.share;
+                        r.keyframe = o.keyframe;
+                        open.push_back(r);
+                        ++r.rank;
+                        first = at;
+                    }
+                }
+            }
         }
         if (beliefs != nullptr && (f.time + 1e-9 >= next_belief || k + 1 == n)) {
             next_belief += 20.0;
@@ -568,7 +623,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string scan, root, cache_root, steps, cache_file, out_path, factor_path, prediction_path;
+    std::string scan, root, cache_root, steps, cache_file, out_path, factor_path, prediction_path, ahead_path;
     std::string belief_path, map_path;
     double map_step = 30.0;
     std::string dump_path;
@@ -605,6 +660,7 @@ int main(int argc, char** argv) {
         else if (key == "--out") out_path = value;
         else if (key == "--factors") factor_path = value;
         else if (key == "--predictions") prediction_path = value;
+        else if (key == "--ahead") ahead_path = value;
         else if (key == "--beliefs") belief_path = value;
         else if (key == "--map-scores") map_path = value;
         else if (key == "--map-step") map_step = std::atof(value.c_str());
@@ -622,10 +678,11 @@ int main(int argc, char** argv) {
             }
         } else if (key == "--level") {
             const std::vector<std::string> p = split(value, ':');
-            if (p.size() != 3) {
-                die("--level name:q_xy:q_psi");
+            if (p.size() != 3 && p.size() != 4) {
+                die("--level name:q_xy:q_psi[:q_turn]");
             }
-            levels.push_back({p[0], std::atof(p[1].c_str()), std::atof(p[2].c_str())});
+            levels.push_back({p[0], {std::atof(p[1].c_str()), std::atof(p[2].c_str()),
+                                     p.size() == 4 ? std::atof(p[3].c_str()) : 0.0}});
         } else if (key == "--mode") {
             if (value == "odometry") modes.push_back({value, false, false});
             else if (value == "sequential") modes.push_back({value, true, false});
@@ -729,6 +786,7 @@ int main(int argc, char** argv) {
     std::vector<DrawResult> results(jobs.size());
     std::vector<std::vector<FactorRow>> factors(jobs.size());
     std::vector<std::vector<PredictionRow>> predictions(jobs.size());
+    std::vector<std::vector<AheadRow>> aheads(jobs.size());
     std::vector<std::vector<BeliefRow>> beliefs(jobs.size());
     std::vector<std::vector<MapRow>> map_rows(jobs.size());
     const helix_sim::MapScores map_scores(voxels);
@@ -738,13 +796,14 @@ int main(int argc, char** argv) {
                              static_cast<uint64_t>(jobs[j].draw), eps, budget, time_step, config,
                              factor_path.empty() ? nullptr : &factors[j],
                              prediction_path.empty() ? nullptr : &predictions[j],
+                             ahead_path.empty() ? nullptr : &aheads[j],
                              belief_path.empty() ? nullptr : &beliefs[j], &map_scores, map_step,
                              map_path.empty() ? nullptr : &map_rows[j], j == 0 ? dump_path : std::string(),
                              dump_time);
     }
 
     std::ofstream out(out_path);
-    out << "scan\tlevel\tq_xy\tq_psi\tmode\tdraw\tframes\tpath\traw_auc\traw_end\tfinal_error\t"
+    out << "scan\tlevel\tq_xy\tq_psi\tq_turn\tmode\tdraw\tframes\tpath\traw_auc\traw_end\tfinal_error\t"
            "final_yaw_deg\tmean_error\trmse_final\tseq_tried\tseq_added\tloops_tried\tloops_added\t"
            "false_loops\trej_reg\trej_gate\tms";
     for (double e : eps) {
@@ -754,7 +813,7 @@ int main(int argc, char** argv) {
     for (std::size_t j = 0; j < jobs.size(); ++j) {
         const DrawResult& r = results[j];
         const Level& l = levels[jobs[j].level];
-        out << scan << '\t' << l.name << '\t' << l.q_xy << '\t' << l.q_psi << '\t'
+        out << scan << '\t' << l.name << '\t' << l.drift.q_xy << '\t' << l.drift.q_psi << '\t' << l.drift.q_turn << '\t'
             << modes[jobs[j].mode].name << '\t' << jobs[j].draw << '\t' << rec.frames.size() << '\t'
             << rec.frames.back().path << '\t' << raw_auc << '\t' << rec.frames.back().c_s << '\t'
             << r.final_error << '\t' << r.final_yaw << '\t' << r.mean_error << '\t' << r.rmse_final
@@ -790,6 +849,18 @@ int main(int argc, char** argv) {
                    << jobs[j].draw << '\t' << r.frame << '\t' << r.predicted << '\t' << r.tried << '\t'
                    << r.added << '\t' << r.share << '\t' << r.keyframe << '\t' << r.found << '\t'
                    << r.log_det << '\t' << r.log_det_found << "\n";
+            }
+        }
+    }
+    if (!ahead_path.empty()) {
+        std::ofstream ao(ahead_path);
+        ao << "level\tdraw\tframe\tahead\trays\tknown\tunknown\trank\tkeyframe\tshare\toverlap\tvertical\ttried\tadded\tclosed\n";
+        for (std::size_t j = 0; j < jobs.size(); ++j) {
+            for (const AheadRow& r : aheads[j]) {
+                ao << levels[jobs[j].level].name << '\t' << jobs[j].draw << '\t' << r.frame << '\t' << r.ahead << '\t'
+                   << r.rays << '\t' << r.known << '\t' << r.unknown << '\t' << r.rank << '\t' << r.keyframe << '\t'
+                   << r.share << '\t' << r.overlap << '\t' << r.vertical << '\t' << r.tried << '\t' << r.added << '\t'
+                   << r.closed << "\n";
             }
         }
     }

@@ -7,6 +7,8 @@
 
 #include "helix_sim/executor.h"
 
+#include "hesfm/helix_cpu_timer.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -525,7 +527,8 @@ std::string cycleJson(const CycleRecord& r) {
         o << ", \"map\": " << r.map_json;
     }
     o << ", \"volatile\": {\"ms\": {\"snapshot\": " << fixed(r.ms_snapshot, 3)
-      << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"select\": " << fixed(r.ms_select, 3)
+      << ", \"plan\": " << fixed(r.ms_plan, 3) << ", \"plan_cpu\": " << fixed(r.ms_plan_cpu, 3)
+      << ", \"select\": " << fixed(r.ms_select, 3)
       << ", \"frames\": " << fixed(r.ms_frames, 3) << "}";
     if (!r.policy_volatile_json.empty()) {
         o << ", \"policy\": " << r.policy_volatile_json;
@@ -858,7 +861,11 @@ ExecutorStats Executor::run(const RobotPose& start) {
         const MapChanges changes = episode_.takeChanges();
         input.changes = &changes;
         t0 = Clock::now();
-        const std::vector<Goal> goals = policy_.plan(input);
+        std::vector<Goal> goals;
+        {
+            const hesfm::HelixCpuTimer cpu(rec.ms_plan_cpu);
+            goals = policy_.plan(input);
+        }
         rec.ms_plan = msSince(t0);
 
         // ---- filter (ground truth: the navigable grid) ----

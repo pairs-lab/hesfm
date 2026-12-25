@@ -135,7 +135,7 @@ struct LocalizationConfig {
     hesfm::HelixSurfelConfig surfels;
 };
 
-/// Apply "key=value;key=value": q_xy, q_psi, believed, draw, sequential, loops,
+/// Apply "key=value;key=value": q_xy, q_psi, q_turn, believed, draw, sequential, loops,
 /// covariance_scale, max_contradiction, time_step, replays.
 bool parseLocalization(const std::string& text, LocalizationConfig& config, std::string& error);
 

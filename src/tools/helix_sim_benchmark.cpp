@@ -1640,7 +1640,7 @@ int usageRun() {
         "                         times and poses replace those of the clock; the folder is\n"
         "                         shared with scripts/flight/helix_flight_node.py\n"
         "  --loc <k=v;..>         localise every frame with a pose graph and report the usable\n"
-        "                         coverage: q_xy, q_psi (odometry noise per metre), draw,\n"
+        "                         coverage: q_xy, q_psi (odometry noise per metre), q_turn (per radian), draw,\n"
         "                         sequential, loops, covariance_scale, time_step\n"
         "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
         "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
@@ -1823,6 +1823,7 @@ int runRun(Args& args) {
         rule_config.frame_period = config.frame_period_s > 0.0 ? config.frame_period_s : 1.0;
         rule_config.q_xy = loc_config.believed * loc_config.drift.q_xy;
         rule_config.q_psi = loc_config.believed * loc_config.drift.q_psi;
+        rule_config.q_turn = loc_config.believed * loc_config.drift.q_turn;
         if (loc_arg.empty()) {
             error = "--goal-rule needs --loc";
         } else {

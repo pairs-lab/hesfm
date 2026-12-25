@@ -90,6 +90,8 @@ struct HelixPredictedView {
     };
     HelixPlanarPose pose;
     std::vector<int32_t> ends;      ///< cells the rays end on, one entry per ray
+    int unknown = 0;                ///< rays that reach unknown space first
+    double total = 0.0;             ///< all rays that show a vertical surface, those into unknown space a new one
     std::vector<Overlap> overlaps;  ///< largest share first
     std::vector<int> count, touched;  ///< scratch
 };
@@ -98,9 +100,9 @@ class HelixSurfaceGrid {
 public:
     explicit HelixSurfaceGrid(const HelixSurfaceGridConfig& config = HelixSurfaceGridConfig());
 
-    /// Keyframe `size()` saw these surfels (planar body frame) from `pose`.
-    /// Returns the number of new units of surface.
-    int addKeyframe(const HelixPlanarPose& pose, double path_length, const HelixSurfelList& surfels);
+    /// Keyframe `size()` saw these surfels (planar body frame) from `pose` at
+    /// the height `z`. Returns the number of new units of surface.
+    int addKeyframe(const HelixPlanarPose& pose, double z, double path_length, const HelixSurfelList& surfels);
 
     int size() const { return static_cast<int>(keyframes_.size()); }
     /// Units of surface seen so far.
@@ -121,8 +123,8 @@ public:
     double meanVerticalSurfels() const;
 
     /// The view of a camera at `pose` (height `z`) and the keyframes with a
-    /// path length of at most `max_path` whose surfaces it would show again,
-    /// with at least `min_overlap`.
+    /// path length of at most `max_path` that have seen at least the share
+    /// `min_overlap` of the vertical surface in it, the new one included.
     void predictView(const HelixPlanarPose& pose, double z, double max_path, double min_overlap,
                      HelixPredictedView& out) const;
 
@@ -156,6 +158,9 @@ private:
     void grow(const Eigen::Vector3i& low, const Eigen::Vector3i& high);
     /// The keyframes that show this place, an empty list when it is new.
     int32_t placeAt(int x, int y, int band, int side);
+    /// What the rays of a frame passed on their way to `surfels` (body frame),
+    /// or to the end of the range where there is none, is known from now on.
+    void see(const HelixPlanarPose& pose, double z, const HelixSurfelList& surfels);
 
     HelixSurfaceGridConfig config_;
     std::vector<Eigen::Vector3f> rays_;  ///< body frame, yaw 0
@@ -167,6 +172,7 @@ private:
     Eigen::Vector3i low_ = Eigen::Vector3i::Zero();
     Eigen::Vector3i dims_ = Eigen::Vector3i::Zero();
     std::vector<std::array<int32_t, 4>> grid_;
+    std::vector<uint8_t> known_;  ///< the same cells: 1 a ray has passed here, 2 and met a floor or a table
     std::unordered_map<uint64_t, int32_t> place_index_;
     std::vector<std::vector<int>> places_;  ///< keyframes, ascending
 };
@@ -179,7 +185,26 @@ private:
 struct HelixPredictedLoop {
     int frame = 0;      ///< index into the frames of the motion
     int keyframe = 0;   ///< the old keyframe (`from` of the factor)
+    double overlap = 1.0;  ///< share of the view that it has seen
     Eigen::Matrix3d information = Eigen::Matrix3d::Zero();  ///< frame of the keyframe
+};
+
+/// How often a predicted loop closure comes true: a logistic curve over the
+/// predicted overlap, since the back end tries an old place only when the real
+/// overlap is large enough, and matches it better when there is more of it.
+/// The curve is fitted to the promises of the mission. Before them stands what
+/// recorded flights gave, mean and spread between the flights.
+class HelixPromiseCurve {
+public:
+    void note(double overlap, bool kept);
+    double operator()(double overlap) const;
+    int noted() const { return static_cast<int>(notes_.size()); }
+
+private:
+    std::vector<std::pair<double, bool>> notes_;
+    Eigen::Vector2d at_ = mean();  ///< log odds at an overlap of a half, and per unit of overlap
+    static Eigen::Vector2d mean() { return Eigen::Vector2d(0.3, 3.3); }
+    static Eigen::Vector2d spread() { return Eigen::Vector2d(0.3, 1.3); }
 };
 
 class HelixAccuracyModel {

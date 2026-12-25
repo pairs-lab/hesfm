@@ -5327,6 +5327,33 @@ TEST(HelixSimDrift, ZeroDriftIsExactAndTurnsAddNoDrift) {
     EXPECT_EQ(drift.corrections(), 1);
 }
 
+TEST(HelixSimDrift, TurnsAddNoiseToTheHeadingOnly) {
+    DriftConfig config;
+    config.q_turn = 4e-4;
+    OdometryDrift drift(config, 21);
+    RobotPose previous = drift.advance(makeRobot(1.0, 2.0, 0.0), 0.0);
+    const int n = 20000;
+    std::vector<double> dpsi;
+    for (int k = 1; k <= n; ++k) {
+        // Half a radian to the left and back, across the end of the circle too.
+        const double turn = k % 2 == 1 ? 0.5 : -0.5;
+        const RobotPose e = drift.advance(makeRobot(1.0, 2.0, k % 2 == 1 ? 0.5 : 0.0), 0.0);
+        dpsi.push_back(wrapAngle(e.yaw - previous.yaw - turn));
+        previous = e;
+        ASSERT_NEAR(e.x, 1.0, 1e-9);
+        ASSERT_NEAR(e.y, 2.0, 1e-9);
+    }
+    EXPECT_NEAR(variance(dpsi, nullptr), 0.5 * config.q_turn, 0.04 * 0.5 * config.q_turn);
+    // What the back end is told is the covariance of this noise.
+    config.q_xy = 0.02;
+    config.q_psi = 1e-3;
+    const Eigen::Matrix3d step = config.step(2.0, -0.5);
+    EXPECT_NEAR(step(0, 0), 0.04, 1e-15);
+    EXPECT_NEAR(step(1, 1), 0.04, 1e-15);
+    EXPECT_NEAR(step(2, 2), 2e-3 + 2e-4, 1e-15);
+    EXPECT_EQ(step(0, 2), 0.0);
+}
+
 TEST(HelixSimDrift, LandmarkFrameConversionRoundTrip) {
     std::mt19937 rng(9);
     std::uniform_real_distribution<double> u(-3.0, 3.0);

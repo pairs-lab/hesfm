@@ -185,6 +185,7 @@ void HelixSurfaceGrid::grow(const Eigen::Vector3i& low, const Eigen::Vector3i& h
         static_cast<std::size_t>(new_dims.x()) * static_cast<std::size_t>(new_dims.y()) *
             static_cast<std::size_t>(new_dims.z()),
         std::array<int32_t, 4>{{-1, -1, -1, -1}});
+    std::vector<uint8_t> grown_known(grown.size(), 0);
     for (int z = 0; z < dims_.z(); ++z) {
         for (int y = 0; y < dims_.y(); ++y) {
             const std::size_t from = static_cast<std::size_t>((static_cast<long>(z) * dims_.y() + y) * dims_.x());
@@ -193,14 +194,88 @@ void HelixSurfaceGrid::grow(const Eigen::Vector3i& low, const Eigen::Vector3i& h
             std::copy(grid_.begin() + static_cast<std::ptrdiff_t>(from),
                       grid_.begin() + static_cast<std::ptrdiff_t>(from) + dims_.x(),
                       grown.begin() + to);
+            std::copy(known_.begin() + static_cast<std::ptrdiff_t>(from),
+                      known_.begin() + static_cast<std::ptrdiff_t>(from) + dims_.x(),
+                      grown_known.begin() + to);
         }
     }
     grid_.swap(grown);
+    known_.swap(grown_known);
     low_ = new_low;
     dims_ = new_dims;
 }
 
-int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double path_length,
+void HelixSurfaceGrid::see(const HelixPlanarPose& pose, double z, const HelixSurfelList& surfels) {
+    // Finer than the rays of a predicted view: 0.17 m apart at 4 m.
+    const int nh = 2 * std::max(config_.rays_h, 1);
+    const int nv = 5 * std::max(config_.rays_v, 1) / 2;
+    const float half_w = static_cast<float>(std::tan(0.5 * config_.fov_h));
+    const float half_h = static_cast<float>(std::tan(0.5 * config_.fov_v));
+    const float c = static_cast<float>(std::cos(config_.pitch_down));
+    const float s = static_cast<float>(std::sin(config_.pitch_down));
+    std::vector<float> ranges(static_cast<std::size_t>(nh * nv), -1.0F);
+    for (const HelixSurfel& surfel : surfels) {
+        const Eigen::Vector3f p = surfel.position - Eigen::Vector3f(0.0F, 0.0F, static_cast<float>(z));
+        const float ahead = c * p.x() - s * p.z();
+        if (ahead <= 0.05F) {
+            continue;
+        }
+        const int h = static_cast<int>(std::floor(0.5F * (1.0F - p.y() / (ahead * half_w)) * static_cast<float>(nh)));
+        const int v = static_cast<int>(std::floor(0.5F * (1.0F - (s * p.x() + c * p.z()) / (ahead * half_h)) * static_cast<float>(nv)));
+        if (h >= 0 && h < nh && v >= 0 && v < nv) {
+            float& r = ranges[static_cast<std::size_t>(v * nh + h)];
+            r = std::max(r, p.norm());  // along a wall the far end counts
+        }
+    }
+    const float reach = static_cast<float>(config_.range);
+    const float inverse = static_cast<float>(1.0 / config_.cell);
+    const float cy = static_cast<float>(std::cos(pose.yaw));
+    const float sy = static_cast<float>(std::sin(pose.yaw));
+    const Eigen::Vector3f eye(static_cast<float>(pose.x), static_cast<float>(pose.y), static_cast<float>(z));
+    const auto cellOf = [&](const Eigen::Vector3f& p) {
+        return Eigen::Vector3i((p * inverse).array().floor().cast<int>());
+    };
+    grow(cellOf(eye - Eigen::Vector3f::Constant(reach)), cellOf(eye + Eigen::Vector3f::Constant(reach)));
+    for (int v = 0; v < nv; ++v) {
+        for (int h = 0; h < nh; ++h) {
+            const float y = half_w * (1.0F - 2.0F * (static_cast<float>(h) + 0.5F) / static_cast<float>(nh));
+            const float up = half_h * (1.0F - 2.0F * (static_cast<float>(v) + 0.5F) / static_cast<float>(nv));
+            const Eigen::Vector3f b = Eigen::Vector3f(c + s * up, y, -s + c * up).normalized();
+            const Eigen::Vector3f d(cy * b.x() - sy * b.y(), sy * b.x() + cy * b.y(), b.z());
+            // Between surfels an empty direction is a gap of the sampling,
+            // elsewhere there is nothing within the range.
+            float end = ranges[static_cast<std::size_t>(v * nh + h)];
+            if (end < 0.0F) {
+                for (int dv = std::max(v - 1, 0); dv <= std::min(v + 1, nv - 1); ++dv) {
+                    for (int dh = std::max(h - 1, 0); dh <= std::min(h + 1, nh - 1); ++dh) {
+                        end = std::max(end, ranges[static_cast<std::size_t>(dv * nh + dh)]);
+                    }
+                }
+                end = end < 0.0F ? reach : end;
+            }
+            for (float r = 0.0F; r <= end; r += 0.5F * static_cast<float>(config_.cell)) {
+                const Eigen::Vector3i at = cellOf(eye + r * d);
+                uint8_t& cell = known_[static_cast<std::size_t>(locate(at.x(), at.y(), at.z()))];
+                cell = std::max<uint8_t>(cell, 1);
+            }
+        }
+    }
+    // The surfaces themselves. What lies flat ends a ray as a wall does, but no
+    // view is registered with it.
+    for (const HelixSurfel& surfel : surfels) {
+        const Eigen::Vector3f& n = surfel.normal;
+        const Eigen::Vector3f& p = surfel.position;
+        const Eigen::Vector3i at = cellOf(Eigen::Vector3f(static_cast<float>(pose.x) + cy * p.x() - sy * p.y(),
+                                                          static_cast<float>(pose.y) + sy * p.x() + cy * p.y(), p.z()));
+        if (const long i = locate(at.x(), at.y(), at.z()); i >= 0) {
+            const bool flat = std::hypot(n.x(), n.y()) < static_cast<float>(config_.min_horizontal_normal);
+            uint8_t& cell = known_[static_cast<std::size_t>(i)];
+            cell = std::max<uint8_t>(cell, flat ? 2 : 1);
+        }
+    }
+}
+
+int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double z, double path_length,
                                   const HelixSurfelList& surfels) {
     const int index = size();
     keyframes_.emplace_back();
@@ -208,6 +283,7 @@ int HelixSurfaceGrid::addKeyframe(const HelixPlanarPose& pose, double path_lengt
     keyframes_.back().path = path_length;
     HelixSurfelList moved;
     helixTransformSurfels(surfels, pose, moved);
+    see(pose, z, surfels);
 
     // ---- units: who holds which surface ----
     int added = 0;
@@ -328,6 +404,8 @@ void HelixSurfaceGrid::predictView(const HelixPlanarPose& pose, double z, double
                                    double min_overlap, HelixPredictedView& out) const {
     out.pose = pose;
     out.ends.clear();
+    out.unknown = 0;
+    out.total = 0.0;
     out.overlaps.clear();
     // Path lengths only grow: the keyframes 0 .. newest are old enough.
     int newest = -1;
@@ -344,17 +422,32 @@ void HelixSurfaceGrid::predictView(const HelixPlanarPose& pose, double z, double
     const int steps = static_cast<int>(config_.range / step);
     for (const Eigen::Vector3f& ray : rays_) {
         const Eigen::Vector3f d(cy * ray.x() - sy * ray.y(), sy * ray.x() + cy * ray.y(), ray.z());
-        long last = -1;
+        long last = -2;
+        int height = 0, unseen = 0;
+        bool flat = false;
         for (int k = 2; k <= steps; ++k) {
             const float r = step * static_cast<float>(k);
-            const long at = locate(
-                static_cast<int>(std::floor((static_cast<float>(pose.x) + r * d.x()) * inverse)),
-                static_cast<int>(std::floor((static_cast<float>(pose.y) + r * d.y()) * inverse)),
-                static_cast<int>(std::floor((static_cast<float>(z) + r * d.z()) * inverse)));
-            if (at < 0 || at == last) {
+            const int up = static_cast<int>(std::floor((static_cast<float>(z) + r * d.z()) * inverse));
+            const long at = locate(static_cast<int>(std::floor((static_cast<float>(pose.x) + r * d.x()) * inverse)),
+                                   static_cast<int>(std::floor((static_cast<float>(pose.y) + r * d.y()) * inverse)), up);
+            if (at == last && at >= 0) {
                 continue;
             }
+            if (flat && up != height) {
+                break;  // through a floor or a table
+            }
+            const int known = at < 0 ? 0 : known_[static_cast<std::size_t>(at)];
             last = at;
+            height = up;
+            flat = known == 2;
+            unseen = known == 0 ? unseen + 1 : 0;
+            if (known == 0) {
+                if (unseen == 2) {  // one alone is a gap between the rays of a frame
+                    ++out.unknown;
+                    break;
+                }
+                continue;
+            }
             int32_t end = -1;
             bool any = false;
             float best = -0.1F;  // the surface must face the camera
@@ -393,9 +486,9 @@ void HelixSurfaceGrid::predictView(const HelixPlanarPose& pose, double z, double
             }
         }
     }
-    const double total = static_cast<double>(out.ends.size());
+    out.total = static_cast<double>(out.ends.size()) + out.unknown;
     for (const int k : out.touched) {
-        const double share = out.count[static_cast<std::size_t>(k)] / total;
+        const double share = out.count[static_cast<std::size_t>(k)] / out.total;
         if (share >= min_overlap) {
             out.overlaps.push_back({k, share});
         }
@@ -431,6 +524,31 @@ Eigen::Matrix3d HelixSurfaceGrid::normalMatrix(const HelixPredictedView& view, i
 // =============================================================================
 // Accuracy along a motion
 // =============================================================================
+
+void HelixPromiseCurve::note(double overlap, bool kept) {
+    notes_.emplace_back(overlap - 0.5, kept);
+    const Eigen::Vector2d weight = spread().cwiseAbs2().cwiseInverse();
+    // Newton's method on a convex function, from the curve so far.
+    for (int k = 0; k < 20; ++k) {
+        Eigen::Vector2d slope = weight.cwiseProduct(at_ - mean());
+        Eigen::Matrix2d bend = weight.asDiagonal();
+        for (const auto& [x, y] : notes_) {
+            const Eigen::Vector2d v(1.0, x);
+            const double p = 1.0 / (1.0 + std::exp(-at_.dot(v)));
+            slope += (p - (y ? 1.0 : 0.0)) * v;
+            bend += p * (1.0 - p) * v * v.transpose();
+        }
+        const Eigen::Vector2d step = bend.ldlt().solve(slope);
+        at_ -= step;
+        if (step.cwiseAbs().maxCoeff() < 1e-9) {
+            break;
+        }
+    }
+}
+
+double HelixPromiseCurve::operator()(double overlap) const {
+    return 1.0 / (1.0 + std::exp(-at_(0) - at_(1) * (overlap - 0.5)));
+}
 
 bool HelixAccuracyModel::update(const HelixPoseGraph& graph,
                                 const std::vector<HelixPlanarPose>* poses) {

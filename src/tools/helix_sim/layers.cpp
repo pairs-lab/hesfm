@@ -181,13 +181,14 @@ RobotPose OdometryDrift::advance(const RobotPose& true_pose, double path_length)
         return estimate();
     }
     const double ds = std::max(path_length - last_path_, 0.0);
+    const Eigen::Vector3d variance = config_.step(ds, wrapAngle(true_pose.yaw - truth_.yaw)).diagonal();
     last_path_ = path_length;
     truth_ = true_pose;
-    if (ds > 0.0 && (config_.q_xy > 0.0 || config_.q_psi > 0.0)) {
+    if (variance.maxCoeff() > 0.0) {
         // Always three draws, in this order.
-        const double nx = drawNormal(rng_) * std::sqrt(std::max(config_.q_xy, 0.0) * ds);
-        const double ny = drawNormal(rng_) * std::sqrt(std::max(config_.q_xy, 0.0) * ds);
-        const double npsi = drawNormal(rng_) * std::sqrt(std::max(config_.q_psi, 0.0) * ds);
+        const double nx = drawNormal(rng_) * std::sqrt(variance.x());
+        const double ny = drawNormal(rng_) * std::sqrt(variance.y());
+        const double npsi = drawNormal(rng_) * std::sqrt(variance.z());
         // E = (G o T) + noise, then G is the transform that gives this E.
         const Eigen::Vector3d e =
             drift_.apply(Eigen::Vector3d(true_pose.x, true_pose.y, 0.0)) +
