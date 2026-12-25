@@ -508,6 +508,142 @@ void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
     }
 }
 
+// =============================================================================
+// Accuracy further ahead
+// =============================================================================
+
+namespace {
+
+/// Displacement of the position `at` + `arm` by a rigid displacement about `at`.
+Eigen::Matrix3d leverOf(const Eigen::Vector2d& arm) {
+    Eigen::Matrix3d j = Eigen::Matrix3d::Identity();
+    j(0, 2) = -arm.y();
+    j(1, 2) = arm.x();
+    return j;
+}
+
+Eigen::Matrix2d displacement(const Eigen::Matrix3d& covariance, const Eigen::Vector2d& arm) {
+    return helixPointCovariance(HelixPlanarPose(), covariance, arm);
+}
+
+Eigen::Matrix3d turned(double yaw, const Eigen::Matrix3d& covariance) {
+    Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+    turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(yaw).toRotationMatrix();
+    return turn * covariance * turn.transpose();
+}
+
+}  // namespace
+
+void HelixLookAhead::build(const std::vector<Step>& mission, double period, double step, int entries) {
+    constexpr std::size_t kSamples = 6;
+    samples_.clear();
+    closings_.clear();
+    drift_.assign(static_cast<std::size_t>(std::max(entries, 0)), Eigen::Matrix3d::Zero());
+    if (mission.empty() || entries < 1) {
+        return;
+    }
+    // Every entry at first, later about every fifth of the time.
+    for (int i = 0; i < entries; i = std::max(i + 1, static_cast<int>(1.2 * (i + 1)))) {
+        closings_.push_back(i);
+    }
+    if (closings_.back() != entries - 1) {
+        closings_.push_back(entries - 1);
+    }
+    const std::size_t n = mission.size();
+    const std::size_t samples = std::min(kSamples, n);
+    for (std::size_t c = 0; c < samples; ++c) {
+        std::size_t next = n * c / samples;
+        long done = 0;
+        HelixPlanarPose at;
+        View view;
+        const auto fly = [&](double until) {
+            for (; done < std::lround(until / period); ++done) {
+                const Step& s = mission[next];
+                next = (next + 1) % n;
+                const Eigen::Matrix3d noise = turned(at.yaw, s.odometry);
+                at = at.compose(s.motion);
+                const Eigen::Matrix3d back = leverOf(Eigen::Vector2d(-at.x, -at.y));
+                view.until += back * noise * back.transpose();
+                view.surface += s.surface;
+                view.at = Eigen::Vector2d(at.x, at.y);
+                view.centre = view.at + Eigen::Rotation2Dd(at.yaw) * s.centre;
+            }
+        };
+        samples_.emplace_back();
+        for (int i = 0; i < entries; ++i) {
+            view.surface = 0.0;
+            fly((i + 0.5) * step);
+            View middle = view;
+            middle.drift = view.until;
+            fly((i + 1.0) * step);
+            middle.until = view.until;
+            middle.surface = view.surface;
+            samples_.back().push_back(middle);
+            const Eigen::Matrix3d there = leverOf(Eigen::Vector2d(at.x, at.y));
+            drift_[static_cast<std::size_t>(i)] +=
+                there * view.until * there.transpose() / static_cast<double>(samples);
+        }
+    }
+}
+
+void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
+                            const HelixToleranceTable& table, std::vector<double>& sure,
+                            std::vector<double>& kept) const {
+    constexpr int kViews = 6;  // of every sample, for one entry of `kept`
+    constexpr double kSurface = 1e-3;  // a view without new surface still counts a little
+    const Eigen::Matrix3d start = turned(-yaw, now);
+    const Eigen::Matrix3d end = turned(-yaw, closed);
+    // The part of `start` that a loop closure can take away.
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> parts;
+    parts.computeDirect(0.5 * (start - end + (start - end).transpose()));
+    const Eigen::Matrix3d open = parts.eigenvectors() * parts.eigenvalues().cwiseMax(0.0).asDiagonal() *
+                                 parts.eigenvectors().transpose();
+    const std::size_t entries = drift_.size();
+    std::vector<double> sum(entries, 0.0);
+    std::vector<double> kept_sum(entries, 0.0);
+    std::vector<double> kept_total(entries, 0.0);
+    std::vector<double> alone(entries);
+    std::vector<Eigen::Matrix2d> closed_at(entries);
+    sure.assign(entries, 0.0);
+    for (const std::vector<View>& sample : samples_) {
+        for (std::size_t i = 0; i < entries; ++i) {
+            const View& v = sample[i];
+            alone[i] = table(displacement(start + v.drift, v.centre));
+            closed_at[i] = displacement(end, v.centre - v.at);
+            sure[i] += (v.surface + kSurface) * alone[i];
+            sum[i] += v.surface + kSurface;
+        }
+        for (const int x : closings_) {
+            const std::size_t at = static_cast<std::size_t>(x);
+            const Eigen::Matrix3d whole =
+                (open + sample[at].until + 1e-12 * Eigen::Matrix3d::Identity()).inverse();
+            const int views = std::min(x + 1, kViews);
+            for (int k = 0; k < views; ++k) {
+                const std::size_t i = static_cast<std::size_t>((2 * k + 1) * (x + 1) / (2 * views));
+                const View& v = sample[i];
+                const Eigen::Matrix3d part = open + v.drift;
+                const double both = table(closed_at[i] + displacement(part - part * whole * part, v.centre));
+                kept_sum[at] += (v.surface + kSurface) * std::max(both, alone[i]);
+                kept_total[at] += v.surface + kSurface;
+            }
+        }
+    }
+    kept.assign(entries, 0.0);
+    std::size_t before = 0;
+    for (const int x : closings_) {
+        const std::size_t at = static_cast<std::size_t>(x);
+        kept[at] = kept_sum[at] / kept_total[at];
+        for (std::size_t i = before + 1; i < at; ++i) {
+            kept[i] = kept[before] + (kept[at] - kept[before]) * static_cast<double>(i - before) /
+                                         static_cast<double>(at - before);
+        }
+        before = at;
+    }
+    for (std::size_t i = 0; i < entries; ++i) {
+        sure[i] /= sum[i];
+    }
+}
+
 Eigen::Matrix2d helixPointCovariance(const HelixPlanarPose& pose, const Eigen::Matrix3d& covariance,
                                      const Eigen::Vector2d& point) {
     Eigen::Matrix<double, 2, 3> j;

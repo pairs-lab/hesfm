@@ -21,6 +21,7 @@
  *
  * HelixSurfaceGrid    what the keyframes saw, and what a view would show again
  * HelixAccuracyModel  joint covariance and its prediction along a motion
+ * HelixLookAhead      accuracy of the surface that will be seen after it
  */
 
 #ifndef HESFM_HELIX_USABLE_MAP_H
@@ -216,6 +217,64 @@ private:
     Eigen::MatrixXd covariance_;
     double gate_xy_ = 1e9;
     double gate_yaw_ = 1e9;
+};
+
+// =============================================================================
+// Accuracy further ahead
+// =============================================================================
+
+/// The flight after now. Nobody knows it, so it is taken to go on like the
+/// mission so far: every sample repeats the motions and the views of the
+/// mission from another keyframe on, and starts again when it reaches the end.
+///
+/// The errors of the poses are written as rigid displacements about the place
+/// of the robot now. The drift of the steps is then independent and adds up,
+///     P(t) = P(0) + D(t).
+/// Let a loop closure at time x leave the robot with a known covariance H.
+/// What it says about the poses before it follows from the bridge between the
+/// two ends: with G(t) = G(0) + D(t), and G(0) the part of P(0) beyond H,
+///     P(t | x) = H + G(t) - G(t) G(x)^-1 G(t).
+/// The poses near both ends are known well again, those in the middle are not.
+class HelixLookAhead {
+public:
+    /// One step of the mission so far.
+    struct Step {
+        HelixPlanarPose motion;   ///< to this keyframe from the one before it
+        Eigen::Matrix3d odometry = Eigen::Matrix3d::Zero();  ///< its covariance, frame of the one before
+        Eigen::Vector2d centre = Eigen::Vector2d::Zero();    ///< of the new surface it saw, body frame
+        double surface = 0.0;     ///< how much that is [units]
+    };
+
+    /// Tables with `entries` entries, one for every `step` seconds after now.
+    /// The steps of the mission take `period` seconds each.
+    void build(const std::vector<Step>& mission, double period, double step, int entries);
+    void clear() { samples_.clear(); }
+    bool empty() const { return samples_.empty(); }
+
+    /// Covariance of the pose `i + 1` entries after now for a pose that is known now
+    /// (frame of the robot now, about the place where it will be).
+    const Eigen::Matrix3d& drift(int i) const { return drift_[static_cast<std::size_t>(i)]; }
+
+    /// Usable shares of the surface that is seen after a pose with heading
+    /// `yaw` and covariance `now` (map axes).
+    /// sure[i]  of the surface seen between i and i + 1 entries after now, as it is
+    /// kept[i]  of all surface seen until i + 1 entries after now, once a loop
+    ///          closure at that time has left the robot with the covariance `closed`
+    void shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
+                const HelixToleranceTable& table, std::vector<double>& sure,
+                std::vector<double>& kept) const;
+
+private:
+    struct View {
+        Eigen::Vector2d at = Eigen::Vector2d::Zero();      ///< the robot, frame of now
+        Eigen::Vector2d centre = Eigen::Vector2d::Zero();  ///< what it sees
+        Eigen::Matrix3d drift = Eigen::Matrix3d::Zero();   ///< in the middle of the entry
+        Eigen::Matrix3d until = Eigen::Matrix3d::Zero();   ///< at its end
+        double surface = 0.0;
+    };
+    std::vector<std::vector<View>> samples_;
+    std::vector<Eigen::Matrix3d> drift_;
+    std::vector<int> closings_;  ///< entries at which `kept` is evaluated, linear in between
 };
 
 /// Covariance of the displacement of a point seen from `pose`.

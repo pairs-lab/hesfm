@@ -14,15 +14,17 @@
  * judged together with the explorer goal that follows it: a place on the way
  * costs a short stop, a place behind the robot the way there and back.
  *
- * When? What is lost comes back at any later loop as well, while every loop
- * delays the rest of the mission. helix_loop_schedule.h gives the least loss
+ * When? Every loop delays the rest of the mission, and a later loop serves
+ * more surface at once. But it brings back less of it: the poses halfway
+ * between two loops stay uncertain. helix_loop_schedule.h gives the least loss
  * of usable surface over the time left, for the state after each motion. The
  * motion with the least total loss is flown,
- *     score = new surface - rate time - expected loss / exploring time left,
- * where rate is the best new surface per second of the explorer's goals, so
- * without drift the explorer's own choice remains. Nothing is weighted: the
- * surface per unit of the explorer's gain, the detours and how often a promised
- * loop comes true at a place are measured during the mission.
+ *     score = -(delay x surface still to come + loss) / time left,
+ * where the delay is the time that the new surface of the motion does not pay
+ * for at the best rate of the explorer's goals. So without drift the explorer's
+ * own choice remains. Nothing is weighted: the surface per unit of the
+ * explorer's gain, the detours and how often a promised loop comes true at a
+ * place are measured during the mission.
  *
  * The other rules of HelixGoalRule are baselines: they see the same motions,
  * the same predicted covariances and the same back end, and differ only in
@@ -157,7 +159,7 @@ struct HelixMotionGoal {
     double time_next = 0.0;  ///< [s]
     double value_next = 0.0; ///< its expected usable new surface [units]
     double delay = 0.0;      ///< [s] that the new surface does not pay for
-    double loss = 0.0;       ///< expected loss of usable map after the motion [units]
+    double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
     double score = 0.0;    ///< of the rule
     int loops = 0;         ///< predicted loop closures
     int places = 0;        ///< old places they are with
@@ -167,7 +169,9 @@ struct HelixMotionGoal {
     double trace_drop = 0.0; ///< the same summed over all keyframes, by the loops
     double log_det_drop = 0.0;  ///< mean log det of the marginals: now minus after
     std::vector<HelixPlanarPose> frames;
-    std::vector<int> loop_keyframes;  ///< old keyframe of every predicted loop
+    std::vector<Eigen::Matrix3d> odometry;   ///< covariance of the step to every frame
+    std::vector<HelixPredictedLoop> promised;  ///< the predicted loops
+    std::vector<int> loop_keyframes;  ///< and their old keyframes
     Eigen::Matrix3d head = Eigen::Matrix3d::Zero();       ///< covariance at the goal, no loop
     Eigen::Matrix3d head_loops = Eigen::Matrix3d::Zero(); ///< and with the loops
 };
@@ -286,16 +290,25 @@ private:
     /// The covariance `head` of a revisit goal, carried on to its follower.
     Eigen::Matrix3d carry(const HelixMotionGoal& goal, const Eigen::Matrix3d& head) const;
 
-    /// Surface seen some time after now, relative to the pose now.
-    struct LaterView {
-        Eigen::Vector2d point = Eigen::Vector2d::Zero();  ///< body frame of now
-        Eigen::Matrix2d drift = Eigen::Matrix2d::Zero();  ///< its displacement without a loop
+    /// A loop closure some time from now: like one that is to be had now.
+    struct LaterLoop {
+        double success = 1.0;
+        double gain = 0.0;      ///< old surface it would bring back now [units]
+        Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the robot after it
     };
-    /// Fill later_ from pairs of keyframes, for the time that is left.
-    void lookAhead(double time_left);
-    /// Usable share of the surface seen later_step_ / 2, 3 later_step_ / 2 ...
-    /// seconds after a pose with this covariance.
-    std::vector<double> sureAhead(const HelixPlanarPose& at, const Eigen::Matrix3d& covariance) const;
+    /// Covariance of the odometry over this path length [m].
+    Eigen::Matrix3d stepCovariance(const HelixLocalizerConfig& rules, double length) const;
+    /// Fill ahead_ from the mission so far, for the time that is left.
+    void lookAhead(const HelixLocalizerConfig& rules, double time_left);
+    /// Fill fade_ for the time that is left: the share of what this loop would
+    /// bring back now that it still brings back after more exploring.
+    void lookLater(const HelixMotionGoal& loop);
+    /// Old surface that is usable after `loop`, made `later` seconds from now [units].
+    double usableAfter(const LaterLoop& loop, double later) const;
+    /// Input of the schedule for a robot at `at` with this covariance and
+    /// `usable_then` units of the old surface usable, `later` seconds from now.
+    HelixLoopSchedule::State stateAt(const HelixPlanarPose& at, const Eigen::Matrix3d& covariance,
+                                     double usable_then, double later, const LaterLoop& loop) const;
     /// Fit schedule_ to the revisits. False when none of them has a loop.
     bool plan(const std::vector<HelixMotionGoal>& revisits, HelixUsablePlannerStats& stats);
     /// Expected loss and score of a motion (with its follower) under schedule_.
@@ -335,10 +348,12 @@ private:
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
     bool due_ = true;              ///< a revisit may be flown (with an interval: must)
     double time_left_ = 0.0;
-    double later_step_ = 1.0;      ///< [s]
-    std::vector<std::vector<LaterView>> later_;
-    double lost_ = 0.0;            ///< input of the schedule for the state now
-    std::vector<double> sure_;
+    double later_step_ = 1.0;      ///< [s] between the entries of the tables
+    HelixLookAhead ahead_;
+    std::vector<double> fade_;     ///< after 0, later_step_, 2 later_step_, ... [s]
+    LaterLoop later_;              ///< the loops after the motion that is judged
+    HelixLoopSchedule::State now_;
+    HelixLoopSchedule::Best plan_;  ///< from now_
     std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion
     mutable HelixAccuracyModel::Prediction prediction_;
 };

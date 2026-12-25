@@ -5,22 +5,25 @@
  * @date 2026
  *
  * A robot explores and drifts. Surface seen t seconds after a loop closure is
- * within the tolerance with a falling probability a(t), and what is lost comes
- * back at the next loop. A loop delays the exploration by loop_time seconds,
- * and with it all the surface that is still to come. Closing loops too often
- * wastes the mission on them, too rarely wastes it on a map nobody can use.
+ * within the tolerance with a falling probability a(t). The next loop closure
+ * brings most of it back, but not all: the pose of the robot is known again,
+ * the poses halfway between two loop closures are not. Only a share k(x) of
+ * the surface seen in the x seconds between them is usable afterwards, and
+ * the rest is lost for good. A loop also delays the exploration by loop_time
+ * seconds, and with it all the surface that is still to come.
  *
- * The loss of a schedule is the integral over the time left of the usable
- * surface it misses,
- *     lost surface x time it stays lost   (until the next loop)
- *   + usable share x loop_time x surface still to come   (for every loop),
+ * Against a flight that never stops exploring and loses nothing, the loss of a
+ * schedule in usable surface x time is
+ *     the surface that has been seen and is not usable, integrated over time,
+ *   + loop_time x surface still to come, for every loop,
  * and the least one follows from a dynamic program over the time left. When
- * exploration goes on at a constant rate and a constant share q of the new
- * surface is lost, the next loop is due about
- *     sqrt(2 share loop_time time_left / q)
+ * every loop brings back everything and a constant share q of the new surface
+ * is lost before it, the next loop is due about
+ *     sqrt(2 loop_time time_left / q)
  * seconds after the last one, a square-root law as for checkpoints of a long
- * computation. Loops at a fixed distance, or at a fixed uncertainty, spend a
- * constant share of any mission; with this schedule the share goes to zero.
+ * computation. With much time left this interval would be longer than the
+ * time after which a loop cannot repair the map any more, and that time sets
+ * the pace.
  */
 
 #ifndef HESFM_HELIX_LOOP_SCHEDULE_H
@@ -37,44 +40,49 @@ public:
         double time_left = 0.0;   ///< [s]
         double rate = 0.0;        ///< new surface per second now [units/s]
         double decline = 1.0;     ///< share of the rate that is gone when the mission ends
-        double known = 0.0;       ///< surface seen so far [units]
-        double share = 1.0;       ///< usable share that counts as nothing lost
 
         // ---- the later loops, all alike ----
         double loop_time = 0.0;   ///< [s] by which a loop delays the exploration
-        double loop_share = 1.0;  ///< usable share of the known surface after it, at most `share`
-        double step = 1.0;        ///< [s] between the entries of `fresh`
+        double step = 1.0;        ///< [s] between the entries of the tables
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
+        std::vector<double> kept;   ///< k(x) for x = step, 2 step, ...
+    };
+
+    /// Where the schedule starts from.
+    struct State {
+        double lost = 0.0;          ///< surface out of tolerance now [units]
+        double recent = 0.0;        ///< surface seen just now [units]: k(x) holds for it as well
+        double behind = 0.0;        ///< [s] by which the exploration is late: its rate is the one of
+                                    ///< this much more time left
+        std::vector<double> sure;   ///< as Input::fresh, from now on
+        std::vector<double> kept;   ///< as Input::kept, for a loop x seconds from now
+        std::vector<double> stays;  ///< older surface still lost after a loop 0, step, 2 step, ... from now
+    };
+
+    struct Best {
+        double loss = 0.0;   ///< [units s]
+        double when = 0.0;   ///< [s] until the next loop, or the time left when there is none
     };
 
     void set(const Input& input);
     const Input& input() const { return input_; }
 
-    /// New surface expected in the last `left` seconds [units].
+    /// New surface expected in the last `left` seconds of an exploration that
+    /// is not late [units].
     double surfaceLeft(double left) const;
-    /// surfaceLeft(time_left) / rate [s].
-    double exploringTime() const { return input_.time_left * (1.0 - 0.5 * input_.decline); }
+    /// Loss when the exploration stops for `delay` seconds, `left` before the end.
+    double delayLoss(double delay, double left, double behind = 0.0) const;
 
-    /// Least loss [units s] over the last `left` seconds when `lost` units
-    /// miss now and surface seen from now on is usable with a(t) = `sure`
-    /// (entries as in `fresh`; the last one holds for all later times).
-    /// `when`: seconds until the next loop of the best schedule, or `left`
-    /// when it has none. `curve`: the least loss against these seconds.
-    double loss(double lost, const std::vector<double>& sure, double left, double* when = nullptr,
-                std::vector<std::pair<double, double>>* curve = nullptr) const {
-        return least(lost, sure, left, input_.share, when, curve);
-    }
+    /// Least loss over the last `left` seconds from this state. Entries of a
+    /// table that are missing are those of its end. `curve`: the least loss
+    /// against the seconds until the next loop.
+    Best best(const State& state, double left, std::vector<std::pair<double, double>>* curve = nullptr) const;
 
 private:
-    /// The loss against a usable share `level` of the known surface.
-    double least(double lost, const std::vector<double>& sure, double left, double level,
-                 double* when, std::vector<std::pair<double, double>>* curve) const;
-    double afterLoop(double left) const;
-    /// Known surface x time over the last `left` seconds [units s].
-    double knownTime(double left) const;
-
+    double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
+    double rateAt(double left) const;
     Input input_;
-    std::vector<double> after_;  ///< least loss against loop_share, i steps left, just after a loop
+    std::vector<double> loss_;  ///< least loss with i steps left, just after a loop
 };
 
 }  // namespace hesfm

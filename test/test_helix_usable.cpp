@@ -299,115 +299,201 @@ TEST(FreePaths, GoAroundAWall) {
 }
 
 TEST(LoopSchedule, LeastLossOfAllSchedules) {
-    // Every subset of the grid times as loops, against the dynamic program.
+    // Every subset of the steps of the mission as loops, flown second by
+    // second, against the dynamic program.
     HelixLoopSchedule::Input in;
     in.time_left = 60.0;
     in.rate = 3.0;
     in.loop_time = 5.0;
-    in.known = 40.0;
-    in.share = 0.95;
-    in.loop_share = 0.9;
     in.step = 5.0;
+    HelixLoopSchedule::State now;
     for (int i = 0; i < 12; ++i) {
         in.fresh.push_back(0.95 * std::exp(-0.03 * (i + 0.5) * in.step));
+        in.kept.push_back(0.97 - 0.004 * (i + 1) * in.step);
+        now.sure.push_back(0.8 * in.fresh.back());
+        now.kept.push_back(0.9 * in.kept.back());
+        now.stays.push_back(3.0 + 0.05 * i * in.step);
     }
-    std::vector<double> sure = in.fresh;
-    for (double& a : sure) {
-        a *= 0.8;
-    }
+    now.lost = 17.0;
+    now.recent = 4.0;
     for (const double decline : {0.0, 1.0}) {
         in.decline = decline;
         HelixLoopSchedule schedule;
         schedule.set(in);
         EXPECT_NEAR(schedule.surfaceLeft(60.0), in.rate * 60.0 * (1.0 - 0.5 * decline), 1e-9);
-        double best = 1e18;
-        double first = 0.0;
-        for (int loops = 0; loops < (1 << 12); ++loops) {
-            double lost = 7.0;
-            double level = in.share;
-            double total = 0.0;
-            double since_first = 60.0;
+        // A stop costs more the longer it is, up to the end of the mission.
+        for (double delay = 5.0; delay < 90.0; delay += 5.0) {
+            EXPECT_GE(schedule.delayLoss(delay, 40.0), schedule.delayLoss(delay - 5.0, 40.0));
+        }
+        // New surface after e seconds of exploring, and its integral.
+        const auto surface = [&](double e) { return in.rate * (e - 0.5 * decline * e * e / 60.0); };
+        const auto area = [&](double e) { return in.rate * (0.5 * e * e - decline * e * e * e / 360.0); };
+        // Usable surface x time that is missing against a flight without drift.
+        const auto lossOf = [&](int loops) {
+            double e = 0.0, total = area(60.0), lost = now.lost, open = now.recent, good = 0.0;
             int since = 0;
-            bool fresh = false;
-            for (int k = 0; k < 12;) {
-                const double left = 60.0 - k * in.step;
+            bool first = true;
+            for (int k = 0; k < 12; ++k) {
                 if ((loops >> k) & 1) {
-                    total += lost * in.loop_time + in.loop_share * in.loop_time * schedule.surfaceLeft(left);
-                    lost = 0.0;  // against loop_share; the rest is added below
-                    if (level > in.loop_share) {
-                        for (double u = 0.005; u < left - in.loop_time; u += 0.01) {
-                            total += (level - in.loop_share) * 0.01 *
-                                     (in.known + schedule.surfaceLeft(60.0) - schedule.surfaceLeft(u));
-                        }
-                        level = in.loop_share;
-                    }
+                    total -= 5.0 * (surface(e) - lost);
+                    const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
+                    good += open * (1.0 - kept) + (first ? now.stays[static_cast<std::size_t>(since)] : 0.0);
+                    lost = good;
+                    open = 0.0;
                     since = 0;
-                    since_first = std::min(since_first, k * in.step);
-                    fresh = true;
-                    if (++k == 12) {
-                        break;  // the loop took the last step
-                    }
-                    // One step of flight before the next loop can start.
-                    if ((loops >> k) & 1) {
-                        total = 1e18;
-                        break;
-                    }
+                    first = false;
+                    continue;
                 }
-                const double now = 60.0 - k * in.step;
-                const double a = (fresh ? in.fresh : sure)[static_cast<std::size_t>(since)];
-                const double gone = (schedule.surfaceLeft(now) - schedule.surfaceLeft(now - in.step)) *
-                                    std::max(level - a, 0.0);
-                total += in.step * (lost + 0.5 * gone);
+                const double fresh = surface(e + 5.0) - surface(e);
+                const double gone = fresh * (1.0 - (first ? now.sure : in.fresh)[static_cast<std::size_t>(since)]);
+                total -= area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * gone);
+                e += 5.0;
                 lost += gone;
+                open += fresh;
                 ++since;
-                ++k;
             }
-            if (total < best) {
-                best = total;
-                first = since_first;
+            return total;
+        };
+        double least = 1e18;
+        int best = 0;
+        for (int loops = 0; loops < (1 << 12); ++loops) {
+            const double loss = lossOf(loops);
+            if (loss < least) {
+                least = loss;
+                best = loops;
             }
         }
-        double when = -1.0;
-        EXPECT_NEAR(schedule.loss(7.0, sure, 60.0, &when), best, 1e-6 * best);
-        EXPECT_NEAR(when, first, 1e-9);
+        // The schedule of the program, loop by loop.
+        HelixLoopSchedule::State after;
+        after.sure = in.fresh;
+        after.kept = in.kept;
+        const HelixLoopSchedule::Best next = schedule.best(now, 60.0);
+        int flown = 0;
+        double left = 60.0 - next.when;
+        while (left > 1e-9) {
+            flown |= 1 << static_cast<int>(std::lround((60.0 - left) / 5.0));
+            left -= 5.0;
+            left -= schedule.best(after, left).when;
+        }
+        EXPECT_GT(best, 0);
+        // With a constant rate the program is exact; a falling one is followed closely.
+        EXPECT_NEAR(next.loss, least, (decline > 0.0 ? 0.025 : 1e-9) * least);
+        EXPECT_NEAR(lossOf(flown), least, (decline > 0.0 ? 0.005 : 1e-9) * least) << flown << " " << best;
     }
 }
 
 TEST(LoopSchedule, SquareRootLaw) {
-    const auto spacing = [](double time_left, double loop_time, double lost_share) {
+    const auto spacing = [](double time_left, double loop_time, double lost_share, double per_second) {
         HelixLoopSchedule::Input in;
         in.time_left = time_left;
         in.rate = 1.0;
         in.decline = 0.0;
         in.loop_time = loop_time;
-        in.share = in.loop_share = 0.9;
         in.step = 2.0;
-        in.fresh = {0.9 - lost_share};
+        in.fresh = {1.0 - lost_share};
+        for (double x = in.step; per_second * x < 1.0 && x <= time_left; x += in.step) {
+            in.kept.push_back(1.0 - per_second * x);
+        }
         HelixLoopSchedule schedule;
         schedule.set(in);
-        double when = 0.0;
-        const double loss = schedule.loss(0.0, in.fresh, time_left, &when);
-        EXPECT_NEAR(loss, 2.0 / 3.0 * std::sqrt(2.0 * 0.9 * loop_time * lost_share) * std::pow(time_left, 1.5),
-                    0.1 * loss);
-        return when;
+        HelixLoopSchedule::State after;
+        after.sure = in.fresh;
+        after.kept = in.kept;
+        return schedule.best(after, time_left);
     };
     for (const double loop_time : {2.0, 8.0}) {
         for (const double q : {0.2, 0.8}) {
-            const double law = std::sqrt(2.0 * 0.9 * loop_time * 2000.0 / q);
-            EXPECT_NEAR(spacing(2000.0, loop_time, q), law, 0.1 * law) << loop_time << " " << q;
+            // Every loop brings back everything.
+            const HelixLoopSchedule::Best all = spacing(2000.0, loop_time, q, 0.0);
+            const double law = std::sqrt(2.0 * loop_time * 2000.0 / q);
+            EXPECT_NEAR(all.when, law, 0.1 * law) << loop_time << " " << q;
+            EXPECT_NEAR(all.loss, 2.0 / 3.0 * std::sqrt(2.0 * loop_time * q) * std::pow(2000.0, 1.5), 0.1 * all.loss);
         }
+        // A share x / 400 is lost for good: that sets the pace of a long mission,
+        // least (loop_time + x x / 400) / (loop_time + x).
+        const double pace = std::sqrt(loop_time * (loop_time + 400.0)) - loop_time;
+        EXPECT_NEAR(spacing(4000.0, loop_time, 0.8, 1.0 / 400.0).when, pace, 0.1 * pace) << loop_time;
     }
     // Nothing is lost: no loop.
-    HelixLoopSchedule::Input in;
-    in.time_left = 100.0;
-    in.rate = 1.0;
-    in.loop_time = 5.0;
-    in.fresh = {1.0};
-    HelixLoopSchedule schedule;
-    schedule.set(in);
-    double when = 0.0;
-    EXPECT_NEAR(schedule.loss(0.0, in.fresh, 80.0, &when), 0.0, 1e-12);
-    EXPECT_NEAR(when, 80.0, 1e-9);
+    const HelixLoopSchedule::Best none = spacing(80.0, 5.0, 0.0, 0.0);
+    EXPECT_NEAR(none.loss, 0.0, 1e-9);
+    EXPECT_NEAR(none.when, 80.0, 1e-9);
+}
+
+TEST(LookAhead, MatchesTheGraph) {
+    // A flight on a curve that goes on for 24 steps, as a graph without and
+    // with an exact loop closure at its end.
+    HelixLookAhead::Step step;
+    step.motion = HelixPlanarPose(0.6, 0.1, 0.12);
+    step.odometry = Eigen::Vector3d(4e-4, 2e-4, 6e-5).asDiagonal();
+    step.centre = Eigen::Vector2d(2.0, 0.5);
+    step.surface = 3.0;
+    const double yaw = 0.7;
+    const HelixToleranceTable table(0.1);
+    HelixLookAhead ahead;
+    ahead.build(std::vector<HelixLookAhead::Step>(9, step), 1.0, 4.0, 6);
+    ASSERT_FALSE(ahead.empty());
+    std::vector<double> sure, kept;
+    ahead.shares(yaw, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), table, sure, kept);
+    ASSERT_EQ(sure.size(), 6U);
+    ASSERT_EQ(kept.size(), 6U);
+
+    for (const int entries : {1, 3, 6}) {
+        std::vector<double> shares[2];
+        for (const bool closed : {false, true}) {
+            HelixPoseGraph graph;
+            graph.addPose(HelixPlanarPose(1.0, -2.0, yaw));
+            for (int k = 0; k < 4 * entries; ++k) {
+                graph.addPose(graph.pose(k).compose(step.motion));
+                HelixPoseFactor f;
+                f.from = k;
+                f.to = k + 1;
+                f.measurement = step.motion;
+                f.information = step.odometry.inverse();
+                graph.addFactor(f);
+            }
+            if (closed) {
+                HelixPoseFactor f;
+                f.to = 4 * entries;
+                f.measurement = graph.pose(0).between(graph.pose(f.to));
+                f.information = 1e10 * Eigen::Matrix3d::Identity();
+                graph.addFactor(f);
+            }
+            Eigen::MatrixXd covariance;
+            ASSERT_TRUE(graph.covariance(covariance));
+            const auto at = [&](int k) { return Eigen::Matrix3d(covariance.block<3, 3>(3 * k, 3 * k)); };
+            for (int i = 0; i < entries; ++i) {
+                const HelixPlanarPose& p = graph.pose(4 * i + 2);
+                const Eigen::Vector2d c = Eigen::Vector2d(p.x, p.y) + Eigen::Rotation2Dd(p.yaw) * step.centre;
+                shares[closed ? 1 : 0].push_back(table(helixPointCovariance(p, at(4 * i + 2), c)));
+            }
+            if (!closed) {
+                // The drift is given in the frame of the first pose.
+                Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+                turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(yaw).toRotationMatrix();
+                const Eigen::Matrix3d drift = turn * ahead.drift(entries - 1) * turn.transpose();
+                EXPECT_LT((drift - at(4 * entries)).norm(), 1e-9) << drift << "\n\n" << at(4 * entries);
+            }
+        }
+        double mean = 0.0;
+        for (int i = 0; i < entries; ++i) {
+            EXPECT_NEAR(sure[static_cast<std::size_t>(i)], shares[0][static_cast<std::size_t>(i)], 1e-9);
+            EXPECT_GE(shares[1][static_cast<std::size_t>(i)], shares[0][static_cast<std::size_t>(i)] - 1e-9);
+            mean += shares[1][static_cast<std::size_t>(i)] / entries;
+        }
+        EXPECT_NEAR(kept[static_cast<std::size_t>(entries - 1)], mean, 1e-4) << entries;
+    }
+    // The longer the interval, the less comes back.
+    EXPECT_LT(kept[5], kept[2]);
+    EXPECT_GT(kept[5], sure[5]);
+    // A pose that is uncertain now is worse, with and without the loop.
+    std::vector<double> sure_worse, kept_worse;
+    const Eigen::Matrix3d now = Eigen::Vector3d(4e-3, 4e-3, 1e-4).asDiagonal();
+    ahead.shares(yaw, now, Eigen::Matrix3d::Zero(), table, sure_worse, kept_worse);
+    for (std::size_t i = 0; i < sure.size(); ++i) {
+        EXPECT_LT(sure_worse[i], sure[i]);
+        EXPECT_LT(kept_worse[i], kept[i]);
+    }
 }
 
 TEST(UsablePlanner, FramesOfAMotion) {
@@ -503,9 +589,9 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_EQ(c.source, 0);
     EXPECT_LT(tight.usable_share, 0.8);
     EXPECT_GT(loose.usable_share, 0.99);
-    // With 200 s left the way back to the start pays, with 10 s left it does not.
+    // With 200 s left the way back to the start pays, with 4 s left nothing far can be reached.
     HelixUsablePlannerStats soon, late;
-    const HelixMotionGoal d = choose(HelixGoalRule::USABLE, 0.1, soon, 10.0);
+    const HelixMotionGoal d = choose(HelixGoalRule::USABLE, 0.1, soon, 4.0);
     const HelixMotionGoal e = choose(HelixGoalRule::USABLE, 0.1, late, 200.0);
     EXPECT_GT(d.pose.x, 15.0);
     EXPECT_LT(e.source, 0);
@@ -513,7 +599,11 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_GT(late.loop_time, 10.0);  // there and back
     EXPECT_GT(late.loop_share, late.usable_share);
     EXPECT_LT(late.loop_due, 10.0);
-    EXPECT_GT(late.loop_spacing, late.loop_time);
+    // A wider tolerance needs fewer loops.
+    HelixUsablePlannerStats wide;
+    choose(HelixGoalRule::USABLE, 0.25, wide, 200.0);
+    EXPECT_GT(late.loop_spacing, 0.0);
+    EXPECT_GT(wide.loop_spacing, late.loop_spacing);
     // Without drift the explorer's own order remains.
     {
         HelixLocalizer exact(rules);
