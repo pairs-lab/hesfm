@@ -472,6 +472,10 @@ struct HelixUtilityConfig {
  * Speed only. HelixUtility looks a voxel without its bit up in the two hash
  * maps, as it does without a mask, so every result is the same. The mask is a
  * copy of both layers: build() it again after either of them changed.
+ *
+ * Further bits say that all voxels up to 3, 8 and 16 voxels away along every
+ * axis have theirs. A walk that comes to such a voxel goes on where it leaves
+ * this box, see walk().
  */
 class HelixFreeMask {
 public:
@@ -490,8 +494,15 @@ public:
             return false;
         }
         const size_t column = (static_cast<size_t>(x) * size_[1] + y) * stride_;
-        return ((words_[column + (z >> 6)] >> (z & 63u)) & 1u) != 0u;
+        return ((words_[kLevels * (column + (z >> 6))] >> (z & 63u)) & 1u) != 0u;
     }
+
+    /// The voxels of helixTraverseVoxels(origin, endpoint, fine resolution)
+    /// that have no bit, in the same order and without the first voxel:
+    /// `visit(key)` returns false to stop.
+    template <typename Visitor>
+    void walk(const Eigen::Vector3d& origin, const Eigen::Vector3d& endpoint, double resolution,
+              Visitor&& visit) const;
 
     /// True when the bit also holds for the free-space voxel of any point in
     /// the map voxel, not only of its centre: the free-space resolution is
@@ -499,12 +510,116 @@ public:
     bool holdsForPoints() const { return holds_for_points_; }
 
 private:
-    std::vector<uint64_t> words_;  ///< columns (x, y), stride_ words of z bits each
+    static constexpr size_t kLevels = 4;
+    static constexpr int kReach = 16;  ///< the widest box
+
+    /// Size of the free box around the voxel: 0 = only itself, -1 = it is not free.
+    int clearance(const HelixVoxelKey& key) const {
+        const unsigned x = static_cast<unsigned>(key.x) - static_cast<unsigned>(lo_[0]);
+        const unsigned y = static_cast<unsigned>(key.y) - static_cast<unsigned>(lo_[1]);
+        const unsigned z = static_cast<unsigned>(key.z) - static_cast<unsigned>(lo_[2]);
+        if (x >= size_[0] || y >= size_[1] || z >= size_[2]) {
+            return -1;
+        }
+        const uint64_t* w = &words_[kLevels * ((static_cast<size_t>(x) * size_[1] + y) * stride_ + (z >> 6))];
+        const unsigned bit = z & 63u;
+        static constexpr int kBox[kLevels + 1] = {-1, 0, 3, 8, kReach};
+        return kBox[((w[0] >> bit) & 1u) + ((w[1] >> bit) & 1u) + ((w[2] >> bit) & 1u) + ((w[3] >> bit) & 1u)];
+    }
+
+    std::vector<uint64_t> words_;  ///< columns (x, y), stride_ words of z bits each, all levels of a word together
     size_t stride_ = 0;
     int lo_[3] = {0, 0, 0};
     unsigned size_[3] = {0, 0, 0};
     bool holds_for_points_ = false;
 };
+
+template <typename Visitor>
+void HelixFreeMask::walk(const Eigen::Vector3d& origin, const Eigen::Vector3d& endpoint,
+                         double resolution, Visitor&& visit) const {
+    if (!origin.allFinite() || !endpoint.allFinite() || !(resolution > 0.0)) {
+        return;
+    }
+    // The walk of helixTraverseVoxels() takes the crossings of the voxel
+    // boundaries in the order of their distance, the first axis of equal ones
+    // first. Here all of them are written down, per axis, with infinity behind.
+    const HelixVoxelKey start = helixVoxelKeyOf(origin, resolution);
+    const HelixVoxelKey end = helixVoxelKeyOf(endpoint, resolution);
+    const double length = (endpoint - origin).norm();
+    const int from[3] = {start.x, start.y, start.z};
+    const int to[3] = {end.x, end.y, end.z};
+    int step[3];
+    size_t moves[3];
+    size_t left = 0, most = 0;
+    for (int a = 0; a < 3; ++a) {
+        step[a] = (to[a] > from[a]) - (to[a] < from[a]);
+        moves[a] = static_cast<size_t>(std::llabs(static_cast<long long>(to[a]) - from[a]));
+        left += moves[a];
+        most = std::max(most, moves[a]);
+    }
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    constexpr double kMax = std::numeric_limits<double>::max();
+    const size_t row = most + kReach + 1;
+    static thread_local std::vector<double> buffer;
+    if (buffer.size() < 3 * row) {
+        buffer.resize(3 * row);
+    }
+    const double* next[3];
+    for (int a = 0; a < 3; ++a) {
+        double* t = buffer.data() + static_cast<size_t>(a) * row;
+        next[a] = t;
+        const double scale = step[a] != 0 ? length / (endpoint[a] - origin[a]) : 0.0;
+        const int first = from[a] + (step[a] > 0 ? 1 : 0);
+        const int count = static_cast<int>(moves[a]);
+        for (int i = 0; i < count; ++i) {
+            const double d = (static_cast<double>(first + i * step[a]) * resolution - origin[a]) * scale;
+            t[i] = d > 0.0 ? std::min(d, kMax) : 0.0;
+        }
+        std::fill(t + count, t + count + kReach + 1, kInf);
+    }
+    HelixVoxelKey key = start;
+    int box = clearance(key);
+    while (left > 0) {
+        if (box > 0) {
+            // All crossings before the first one that leaves the box.
+            const double out = std::min(std::min(next[0][box], next[1][box]), next[2][box]);
+            int n[3];
+            for (int a = 0; a < 3; ++a) {
+                int before = 0;
+                for (int i = 0; i < kReach; ++i) {
+                    before += static_cast<int>(next[a][i] < out);
+                }
+                n[a] = before;
+            }
+            if (const int all = n[0] + n[1] + n[2]; all > 0) {
+                key.x += step[0] * n[0];
+                key.y += step[1] * n[1];
+                key.z += step[2] * n[2];
+                next[0] += n[0];
+                next[1] += n[1];
+                next[2] += n[2];
+                left -= static_cast<size_t>(all);
+                box = clearance(key);
+                continue;
+            }
+        }
+        if (*next[0] <= *next[1] && *next[0] <= *next[2]) {
+            key.x += step[0];
+            ++next[0];
+        } else if (*next[1] <= *next[2]) {
+            key.y += step[1];
+            ++next[1];
+        } else {
+            key.z += step[2];
+            ++next[2];
+        }
+        --left;
+        box = clearance(key);
+        if (box < 0 && !visit(static_cast<const HelixVoxelKey&>(key))) {
+            return;
+        }
+    }
+}
 
 // =============================================================================
 // Utility evaluation

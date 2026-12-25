@@ -230,6 +230,53 @@ void HelixFreeMask::clear() {
     holds_for_points_ = false;
 }
 
+namespace {
+
+/// Every element becomes the AND of itself and its `reach` neighbours on both
+/// sides, `stride` words apart, with zeros beyond the ends of the array.
+void erode(uint64_t* data, size_t size, size_t stride, int reach) {
+    // Windows of 1, 2, 4, ... elements that start at each one, then two of
+    // them that cover the whole window.
+    const size_t window = 2 * static_cast<size_t>(reach) + 1;
+    size_t width = 1;
+    for (; 2 * width <= window; width *= 2) {
+        const size_t shift = width * stride;
+        const size_t inside = size > shift ? size - shift : 0;
+        for (size_t i = 0; i < inside; ++i) {
+            data[i] &= data[i + shift];
+        }
+        std::fill(data + inside, data + size, 0);
+    }
+    // data[i] covers [i, i + width): the window of i is [i - reach, i + reach].
+    static thread_local std::vector<uint64_t> starts;
+    starts.assign(data, data + size);
+    const size_t back = static_cast<size_t>(reach) * stride;
+    const size_t ahead = (static_cast<size_t>(reach) + 1 - std::min(width, static_cast<size_t>(reach) + 1)) * stride;
+    const size_t behind = (width > static_cast<size_t>(reach) + 1 ? width - static_cast<size_t>(reach) - 1 : 0) * stride;
+    std::fill(data, data + std::min(back, size), 0);
+    for (size_t i = back; i < size; ++i) {
+        const size_t second = i + ahead - behind;
+        data[i] = second < size ? starts[i - back] & starts[second] : 0;
+    }
+}
+
+/// The same along the bits of every column.
+void erodeColumns(std::vector<uint64_t>& bits, size_t stride, int reach) {
+    std::vector<uint64_t> column(stride);
+    for (size_t c = 0; c < bits.size(); c += stride) {
+        std::copy_n(&bits[c], stride, column.begin());
+        for (int r = 1; r <= reach; ++r) {
+            for (size_t w = 0; w < stride; ++w) {
+                const uint64_t up = (column[w] << r) | (w > 0 ? column[w - 1] >> (64 - r) : 0);
+                const uint64_t down = (column[w] >> r) | (w + 1 < stride ? column[w + 1] << (64 - r) : 0);
+                bits[c + w] &= up & down;
+            }
+        }
+    }
+}
+
+}  // namespace
+
 bool HelixFreeMask::build(const HelixMapView& map, const HelixOccupancy& occupancy,
                           size_t max_words) {
     clear();
@@ -287,15 +334,15 @@ bool HelixFreeMask::build(const HelixMapView& map, const HelixOccupancy& occupan
         }
     }
     stride_ = (static_cast<size_t>(size_[2]) + 63) / 64;
-    words_.assign(words, 0);
+    std::vector<uint64_t> bits(words, 0);
     for (const HelixVoxelKey& key : free_keys) {
         const auto& rx = range[0][static_cast<size_t>(key.x - lo[0])];
         const auto& ry = range[1][static_cast<size_t>(key.y - lo[1])];
         const auto& rz = range[2][static_cast<size_t>(key.z - lo[2])];
         for (int x = rx.first; x <= rx.second; ++x) {
             for (int y = ry.first; y <= ry.second; ++y) {
-                uint64_t* column = &words_[(static_cast<size_t>(x) * size_[1] +
-                                            static_cast<size_t>(y)) * stride_];
+                uint64_t* column = &bits[(static_cast<size_t>(x) * size_[1] +
+                                          static_cast<size_t>(y)) * stride_];
                 for (int z = rz.first; z <= rz.second; ++z) {
                     column[z >> 6] |= static_cast<uint64_t>(1) << (z & 63);
                 }
@@ -307,8 +354,24 @@ bool HelixFreeMask::build(const HelixMapView& map, const HelixOccupancy& occupan
         const unsigned y = static_cast<unsigned>(entry.first.y) - static_cast<unsigned>(lo_[1]);
         const unsigned z = static_cast<unsigned>(entry.first.z) - static_cast<unsigned>(lo_[2]);
         if (x < size_[0] && y < size_[1] && z < size_[2]) {
-            words_[(static_cast<size_t>(x) * size_[1] + y) * stride_ + (z >> 6)] &=
+            bits[(static_cast<size_t>(x) * size_[1] + y) * stride_ + (z >> 6)] &=
                 ~(static_cast<uint64_t>(1) << (z & 63u));
+        }
+    }
+    words_.resize(kLevels * words);
+    const size_t line = size_[1] * stride_;
+    for (size_t level = 0; level < kLevels; ++level) {
+        if (level > 0) {
+            // The box around a voxel grows by this much on every side.
+            const int more = level == 1 ? 3 : (level == 2 ? 5 : 8);
+            erodeColumns(bits, stride_, more);
+            for (size_t x = 0; x < size_[0]; ++x) {
+                erode(bits.data() + x * line, line, stride_, more);
+            }
+            erode(bits.data(), words, line, more);
+        }
+        for (size_t i = 0; i < words; ++i) {
+            words_[kLevels * i + level] = bits[i];
         }
     }
     // With coarse = 2^m fine the two divisions of a coordinate differ by an
@@ -406,44 +469,49 @@ HelixUtility::RayStats HelixUtility::castRays(const HelixMapView& map,
         const Eigen::Vector3d endpoint = origin + range * (rotation * sensor_dir);
 
         End end = End::NONE;
-        bool own_voxel = true;
 
-        // Exact traversal of every map voxel the ray crosses. Every stored
-        // voxel is a physical surface, so the first observed one ends the ray.
-        helixTraverseVoxels(
-            origin, endpoint, resolution,
-            [&](const HelixMapView::Key& key, double) {
-                if (own_voxel) {
-                    own_voxel = false;  // the sensor does not see its own voxel
-                    return true;
-                }
-                if (free_mask != nullptr && free_mask->free(key)) {
-                    return true;  // no cell, known free: what the look-ups below give
-                }
-                const HelixCell* cell = map.at(key);
-                if (cell != nullptr) {
-                    RayHit hit;
-                    hit.key = key;
-                    hit.cell = *cell;
-                    hit.view_bin = helixViewBin(origin, map.centerOf(key));
-                    stats.hits.push_back(hit);
-                    end = End::HIT;
+        // Every stored voxel is a physical surface, so the first observed one
+        // ends the ray.
+        const auto look = [&](const HelixMapView::Key& key) {
+            const HelixCell* cell = map.at(key);
+            if (cell != nullptr) {
+                RayHit hit;
+                hit.key = key;
+                hit.cell = *cell;
+                hit.view_bin = helixViewBin(origin, map.centerOf(key));
+                stats.hits.push_back(hit);
+                end = End::HIT;
+                return false;
+            }
+            if (occupancy != nullptr) {
+                const HelixOccState state = occupancy->state(map.centerOf(key));
+                if (state == HelixOccState::UNKNOWN) {
+                    stats.unknown_keys.push_back(key);
+                    end = End::UNKNOWN;
                     return false;
                 }
-                if (occupancy != nullptr) {
-                    const HelixOccState state = occupancy->state(map.centerOf(key));
-                    if (state == HelixOccState::UNKNOWN) {
-                        stats.unknown_keys.push_back(key);
-                        end = End::UNKNOWN;
-                        return false;
-                    }
-                    if (state == HelixOccState::OCCUPIED) {
-                        end = End::BLOCKED;
-                        return false;
-                    }
+                if (state == HelixOccState::OCCUPIED) {
+                    end = End::BLOCKED;
+                    return false;
                 }
-                return true;
+            }
+            return true;
+        };
+        // Exact traversal of every map voxel the ray crosses but the one of the
+        // sensor, which it does not see. The mask leaves out those without a
+        // cell that are known to be free, where the ray walks on.
+        if (free_mask != nullptr) {
+            free_mask->walk(origin, endpoint, resolution, look);
+        } else {
+            bool own_voxel = true;
+            helixTraverseVoxels(origin, endpoint, resolution, [&](const HelixMapView::Key& key, double) {
+                if (own_voxel) {
+                    own_voxel = false;
+                    return true;
+                }
+                return look(key);
             });
+        }
 
         switch (end) {
             case End::HIT:
