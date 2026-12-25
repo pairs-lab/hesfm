@@ -619,6 +619,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "learn_success") config.learn_success = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "schedule") config.schedule = number != 0.0;
+        else if (key == "interval") config.interval = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
@@ -811,6 +812,11 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixOccu
     const hesfm::HelixPlanarPose robot(input.pose.x, input.pose.y, input.pose.yaw);
     ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views,
                           &rule_stats_, std::max(0.0, mission_time_ - localization_->time()));
+    if (explain_ != nullptr) {
+        *explain_ << "{\"time\": " << fixed(localization_->time(), 3) << ", \"robot\": [" << fixed(robot.x, 4) << ", "
+                  << fixed(robot.y, 4) << ", " << fixed(robot.yaw, 5) << "], \"decision\": " << rule_->explainJson(ranked_)
+                  << "}\n";
+    }
     std::vector<hesfm::HelixCandidate> goals;
     goals.reserve(ranked_.size());
     for (const HelixMotionGoal& g : ranked_) {
@@ -1004,6 +1010,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"schedule\": " << (r.schedule ? "true" : "false")
+          << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"decline\": " << fixed(r.decline, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")

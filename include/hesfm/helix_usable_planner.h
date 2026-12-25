@@ -123,12 +123,15 @@ struct HelixUsablePlannerConfig {
 
     // ---- parts of USABLE, for ablations ----
     bool schedule = true;            ///< false: greedy, usable surface per second of the motion
+    double interval = 0.0;           ///< [s] > 0: instead of the schedule, the best revisit once per
+                                     ///< interval and the explorer's own choice in between
     bool detour = true;              ///< a revisit is ranked with the goal that follows it
     bool path_loops = true;          ///< loops of the frames on the way
     bool learn_success = true;       ///< false: every promised loop counts as sure
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
+    bool explain = false;            ///< keep what explainJson() needs, changes no decision
 
     // ---- baselines ----
     double max_deviation = 0.15;     ///< THRESHOLD [m]
@@ -233,6 +236,12 @@ public:
     /// surface (as inside rank(); for checks).
     double expectedShare(const HelixLocalizer& backend);
 
+    /// What stands behind the first motion of the last rank(), for figures (one
+    /// line of JSON, needs config.explain): the keyframes with their surface and
+    /// its probability to be usable now and after the motion, all motions, and
+    /// the loss against the time of the next loop closure.
+    std::string explainJson(const std::vector<HelixMotionGoal>& ranked) const;
+
     const HelixSurfaceGrid& surface() const { return surface_; }
     const HelixAccuracyModel& accuracy() const { return accuracy_; }
     const HelixUsablePlannerConfig& config() const { return config_; }
@@ -308,6 +317,7 @@ private:
     HelixMotionGoal flown_;
     bool flown_open_ = false;      ///< flown_ is not settled yet
     std::size_t loops_seen_ = 0;   ///< records of the back end settled so far
+    int looked_back_ = 0;          ///< keyframes there were after the last revisit
     /// Per keyframe: motions that promised a loop with its place, and those
     /// that kept it. The same over all places of the mission.
     std::vector<int> tried_;
@@ -323,9 +333,13 @@ private:
     double success_ = 1.0;         ///< share of all promised loops that came true
     double surfels_ = 0.0;
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
+    bool due_ = true;              ///< a revisit may be flown (with an interval: must)
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s]
     std::vector<std::vector<LaterView>> later_;
+    double lost_ = 0.0;            ///< input of the schedule for the state now
+    std::vector<double> sure_;
+    std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion
     mutable HelixAccuracyModel::Prediction prediction_;
 };
 

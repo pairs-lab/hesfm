@@ -26,6 +26,7 @@
 #ifndef HESFM_HELIX_LOOP_SCHEDULE_H
 #define HESFM_HELIX_LOOP_SCHEDULE_H
 
+#include <utility>
 #include <vector>
 
 namespace hesfm {
@@ -58,16 +59,16 @@ public:
     /// miss now and surface seen from now on is usable with a(t) = `sure`
     /// (entries as in `fresh`; the last one holds for all later times).
     /// `when`: seconds until the next loop of the best schedule, or `left`
-    /// when it has none.
-    double loss(double lost, const std::vector<double>& sure, double left,
-                double* when = nullptr) const {
-        return least(lost, sure, left, input_.share, when);
+    /// when it has none. `curve`: the least loss against these seconds.
+    double loss(double lost, const std::vector<double>& sure, double left, double* when = nullptr,
+                std::vector<std::pair<double, double>>* curve = nullptr) const {
+        return least(lost, sure, left, input_.share, when, curve);
     }
 
 private:
     /// The loss against a usable share `level` of the known surface.
     double least(double lost, const std::vector<double>& sure, double left, double level,
-                 double* when) const;
+                 double* when, std::vector<std::pair<double, double>>* curve) const;
     double afterLoop(double left) const;
     /// Known surface x time over the last `left` seconds [units s].
     double knownTime(double left) const;

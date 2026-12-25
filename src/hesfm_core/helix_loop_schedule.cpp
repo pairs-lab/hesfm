@@ -64,12 +64,13 @@ void HelixLoopSchedule::set(const Input& input) {
     after_.assign(static_cast<std::size_t>(std::max(n, 2)), std::numeric_limits<double>::infinity());
     after_.front() = 0.0;
     for (std::size_t i = 1; i < after_.size(); ++i) {
-        after_[i] = least(0.0, input_.fresh, static_cast<double>(i) * input_.step, input_.loop_share, nullptr);
+        after_[i] = least(0.0, input_.fresh, static_cast<double>(i) * input_.step, input_.loop_share, nullptr,
+                          nullptr);
     }
 }
 
 double HelixLoopSchedule::least(double lost, const std::vector<double>& sure, double left, double level,
-                                double* when) const {
+                                double* when, std::vector<std::pair<double, double>>* curve) const {
     const double start = std::min(std::max(left, 0.0), input_.time_left);
     double t = start;      // time left
     double total = 0.0;    // lost so far
@@ -80,6 +81,9 @@ double HelixLoopSchedule::least(double lost, const std::vector<double>& sure, do
         const double with_loop = total + lost * (t - then) +
                                  input_.loop_share * input_.loop_time * surfaceLeft(t) + afterLoop(then) +
                                  (level - input_.loop_share) * knownTime(then);
+        if (curve != nullptr) {
+            curve->emplace_back(start - t, with_loop);
+        }
         if (with_loop < best) {
             best = with_loop;
             if (when != nullptr) {

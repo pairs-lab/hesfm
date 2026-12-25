@@ -578,6 +578,28 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         }
         EXPECT_TRUE(again);
     }
+    // With an interval the best revisit is due once per interval, even when new
+    // surface is worth more, and in between the explorer chooses alone.
+    HelixMotionGoal much = ahead;
+    much.gain = 50.0;
+    for (const double interval : {0.0, 22.0, 21.0}) {
+        HelixUsablePlannerConfig config;
+        config.q_xy = 2e-3;
+        config.q_psi = 1e-5;
+        config.schedule = false;
+        config.interval = interval;
+        HelixUsablePlanner planner(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            planner.addKeyframe(poses[k], static_cast<double>(k), seen[k]);
+        }
+        const HelixMotionGoal g = planner.rank(backend, map, poses.back(), z, {much}, views).front();
+        EXPECT_EQ(g.source < 0, interval == 21.0);  // 21 keyframes, one per second
+        if (g.source < 0) {
+            EXPECT_GT(g.loops, 0);
+            planner.noteFlown(g);
+            EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {much}, views).front().source, 0);
+        }
+    }
     // A predicted loop has the errors of the submap, as in the back end.
     {
         HelixLocalizerConfig sharp = rules;

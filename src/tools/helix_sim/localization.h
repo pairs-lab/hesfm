@@ -111,6 +111,7 @@ int countFalseLoops(const hesfm::HelixLocalizer& localizer, const std::vector<Se
 
 struct LocalizationConfig {
     DriftConfig drift;                   ///< of the odometry
+    double believed = 1.0;               ///< variance the robot believes / real one
     uint64_t draw = 0;                   ///< which noise
     std::vector<double> eps = {0.05, 0.1, 0.2, 0.3, 0.5};  ///< [m]
     double time_step = 5.0;              ///< [s] between two values of the usable coverage
@@ -119,7 +120,7 @@ struct LocalizationConfig {
     hesfm::HelixSurfelConfig surfels;
 };
 
-/// Apply "key=value;key=value": q_xy, q_psi, draw, sequential, loops,
+/// Apply "key=value;key=value": q_xy, q_psi, believed, draw, sequential, loops,
 /// covariance_scale, max_contradiction, time_step, replays.
 bool parseLocalization(const std::string& text, LocalizationConfig& config, std::string& error);
 

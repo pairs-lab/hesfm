@@ -266,6 +266,7 @@ bool parseLocalization(const std::string& text, LocalizationConfig& config, std:
         }
         if (key == "q_xy") config.drift.q_xy = number;
         else if (key == "q_psi") config.drift.q_psi = number;
+        else if (key == "believed") config.believed = number;
         else if (key == "draw") config.draw = static_cast<uint64_t>(number);
         else if (key == "sequential") config.backend.sequential = number != 0.0;
         else if (key == "loops") config.backend.loops = number != 0.0;
@@ -312,7 +313,8 @@ void LocalizationLayer::add(Keyframe k, SeenFrame seen, double time) {
     const bool first = keyframes_.empty();
     const double ds = first ? 0.0 : k.path - keyframes_.back().path;
     Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
-    covariance.diagonal() << config_.drift.q_xy * ds, config_.drift.q_xy * ds, config_.drift.q_psi * ds;
+    const double q_xy = config_.believed * config_.drift.q_xy;
+    covariance.diagonal() << q_xy * ds, q_xy * ds, config_.believed * config_.drift.q_psi * ds;
     const int index = backend_.addKeyframe(first ? HelixPlanarPose() : previous_.between(odometry),
                                            covariance, k.path, k.surfels, k.pose, k.z);
     previous_ = odometry;
@@ -408,13 +410,13 @@ std::string LocalizationLayer::resultJson(double time_range) const {
     }
     char buf[1024];
     std::snprintf(buf, sizeof(buf),
-                  "{\"q_xy\": %.8f, \"q_psi\": %.8f, \"draw\": %llu, \"sequential\": %s, "
+                  "{\"q_xy\": %.8f, \"q_psi\": %.8f, \"believed\": %.3f, \"draw\": %llu, \"sequential\": %s, "
                   "\"loops\": %s, \"covariance_scale\": %.3f, \"keyframes\": %zu, "
                   "\"final_error\": %.5f, \"final_yaw_error\": %.6f, \"mean_error\": %.5f, "
                   "\"rmse_final\": %.5f, \"sequential_added\": %d, \"loops_tried\": %d, "
                   "\"loops_added\": %d, \"false_loops\": %d, \"rejected_registration\": %d, "
                   "\"rejected_gate\": %d",
-                  config_.drift.q_xy, config_.drift.q_psi,
+                  config_.drift.q_xy, config_.drift.q_psi, config_.believed,
                   static_cast<unsigned long long>(config_.draw),
                   config_.backend.sequential ? "true" : "false",
                   config_.backend.loops ? "true" : "false",

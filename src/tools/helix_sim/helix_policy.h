@@ -60,6 +60,7 @@
 
 #include <array>
 #include <map>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,8 @@ public:
     /// The policy plans on this map (estimated_map.h), not on the one with the
     /// true poses: the goal rule then takes its poses.
     void setEstimatedMap(const EstimatedMap& map) { estimated_ = &map; }
+    /// Write what stands behind every decision of the goal rule, for figures.
+    void setExplain(std::ostream& out) { explain_ = &out; }
 
     const HelixPolicyConfig& config() const { return config_; }
     const hesfm::HelixPlanner& planner() const { return planner_; }
@@ -190,6 +193,7 @@ private:
     const LocalizationLayer* localization_ = nullptr;
     const EstimatedMap* estimated_ = nullptr;
     int builds_ = 0;               ///< of that map, as the rule knows it
+    std::ostream* explain_ = nullptr;
     double mission_time_ = 0.0;
     hesfm::HelixUsablePlannerStats rule_stats_;
     std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_

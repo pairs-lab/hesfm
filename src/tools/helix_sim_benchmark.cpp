@@ -1644,6 +1644,7 @@ int usageRun() {
         "                         sequential, loops, covariance_scale, time_step\n"
         "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
         "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
+        "  --explain <jsonl>      write what stands behind every decision of the goal rule\n"
         "  --estimated-map        the policy plans on a map built with the poses of the back\n"
         "                         end instead of the true ones (needs --loc and the light map)\n"
         "  --no-noise             disable depth noise and dropout\n"
@@ -1743,6 +1744,7 @@ int runRun(Args& args) {
     const std::string loc_arg = args.str("loc");
     const std::string rule_arg = args.str("goal-rule");
     const bool estimated_map = args.flag("estimated-map");
+    const std::string explain_path = args.str("explain");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1819,12 +1821,13 @@ int runRun(Args& args) {
         rule_config.speed = config.speed_m_s;
         rule_config.yaw_rate = config.yaw_rate_rad_s;
         rule_config.frame_period = config.frame_period_s > 0.0 ? config.frame_period_s : 1.0;
-        rule_config.q_xy = loc_config.drift.q_xy;
-        rule_config.q_psi = loc_config.drift.q_psi;
+        rule_config.q_xy = loc_config.believed * loc_config.drift.q_xy;
+        rule_config.q_psi = loc_config.believed * loc_config.drift.q_psi;
         if (loc_arg.empty()) {
             error = "--goal-rule needs --loc";
         } else {
             parseGoalRule(rule_arg, rule_config, error);
+            rule_config.explain = !explain_path.empty();
         }
         if (!error.empty()) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
@@ -2105,6 +2108,7 @@ int runRun(Args& args) {
         localization = std::make_unique<LocalizationLayer>(loc_config, voxels);
         episode.addObserver(localization.get());
     }
+    std::ofstream explain;
     if (!rule_arg.empty()) {
         HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get());
         if (helix == nullptr) {
@@ -2112,6 +2116,10 @@ int runRun(Args& args) {
             return 2;
         }
         helix->setGoalRule(rule_config, *localization, executor_config.budget_time);
+        if (rule_config.explain) {
+            explain.open(explain_path);
+            helix->setExplain(explain);
+        }
     }
     std::unique_ptr<EstimatedMap> own_map;
     if (estimated_map) {
