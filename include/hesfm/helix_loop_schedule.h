@@ -17,7 +17,8 @@
  * far behind the robot. So at every decision the robot gets an offer, a loop
  * closure for the price of this moment, and takes it or explores on and gets
  * another one. Nobody knows the later offers, but the mission so far has seen
- * many, and the later ones are taken to be drawn from them.
+ * many. The price at hand stays for a while, and then the next one is drawn
+ * from those.
  *
  * Against a flight that never stops exploring and loses nothing, the loss of a
  * mission in usable surface x time is
@@ -60,6 +61,7 @@ public:
         // ---- the later loops, all alike but for their price ----
         double step = 1.0;        ///< [s] between two decisions, and between the entries of the tables
         std::vector<Offer> offers;  ///< chances add up to one, or to less when a decision may have none
+        double stay = 0.0;          ///< [s] for which an offer stays on average; 0: every decision has a new one
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
         std::vector<double> kept;   ///< k(x) for x = step, 2 step, ...
     };
@@ -75,6 +77,10 @@ public:
         std::vector<double> stays;  ///< older surface still lost after a loop 0, step, 2 step, ... from now
     };
 
+    /// The offer that was there last, where it is no index of Input::offers.
+    static constexpr int kNone = -1;
+    static constexpr int kUnknown = -2;
+
     struct Best {
         double loss = 0.0;   ///< expected [units s]
         double when = 0.0;   ///< [s] until the next loop, expected; the time left when there is none
@@ -89,9 +95,10 @@ public:
     /// Loss when the exploration stops for `delay` seconds, `left` before the end.
     double delayLoss(double delay, double left, double behind = 0.0) const;
 
-    /// Least expected loss over the last `left` seconds from this state.
-    /// Entries of a table that are missing are those of its end.
-    Best best(const State& state, double left) const;
+    /// Least expected loss over the last `left` seconds from this state, when
+    /// `offer` was there `since` seconds ago. Entries of a table that are
+    /// missing are those of its end.
+    Best best(const State& state, double left, int offer = kUnknown, double since = 0.0) const;
     /// The most that a loop may cost [s] at every later decision (seconds from
     /// now, price), as long as none was taken.
     std::vector<std::pair<double, double>> limits(const State& state, double left) const;
@@ -105,13 +112,21 @@ private:
         double stays = 0.0;  ///< still so after a loop now
     };
     void walk(const State& state, double left, std::vector<Decision>& out) const;
-    /// Loss of the mission when this loop is taken at `at`.
-    double withLoop(const Decision& at, double price, double late, double behind) const;
+    /// Loss of the mission when this offer is taken at `at`.
+    double withLoop(const Decision& at, std::size_t offer, double behind) const;
+    /// Mean over a new draw of the offer; the last entry of `value` is for none.
+    Best drawn(const std::vector<Best>& value) const;
+    double staysFor(double seconds) const;  ///< probability that an offer does
+    /// From what is expected at the next decision, per offer that it has, to
+    /// what the robot expects now when it goes on.
+    void goOn(std::vector<Best>& value) const;
+    /// What is expected at the first decision of `path`, per offer that it has.
+    void solve(const std::vector<Decision>& path, double behind, std::vector<Best>& value) const;
 
     double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
     double rateAt(double left) const;
     Input input_;
-    std::vector<double> loss_;  ///< least loss with i steps left, just after a loop
+    std::vector<std::vector<double>> loss_;  ///< [offer][i]: least loss with i steps left, just after this loop
 };
 
 }  // namespace hesfm

@@ -565,8 +565,9 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
     double same = 0.0, soon = 0.0;
     for (const Offers& offers : {Offers{{5.0, 1.0}}, Offers{{5.0, 0.3}, {10.0, 0.5}}, Offers{{0.0, 0.4}, {5.0, 0.2}, {10.0, 0.4}}, Offers{{5.0, 1.0, 4.0}},
                                  Offers{{0.0, 0.4, 7.0}, {10.0, 0.4, 2.0}}, Offers()}) {
-        for (const double decline : {0.0, 1.0}) {
-            in.decline = decline;
+        for (const std::pair<double, double>& kind : {std::pair(0.0, 0.0), std::pair(1.0, 0.0), std::pair(0.0, 8.0), std::pair(1.0, 8.0)}) {
+            const double decline = in.decline = kind.first;
+            const double lasts = in.stay = kind.second;
             in.offers = offers;
             HelixLoopSchedule schedule;
             schedule.set(in);
@@ -579,19 +580,31 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
             const auto surface = [&](double e) { return in.rate * (e - 0.5 * decline * e * e / 50.0); };
             const auto area = [&](double e) { return in.rate * (0.5 * e * e - decline * e * e * e / 300.0); };
             // Most usable surface x time from step k on, `since` steps after the
-            // last loop and after e seconds of exploring.
-            std::function<double(int, int, bool, double, double, double, double)> most =
+            // last loop and after e seconds of exploring, for every offer that
+            // step k may have. The last entry is for none.
+            const auto drawn = [&](const std::vector<double>& value) {
+                double mean = value.back();
+                for (std::size_t j = 0; j < offers.size(); ++j) {
+                    mean += offers[j].chance * (value[j] - value.back());
+                }
+                return mean;
+            };
+            const double carried = lasts > 0.0 ? std::exp(-5.0 / lasts) : 0.0;
+            std::function<std::vector<double>(int, int, bool, double, double, double, double)> most =
                 [&](int k, int since, bool first, double e, double lost, double open, double gone) {
+                    std::vector<double> value(offers.size() + 1, 0.0);
                     if (k == 10) {
-                        return 0.0;
+                        return value;
                     }
                     const std::size_t i = static_cast<std::size_t>(since);
                     const double fresh = surface(e + 5.0) - surface(e);
                     const double out = fresh * (1.0 - (first ? now.sure : in.fresh)[i]);
-                    const double on = area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * out) +
-                                      most(k + 1, since + 1, first, e + 5.0, lost + out, open + fresh, gone);
-                    double value = on;
-                    for (const HelixLoopSchedule::Offer& o : offers) {
+                    const std::vector<double> next = most(k + 1, since + 1, first, e + 5.0, lost + out, open + fresh, gone);
+                    for (std::size_t j = 0; j < value.size(); ++j) {
+                        value[j] = area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * out) + carried * next[j] + (1.0 - carried) * drawn(next);
+                    }
+                    for (std::size_t j = 0; j < offers.size(); ++j) {
+                        const HelixLoopSchedule::Offer& o = offers[j];
                         if (o.price <= 0.0 && since == 0 && !first) {
                             continue;  // a second loop at the same place
                         }
@@ -599,20 +612,30 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
                         const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
                         const double stay = gone + open * (1.0 - kept) + (first ? now.stays[i] : 0.0);
                         const double late = std::min(o.late, 5.0 * (10 - k - steps));  // what comes back is still lost then
-                        value += o.chance * std::max(5.0 * steps * (surface(e) - lost) - late * std::max(lost - stay, 0.0) +
-                                                         most(k + steps, 0, false, e, stay, 0.0, stay) - on, 0.0);
+                        value[j] = std::max(value[j], 5.0 * steps * (surface(e) - lost) - late * std::max(lost - stay, 0.0) +
+                                                          most(k + steps, 0, false, e, stay, 0.0, stay)[j]);
                     }
                     return value;
                 };
-            const double least = area(50.0) - most(0, 0, true, 0.0, now.lost, now.recent, 0.0);
+            const std::vector<double> value = most(0, 0, true, 0.0, now.lost, now.recent, 0.0);
+            const double least = area(50.0) - drawn(value);
             // With a constant rate the program is exact, a falling one is followed closely.
+            const double close = decline > 0.0 ? 0.03 : 1e-9;
             const HelixLoopSchedule::Best best = schedule.best(now, 50.0);
-            EXPECT_NEAR(best.loss, least, (decline > 0.0 ? 0.03 : 1e-9) * least) << offers.size() << " " << decline;
+            EXPECT_NEAR(best.loss, least, close * least) << offers.size() << " " << decline << " " << lasts;
+            for (std::size_t j = 0; j < value.size(); ++j) {
+                // The offer that is there now, and the one that was there a while ago.
+                const int offer = j < offers.size() ? static_cast<int>(j) : HelixLoopSchedule::kNone;
+                const double seen = area(50.0) - value[j];
+                EXPECT_NEAR(schedule.best(now, 50.0, offer).loss, seen, close * seen) << j << " " << decline << " " << lasts;
+                const double left = lasts > 0.0 ? std::exp(-3.0 / lasts) : 0.0;
+                EXPECT_NEAR(schedule.best(now, 50.0, offer, 3.0).loss, least + left * (seen - least), close * least);
+            }
             // The limit is the price at which the loop and waiting are worth the same.
             const std::vector<std::pair<double, double>> limits = schedule.limits(now, 50.0);
             ASSERT_EQ(limits.size(), 10U);
             EXPECT_GT(limits.front().second, 0.0);
-            EXPECT_LT(limits.back().second, 5.0);
+            EXPECT_LE(limits.back().second, 5.0);
             {
                 const double price = limits.front().second;
                 ASSERT_LT(price, 45.0);
@@ -621,17 +644,17 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
                     late += o.chance * o.late;
                     chances += o.chance;
                 }
-                const double stay = now.recent * (1.0 - now.kept[0]) + now.stays[0];
-                HelixLoopSchedule::State after;
-                after.sure = in.fresh;
-                after.kept = in.kept;
-                after.behind = price;
-                const double taken = price * now.lost + schedule.delayLoss(price, 50.0) + (50.0 - price) * stay +
-                                     late / chances * (now.lost - stay) + schedule.best(after, 50.0 - price).loss;
-                const double out = surface(5.0) * (1.0 - now.sure[0]);
-                const double waiting = area(50.0) - (area(5.0) - 5.0 * (now.lost + 0.5 * out) +
-                                                     most(1, 1, true, 5.0, now.lost + out, now.recent + surface(5.0), 0.0));
-                EXPECT_NEAR(taken, waiting, (decline > 0.0 ? 0.03 : 0.01) * waiting) << offers.size() << " " << decline;
+                HelixLoopSchedule::Input more = in;
+                more.offers.push_back({0.95 * price, 0.0, late / chances});
+                more.offers.push_back({1.05 * price, 0.0, late / chances});
+                HelixLoopSchedule both;
+                both.set(more);
+                EXPECT_NEAR(both.best(now, 50.0).loss, best.loss, 1e-9 * best.loss);  // these are never drawn
+                EXPECT_EQ(both.best(now, 50.0, static_cast<int>(offers.size())).when, 0.0) << offers.size() << " " << decline << " " << lasts;
+                EXPECT_GT(both.best(now, 50.0, static_cast<int>(offers.size()) + 1).when, 0.0) << offers.size() << " " << decline << " " << lasts;
+            }
+            if (lasts > 0.0) {
+                continue;
             }
             if (decline == 0.0 && offers.size() == 1 && offers[0].late > 0.0) {
                 EXPECT_GT(best.loss, soon);  // it brings back the same later
@@ -652,15 +675,21 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
     in.time_left = 1500.0;
     in.kept.clear();
     in.offers = {{2.0, 0.3}, {8.0, 0.7}};
-    HelixLoopSchedule schedule;
-    schedule.set(in);
-    HelixLoopSchedule::State after;
-    after.sure = in.fresh;
-    const std::vector<std::pair<double, double>> limits = schedule.limits(after, 1500.0);
-    EXPECT_NEAR(limits.front().second, 0.0, 1e-6);
-    for (int i = 1; i < 10; ++i) {
-        EXPECT_GT(limits[static_cast<std::size_t>(i)].second, limits[static_cast<std::size_t>(i - 1)].second);
+    std::vector<double> late_limit;
+    for (const double lasts : {0.0, 8.0}) {
+        in.stay = lasts;
+        HelixLoopSchedule schedule;
+        schedule.set(in);
+        HelixLoopSchedule::State after;
+        after.sure = in.fresh;
+        const std::vector<std::pair<double, double>> limits = schedule.limits(after, 1500.0);
+        EXPECT_NEAR(limits.front().second, 0.0, 1e-6);
+        for (int i = 1; i < 10; ++i) {
+            EXPECT_GT(limits[static_cast<std::size_t>(i)].second, limits[static_cast<std::size_t>(i - 1)].second);
+        }
+        late_limit.push_back(limits[9].second);
     }
+    EXPECT_LT(late_limit[1], late_limit[0]);  // a cheap offer that may stay is no reason to hurry
 }
 
 TEST(LoopSchedule, SquareRootLaw) {
@@ -1062,6 +1091,29 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         EXPECT_NEAR(near.loop_time, offers ? 0.5 * (near.loop_offer + far.loop_offer) : near.loop_offer, 0.3);
         EXPECT_GT(far.loop_limit, 0.0);
     }
+    // The offer that is there now is one of those of the later loops.
+    {
+        HelixUsablePlannerConfig config;
+        config.tolerance = 0.1;
+        config.q_xy = 2e-3;
+        config.q_psi = 1e-5;
+        config.offer_stay = 5.0;
+        config.explain = true;
+        HelixUsablePlanner planner(config);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+        }
+        const auto offerAt = [&](const HelixPlanarPose& robot) {
+            const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, robot, z, {ahead}, views, nullptr, 200.0);
+            const std::string all = planner.explainJson(ranked);
+            const std::string key = "\"offer_now\": ";
+            return std::stoi(all.substr(all.find(key) + key.size(), 2));
+        };
+        EXPECT_EQ(offerAt(poses.back()), 0);
+        EXPECT_EQ(offerAt(HelixPlanarPose(8.0, 0.0, 0.0)), 0);  // the cheaper one of two
+        EXPECT_GT(offerAt(poses.back()), 0);  // the dearer one again
+        EXPECT_EQ(planner.schedule().input().stay, 5.0);
+    }
     // A turn costs certainty of the heading: two goals at one place, one of them 2 rad aside.
     {
         HelixUsablePlannerConfig config;
@@ -1418,9 +1470,63 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         }
         EXPECT_EQ(order, (std::vector<int>{1, 0, 2}));
     }
-    // New surface that a revisit shows shortens its delay, as the explorer
-    // counts it: here every metre with a frame that looks to the left.
+    // Typical offers count as much as their weight says.
     {
+        double own = 0.0;
+        for (const double weight : {0.0, 1e-9, 1e9}) {
+            HelixUsablePlannerConfig config = base;
+            config.offer_prior = weight;
+            config.offer_typical = 40.0;
+            HelixUsablePlanner planner = start(config);
+            HelixUsablePlannerStats st;
+            planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
+            ASSERT_GT(st.loop_time, 0.0);
+            own = weight == 0.0 ? st.loop_time : own;
+            EXPECT_NEAR(st.loop_time, weight > 1.0 ? 40.0 : own, 1e-6);
+        }
+    }
+    // A goal that is not the best one costs the exploration only what waits for
+    // it: all that comes at a higher rate than its own.
+    for (const double decline : {1.0, 0.5, 0.0}) {
+        std::vector<HelixMotionGoal> goals;
+        for (const auto& [x, gain] : {std::pair<double, double>{12.0, 0.4}, {23.0, 0.5}, {8.0, 0.1}, {16.0, 0.2}, {10.0, 0.001}}) {
+            goals.push_back(ahead);
+            goals.back().pose.x = x;
+            goals.back().gain = gain;
+            goals.back().source = static_cast<int>(goals.size()) - 1;
+        }
+        std::vector<double> delays[2];
+        std::vector<double> times(goals.size());
+        for (const bool exchange : {false, true}) {
+            HelixUsablePlannerConfig config = base;
+            config.decline = decline;
+            config.exchange = exchange;
+            HelixUsablePlanner planner = start(config);
+            delays[exchange ? 1 : 0].resize(goals.size());
+            for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views)) {
+                if (g.source >= 0 && g.glance_time < 0.0) {
+                    delays[exchange ? 1 : 0][static_cast<std::size_t>(g.source)] = g.delay;
+                    times[static_cast<std::size_t>(g.source)] = g.time;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < goals.size(); ++i) {
+            const double own = 1.0 - delays[0][i] / times[i];  // its rate, the best one is 1
+            double waits = 0.0, all = 0.0;
+            for (int k = 0; k < 20000; ++k) {
+                const double rate = 1.0 - decline * (k + 0.5) / 20000.0;
+                waits += std::max(rate - own, 0.0);
+                all += rate;
+            }
+            EXPECT_NEAR(delays[1][i], times[i] * waits / all, 1e-6);
+            EXPECT_LE(delays[1][i], delays[0][i] + 1e-12);
+        }
+        EXPECT_NEAR(*std::min_element(delays[1].begin(), delays[1].end()), 0.0, 1e-12);
+    }
+    // New surface that a revisit shows shortens its delay, as the explorer
+    // counts it: here every metre with a frame that looks to the left. What
+    // comes at a lower rate than this surface does not wait for it either.
+    for (const bool exchange : {false, true}) {
         const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
             std::set<int> rooms;
             for (const HelixPlanarPose& f : frames) {
@@ -1434,6 +1540,7 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
         HelixUsablePlannerConfig config = base;
         config.judged = 1000;
         config.glance = false;
+        config.exchange = exchange;
         for (const bool counted : {false, true}) {
             HelixUsablePlanner planner = start(config);
             lists[counted ? 1 : 0] = planner.rank(backend, map, poses.back(), z, {ahead}, views, nullptr, 0.0, 0.0,
@@ -1461,7 +1568,8 @@ TEST(UsablePlanner, TheToleranceDecidesBetweenExploringAndRevisiting) {
                                                                  g.pose.yaw, 0.0, std::fmod(g.time, 1.0))) {
                 frames.push_back(f);
             }
-            EXPECT_NEAR(plain->delay - g.delay, gain(frames) / ahead.gain * own->time, 1e-6);
+            const double unpaid = plain->delay - gain(frames) / ahead.gain * own->time;
+            EXPECT_NEAR(g.delay, exchange && unpaid > 0.0 ? unpaid * unpaid / plain->delay : unpaid, 1e-6);
             credited += gain(frames) > 0.0 ? 1 : 0;
         }
         EXPECT_GT(credited, 5);

@@ -153,8 +153,11 @@ struct HelixUsablePlannerConfig {
     bool glance = true;              ///< on the way to an explorer goal the camera may turn to an old place
     bool glance_all = false;         ///< the same for the other rules, which were published without it
     bool may_fail = true;            ///< false: every promised loop counts as sure
-    bool offers = true;              ///< later loops cost what they did so far, drawn again at every decision;
-                                     ///< false: what the one at hand costs
+    bool offers = true;              ///< later loops cost what they did so far; false: what the one at hand costs
+    double offer_stay = 0.0;         ///< [s] for which the price at hand stays on average, before a new one is drawn;
+                                     ///< 0: every decision has a new one
+    double offer_prior = 0.0;        ///< total weight of typical offers that a mission starts with
+    double offer_typical = 13.0;     ///< [s] their mean price
     bool same_clock = true;          ///< a loop is closed when a frame sees the place, now as later; false: a later one
                                      ///< when its delay is over, the one at hand at the goal
     bool restore = true;             ///< later loops can restore what this motion gives
@@ -162,6 +165,8 @@ struct HelixUsablePlannerConfig {
     bool own_loops = true;           ///< the explorer goes on to close loops on its way as it did so far;
                                      ///< false: it closes none
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
+    bool exchange = true;            ///< a motion that shows new surface delays only what comes at a higher rate
+                                     ///< (all rules); false: all that is still to come
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
@@ -196,7 +201,8 @@ struct HelixMotionGoal {
     double length_next = 0.0;  ///< [m] from here to that goal
     double time_next = 0.0;  ///< [s]
     double value_next = 0.0; ///< its expected usable new surface [units]
-    double delay = 0.0;      ///< [s] that the new surface does not pay for
+    double surface = 0.0;    ///< new surface it shows, with its follower [units]
+    double delay = 0.0;      ///< [s] a stop of this length costs the exploration as much
     double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
     double score = 0.0;    ///< of the rule
     double sure = 1.0;     ///< probability that new surface seen at the end is usable
@@ -236,6 +242,9 @@ struct HelixUsablePlannerStats {
     double success = 1.0;         ///< motions that closed a loop so far / promised (sum of their success)
     double comes_alone = 0.0;     ///< old surface that the explorer's own loops will bring back [units]
     double came_old = 0.0;        ///< what the last motion brought back of the surface before it [units]
+    double came_lasting = 0.0;    ///< the same for the time when the explorer has gone on, as value_old counts it [units]
+    double gain_all = 0.0;        ///< gain of all goals of the explorer together
+    double rate = 0.0;            ///< new surface per second that the schedule starts from [units/s]
     double step_share = 1.0;      ///< variance of a step after the matches / of its odometry
     bool due = false;             ///< the rule wants to look back, if there is a loop to be had
     double ms_covariance = 0.0;
@@ -342,10 +351,16 @@ private:
     double surfacePerGain() const { return kappa_gain_ > 0.0 ? kappa() : kappa_surface_; }
     /// New surface that a motion is expected to show [units].
     double newSurface(const HelixMotionGoal& goal) const { return surfacePerGain() * goal.gain; }
+    /// What a motion of this length [s] that shows this new surface [units] costs
+    /// the exploration, as the length of a stop [s]. A stop delays all that is to
+    /// come. A motion with new surface only changes the order: it delays what
+    /// comes at a higher rate than its own.
+    double delayOf(double time, double surface) const;
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
         HelixPlanarPose pose;
+        double time = 0.0;     ///< [s] straight from the robot
         double surface = 0.0;  ///< new surface it shows [units]
         double alone = 0.0;    ///< gain of its frames, straight from the robot
         HelixFreePaths paths;
@@ -382,7 +397,8 @@ private:
     /// Note what a loop closure costs now, among the motions of both lists.
     void noteOffer(const std::vector<HelixMotionGoal>& goals, const std::vector<HelixMotionGoal>& others);
     /// The prices for the schedule.
-    std::vector<HelixLoopSchedule::Offer> laterOffers() const;
+    /// `now`: the one of these that is there now.
+    std::vector<HelixLoopSchedule::Offer> laterOffers(int& now) const;
     /// Covariance of a step of this length [m] to a new frame, matched with the one before it.
     Eigen::Matrix3d stepCovariance(const HelixLocalizerConfig& rules, double length, double turn) const;
     /// Fill ahead_ from the mission so far, for the time that is left.
@@ -447,6 +463,7 @@ private:
     std::vector<Eigen::Matrix3d> first_;  ///< covariance of every keyframe in own_ when it was new
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
     double usable_before_ = 0.0;          ///< and how much of it was expected to be usable
+    double alone_before_ = 0.0;           ///< the same once the explorer has gone on
 
     // ---- of the current rank() ----
     HelixPlanarPose robot_;
@@ -466,6 +483,7 @@ private:
     std::vector<double> fade_;     ///< after 0, later_step_, 2 later_step_, ... [s]
     LaterLoop later_;              ///< the loops after the motion that is judged
     std::vector<HelixLoopSchedule::Offer> later_offers_;  ///< and what they cost
+    int offer_now_ = HelixLoopSchedule::kNone;            ///< the one of these that is there now
     HelixLoopSchedule::State now_;
     HelixLoopSchedule::Best plan_;  ///< from now_
     std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion

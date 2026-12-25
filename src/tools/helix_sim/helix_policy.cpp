@@ -635,6 +635,10 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
+        else if (key == "exchange") config.exchange = number != 0.0;
+        else if (key == "offer_stay") config.offer_stay = number;
+        else if (key == "offer_prior") config.offer_prior = number;
+        else if (key == "offer_typical") config.offer_typical = number;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -961,6 +965,8 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"units\": " << rule_->surface().units()
           << ", \"comes_alone\": " << fixed(s.comes_alone, 1)
           << ", \"came_old\": " << fixed(s.came_old, 1)
+          << ", \"came_lasting\": " << fixed(s.came_lasting, 1)
+          << ", \"gain_all\": " << fixed(s.gain_all, 3) << ", \"rate\": " << fixed(s.rate, 1)
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
             const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
@@ -975,6 +981,7 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"value_old\": " << fixed(g.value_old, 2)
               << ", \"value_next\": " << fixed(g.value_next, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
+              << ", \"surface\": " << fixed(g.surface, 1)
               << ", \"delay\": " << fixed(g.delay, 3) << ", \"loss\": " << fixed(g.loss, 2)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
               << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
@@ -1062,6 +1069,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
+          << ", \"exchange\": " << (r.exchange ? "true" : "false")
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"revisit\": " << (r.revisit ? "true" : "false")
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
@@ -1070,6 +1078,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"offers\": " << (r.offers ? "true" : "false")
+          << ", \"offer_stay\": " << fixed(r.offer_stay, 2) << ", \"offer_prior\": " << fixed(r.offer_prior, 3) << ", \"offer_typical\": " << fixed(r.offer_typical, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"own_loops\": " << (r.own_loops ? "true" : "false")

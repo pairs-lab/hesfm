@@ -779,10 +779,25 @@ Eigen::Matrix3d HelixUsablePlanner::drifted(const Eigen::Matrix3d& covariance, c
     return there;
 }
 
+double HelixUsablePlanner::delayOf(double time, double surface) const {
+    const double unpaid = time - (rate_ > 0.0 ? surface / rate_ : 0.0);
+    if (!config_.exchange || unpaid <= 0.0 || surface <= 0.0) {
+        return unpaid;
+    }
+    // The rate of what is still to come falls from the best one of now by the
+    // share `fall`, evenly over the time left. The part of it that lies above
+    // the rate of this motion comes `time` later, the rest does not.
+    const double behind = unpaid / time;
+    const double fall = std::max(config_.decline, 1e-9);
+    const double above = behind < fall ? 0.5 * behind * behind / fall : behind - 0.5 * fall;
+    return time * above / (1.0 - 0.5 * fall);
+}
+
 void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Follower>& followers) const {
     const Eigen::Vector2d here(goal.pose.x, goal.pose.y);
     goal.next = -1;
     goal.value_next = goal.length_next = goal.time_next = 0.0;
+    goal.surface = 0.0;
     goal.delay = goal.time;
     double best = -kInfinity;
     for (const Follower& f : followers) {
@@ -799,7 +814,8 @@ void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Followe
         // Were the goal flown first, the loop would correct its surface a
         // little later: it counts with the pose uncertainty of today.
         pair.value_next = f.surface * sureOf(f.pose, carry(pair, goal.head));
-        pair.delay = time - (rate_ > 0.0 ? f.surface / rate_ : 0.0);
+        pair.surface = f.surface;
+        pair.delay = time - f.time + delayOf(f.time, f.surface);
         const double value = config_.schedule ? -pair.delay
                                               : (config_.loop_weight * goal.value_old + pair.value_next) / time;
         if (value > best) {
@@ -809,6 +825,7 @@ void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Followe
             goal.length_next = pair.length_next;
             goal.time_next = pair.time_next;
             goal.value_next = pair.value_next;
+            goal.surface = pair.surface;
             goal.delay = pair.delay;
         }
     }
@@ -853,6 +870,7 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
                                 const FramesGain& gain) const {
     std::vector<HelixPlanarPose> frames = goal.frames;
     double alone = 0.0;
+    double straight = 0.0, seen = 0.0;
     for (const Follower& f : followers) {
         if (f.index != (goal.source >= 0 ? goal.source : goal.next)) {
             continue;
@@ -866,6 +884,8 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
         }
         frames.push_back(f.pose);  // the explorer counts the view at its goal
         alone = f.alone;
+        straight = f.time;
+        seen = f.surface;
         break;
     }
     double more = gain(frames) - alone;
@@ -874,8 +894,9 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
         goal.gain += more;
     }
     const double surface = surfacePerGain() * more;
+    goal.surface += surface;
     goal.value_new += surface * goal.sure;
-    goal.delay -= rate_ > 0.0 ? surface / rate_ : 0.0;
+    goal.delay = delayOf(straight, seen) + delayOf(goal.time + goal.time_next - straight, surface);
 }
 
 bool HelixUsablePlanner::nextOnTour(const HelixMotionGoal& goal, const std::vector<Follower>& followers) const {
@@ -912,6 +933,7 @@ HelixLoopSchedule HelixUsablePlanner::scheduleFrom(double yaw, const Eigen::Matr
     in.step = later_step_;
     ahead_.shares(yaw, head, head, table_, in.fresh, in.kept);
     in.offers = later_offers_;
+    in.stay = config_.offer_stay;
     HelixLoopSchedule schedule;
     schedule.set(in);
     return schedule;
@@ -945,16 +967,30 @@ void HelixUsablePlanner::noteOffer(const std::vector<HelixMotionGoal>& goals, co
     offers_.push_back(offer);
 }
 
-std::vector<HelixLoopSchedule::Offer> HelixUsablePlanner::laterOffers() const {
+std::vector<HelixLoopSchedule::Offer> HelixUsablePlanner::laterOffers(int& now) const {
+    const PastOffer& last = offers_.back();
+    now = HelixLoopSchedule::kNone;
     if (!config_.offers) {
-        const PastOffer& now = offers_.back();
-        return std::isfinite(now.price) ? std::vector<HelixLoopSchedule::Offer>{{now.price, 1.0, now.late}}
-                                        : std::vector<HelixLoopSchedule::Offer>();
+        now = std::isfinite(last.price) ? 0 : now;
+        return std::isfinite(last.price) ? std::vector<HelixLoopSchedule::Offer>{{last.price, 1.0, last.late}}
+                                         : std::vector<HelixLoopSchedule::Offer>();
     }
     // Eight prices that stand for equal parts of the mission so far, weighted
     // by the surface that was out of tolerance.
     constexpr double kParts = 8.0;
     std::vector<PastOffer> sorted = offers_;
+    if (config_.offer_prior > 0.0) {
+        // At the start all old places are close and every loop is cheap. A few
+        // typical offers keep the planner from waiting for more of these.
+        double late = 0.0, sum = 0.0;
+        for (const PastOffer& o : offers_) {
+            late += o.weight * o.late;
+            sum += o.weight;
+        }
+        for (const double share : {0.21, 0.52, 0.73, 0.88, 1.01, 1.16, 1.39, 2.10}) {
+            sorted.push_back({share * config_.offer_typical, config_.offer_prior / 8.0, late / std::max(sum, 1e-9)});
+        }
+    }
     std::stable_sort(sorted.begin(), sorted.end(), [](const PastOffer& a, const PastOffer& b) { return a.price < b.price; });
     double all = 0.0;
     for (const PastOffer& o : sorted) {
@@ -971,6 +1007,9 @@ std::vector<HelixLoopSchedule::Offer> HelixUsablePlanner::laterOffers() const {
         if (const double k = std::floor(kParts * (before + 0.5 * chance)); k != part_of) {
             out.push_back({0.0, 0.0, 0.0});
             part_of = k;
+        }
+        if (std::isfinite(last.price) && o.price <= last.price) {
+            now = static_cast<int>(out.size()) - 1;
         }
         HelixLoopSchedule::Offer& part = out.back();
         part.price = (part.price * part.chance + o.price * chance) / (part.chance + chance);
@@ -992,7 +1031,7 @@ bool HelixUsablePlanner::plan(const std::vector<HelixMotionGoal>& revisits, Heli
         return false;
     }
     lookLater(*most);
-    later_offers_ = laterOffers();
+    later_offers_ = laterOffers(offer_now_);
     const int last = accuracy_.size() - 1;
     // Later loops do what the best one to be had now does, the one after which
     // the rest of the mission loses least. Their price is another matter.
@@ -1003,7 +1042,8 @@ bool HelixUsablePlanner::plan(const std::vector<HelixMotionGoal>& revisits, Heli
         const HelixLoopSchedule trial = scheduleFrom(g.pose.yaw, g.head_loops);
         const HelixLoopSchedule::State now =
             stateAt(accuracy_.pose(last), accuracy_.marginal(last), usable_alone_, 0.0, loop);
-        const HelixLoopSchedule::Best best = trial.best(now, time_left_);
+        const HelixLoopSchedule::Best best =
+            trial.best(now, time_left_, config_.offer_stay > 0.0 ? offer_now_ : HelixLoopSchedule::kUnknown);
         if (best.loss < plan_.loss) {
             plan_ = best;
             now_ = now;
@@ -1050,17 +1090,17 @@ void HelixUsablePlanner::judge(HelixMotionGoal& goal) const {
     const double units = static_cast<double>(surface_.units());
     const HelixPlanarPose& end = goal.next >= 0 ? goal.pose_next : goal.pose;
     const double both = std::min(goal.time + goal.time_next, time_left_);
-    const double surface = rate_ * (goal.time + goal.time_next - goal.delay);
+    const double late = goal.time + goal.time_next - (rate_ > 0.0 ? goal.surface / rate_ : 0.0);
     // Surface out of tolerance x time, when `usable_then` of the old one is
     // usable from `from` seconds on.
     const auto lossWith = [&](double usable_then, const Eigen::Matrix3d& head, double from) {
         const Eigen::Matrix3d there = carry(goal, head);
         const auto after = [&](const LaterLoop& loop, const HelixLoopSchedule& schedule) {
             HelixLoopSchedule::State state = stateAt(end, there, usable_then, both, loop);
-            state.lost += surface * (1.0 - sureOf(end, there));
-            state.recent = surface;
-            state.behind = goal.delay;
-            return schedule.best(state, time_left_ - both).loss;
+            state.lost += goal.surface * (1.0 - sureOf(end, there));
+            state.recent = goal.surface;
+            state.behind = late;
+            return schedule.best(state, time_left_ - both, offer_now_, both).loss;
         };
         // The next loop does later what can be done now, or it restores the
         // certainty at the end of this motion, when that is the better one.
@@ -1120,8 +1160,11 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     }
     goal.head = goal.head_loops = head;
     goal.sure = sureOf(end, head);
-    goal.value_new = newSurface(goal) * goal.sure;
-    goal.delay = goal.time - (rate_ > 0.0 ? newSurface(goal) / rate_ : 0.0);
+    goal.surface = newSurface(goal);
+    goal.value_new = goal.surface * goal.sure;
+    // A look aside takes its extra time from all that is still to come.
+    const double straight = goal.source >= 0 ? motionTime(goal.length, helixWrapAngle(end.yaw - robot_.yaw)) : 0.0;
+    goal.delay = goal.time - straight + delayOf(straight, goal.surface);
     goal.loops = 0;
     goal.success = 1.0;
     goal.value_old = goal.repaired = 0.0;
@@ -1253,6 +1296,16 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     accuracy_.setGate(backend.config().max_prior_xy, backend.config().max_prior_yaw);
     const bool accurate = takeCovariance(backend);
     measureErrors(backend.config());
+    // The surface of the last decision, with other accuracies.
+    std::vector<double> before;
+    const auto stillUsable = [&](const std::vector<double>& weights, const std::vector<Eigen::Matrix3d>& marginals) {
+        double sum = 0.0;
+        for (std::size_t k = 0; k < std::min(weights.size(), marginals.size()); ++k) {
+            const int i = static_cast<int>(k);
+            sum += weights[k] * table_(helixPointCovariance(surface_.pose(i), marginals[k], surface_.centre(i)));
+        }
+        return sum;
+    };
     if (accurate) {
         std::vector<Eigen::Matrix3d> marginals;
         trace_now_ = log_det_now_ = 0.0;
@@ -1262,13 +1315,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             log_det_now_ += logDet(marginals.back()) / accuracy_.size();
         }
         usable_now_ = usable(marginals);
-        // The surface of the last decision with the accuracy of today.
-        for (std::size_t k = 0; k < std::min(surface_before_.size(), marginals.size()); ++k) {
-            const int i = static_cast<int>(k);
-            st.came_old += surface_before_[k] * table_(helixPointCovariance(surface_.pose(i), marginals[k], surface_.centre(i)));
-        }
-        st.came_old -= surface_before_.empty() ? 0.0 : usable_before_;
-        surface_before_.clear();
+        before.swap(surface_before_);
+        st.came_old = st.came_lasting = before.empty() ? 0.0 : stillUsable(before, marginals) - usable_before_;
         for (int k = 0; k < surface_.size(); ++k) {
             surface_before_.push_back(std::max(surface_.weight(k), 0.0));
         }
@@ -1334,9 +1382,11 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             around.after = ahead_.gained(accuracy_.pose(accuracy_.size() - 1).yaw);
             accuracy_.predict({}, {}, {}, prediction, around);
             usable_alone_ = usable(prediction.marginals);
+            st.came_lasting = before.empty() ? 0.0 : stillUsable(before, prediction.marginals) - alone_before_;
         }
         st.comes_alone = usable_alone_ - usable_now_;
     }
+    alone_before_ = usable_alone_;
     st.due = accurate && due();
     double best_gain_rate = 0.0;
     const long num_goals = static_cast<long>(goals.size());
@@ -1352,8 +1402,10 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     rate_sum_ = 0.8 * rate_sum_ + rate_;
     rate_count_ = 0.8 * rate_count_ + 1.0;
     st.gain_rate = best_gain_rate;
+    st.rate = config_.steady_rate ? rate_sum_ / rate_count_ : rate_;
     for (HelixMotionGoal& g : goals) {
-        g.delay = g.time - (rate_ > 0.0 ? newSurface(g) / rate_ : 0.0);
+        g.surface = newSurface(g);
+        g.delay = delayOf(g.time, g.surface);
         score(g);
     }
     st.ms_paths += msSince(t0);
@@ -1372,6 +1424,15 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             promise(g, false, prediction);
             score(g);
         }
+    }
+
+    if (gain) {
+        std::vector<HelixPlanarPose> all;
+        for (const HelixMotionGoal& g : goals) {
+            all.insert(all.end(), g.frames.begin(), g.frames.end());
+            all.push_back(g.pose);
+        }
+        st.gain_all = gain(all);
     }
 
     // ---- the explorer goals that may follow a revisit ----
@@ -1396,7 +1457,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
                 apart = apart && std::hypot(f.pose.x - g.pose.x, f.pose.y - g.pose.y) >= config_.follower_spacing;
             }
             if (apart) {
-                followers.push_back({g.source, g.pose, newSurface(g), 0.0, paths_});
+                followers.push_back({g.source, g.pose, g.time, g.surface, 0.0, paths_});
                 followers.back().paths.search(Eigen::Vector2d(g.pose.x, g.pose.y));
                 if (gain) {
                     std::vector<HelixPlanarPose> frames = g.frames;
@@ -1658,6 +1719,7 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
     }
     o << ", \"later\": ";
     pairs(later);
+    o << ", \"offer_now\": " << offer_now_ << ", \"offer_stay\": " << in.stay;
     o << ", \"fade\": ";
     list(fade_);
     o << ", \"sure\": ";
