@@ -97,7 +97,7 @@ public:
     double computeSemanticUncertaintyFromProbs(const std::vector<double>& probabilities) const;
     
     /**
-     * @brief Coherence uncertainty from local consistency (Eq. u_spatial).
+     * @brief Coherence uncertainty from local consistency.
      *
      * Gaussian-weighted same-class vote:
      *   u_coh = 1 − Σ_j 1[ĉ_j=ĉ_i]·w_j / Σ_j w_j,
@@ -167,7 +167,7 @@ public:
                                     double u_obs, double u_temp) const;
 
     /**
-     * @brief Dempster–Shafer fusion of the four source vacuities (Eq. fused_vacuity).
+     * @brief Dempster–Shafer fusion of the four source vacuities.
      *
      * Each source s places a simple support function on the binary frame
      * {ĉ, Θ}: mass (1−u^s) on the predicted class and u^s on ignorance Θ.
@@ -190,7 +190,7 @@ public:
 
     /**
      * @brief Geometric (observation) uncertainty in the paper's multiplicative
-     *        reliability form (Eq. u_geo):
+     *        reliability form:
      *        u^geo = 1 − exp(−r²/2σ_r²) · (ρ/ρ_max) · |cosθ|.
      *
      * @param range          Range r from sensor to point (meters).

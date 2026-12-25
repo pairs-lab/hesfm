@@ -1,10 +1,11 @@
 # =============================================================================
 # HESFM Benchmark Configuration
 # =============================================================================
-# Usage: python3 scripts/evaluate_mapping.py --config config/benchmark_config.yaml
+# Usage: python3 scripts/tools/evaluate_mapping.py --config config/benchmark_config.yaml
 #
 # Each entry in `methods` points to a directory (2d mode) or file (3d mode)
-# containing that method's predictions.
+# containing that method's predictions. `compression_ratio` and `mean_latency_ms` are optional and are
+# printed as given, so add them only from a measurement.
 
 # Global settings
 num_classes: 37          # 37 for SUN RGB-D, 40 for NYUv2
@@ -16,26 +17,18 @@ methods:
   - name: "HESFM (Ours)"
     predictions: "results/hesfm/"
     mode: "2d"
-    compression_ratio: 25.0    # points / primitives
-    mean_latency_ms: 45.0
 
   - name: "SEE-CSOM"
     predictions: "results/see_csom/"
     mode: "2d"
-    compression_ratio: 1.0     # No compression (block-level)
-    mean_latency_ms: 60.0
 
   - name: "EvSemMap-EBS"
     predictions: "results/evsemmap_ebs/"
     mode: "2d"
-    compression_ratio: 1.0
-    mean_latency_ms: 55.0
 
   - name: "S-BKI (Baseline)"
     predictions: "results/sbki/"
     mode: "2d"
-    compression_ratio: 1.0
-    mean_latency_ms: 50.0
 
 # Output settings
 output_dir: "eval_results/"

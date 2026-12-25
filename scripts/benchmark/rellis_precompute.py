@@ -195,7 +195,7 @@ class EvidentialSegmenter:
         #
         # Vanilla stays bit-identical: evidential_head sets tau = zeros for
         # flexible=False, so tau*p is exactly +0.0 and alpha + 0.0 == alpha bitwise.
-        # That is what keeps the published tab:offroad numbers and the three
+        # That is what keeps the published off-road numbers and the three
         # ablation tables reproducible from the existing frame sets.
         a = out["alpha"][0].float()
         if "tau" in out and "p" in out:

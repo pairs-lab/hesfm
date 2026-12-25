@@ -198,8 +198,8 @@ void GaussianPrimitiveBuilder::emitCluster(
         return;
     }
 
-    // The cluster straddles a class boundary (delta_j > delta_max, paper
-    // Sec. III-D). The legacy behaviour was to DROP it, which is why boundary
+    // The cluster straddles a class boundary (delta_j > delta_max).
+    // The legacy behaviour was to DROP it, which is why boundary
     // points - and therefore whole minority classes - never reached the map.
     if (!config_.split_on_conflict) {
         return;                                  // "w/o conflict-driven split"
@@ -563,7 +563,7 @@ GaussianPrimitive GaussianPrimitiveBuilder::mergePrimitives(
     merged.covariance = w1 * (prim1.covariance + d1 * d1.transpose()) +
                         w2 * (prim2.covariance + d2 * d2.transpose());
 
-    // Recompute fractional anisotropy for the merged ellipsoid (Eq. fa).
+    // Recompute fractional anisotropy for the merged ellipsoid.
     merged.fractional_anisotropy = merged.computeFractionalAnisotropy();
 
     // Merge semantics via DST
@@ -1059,7 +1059,7 @@ GaussianPrimitive GaussianPrimitiveBuilder::computePrimitive(
     // Weighted covariance
     prim.covariance = computeWeightedCovariance(points, indices, weights, prim.centroid);
     
-    // Fractional anisotropy is a STRUCTURAL descriptor (Eq. fa) and must be
+    // Fractional anisotropy is a STRUCTURAL descriptor and must be
     // computed from the raw scatter, BEFORE numerical regularization: adding
     // εI inflates all eigenvalues toward equality (ε can exceed the true
     // extents, e.g. ε=0.05 m² vs centimetre-scale clusters), which would

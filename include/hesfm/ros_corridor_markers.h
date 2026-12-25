@@ -1,6 +1,6 @@
 /**
  * @file ros_corridor_markers.h
- * @brief Shared RViz marker construction for affordance corridors (Sec. III-F).
+ * @brief Shared RViz marker construction for affordance corridors.
  * @author Anonymous Authors
  * @date 2026
  *

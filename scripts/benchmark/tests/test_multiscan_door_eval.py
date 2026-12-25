@@ -38,7 +38,7 @@ def _state(door, wall, vacuity):
 def test_config_matches_shipped_header():
     """The thresholds must come from config.h, not from the fallbacks."""
     assert CFG["door_theta_thresh"] == 0.0873, CFG
-    assert CFG["door_dist_thresh"] == 0.05, CFG
+    assert CFG["door_dist_thresh"] == 0.25, CFG
     assert CFG["door_vacuity_thresh"] == 0.7, CFG
     assert (CFG["door_width_min"], CFG["door_width_max"]) == (0.7, 1.2), CFG
     assert (CFG["door_height_min"], CFG["door_height_max"]) == (1.8, 2.5), CFG

@@ -32,6 +32,18 @@ map:
   # 12 relevant SUNRGBD classes + 1 "other" class after remapping.
   num_classes: 13
 
+  # HESFM: every point spreads its evidence as far as the sensor leaves gaps at its range, and a cell
+  # keeps the mean of the opinions it was told.
+  evidence: points         # points | primitives | both
+  fusion: opinion          # opinion | evidence | counts | log_odds
+  reach_slope: 0.04        # metres of reach per metre of range
+  reach_min: 0.0           # [m] 0 = 1.5 cells, negative = no kernel
+  reach_max: 1.0           # [m]
+  reach_dilution: 2.0      # a point that reaches n times further weighs n^-2
+  occupied_weight: 0.0     # a cell with less evidence than this stays unknown
+  evidential_ema_decay: 1.0  # what a cell keeps per new view, 1 = never forget
+  max_cells: 1000000       # beyond this the least certain cells leave the map, 0 = no limit
+
 # -----------------------------------------------------------------------------
 # Uncertainty Decomposition
 # -----------------------------------------------------------------------------
@@ -43,7 +55,7 @@ uncertainty:
 
   spatial_radius: 0.2
   min_neighbors: 3
-  coherence_sigma: 0.1     # σ_s Gaussian weight in the coherence vote (Eq. u_spatial)
+  coherence_sigma: 0.1     # σ_s Gaussian weight in the coherence vote
 
   sigma_range: 0.5
   sigma_density: 0.3
@@ -80,42 +92,37 @@ kernel:
   length_scale_max: 0.25
   uncertainty_threshold: 0.7      # u_max hard cutoff
   uncertainty_low: 0.3
-  uncertainty_onset: 0.3          # tau_u soft onset of kappa_unc (Eq. unc_factor)
+  uncertainty_onset: 0.3          # tau_u soft onset of kappa_unc
   gamma: 2.0
   reachability_lambda: 1.0
   confidence_weight_beta: 2.0
   entropy_weight_gamma: 1.0
 
-  # Fractional-anisotropy gating of the kernel shape (Sec. III-E, Eq. fa_gate).
+  # Fractional-anisotropy gating of the kernel shape.
   use_fa_gating: true
-  # Wendland quintic kappa_s(r)=(1-r)^4(4r+1) (paper, Eq. geo_factor) vs Gan trig.
+  # Wendland quintic kappa_s(r)=(1-r)^4(4r+1) (paper) vs Gan trig.
   use_paper_sparse_kernel: true
 
 # -----------------------------------------------------------------------------
-# Functional Layer + Evidential Costmap (Sec. III-F)
+# Functional Layer
+# A function is a set of classes: its belief is the sum of the beliefs in the set, and the navigation
+# cost is the risk 1 - Bel(traversable) - (1 - risk_aversion) u.
 # Class indices are in the *remapped* 13-class space (see navigation/relevant_classes):
 #   wall=0, floor=1, cabinet=2, chair=3, table=4, door=5, window=6, desk=7,
 #   ceiling=8, tv=9, paper=10, person=11, other=12.
 # -----------------------------------------------------------------------------
 functional:
   enable: true
-  environment: indoor             # indoor | outdoor — f_supp/f_door instantiated indoors only (Sec. III-B)
-  traversable_classes: [1]        # floor (kept in sync with navigation/traversable_classes)
+  environment: indoor             # indoor | outdoor, support surfaces and doors exist indoors only
+  traversable_classes: [1]        # floor
   obstacle_classes: [0, 11]       # wall, person
   support_classes: [4, 7]         # table, desk
   door_classes: [5]               # door
-  lambda_u: 0.3                   # obstacle-risk weight on vacuity
-  lambda_delta: 0.3               # obstacle-risk weight on conflict
-  normal_z_threshold: 0.9         # tau_n for support-surface horizontality
-  # Evidential costmap weights (Eq. costmap)
-  w_trav: 1.0
-  w_obs: 1.0
-  w_unc: 0.5
-  w_conf: 0.5
-  w_door: 1.0
+  risk_aversion: 0.5              # share of the vacuity that counts as risk, 1 = the unknown is a hazard
+  normal_z_threshold: 0.9         # a support surface is this close to horizontal (normal z)
 
 # -----------------------------------------------------------------------------
-# Affordance Corridors (Sec. III-F, tractography)
+# Affordance Corridors (tractography)
 # -----------------------------------------------------------------------------
 corridor:
   enable: true
@@ -133,9 +140,6 @@ corridor:
 # -----------------------------------------------------------------------------
 navigation:
   relevant_classes: [0, 1, 2, 4, 6, 7, 8, 13, 21, 24, 25, 30]
-
-  # After remapping, floor becomes class 1.
-  traversable_classes: [1]
 
 # -----------------------------------------------------------------------------
 # Processing

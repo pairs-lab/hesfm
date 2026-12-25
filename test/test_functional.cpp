@@ -106,7 +106,7 @@ void addPatch(std::vector<Voxel>& out, char fixed, int at,
     }
 }
 
-/// Door leaf in the same plane as its wall: Eq. door_state's "closed" branch.
+/// Door leaf in the same plane as its wall: the door-state test's "closed" branch.
 std::vector<Voxel> closedDoorScene(double door_u = 0.1) {
     std::vector<Voxel> v;
     addPatch(v, 'x', 40, 40, 43, 40, 43, kDoor, door_u);   // leaf,  plane x = x₄₀
@@ -183,8 +183,35 @@ TEST(FunctionalLayer, SupportRequiresHorizontalGeometry) {
     EXPECT_LT(fl.supportSurface(table, 0.6, 0.99), fl.supportSurface(table, 0.0, 0.99));
 }
 
+TEST(FunctionalLayer, DoubtInsideASetOfClassesCostsNothing) {
+    FunctionalConfig cfg;
+    cfg.environment = Environment::OUTDOOR;
+    cfg.traversable_classes = {1, 2};  // dirt, grass
+    cfg.obstacle_classes = {0};        // water
+    cfg.risk_aversion = 1.0;           // the unknown is a hazard
+    const FunctionalLayer fl(cfg);
+
+    // Dirt or grass: the label is a coin toss, but both are drivable.
+    const auto ground = fl.computeFromBelief({0.0, 0.45, 0.45}, 0.10);
+    EXPECT_NEAR(ground.traversable, 0.90, 1e-12);
+    EXPECT_NEAR(ground.obstacle, 0.10, 1e-12);     // only what is unknown may be water
+    EXPECT_NEAR(ground.confidence, 0.45, 1e-12);   // of the label
+    EXPECT_NEAR(fl.risk(ground, 0.10), 0.10, 1e-12);
+
+    // Grass or water: the same doubt about the label, and now it matters.
+    const auto shore = fl.computeFromBelief({0.45, 0.0, 0.45}, 0.10);
+    EXPECT_NEAR(fl.risk(shore, 0.10), 0.55, 1e-12);
+    EXPECT_NEAR(shore.obstacle, 0.55, 1e-12);
+
+    // An unknown place is a risk by default, and free for a planner that wants to explore.
+    const auto unknown = fl.computeFromBelief({0.0, 0.0, 0.0}, 1.0);
+    EXPECT_NEAR(fl.risk(unknown, 1.0), 1.0, 1e-12);
+    cfg.risk_aversion = 0.0;
+    EXPECT_NEAR(FunctionalLayer(cfg).risk(unknown, 1.0), 0.0, 1e-12);
+}
+
 // ===========================================================================
-// Evidential costmap (Eq. costmap)
+// Evidential costmap
 // ===========================================================================
 
 TEST(FunctionalLayer, EvidentialCostPenalisesUncertainFloor) {
@@ -219,7 +246,7 @@ TEST(FunctionalLayer, ConfidenceIsOneMinusUMinusDelta) {
 }
 
 // ===========================================================================
-// Doorway reasoning (Eq. door_state, crossing_point, door_unified)
+// Doorway reasoning
 // ===========================================================================
 
 TEST(DoorwayReasoner, DoorStateClassification) {
@@ -266,7 +293,7 @@ TEST(DoorwayReasoner, GeometricOpeningDimensions) {
 }
 
 // ===========================================================================
-// Fractional anisotropy (Eq. fa) and gating (Eq. fa_gate)
+// Fractional anisotropy and gating
 // ===========================================================================
 
 TEST(FractionalAnisotropy, KnownShapes) {

@@ -1,0 +1,29 @@
+<launch>
+  <!-- The same room for the plain nodes, for the nodelets and for the evidential launch file -->
+  <arg name="nodelets" default="false"/>
+  <arg name="evidential" default="false"/>
+
+  <group unless="$(arg evidential)">
+    <rosparam file="$(find hesfm)/config/hesfm_params.yaml" command="load" ns="semantic_cloud_node"/>
+    <rosparam file="$(find hesfm)/config/hesfm_params.yaml" command="load" ns="hesfm_mapper_node"/>
+    <param name="semantic_cloud_node/semantic_cloud/output_frame" value="camera"/>
+    <group unless="$(arg nodelets)">
+      <node name="semantic_cloud_node" pkg="hesfm" type="semantic_cloud_node"/>
+      <node name="hesfm_mapper_node" pkg="hesfm" type="hesfm_mapper_node"/>
+    </group>
+    <group if="$(arg nodelets)">
+      <node name="manager" pkg="nodelet" type="nodelet" args="manager"/>
+      <node name="semantic_cloud_node" pkg="nodelet" type="nodelet" args="load hesfm/SemanticCloudNodelet manager"/>
+      <node name="hesfm_mapper_node" pkg="nodelet" type="nodelet" args="load hesfm/HESFMMapperNodelet manager"/>
+    </group>
+  </group>
+  <include file="$(find hesfm)/launch/hesfm_evidential.launch" if="$(arg evidential)">
+    <arg name="model" value="none"/>
+    <arg name="map_num_classes" value="13"/>
+    <arg name="use_rviz" value="false"/>
+  </include>
+
+  <test test-name="mapping_nodes" pkg="hesfm" type="test_hesfm.py" time-limit="90">
+    <param name="evidential" value="$(arg evidential)"/>
+  </test>
+</launch>

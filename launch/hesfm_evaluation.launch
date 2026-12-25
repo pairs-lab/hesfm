@@ -118,7 +118,7 @@
         output="screen" respawn="false">
     <remap from="color/image_raw" to="/camera/color/image_raw"/>
     <remap from="depth/image_rect_raw" to="/camera/depth/image_raw"/>
-    <remap from="color/camera_info" to="/camera/color/camera_info"/>
+    <remap from="depth/camera_info" to="/camera/color/camera_info"/>
     <remap from="semantic/image" to="semantic_segmentation_node/semantic_image"/>
     
     <param name="downsample_factor" value="1"/>
@@ -128,6 +128,9 @@
   <!-- HESFM Mapper -->
   <node name="hesfm_mapper_node" pkg="hesfm" type="hesfm_mapper_node"
         output="screen" respawn="false">
+    <!-- Indoor settings of the benchmarks. The map keeps the classes of the network. -->
+    <rosparam command="load" file="$(find hesfm)/config/benchmark_scannet.yaml"/>
+    <rosparam param="navigation/relevant_classes">[]</rosparam>
     <param name="map_frame" value="map"/>
     <param name="resolution" value="$(arg resolution)"/>
     <param name="num_classes" value="$(arg num_classes)"/>

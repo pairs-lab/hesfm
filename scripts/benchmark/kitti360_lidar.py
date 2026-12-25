@@ -1,6 +1,6 @@
 """
 KITTI-360 Velodyne loaders and camera-projection geometry for the urban
-mapping benchmark (E2-BKI protocol, paper Table ``tab:kitti``).
+mapping benchmark (E2-BKI protocol).
 
 This is the KITTI-360 counterpart of ``benchmark/rellis_lidar.py`` and keeps the
 same contract: torch-free, and the benchmark world frame is the sensor frame of

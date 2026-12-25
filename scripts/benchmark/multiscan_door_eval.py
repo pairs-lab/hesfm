@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
 MultiScan -> door-state and geometric-doorway evaluation of the shipped
-DoorwayReasoner (Eq. door_state, Eq. geometric_door).
+DoorwayReasoner.
 
 Why this dataset.  MultiScan is the only dataset found that annotates whether a
 door is OPEN or CLOSED: every articulated part carries an ``articulations[i]``
 record with ``state`` (the joint value at scan time) and ``isClosed``.  The scan
 mesh is a single .ply whose FACES carry ``objectId`` and ``partId``, so the door
 leaf, its frame and every wall come with their own triangles.  That is exactly
-the input Eq. door_state needs: a door plane and a wall plane, in one frame.
+the input the door-state test needs: a door plane and a wall plane, in one frame.
 
 What is evaluated, and what is NOT.
 
-  Eq. door_state (open / closed).  Per articulated door LEAF: fit a plane to the
+  the door-state test (open / closed).  Per articulated door LEAF: fit a plane to the
   leaf's faces, fit a plane to its supporting wall, and run the SHIPPED decision
   of ``DoorwayReasoner::estimateDoorState``
   (src/hesfm_core/functional.cpp) -- coplanar within tau_theta AND tau_d => CLOSED,
@@ -36,23 +36,23 @@ What is evaluated, and what is NOT.
   cannot move), and ``state == rangeMax`` is flagged, which is what an annotator
   leaves behind who set the range but not the state.
 
-  Eq. geometric_door (is this opening doorway-shaped).  Per annotated OBJECT:
+  the doorway-size test (is this opening doorway-shaped).  Per annotated OBJECT:
   take the annotated oriented box, measure height along its ``up`` axis and
   width as the larger remaining axis, and run the shipped
   ``validateGeometricOpening``.  Door objects are the positives, every other
   annotated object is a negative, so the gate gets a precision as well as a
   recall.
 
-  NOT evaluated: Eq. crossing_point (camera-trajectory wall traversal) needs
+  NOT evaluated: the wall-crossing test (camera-trajectory wall traversal) needs
   multi-room trajectories; MultiScan scans are mostly a single room.  The
-  unified score Eq. door_unified needs a semantic front-end.
+  unified score needs a semantic front-end.
 
 Reporting discipline.  The class split is uneven, so raw accuracy is
 meaningless: the output always gives PER-CLASS accuracy (on open parts, on
 closed parts) and their mean, the balanced accuracy, next to the
 majority-class baseline.  ``sliding_door`` and ``bifold_door`` are scored
 SEPARATELY and excluded from the pooled hinged numbers: a sliding door stays
-coplanar with its wall whether open or shut, so Eq. door_state cannot classify
+coplanar with its wall whether open or shut, so the door-state test cannot classify
 it by construction, and a bifold folds inside its own frame.  That limit is a
 row in the output, not a footnote.  A rotation annotated at 180 deg is flagged
 for the same reason: a leaf folded flat against the wall is parallel to it.
@@ -210,7 +210,7 @@ def estimate_door_state(door, wall, vacuity: float, cfg: dict):
 
 
 def validate_geometric_opening(width: float, height: float, cfg: dict) -> bool:
-    """DoorwayReasoner::validateGeometricOpening (Eq. geometric_door)."""
+    """DoorwayReasoner::validateGeometricOpening."""
     return (cfg["door_width_min"] <= width <= cfg["door_width_max"] and
             cfg["door_height_min"] <= height <= cfg["door_height_max"])
 
@@ -323,7 +323,7 @@ def obb_width_height(obb: dict):
 # -----------------------------------------------------------------------------
 
 DOOR_WORDS = ("door",)
-# label families scored on their own: Eq. door_state cannot separate their
+# label families scored on their own: the door-state test cannot separate their
 # states by construction (sliding stays coplanar; bifold folds in its frame)
 SEPARATE = ("sliding_door", "bifold_door")
 # the static parts of a door object: they do not move with the leaf, so they
@@ -586,7 +586,7 @@ def eval_scan(zp: str, cfg: dict, args) -> dict:
         row["state_at_range_max"] = bool(
             rmax is not None and abs(rec["state"] - float(rmax)) < 1e-9)
         # a leaf swung to 180 deg lies flat against its wall: parallel to it by
-        # construction, so Eq. door_state can only separate it by the offset
+        # construction, so the door-state test can only separate it by the offset
         row["flat_at_180"] = bool(rec["art_type"] == "rotation" and
                                   abs(abs(rec["state"]) - math.pi) < 0.1)
 
@@ -628,7 +628,7 @@ def eval_scan(zp: str, cfg: dict, args) -> dict:
             idx = faces["vi"][fm]
             floor_z = float(np.median(xyz[np.unique(idx.reshape(-1))][:, 2]))
 
-    # Eq. geometric_door on every annotated object of the scan
+    # the doorway-size test on every annotated object of the scan
     geo = []
     n_no_obb = 0
     for obj in ann.get("objects", []):
@@ -779,7 +779,7 @@ def print_report(res: dict, cfg: dict, args):
                   f"-> {d['skip']}")
 
     print()
-    print("--- Eq. door_state, per-class accuracy (%) " + "-" * 34)
+    print("--- door-state test, per-class accuracy (%) " + "-" * 34)
     print(f"{'group':28s} {'N':>4s} {'open':>7s} {'closed':>7s} "
           f"{'bal':>7s} {'raw':>7s} {'maj':>7s}")
     groups = [("hinged_door (pooled)",
@@ -868,7 +868,7 @@ def print_report(res: dict, cfg: dict, args):
               f"{ok:4d}/{len(rows):<3d}")
 
     print()
-    print("--- Eq. geometric_door on annotated OBBs " + "-" * 36)
+    print("--- doorway-size test on annotated OBBs " + "-" * 36)
     objs = [o for s in scans for o in s["objects"]]
     doors_o = [o for o in objs if o["is_leaf_door"]]
     other_o = [o for o in objs if not o["is_door"]]

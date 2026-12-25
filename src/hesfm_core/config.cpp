@@ -53,7 +53,7 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  fusion_mode: " << (uncertainty.fusion_mode == FusionMode::DST ? "dst" : "averaging") << "\n";
     file << "  use_paper_geometric: " << (uncertainty.use_paper_geometric ? "true" : "false") << "\n";
     file << "  geo_range_sigma: " << uncertainty.geo_range_sigma << "\n";
-    // Per-source ablation switches (tab:ablation). Round-tripped so a saved
+    // Per-source ablation switches. Round-tripped so a saved
     // config reproduces an ablation run, not just the shipped configuration.
     file << "  use_evidential: " << (uncertainty.use_evidential ? "true" : "false") << "\n";
     file << "  use_coherence: "  << (uncertainty.use_coherence  ? "true" : "false") << "\n";
@@ -103,6 +103,7 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  use_fa_gating: " << (kernel.use_fa_gating ? "true" : "false") << "\n";
     file << "  force_isotropic: " << (kernel.force_isotropic ? "true" : "false") << "\n";
     file << "  anisotropy_gate: " << kernel.anisotropy_gate << "\n";
+    file << "  shape: " << kernel.shape << "\n";
     file << "  use_paper_sparse_kernel: " << (kernel.use_paper_sparse_kernel ? "true" : "false") << "\n";
     file << "  traversable_classes: [";
     bool first = true;
@@ -132,6 +133,15 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  log_odds_min: " << map.log_odds_min << "\n";
     file << "  log_odds_max: " << map.log_odds_max << "\n";
     file << "  evidential_ema_decay: " << map.evidential_ema_decay << "\n";
+    file << "  evidence: " << map.evidence << "\n";
+    file << "  fusion: " << map.fusion << "\n";
+    file << "  dirichlet_prior: " << map.dirichlet_prior << "\n";
+    file << "  reach_min: " << map.reach_min << "\n";
+    file << "  reach_max: " << map.reach_max << "\n";
+    file << "  reach_slope: " << map.reach_slope << "\n";
+    file << "  reach_dilution: " << map.reach_dilution << "\n";
+    file << "  one_hot: " << (map.one_hot ? "true" : "false") << "\n";
+    file << "  occupied_weight: " << map.occupied_weight << "\n";
     file << "\n";
     
     // Navigation configuration
@@ -159,6 +169,7 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     writeSet("door_classes",        functional.door_classes);
     file << "  lambda_u: " << functional.lambda_u << "\n";
     file << "  lambda_delta: " << functional.lambda_delta << "\n";
+    file << "  risk_aversion: " << functional.risk_aversion << "\n";
     file << "  normal_z_threshold: " << functional.normal_z_threshold << "\n";
     file << "  w_trav: " << functional.w_trav << "\n";
     file << "  w_obs: "  << functional.w_obs  << "\n";
@@ -321,6 +332,7 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         kernel.use_fa_gating          = getB(k, "use_fa_gating",          kernel.use_fa_gating);
         kernel.force_isotropic        = getB(k, "force_isotropic",        kernel.force_isotropic);
         kernel.anisotropy_gate        = getS(k, "anisotropy_gate",        kernel.anisotropy_gate);
+        kernel.shape                  = getS(k, "shape",                  kernel.shape);
         kernel.use_paper_sparse_kernel = getB(k, "use_paper_sparse_kernel", kernel.use_paper_sparse_kernel);
         if (k["traversable_classes"]) {
             kernel.traversable_classes.clear();
@@ -343,6 +355,15 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         map.log_odds_min  = getD(m, "log_odds_min", map.log_odds_min);
         map.log_odds_max  = getD(m, "log_odds_max", map.log_odds_max);
         map.evidential_ema_decay = getD(m, "evidential_ema_decay", map.evidential_ema_decay);
+        map.evidence        = getS(m, "evidence",        map.evidence);
+        map.fusion          = getS(m, "fusion",          map.fusion);
+        map.dirichlet_prior = getD(m, "dirichlet_prior", map.dirichlet_prior);
+        map.reach_min       = getD(m, "reach_min",       map.reach_min);
+        map.reach_max       = getD(m, "reach_max",       map.reach_max);
+        map.reach_slope     = getD(m, "reach_slope",     map.reach_slope);
+        map.reach_dilution  = getD(m, "reach_dilution",  map.reach_dilution);
+        map.one_hot         = getB(m, "one_hot",         map.one_hot);
+        map.occupied_weight = getD(m, "occupied_weight", map.occupied_weight);
 
         // prior_prob is the UNIFORM Dirichlet prior 1/K and must follow
         // num_classes. Its struct default is 1/DEFAULT_NUM_CLASSES (1/37), so
@@ -380,7 +401,7 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
 
     if (auto f = root["functional"]) {
         functional.enable               = getB(f, "enable",               functional.enable);
-        // Deployment environment (Sec. III-B): "indoor" (default) | "outdoor".
+        // Deployment environment: "indoor" (default) | "outdoor".
         std::string env = getS(f, "environment",
             functional.environment == Environment::OUTDOOR ? "outdoor" : "indoor");
         functional.environment =
@@ -392,6 +413,7 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         functional.door_classes         = getSet(f, "door_classes",        functional.door_classes);
         functional.lambda_u             = getD(f, "lambda_u",              functional.lambda_u);
         functional.lambda_delta         = getD(f, "lambda_delta",          functional.lambda_delta);
+        functional.risk_aversion = getD(f, "risk_aversion", functional.risk_aversion);
         functional.normal_z_threshold   = getD(f, "normal_z_threshold",    functional.normal_z_threshold);
         functional.w_trav               = getD(f, "w_trav",                functional.w_trav);
         functional.w_obs                = getD(f, "w_obs",                 functional.w_obs);

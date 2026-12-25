@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-STONE keyframes -> evidential traversability frames (.hbf) for tab:traversability.
+STONE keyframes -> evidential traversability frames (.hbf).
 
 The STONE twin of ``rellis_precompute.py`` / ``scannet_precompute.py``: same
 ``.hbf`` payload, same ``index.json`` schema, same fingerprint discipline, so

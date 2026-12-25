@@ -55,7 +55,7 @@ protected:
 };
 
 // ---------------------------------------------------------------------------
-// Evidential term: u = C / S with alpha = evidence + 1  (Eq. vacuity)
+// Evidential term: u = C / S with alpha = evidence + 1 
 // ---------------------------------------------------------------------------
 
 TEST_F(UncertaintyTest, EvidentialUncertainty_NoEvidenceIsTotalVacuity) {
@@ -99,7 +99,7 @@ TEST_F(UncertaintyTest, SemanticUncertaintyFromProbs_UniformIsHigherThanConfiden
 }
 
 // ---------------------------------------------------------------------------
-// Coherence term: Gaussian-weighted same-class vote (Eq. u_spatial)
+// Coherence term: Gaussian-weighted same-class vote
 // ---------------------------------------------------------------------------
 
 TEST_F(UncertaintyTest, Coherence_AgreeingNeighboursGiveLowUncertainty) {
@@ -153,7 +153,7 @@ TEST_F(UncertaintyTest, Coherence_TooFewNeighboursIsNotConfident) {
 }
 
 // ---------------------------------------------------------------------------
-// Geometric term: u_geo grows with range (Eq. u_geo)
+// Geometric term: u_geo grows with range
 // ---------------------------------------------------------------------------
 
 TEST_F(UncertaintyTest, Geometric_GrowsWithRange) {
@@ -180,7 +180,7 @@ TEST_F(UncertaintyTest, Geometric_ObliqueIncidenceIsWorseThanHeadOn) {
 }
 
 TEST_F(UncertaintyTest, Geometric_RawFormMatchesTheClosedForm) {
-    // Eq. u_geo: u = 1 - exp(-r^2 / 2 sigma_r^2) * (rho/rho_max) * |cos theta|.
+    // Geometric uncertainty: u = 1 - exp(-r^2 / 2 sigma_r^2) * (rho/rho_max) * |cos theta|.
     // NOTE the third argument is cos(incidence), not the angle: passing 0 means
     // a grazing hit and correctly pins u at 1 for every range.
     const double sigma = config_.geo_range_sigma;
@@ -239,7 +239,7 @@ TEST_F(UncertaintyTest, Fusion_DSTDiffersFromAveraging) {
 }
 
 // ---------------------------------------------------------------------------
-// Per-source ablation switches (tab:ablation)
+// Per-source ablation switches
 //
 // These pin two things the ablation's validity rests on: that turning every
 // source ON reproduces the shipped arithmetic exactly, and that turning one OFF
@@ -343,7 +343,7 @@ TEST_F(UncertaintyTest, Ablation_EverySourceDisabledIsFullIgnorance) {
 }
 
 TEST_F(UncertaintyTest, Ablation_SingleSourceInDSTIsThatSourceExactly) {
-    // The "one source only" rows of tab:ablation: the fused vacuity must equal
+    // The "one source only" rows of the ablation: the fused vacuity must equal
     // that source's own value, so the row really measures one source.
     const double a = 0.53, b = 0.41, c = 0.67, d = 0.29;
     UncertaintyConfig cfg = config_;

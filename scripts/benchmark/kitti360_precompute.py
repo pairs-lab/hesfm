@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 KITTI-360 Velodyne -> evidential semantic frames (.hbf) for the URBAN mapping
-benchmark (E2-BKI protocol, paper Table ``tab:kitti``).
+benchmark (E2-BKI protocol).
 
 The KITTI-360 twin of ``rellis_precompute.py``: same ``.hbf`` container
 (``benchmark/frame_format.py``), same fingerprint discipline on ``index.json``,

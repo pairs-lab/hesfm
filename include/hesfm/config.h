@@ -26,7 +26,7 @@ namespace hesfm {
  * @brief How the four uncertainty sources are fused into a single vacuity.
  *
  * DST       : Dempster–Shafer combination of four simple support functions
- *             over {ĉ, Θ} (Eq. fused_vacuity). All sources back the same
+ *             over {ĉ, Θ}. All sources back the same
  *             class, so combination has no conflict and reduces to the
  *             product u = ∏_s u^s — the paper's default.
  * AVERAGING : linear weighted sum Σ_s w_s u^s — the "→ averaging" ablation
@@ -35,7 +35,7 @@ namespace hesfm {
 enum class FusionMode { DST, AVERAGING };
 
 /**
- * @brief Deployment environment (Sec. III-B).
+ * @brief Deployment environment.
  *
  * Traversability and obstacle risk are defined in every environment; the
  * support-surface and doorway affordances are instantiated only where such
@@ -54,7 +54,7 @@ struct UncertaintyConfig {
     double w_observation = 0.25;  ///< Weight for geometric uncertainty u^geo
     double w_temporal = 0.15;     ///< Weight for temporal uncertainty u^tem
 
-    /// @name Per-source ablation switches (Sec. IV, tab:ablation)
+    /// @name Per-source ablation switches
     ///
     /// All default true, so the shipped configuration fuses all four sources and
     /// every published number reproduces bit-identically. Disabling a source
@@ -76,11 +76,11 @@ struct UncertaintyConfig {
     bool use_temporal   = true;   ///< u^tem, label instability over revisits
     /// @}
 
-    /// @name Source repairs, motivated by a measured defect (Sec. IV, tab:ablation2)
+    /// @name Source repairs, motivated by a measured defect
     ///
     /// All default FALSE, so the shipped configuration and every published number
-    /// are unchanged. Each addresses one finding from instrumenting the mapper with
-    /// `--dump-sources` over 1.08 M points:
+    /// are unchanged. Each addresses one finding from instrumenting the mapper over
+    /// 1.08 M points:
     ///
     ///  - u^coh takes one of its two ENDPOINTS for 86.9 % of points: exactly 0 when
     ///    the neighbourhood is unanimous (68.5 %) and exactly 1 when fewer than
@@ -132,8 +132,8 @@ struct UncertaintyConfig {
     /// Spatial uncertainty parameters
     double spatial_radius = 0.2;  ///< Neighborhood radius (meters)
     int min_neighbors = 3;        ///< Minimum neighbors for valid computation
-    /// σ_s of the Gaussian distance weighting in the coherence vote
-    /// (Eq. u_spatial): w_j = exp(−‖x_j−x_i‖²/2σ_s²). Nearby neighbours
+    /// σ_s of the Gaussian distance weighting in the coherence vote,
+    /// w_j = exp(−‖x_j−x_i‖²/2σ_s²). Nearby neighbours
     /// dominate the same-class vote; defaults to spatial_radius/2.
     double coherence_sigma = 0.1;
 
@@ -143,7 +143,7 @@ struct UncertaintyConfig {
     double sigma_angle = 0.2;
     double max_density = 100.0;
 
-    /// Geometric uncertainty (Eq. u_geo). When true, use the multiplicative
+    /// Geometric uncertainty. When true, use the multiplicative
     /// reliability form u^geo = 1 − exp(−r²/2σ_r²)·(ρ/ρ_max)·|cosθ|; when
     /// false, fall back to the additive σ-weighted sum.
     bool use_paper_geometric = true;
@@ -227,7 +227,7 @@ struct PrimitiveConfig {
     /// enough points. false = legacy spatial-only clustering (ablation).
     bool class_partitioned = true;
 
-    /// Conflict-driven split (paper Sec. III-D, delta_max): a cluster whose
+    /// Conflict-driven split (delta_max): a cluster whose
     /// DST conflict reaches conflict_threshold straddles a class boundary and
     /// is SPLIT into one primitive per member class (2-means along the
     /// principal axis when a single class is responsible) instead of being
@@ -289,7 +289,7 @@ struct PrimitiveConfig {
  *            max_support_radius), and it is the only mode whose support is
  *            calibrated to the primitive's own size AND bounded in metres,
  *            like E²-BKI's ellipsoid support (Eq. 8).
- * ADAPTIVE : the paper's extent-adaptive length scale (Eq. adaptive_length),
+ * ADAPTIVE : the paper's extent-adaptive length scale,
  *            ℓ_j = ℓ_min + (ℓ_max−ℓ_min)·(tr Σ_j / max_k tr Σ_k)^{1/3},
  *            still bounded by max_support_radius. Both factors of the metric
  *            reach ℓ_j·σ_i grow with the primitive here, so the cap is the
@@ -321,7 +321,7 @@ struct KernelConfig {
     /// E²-BKI's ellipsoid support is metric (ℓ·β·e^{1−u} ∈ [0.15, 0.408] m,
     /// Eq. 8), whereas HESFM's length scale is a Mahalanobis multiplier, so
     /// ℓ_j·σ_{j,i} grows with the primitive on both factors: a large cluster
-    /// gets a bigger σ and, by Eq. adaptive_length, a bigger ℓ, and its reach
+    /// gets a bigger σ and, by the adaptive length scale, a bigger ℓ, and its reach
     /// grows roughly as size^{4/3} — a 2 m grass cluster reaches 8 m under
     /// ℓ∈[1,4] and overwrites the dirt patch beside it. This cap shrinks ℓ_j
     /// until max_i ℓ_j·√(Σ̃_j,ii) ≤ support_core_sigma·σ_max + max_support_radius,
@@ -349,7 +349,7 @@ struct KernelConfig {
 
     /// Metric floor on the Euclidean half-width, in metres: ℓ_j is grown until
     /// the support reaches at least this far along its major axis, so a tight
-    /// cluster — which Eq. adaptive_length gives the *smallest* multiplier to —
+    /// cluster — which the adaptive length scale gives the *smallest* multiplier to —
     /// still updates a local neighbourhood instead of falling between voxel
     /// centres. Applied after the cap; keep ≤ max_support_radius.
     /// 0 disables it (the AABB-only min_eucl floor still applies).
@@ -360,38 +360,26 @@ struct KernelConfig {
     double uncertainty_low = 0.3;        ///< Low uncertainty reference (legacy κ_unc)
     double gamma = 2.0;                  ///< Gating sharpness γ
 
-    /// Soft onset τ_u of the paper κ_unc (Eq. unc_factor): the kernel is
+    /// Soft onset τ_u of the paper κ_unc: the kernel is
     /// unattenuated for u ≤ τ_u and decays as exp(−γ(u−τ_u)²) above it.
     double uncertainty_onset = 0.3;
 
-    /// Fractional-anisotropy gating of the kernel shape (Sec. III-E, Eq.
-    /// fa_gate). When true, the geometric factor uses the FA-gated covariance
-    /// Σ̃ instead of the raw covariance, so evidence propagates along
-    /// well-defined structure and reverts to isotropic diffusion where weak.
+    /// Kernel of a Gaussian primitive (MapConfig::evidence "primitives" or "both"): "gated" pulls the
+    /// covariance towards a sphere where its fractional anisotropy is low, "raw" keeps the ellipsoid
+    /// (the shape of E2-BKI) and "sphere" replaces it by a sphere of the same mean extent.
+    std::string shape = "gated";
+
+    /// The three options below choose the covariance the LENGTH SCALE is computed from, not the shape.
+    /// anisotropy_gate "fa" gates it by the fractional anisotropy, "planar" by Westin's planar
+    /// coefficient 2 (l2 - l3) / l1, and "none" (or force_isotropic) uses the sphere of the same mean
+    /// extent, so that a long primitive does not get a shorter reach. use_fa_gating false takes the
+    /// raw covariance and also switches shape "gated" to the raw ellipsoid.
     bool use_fa_gating = true;
-
-    /// Which statistic gates the kernel shape (Sec. III-E).
-    ///   "fa"     fractional anisotropy, the shipped gate. Cannot distinguish a
-    ///            needle from a disk: both score high.
-    ///   "planar" Westin's planar coefficient c_p = 2(l2-l3)/l1. Keeps genuine
-    ///            surface patches anisotropic and collapses needles toward a
-    ///            sphere. Measured on RELLIS fold 2, 45.3 % of our primitives are
-    ///            needles (scan-line artifacts of the sensor) and 45.3 % are
-    ///            disks (real surface), so FA gates the two identically while
-    ///            only one of them is worth propagating along.
-    ///   "none"   equivalent to force_isotropic.
     std::string anisotropy_gate = "fa";
-
-    /// Force the kernel to be isotropic: replace Σ with (tr Σ/3)·I before any
-    /// gating, so a primitive influences a sphere rather than an ellipsoid.
-    /// This is what the original S-BKI kernel does, and it exists so the
-    /// isotropic baseline can be run on EXACTLY our input and our pipeline,
-    /// isolating the kernel from the front-end. Overrides use_fa_gating, since
-    /// gating a sphere is a no-op.
     bool force_isotropic = false;
 
     /// Sparse geometric kernel form. When true, use the paper's Wendland
-    /// quintic κ_s(r)=(1−r)₊⁴(4r+1) (Eq. geo_factor); when false, the legacy
+    /// quintic κ_s(r)=(1−r)₊⁴(4r+1); when false, the legacy
     /// Gan et al. trigonometric sparse kernel.
     bool use_paper_sparse_kernel = true;
 
@@ -442,6 +430,40 @@ struct MapConfig {
     /// first touch per update() call, so the reported u(x)/δ(x) track recent
     /// scene conditions instead of a lifetime cumulative mean. 1.0 = no decay.
     double evidential_ema_decay = 0.9;
+
+    /// What feeds the map: "points" (HESFM, every point through the range-following kernel below),
+    /// "primitives" (Gaussian primitives in the manner of E2-BKI, also used by HELIX) or "both".
+    std::string evidence = "primitives";
+
+    /// What a cell keeps.
+    ///   "opinion"  (HESFM) the kernel-weighted mean of the belief masses b = e / S and vacuities
+    ///              u = K / S it was told. The label is the largest belief, the conflict is the
+    ///              belief in the other classes, and seeing a cell often never hides a doubt.
+    ///   "evidence" the kernel-weighted mean of the evidence e, the averaging fusion of subjective
+    ///              logic. A point weighs by its strength S, so the probabilities are better calibrated
+    ///              but rare classes, of which the network is less sure, lose votes. Points only.
+    ///   "counts"   Dirichlet counts, alpha^c = dirichlet_prior + sum of kappa p^c (S-BKI, EBS).
+    ///   "log_odds" clamped log-odds (the primitive map, also used by HELIX).
+    std::string fusion = "log_odds";
+    double dirichlet_prior = 1.0;
+
+    /// Range-following kernel. A sensor samples at a fixed angle, so the gap between its points
+    /// grows with range: a point at range r reaches clamp(reach_slope * r, reach_min, reach_max)
+    /// metres and its weight falls as (reach_min / reach)^reach_dilution. reach_min 0 means 1.5
+    /// cells, the smallest reach that always covers the neighbouring cell centres, and a negative
+    /// one switches the kernel off, so that a point tells only its own cell (the control).
+    /// reach_slope 0 gives every point reach_min, the fixed length scale of S-BKI.
+    double reach_min = 0.0;
+    double reach_max = 1.0;
+    double reach_slope = 0.04;
+    double reach_dilution = 2.0;
+    /// Points vote for their label only, instead of adding their class distribution (S-BKI).
+    bool one_hot = false;
+
+    /// Effective number of points (sum of kernel weights) that must have told a cell before the views
+    /// and the costmap show it. A kernel reaches a little past the surface it was measured on, and
+    /// query() still answers there. 0 shows every cell.
+    double occupied_weight = 0.0;
     
     /// Prior probability (uniform: 1/num_classes)
     double prior_prob = 1.0 / DEFAULT_NUM_CLASSES;
@@ -519,7 +541,7 @@ struct NavigationConfig {
 };
 
 // =============================================================================
-// Functional Layer Configuration (Sec. III-F)
+// Functional Layer Configuration
 // =============================================================================
 
 /**
@@ -533,39 +555,43 @@ struct FunctionalConfig {
     /// affordance/class-cost logic (back-compatible behaviour).
     bool enable = true;
 
-    /// Deployment environment (Sec. III-B): f_trav/f_obs everywhere;
+    /// Deployment environment: f_trav/f_obs everywhere;
     /// f_supp/f_door instantiated indoors only.
     Environment environment = Environment::INDOOR;
 
-    /// Y_trav: classes a robot may drive over (Eq. traversability).
+    /// Y_trav: classes a robot may drive over.
     std::set<int> traversable_classes = {1, 19};        // floor, floor_mat
-    /// Y_obs: classes that elevate obstacle risk (Eq. obstacle_risk).
+    /// Y_obs: classes that elevate obstacle risk.
     std::set<int> obstacle_classes    = {0, 30};        // wall, person
-    /// Y_supp: classes that can support placed objects (Eq. support_surface).
+    /// Y_supp: classes that can support placed objects.
     std::set<int> support_classes     = {6, 13, 11};    // table, desk, counter
-    /// C_door: door object classes (Eq. door_unified).
+    /// C_door: door object classes.
     std::set<int> door_classes        = {7};            // door
 
-    /// Obstacle-risk weights (Eq. obstacle_risk).
+    /// Obstacle-risk weights.
     double lambda_u     = 0.3;   ///< λ_u  on vacuity
     double lambda_delta = 0.3;   ///< λ_δ  on conflict
 
-    /// Support-surface near-horizontal threshold τ_n on n_z (Eq. support_surface).
+    /// Share of the vacuity counted as risk under "opinion" fusion: cost = 1 - Bel(Y_trav)
+    /// - (1 - risk_aversion) u. 1 treats the unknown as a hazard, 0 as free.
+    double risk_aversion = 0.5;
+
+    /// Support-surface near-horizontal threshold τ_n on n_z.
     double normal_z_threshold = 0.9;
 
-    /// Evidential costmap weights (Eq. costmap).
+    /// Evidential costmap weights.
     double w_trav = 1.0;   ///< weight on (1 − f_trav)
     double w_obs  = 1.0;   ///< weight on f_obs
     double w_unc  = 0.5;   ///< weight on vacuity u
     double w_conf = 0.5;   ///< weight on (1 − confidence)
     double w_door = 1.0;   ///< weight on closed-door indicator
 
-    /// Unified doorway-score weights (Eq. door_unified, sum to 1).
+    /// Unified doorway-score weights (sum to 1).
     double w_door_sem  = 0.4;   ///< w_sem on Σ p^c (door classes)
     double w_door_trav = 0.3;   ///< w_trav on traversal evidence
     double w_door_geo  = 0.3;   ///< w_geo on geometric opening
 
-    /// Doorway-state thresholds (Eq. door_state).
+    /// Doorway-state thresholds.
     double door_theta_thresh = 0.0873;  ///< τ_θ coplanarity angle (≈5°, radians)
     /// τ_d coplanarity distance (meters).  A closed leaf is NOT flush with its
     /// wall: it hangs inside the reveal, so its fitted plane sits a median
@@ -573,7 +599,7 @@ struct FunctionalConfig {
     /// MultiScan leaves, and the reconstructed leaf is itself 0.063 m thick.
     /// The former default of 0.05 m was therefore below the physical scale of
     /// the quantity it bounds and only 4 of 27 leaves could pass it, which left
-    /// Eq. door_state at chance.  Raised above the measured maximum.  Note the
+    /// the door-state test at chance.  Raised above the measured maximum.  Note the
     /// distance term buys nothing even so: τ_d = ∞ scores the same as the best
     /// finite cell, so this is a loose sanity bound, not a discriminator.
     /// Measured by scripts/benchmark/multiscan_door_eval.py.
@@ -581,13 +607,13 @@ struct FunctionalConfig {
     double door_vacuity_thresh = 0.7;   ///< U_door above which state is "unknown"
     double door_proximity    = 0.5;     ///< τ_prox door↔crossing match (meters)
 
-    /// Geometric opening dimensions (Eq. geometric_door), meters.
+    /// Geometric opening dimensions, meters.
     double door_width_min  = 0.7;
     double door_width_max  = 1.2;
     double door_height_min = 1.8;
     double door_height_max = 2.5;
 
-    /// Derive n_z (Eq. support_surface) and the door state (Eq. door_state)
+    /// Derive n_z and the door state
     /// from the live map's own geometry: SemanticMap::update() fits a local
     /// plane by PCA over the occupied neighbours of every support-class or
     /// door-class cell it touches. Only ever active when environment ==
@@ -605,12 +631,11 @@ struct FunctionalConfig {
 };
 
 // =============================================================================
-// Affordance Corridor Configuration (Sec. III-F, tractography)
+// Affordance Corridor Configuration (tractography)
 // =============================================================================
 
 /**
- * @brief Configuration for tractography-style affordance corridor extraction
- *        (Eq. dir_field, corridor_stop).
+ * @brief Configuration for tractography-style affordance corridor extraction.
  */
 struct CorridorConfig {
     bool enable = true;
@@ -619,13 +644,13 @@ struct CorridorConfig {
     int max_steps = 200;          ///< Maximum streamline samples per corridor
     double search_radius = 0.6;   ///< Radius for active-primitive neighborhood (m)
 
-    /// Stopping rules (Eq. corridor_stop).
+    /// Stopping rules.
     double fa_min = 0.15;         ///< Stop where mean FA falls below this
     double conflict_max = 0.6;    ///< Stop where conflict δ exceeds this (= δ_max)
     double f_trav_min = 0.3;      ///< Stop where traversability falls below this
     double angle_max = 0.785;     ///< Stop on turns sharper than this (≈45°, rad)
 
-    /// Half-width ω = κ_ω √(λ̄₂) of the swept tube (Eq. corridor half-width).
+    /// Half-width ω = κ_ω √(λ̄₂) of the swept tube.
     double half_width_scale = 1.5;  ///< κ_ω
     double half_width_max = 1.5;    ///< clamp (meters)
 };

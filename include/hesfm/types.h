@@ -147,7 +147,9 @@ constexpr int NUM_AFFORDANCE_TYPES = static_cast<int>(AffordanceType::NUM_AFFORD
  * SUN RGB-D 37-class mapping. Each entry is a vector of AffordanceType values
  * that apply to that class. The index matches SUNRGBD_CLASS_NAMES.
  */
-inline std::vector<std::vector<AffordanceType>> getDefaultAffordanceTable() {
+inline const std::vector<std::vector<AffordanceType>>& getDefaultAffordanceTable() {
+    // Built once: every updated cell looks its class up here.
+    static const std::vector<std::vector<AffordanceType>> built = [] {
     std::vector<std::vector<AffordanceType>> table(SUNRGBD_NUM_CLASSES);
     // 0: wall           -> SUPPORTIVE
     table[0]  = {AffordanceType::SUPPORTIVE};
@@ -224,6 +226,8 @@ inline std::vector<std::vector<AffordanceType>> getDefaultAffordanceTable() {
     // 36: bag           -> CONTAINABLE, MANIPULABLE
     table[36] = {AffordanceType::CONTAINABLE, AffordanceType::MANIPULABLE};
     return table;
+    }();
+    return built;
 }
 
 /// Human-readable affordance names
@@ -409,7 +413,7 @@ struct AffordanceBitset {
     /// Populate from semantic class using the default affordance table
     void fromSemanticClass(int cls) {
         clearAll();
-        auto table = getDefaultAffordanceTable();
+        const auto& table = getDefaultAffordanceTable();
         if (cls >= 0 && cls < static_cast<int>(table.size())) {
             for (auto aff : table[cls]) {
                 set(aff);
@@ -443,7 +447,7 @@ struct UncertaintyDecomposition {
     double temporal = 0.0;      ///< Temporal uncertainty u^tem (cross-frame stability)
     double total = 0.0;         ///< Fused vacuity used downstream (DST or averaging)
 
-    /// DST-fused vacuity (Eq. fused_vacuity). For four same-class simple
+    /// DST-fused vacuity. For four same-class simple
     /// support functions, Dempster's rule reduces to the product of the
     /// per-source ignorance masses: u = u^evi · u^coh · u^geo · u^tem.
     double fused_vacuity = 1.0;
@@ -456,7 +460,7 @@ struct UncertaintyDecomposition {
 };
 
 // =============================================================================
-// Functional Attributes (HESFM functional layer, Sec. III-F)
+// Functional Attributes (HESFM functional layer)
 // =============================================================================
 
 /**
@@ -464,10 +468,10 @@ struct UncertaintyDecomposition {
  *
  * Replaces the discrete class→affordance/cost tables of prior work. Each
  * attribute lies in [0,1] and is read directly from (p, u, δ) plus geometry:
- *  - traversable   : Eq. (traversability)  f_trav = Σ_{c∈Y_trav} p^c (1-u)(1-δ)
- *  - obstacle risk : Eq. (obstacle_risk)   f_obs  = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ
- *  - support       : Eq. (support_surface) f_supp = 1[n_z>τ_n] Σ_{c∈Y_supp} p^c (1-u)
- *  - doorway       : Eq. (door_unified)    f_door = w_sem Σ p^c + w_trav f^trav + w_geo f^geo
+ *  - traversable   : f_trav = Σ_{c∈Y_trav} p^c (1-u)(1-δ)
+ *  - obstacle risk : f_obs  = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ
+ *  - support       : f_supp = 1[n_z>τ_n] Σ_{c∈Y_supp} p^c (1-u)
+ *  - doorway       : f_door = w_sem Σ p^c + w_trav f^trav + w_geo f^geo
  */
 struct FunctionalAttributes {
     double traversable = 0.0;   ///< f_trav  ∈ [0,1]
@@ -478,7 +482,7 @@ struct FunctionalAttributes {
 };
 
 // =============================================================================
-// Geometric Plane and Doorway State (Sec. III-F, doorway reasoning)
+// Geometric Plane and Doorway State (doorway reasoning)
 // =============================================================================
 
 /**
@@ -495,7 +499,7 @@ struct Plane {
 };
 
 /**
- * @brief Estimated traversal state of a detected door instance (Eq. door_state).
+ * @brief Estimated traversal state of a detected door instance.
  */
 enum class DoorState : uint8_t {
     OPEN    = 0,  ///< Significant angular/distance deviation from supporting wall
@@ -512,12 +516,12 @@ inline const char* doorStateName(DoorState s) {
 }
 
 // =============================================================================
-// Affordance Corridor (tractography-style navigable structure, Sec. III-F)
+// Affordance Corridor (tractography-style navigable structure)
 // =============================================================================
 
 /**
  * @brief A navigable corridor traced along principal axes of traversable
- *        primitives (Eq. dir_field, corridor_stop). The corridor is the tube
+ *        primitives. The corridor is the tube
  *        swept about the centerline, with per-segment half-width and confidence.
  */
 struct Corridor {
@@ -658,12 +662,12 @@ struct GaussianPrimitive {
     /// DST conflict measure: K = Σ_{A∩B=∅} m1(A)*m2(B)
     double conflict = 0.0;
 
-    /// Fractional anisotropy FA_j ∈ [0,1] of the covariance ellipsoid
-    /// (Eq. fa). FA→1 for needle/disk-like structure, FA→0 for a sphere.
+    /// Fractional anisotropy FA_j ∈ [0,1] of the covariance ellipsoid.
+    /// FA→1 for needle/disk-like structure, FA→0 for a sphere.
     /// Set at build time by GaussianPrimitiveBuilder::computePrimitive.
     double fractional_anisotropy = 0.0;
 
-    /// Continuous functional attributes f_j (Sec. III-F). Populated by the
+    /// Continuous functional attributes f_j. Populated by the
     /// FunctionalLayer after the primitive's evidential state is known.
     FunctionalAttributes functional;
 
@@ -749,11 +753,11 @@ struct GaussianPrimitive {
     }
 
     // -------------------------------------------------------------------------
-    // Diffusion-tensor analogues (Sec. III-E)
+    // Diffusion-tensor analogues
     // -------------------------------------------------------------------------
 
     /**
-     * @brief Fractional anisotropy of the covariance ellipsoid (Eq. fa).
+     * @brief Fractional anisotropy of the covariance ellipsoid.
      *
      * FA = sqrt(3/2) · ‖λ − λ̄·1‖₂ / ‖λ‖₂ ∈ [0,1], with λ the eigenvalues
      * and λ̄ their mean. Measures how directional the primitive is:
@@ -770,7 +774,7 @@ struct GaussianPrimitive {
     }
 
     /**
-     * @brief Fractional-anisotropy-gated covariance Σ̃ (Eq. fa_gate).
+     * @brief Fractional-anisotropy-gated covariance Σ̃.
      *
      * Pulls the eigenvalues toward their mean in proportion to (1−FA):
      *   λ̃_d = FA·λ_d + (1−FA)·λ̄,   Σ̃ = V Λ̃ Vᵀ.
@@ -796,7 +800,7 @@ struct GaussianPrimitive {
     /**
      * @brief Principal axis v_{j,1}: eigenvector of the largest eigenvalue.
      *
-     * Used to seed/steer tractography-style affordance corridors (Eq. dir_field).
+     * Used to seed/steer tractography-style affordance corridors.
      * SelfAdjointEigenSolver returns eigenvalues ascending, so the principal
      * direction is the last eigenvector column.
      */
@@ -1010,24 +1014,24 @@ struct MapCell {
     /// cell (kernel-weighted, EMA across frames). 1.0 = fully uncertain.
     double vacuity = 1.0;
 
-    /// Conflict mass δ(x) accumulated from the primitives (Eq. dst_conflict).
+    /// Conflict mass δ(x) accumulated from the primitives.
     /// Rises at semantic boundaries.
     double conflict = 0.0;
 
-    /// Continuous functional attributes f(x) (Sec. III-F), derived from the
+    /// Continuous functional attributes f(x), derived from the
     /// evidential state (p, u, δ) by the FunctionalLayer during map update.
     FunctionalAttributes functional;
 
     /// Local surface normal, fitted by PCA over this cell's occupied
-    /// neighbourhood during the map update (Sec. III-F). Oriented into the +z
+    /// neighbourhood during the map update. Oriented into the +z
     /// hemisphere, so n_z = surface_normal.z() ∈ [0,1] is exactly the
-    /// horizontality measure 1[n_z > τ_n] of Eq. support_surface. Meaningful
+    /// horizontality measure 1[n_z > τ_n] of the support-surface test. Meaningful
     /// only when surface_normal_valid; otherwise the map falls back to the
     /// permissive n_z = 1 and this stays at its default.
     Vector3d surface_normal = Vector3d::UnitZ();
     bool surface_normal_valid = false;
 
-    /// Door traversal state (Eq. door_state), cached so publishers can expose
+    /// Door traversal state, cached so publishers can expose
     /// it without refitting planes. Stays UNKNOWN unless the cell's predicted
     /// class is a door class, plane fits succeeded for both the door patch and
     /// its supporting wall, and the local vacuity is at or below U_door — an
@@ -1043,6 +1047,11 @@ struct MapCell {
     double vacuity_acc = 0.0;
     double conflict_acc = 0.0;
     double weight_acc = 0.0;
+
+    /// Kernel-weighted sum of the class evidence the cell was told: belief masses under "opinion"
+    /// fusion, evidence under "evidence", class probabilities under "counts" (empty under "log_odds"). finalizeCell() derives
+    /// p, u and the conflict from it and stores log p as the log-odds, so p = softmax(log_odds).
+    VectorXd belief;
 
     /// Extended functional attributes (HESFM innovation #4)
     DynamicObjectStatus dynamic_status;

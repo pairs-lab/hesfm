@@ -88,7 +88,7 @@ double UncertaintyDecomposer::computeSpatialUncertainty(
         return 1.0;
     }
 
-    // Eq. u_spatial: Gaussian-weighted same-class vote,
+    // Spatial coherence: Gaussian-weighted same-class vote,
     //   u_coh = 1 − Σ_j 1[ĉ_j=ĉ_i] w_j / Σ_j w_j,  w_j = exp(−‖x_j−x_i‖²/2σ_s²)
     const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
     const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
@@ -113,7 +113,7 @@ double UncertaintyDecomposer::computeSpatialUncertainty(
 double UncertaintyDecomposer::computeGeometricUncertainty(
     double range, double density_ratio, double cos_incidence) const {
 
-    // Eq. u_geo: u = 1 − exp(−r²/2σ_r²) · (ρ/ρ_max) · |cosθ|.
+    // Geometric uncertainty: u = 1 − exp(−r²/2σ_r²) · (ρ/ρ_max) · |cosθ|.
     const double sigma_r = std::max(config_.geo_range_sigma, EPSILON);
     double range_reliability = std::exp(-(range * range) / (2.0 * sigma_r * sigma_r));
     density_ratio = std::clamp(density_ratio, 0.0, 1.0);
@@ -145,7 +145,7 @@ double UncertaintyDecomposer::computeObservationUncertainty(
     }
 
     if (config_.use_paper_geometric) {
-        // Paper multiplicative reliability form (Eq. u_geo).
+        // Paper multiplicative reliability form.
         return computeGeometricUncertainty(range, density_ratio, cos_incidence);
     }
 
@@ -197,7 +197,7 @@ double UncertaintyDecomposer::computeTemporalUncertainty_nolock(
         // S = N + C and u = C/S with N the cell's observation count.
         //
         // This replaces two hard-coded values that between them covered 97.6 % of
-        // points and broke Eq. fused_vacuity's product:
+        // points and broke the fused vacuity's product:
         //   * the constant 0.5 on a first observation, which asserts "half unstable"
         //     where the honest statement is "no temporal evidence"; here N = 1 gives
         //     C/(1+C), near 1 for C = 7, and N = 0 would give exactly 1;
@@ -207,7 +207,7 @@ double UncertaintyDecomposer::computeTemporalUncertainty_nolock(
         //
         // Like the evidential coherence form this reports ignorance rather than
         // instability. The instability statistic 1 - max_c n_c / N is dissonance; it
-        // is what the paper's Eq. u_tem defines, and it belongs in the conflict mass.
+        // is what the temporal uncertainty defines, and it belongs in the conflict mass.
         const double C = static_cast<double>(std::max(config_.num_classes, 1));
         return std::clamp(C / (static_cast<double>(history.total_observations) + C),
                           0.0, 1.0);
@@ -306,7 +306,7 @@ double UncertaintyDecomposer::computeFusedVacuityDST(
 
     // Four simple support functions over {ĉ, Θ}, all backing the same class.
     // Dempster's rule yields no conflict and an ignorance mass equal to the
-    // product of the per-source ignorance masses (Eq. fused_vacuity).
+    // product of the per-source ignorance masses.
     //
     // A disabled source contributes the multiplicative identity 1.0, which is
     // exactly the vacuous belief function: all mass on Θ, no information. So
@@ -349,7 +349,7 @@ UncertaintyDecomposition UncertaintyDecomposer::decompose(
     result.observation = computeObservationUncertainty(point.position, sensor_origin);
     result.temporal = computeTemporalUncertainty(point.position, point.semantic_class);
 
-    // Source fusion (Eq. fused_vacuity, default DST; AVERAGING is the ablation).
+    // Source fusion (default DST; AVERAGING is the ablation).
     result.fused_vacuity = computeFusedVacuityDST(result.semantic, result.spatial,
                                                   result.observation, result.temporal);
     result.total = fuseSources(result.semantic, result.spatial,
@@ -458,7 +458,7 @@ void UncertaintyDecomposer::processPointCloud(
             //
             // This is deliberately a different QUANTITY from the branch below. It
             // reports how much neighbourhood evidence exists, not how much of it
-            // disagrees -- an ignorance mass, which is what Eq. fused_vacuity's
+            // disagrees -- an ignorance mass, which is what the fused vacuity's
             // product requires. Disagreement is dissonance and reaches the map
             // through the conflict channel instead.
             //
@@ -473,7 +473,7 @@ void UncertaintyDecomposer::processPointCloud(
                 ? 1.0 : std::clamp(1.0 - w_same / w_sum, 0.0, 1.0);
         }
 
-        // Geometric. The shipped call passes neither factor, so Eq. u_geo reduces to
+        // Geometric. The shipped call passes neither factor, so the geometric uncertainty reduces to
         // its range term; these two flags supply them from the neighbour set that
         // was just collected, at no extra search cost.
         double density = -1.0;                    // -1 keeps the factor at 1.0
@@ -515,7 +515,7 @@ void UncertaintyDecomposer::processPointCloud(
                 const Vector3d ev = es.eigenvalues();          // ascending
                 if (ev(2) > EPSILON && ev(1) > EPSILON && ev(0) / ev(1) < 0.5)
                     normal = es.eigenvectors().col(0);
-                // The sign is irrelevant: Eq. u_geo uses |cos theta|.
+                // The sign is irrelevant: the geometric uncertainty uses |cos theta|.
             }
         }
 
@@ -590,7 +590,7 @@ void UncertaintyDecomposer::processPointCloudWithNeighbors(
             u_sem = 1.0;
         }
 
-        // Coherence (Eq. u_spatial): Gaussian-weighted same-class vote.
+        // Coherence: Gaussian-weighted same-class vote.
         const double sigma_s = std::max(config_.coherence_sigma, EPSILON);
         const double inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s);
         int nb_count = 0;

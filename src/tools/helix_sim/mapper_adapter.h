@@ -11,7 +11,7 @@
  * attributes, the per-frame percentile gate, SemanticMap::update). The stock
  * benchmark binary stays untouched; the pieces needed here are copied.
  *
- * Configuration = a base HESFM YAML (config/benchmark_scannet.yaml) plus a
+ * Configuration = a base HESFM YAML (config/helix_sim_mapper.yaml) plus a
  * list of "section.key=value" overrides with the key names of
  * hesfm_benchmark's --set, so one list configures both binaries.
  *

@@ -1,28 +1,30 @@
 <?xml version="1.0"?>
 <!--
-   HESFM — Evidential perception + uncertainty-aware mapping.
+   HESFM — Evidential perception and mapping.
 
    Selectable segmentation model:
      model:=esanet      (default) — ESANet    + F-EDL   (RGB-D, indoor)
      model:=dformerv2              — DFormerv2 + F-EDL   (RGB-D, indoor)
      model:=segformer              — SegFormer + EDL     (RGB-only, outdoor;
                                      trained checkpoints, 7 off-road classes)
+     model:=none                   — cloud and map only, for a network that
+                                     already publishes /hesfm/semantic_*
 
    Pipeline wired up:
       1. <model>_evidential_node              (RGB[-D] -> label, mu, vacuity)
       2. uncertainty_aware_semantic_cloud_node (-> /hesfm/semantic_cloud)
-      3. hesfm_mapper_node                    (BKI update with U-A kernel)
+      3. hesfm_mapper_node                    (range-following kernel, mean opinion)
 
    num_classes defaults to 7 for model:=segformer and 40 otherwise; the
-   segformer node exits if the value disagrees with its checkpoint.
+   segformer node exits if the value disagrees with its checkpoint. The map
+   holds the classes of the network, so the whole opinion of a pixel arrives.
 
-   model:=segformer is an OUTDOOR configuration end to end: the mapper then
-   loads config/benchmark_rellis.yaml on top of the indoor defaults, so the map
-   is 7-class at 0.2 m over a +-320 m box instead of 13-class at 0.05 m over
-   +-10 m (every return beyond 10 m used to fall outside MapConfig::isInBounds
-   and be dropped without a message), and the cloud builder lifts depth out to
-   depth_max_m instead of the indoor 6 m. Override with outdoor:=false /
-   map_config:=<file> / depth_max_m:=<m>.
+   The mapper runs with the settings of the benchmarks. outdoor:=true loads
+   config/benchmark_rellis.yaml (0.2 m cells, +-320 m) and is the default of
+   model:=segformer. outdoor:=false loads config/benchmark_scannet.yaml (5 cm
+   cells, +-40 m, the class order that SUN RGB-D and NYUv2 share). For another
+   network pass its number of classes and a file with its class sets,
+   map_num_classes:=<n> map_config:=<file>.
 
    Outdoor note (model:=segformer): the node consumes RGB only, but the cloud
    builder (2) still needs a registered depth image on depth_topic plus
@@ -36,21 +38,18 @@
   <!-- ===================================================================== -->
   <!--                              Arguments                                -->
   <!-- ===================================================================== -->
-  <arg name="model"        default="esanet" doc="esanet | dformerv2 | segformer"/>
+  <arg name="model"        default="esanet" doc="esanet | dformerv2 | segformer | none"/>
   <arg name="backend"      default="torch"  doc="torch | trt (esanet/dformerv2 only)"/>
   <arg name="num_classes"  default="$(eval 7 if arg('model') == 'segformer' else 40)"
        doc="must match the checkpoint: 7 off-road (segformer), 40 NYUv2 / 37 SUN RGB-D"/>
   <arg name="flexible"     default="true"/>
   <arg name="device"       default="cuda:0"/>
 
-  <!-- Outdoor scoping: mapper geometry, class count and depth range. -->
-  <arg name="outdoor"      default="$(eval arg('model') == 'segformer')"
-       doc="load the off-road map preset (0.2 m, 7 classes, +-320 m) into the mapper"/>
-  <arg name="map_config"   default="$(find hesfm)/config/benchmark_rellis.yaml"
-       doc="outdoor map/uncertainty/kernel/functional preset, loaded when outdoor:=true"/>
-  <arg name="map_num_classes" default="$(eval 7 if arg('model') == 'segformer' else 13)"
-       doc="classes the MAP holds; indoor = the 13 remapped SUN RGB-D classes of
-            hesfm_params.yaml (navigation/relevant_classes), outdoor = offroad7"/>
+  <!-- Map settings, class count and depth range. -->
+  <arg name="outdoor"      default="$(eval arg('model') == 'segformer')" doc="off-road or indoor settings"/>
+  <arg name="map_config"   default="$(eval find('hesfm') + '/config/benchmark_' + ('rellis' if arg('outdoor') else 'scannet') + '.yaml')"
+       doc="map, kernel and class sets of the mapper"/>
+  <arg name="map_num_classes" default="$(arg num_classes)" doc="classes of the map, those of the network"/>
   <arg name="depth_max_m"  default="$(eval 30.0 if arg('model') == 'segformer' else 6.0)"/>
   <arg name="depth_min_m"  default="0.3"/>
 
@@ -148,8 +147,6 @@
   <!-- ===================================================================== -->
   <node pkg="hesfm" type="uncertainty_aware_semantic_cloud_node.py"
         name="uncertainty_aware_semantic_cloud_node" output="screen">
-    <rosparam command="load" file="$(find hesfm)/config/uncertainty_aware_bki.yaml"/>
-    <param name="num_classes"        value="$(arg num_classes)"/>
     <param name="depth_min_m"        value="$(arg depth_min_m)"/>
     <param name="depth_max_m"        value="$(arg depth_max_m)"/>
     <param name="depth_topic"        value="$(arg depth_topic)"/>
@@ -161,15 +158,9 @@
   <!-- ===================================================================== -->
   <node pkg="hesfm" type="hesfm_mapper_node" name="hesfm_mapper_node"
         output="screen">
-    <rosparam command="load" file="$(find hesfm)/config/uncertainty_aware_bki.yaml"/>
-    <rosparam command="load" file="$(find hesfm)/config/hesfm_params.yaml"/>
-    <!-- Outdoor: the off-road preset overrides the indoor map geometry, class
-         count, kernel and functional scoping loaded above. Its `benchmark:`
-         block is inert here (the node never reads it). -->
-    <rosparam command="load" file="$(arg map_config)" if="$(arg outdoor)"/>
-    <!-- Single source for the class count the mapper allocates and the prior
-         1/K it starts from; the node reads map/num_classes (nested) or the flat
-         legacy name, never the segmentation node's `num_classes`. -->
+    <remap from="semantic_cloud" to="/hesfm/semantic_cloud"/>
+    <!-- The node does not read the benchmark block of this file. -->
+    <rosparam command="load" file="$(arg map_config)"/>
     <param name="map/num_classes" value="$(arg map_num_classes)"/>
   </node>
 

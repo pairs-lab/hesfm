@@ -718,6 +718,25 @@ TEST(MapIO, MissingOrMalformedFileReturnsFalse) {
     EXPECT_NE(err.find("parse error"), std::string::npos) << err;
 }
 
+TEST(MapIO, AnUnknownFusionIsRefused) {
+    MapConfig cfg;
+    cfg.num_classes = 3;
+    SemanticMap map(cfg);
+    map.updateCell(Vector3d(0.1, 0.1, 0.1), {0.1, 0.8, 0.1}, 1.0);
+    const std::string path = ::testing::TempDir() + "hesfm_unknown_fusion.yaml";
+    ASSERT_TRUE(map.save(path));
+    std::stringstream text;
+    text << std::ifstream(path).rdbuf();
+    std::string content = text.str();
+    const size_t at = content.find("fusion:");
+    ASSERT_NE(at, std::string::npos);
+    content.replace(at, content.find('\n', at) - at, "fusion: average");
+    std::ofstream(path) << content;
+    SemanticMap loaded(cfg);
+    EXPECT_FALSE(loaded.load(path));
+    std::remove(path.c_str());
+}
+
 TEST(MapIO, CellsOutsideTheMapBoundsAreSkippedAndCounted) {
     const std::string path = tmpPath("out_of_bounds.yaml");
     {

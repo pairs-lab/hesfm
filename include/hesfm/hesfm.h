@@ -28,7 +28,7 @@
 // Map representation
 #include "hesfm/semantic_map.h"
 
-// Functional layer + affordance corridors (Sec. III-F)
+// Functional layer + affordance corridors
 #include "hesfm/functional.h"
 #include "hesfm/corridor.h"
 
@@ -71,7 +71,7 @@ public:
           corridor_extractor_(config.corridor),
           exploration_planner_(config.exploration) {
         uncertainty_decomposer_.setSensorModel(config.processing.sensor_model);
-        // Plumb the functional-layer configuration (Sec. III-F) into the map.
+        // Plumb the functional-layer configuration into the map.
         // A later setTraversableClasses() call intentionally overrides only the
         // traversable set, keeping it in sync with the deployment's class remap.
         semantic_map_.setFunctionalConfig(config.functional);
@@ -80,25 +80,37 @@ public:
     /**
      * @brief Process semantic point cloud and update map
      * 
-     * Full pipeline:
-     * 1. Uncertainty decomposition
-     * 2. Gaussian primitive construction - class-partitioned K-Means++ with
-     *    conflict-driven splitting (PrimitiveConfig::class_partitioned,
-     *    ::split_on_conflict); both happen inside buildPrimitives() /
-     *    updatePrimitives(), which is where cluster membership is still known
-     * 3. Map update via BKI
+     * MapConfig::evidence chooses what feeds the map. "points" (HESFM) spreads every point with
+     * the range-following kernel of SemanticMap::integratePoints(). "primitives" and "both" first
+     * 1. decompose the uncertainty,
+     * 2. build Gaussian primitives - class-partitioned K-Means++ with conflict-driven splitting
+     *    (PrimitiveConfig::class_partitioned, ::split_on_conflict); both happen inside
+     *    buildPrimitives() / updatePrimitives(), where cluster membership is still known,
+     * 3. and spread the primitives with the adaptive kernel.
+     * Corridors follow the primitives, so CorridorConfig::enable also builds them, and so does showPrimitives().
      * 
      * @param points Semantic points from segmentation
      * @param sensor_origin Sensor position
-     * @return Number of primitives generated
+     * @return Number of primitives generated (0 when none are built)
      */
     int process(std::vector<SemanticPoint>& points, const Vector3d& sensor_origin) {
+        const std::string& evidence = config_.map.evidence;
+        if (evidence != "primitives") {
+            semantic_map_.integratePoints(points, sensor_origin,
+                                          config_.kernel.use_paper_sparse_kernel);
+        }
+        if (evidence == "points" && !config_.corridor.enable && !shows_primitives_) {
+            last_primitives_.clear();
+            ++processed_cloud_count_;
+            return 0;
+        }
+
         // Step 1: Compute uncertainties
         uncertainty_decomposer_.processPointCloud(points, sensor_origin);
 
         // Step 2: Build or incrementally update primitives for this frame.
         // We keep the output frame-local so map integration stays additive.
-        // Conflict-driven splitting (paper Sec. III-D, delta_max) is applied
+        // Conflict-driven splitting (delta_max) is applied
         // by the builder itself: a cluster that straddles a class boundary
         // becomes one primitive per class instead of being discarded.
         if (shouldRebuildPrimitives()) {
@@ -110,27 +122,30 @@ public:
                 config_.primitive.incremental_max_distance);
         }
 
-        // Step 2b: Derive primitive-level functional attributes (Sec. III-F)
+        // Step 2b: Derive primitive-level functional attributes
         // with the same configuration the map uses; f_trav steers the
-        // tractography-style corridor extraction (Eq. dir_field).
+        // tractography-style corridor extraction.
         const FunctionalLayer& fl = semantic_map_.getFunctionalLayer();
         for (auto& g : last_primitives_) {
             g.functional = fl.compute(g.class_probabilities, g.uncertainty, g.conflict);
         }
 
         // Step 3: Update map
-        semantic_map_.update(last_primitives_, kernel_);
+        if (evidence != "points") semantic_map_.update(last_primitives_, kernel_);
         ++processed_cloud_count_;
 
         return static_cast<int>(last_primitives_.size());
     }
 
+    /// Builds primitives and point uncertainties for outputs that show them, also when points feed the map.
+    void showPrimitives(bool yes) { shows_primitives_ = yes; }
+
     /**
-     * @brief Trace affordance corridors from a seed pose (Sec. III-F).
+     * @brief Trace affordance corridors from a seed pose.
      *
      * Streamlines are integrated along the FA- and traversability-weighted
-     * principal axes of the latest primitives (Eq. dir_field) and stop per
-     * Eq. corridor_stop. With a zero heading, both local directions are traced.
+     * principal axes of the latest primitives until a
+     * stopping rule applies. With a zero heading, both local directions are traced.
      */
     std::vector<Corridor> extractCorridors(
         const Vector3d& seed,
@@ -218,6 +233,7 @@ private:
     ExplorationPlanner exploration_planner_;
     std::vector<GaussianPrimitive> last_primitives_;
     size_t processed_cloud_count_ = 0;
+    bool shows_primitives_ = false;
 };
 
 } // namespace hesfm

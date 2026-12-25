@@ -38,7 +38,7 @@ platform:
 # overrides use the key names of `hesfm_benchmark --set`, so the same list
 # configures the stock benchmark binary (see `helix_sim_benchmark dump-hbf`).
 mapper:
-  base_config: benchmark_scannet.yaml
+  base_config: helix_sim_mapper.yaml
   overrides:
     # Evidential source only: the four-source DST product collapses the map
     # vacuity to about zero, which leaves a vacuity-driven planner blind.

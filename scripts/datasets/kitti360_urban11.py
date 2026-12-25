@@ -1,6 +1,6 @@
 """
 KITTI-360 urban 11-class label space for the E2-BKI urban mapping protocol
-(paper Table ``tab:kitti``).  Single source of truth for the
+(the classes of E2-BKI).  Single source of truth for the
 Cityscapes/KITTI-360 ``semanticId`` -> 11-class remap, shared by
 ``scripts/benchmark/kitti360_precompute.py`` (the mapping benchmark) and by a
 future 2-D trainer branch, exactly as ``datasets/rellis_offroad.py`` is shared

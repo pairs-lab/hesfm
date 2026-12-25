@@ -558,14 +558,6 @@ if(CATKIN_ENABLE_TESTING)
     ${GTEST_LIBRARIES}
   )
 
-  ## Uncertainty-aware BKI voxel update (true-alpha Dirichlet path)
-  catkin_add_gtest(test_uabki test/test_uabki.cpp)
-  target_link_libraries(test_uabki
-    hesfm_core
-    ${catkin_LIBRARIES}
-    ${GTEST_LIBRARIES}
-  )
-  
   catkin_add_gtest(test_primitives test/test_primitives.cpp)
   target_link_libraries(test_primitives
     hesfm_core
@@ -675,8 +667,10 @@ if(CATKIN_ENABLE_TESTING)
     ${GTEST_LIBRARIES}
   )
 
-  ## Python tests
-  catkin_add_nosetests(test/test_hesfm.py)
+  ## The mapping nodes, the nodelets and the evidential launch file on a synthetic room
+  add_rostest(test/mapping_nodes.test DEPENDENCIES hesfm_mapper_node semantic_cloud_node)
+  add_rostest(test/mapping_nodes.test ARGS nodelets:=true DEPENDENCIES hesfm_nodelets)
+  add_rostest(test/mapping_nodes.test ARGS evidential:=true DEPENDENCIES hesfm_mapper_node)
 endif()
 
 #==============================================================================

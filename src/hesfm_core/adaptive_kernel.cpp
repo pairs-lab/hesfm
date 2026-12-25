@@ -36,20 +36,20 @@ double AdaptiveKernel::compute(const Vector3d& query_point,
         return 0.0;
     }
 
-    // Extent-adaptive length scale ℓ_j (Eq. adaptive_length under FA gating).
+    // Extent-adaptive length scale ℓ_j (the adaptive length scale under FA gating).
     double length_scale = effectiveLengthScale(
         primitive.covariance, max_trace, primitive.uncertainty);
 
-    // Geometric factor on the FA-gated Mahalanobis distance (Eq. geo_factor).
+    // Geometric factor on the FA-gated Mahalanobis distance.
     double k_geo = geometricKernel(query_point, primitive, length_scale);
     if (k_geo < EPSILON) {
         return 0.0;
     }
 
-    // Uncertainty gating κ_unc (Eq. unc_factor).
+    // Uncertainty gating κ_unc.
     double k_unc = uncertaintyKernel(primitive.uncertainty);
 
-    // Reachability factor κ_reach (Eq. reach_factor).
+    // Reachability factor κ_reach.
     double distance = (query_point - primitive.centroid).norm();
     double k_reach = reachabilityKernel(primitive.semantic_class, distance);
 
@@ -151,7 +151,7 @@ double AdaptiveKernel::sparseKernel(double distance, double length_scale) const 
 }
 
 double AdaptiveKernel::sparseKernelQuintic(double distance, double length_scale) const {
-    // Wendland C2 quintic with compact support (Eq. geo_factor):
+    // Wendland C2 quintic with compact support:
     //   κ_s(r) = (1 − r)₊⁴ (4r + 1),  r = distance/length_scale.
     if (length_scale < EPSILON || distance >= length_scale) {
         return 0.0;
@@ -172,7 +172,7 @@ double AdaptiveKernel::rbfKernel(double distance, double length_scale) const {
 double AdaptiveKernel::geometricKernel(const Vector3d& query,
                                         const GaussianPrimitive& primitive,
                                         double length_scale) const {
-    // Mahalanobis distance using the FA-gated kernel covariance (Eq. geo_factor)
+    // Mahalanobis distance using the FA-gated kernel covariance
     double d_M = mahalanobisDistance(query, primitive.centroid, kernelCovariance(primitive));
 
     // Apply sparse kernel
@@ -180,7 +180,7 @@ double AdaptiveKernel::geometricKernel(const Vector3d& query,
 }
 
 double AdaptiveKernel::uncertaintyKernel(double uncertainty) const {
-    // Hard cutoff u_max: drop the most uncertain primitives (Eq. unc_factor).
+    // Hard cutoff u_max: drop the most uncertain primitives.
     if (uncertainty > config_.uncertainty_threshold) {
         return 0.0;
     }
@@ -314,7 +314,7 @@ double AdaptiveKernel::effectiveLengthScale(
             // support_core_sigma·σ_max + max_support_radius, so
             // ℓ = support_core_sigma + max_support_radius / σ_max. With no cap
             // configured there is no metric law to apply, so fall back to the
-            // paper's Eq. adaptive_length.
+            // the adaptive length scale.
             if (config_.max_support_radius > 0.0) {
                 const double reach_per_l = supportReachPerUnitLengthScale(covariance);
                 length_scale = std::max(config_.support_core_sigma, 0.0)
@@ -330,7 +330,7 @@ double AdaptiveKernel::effectiveLengthScale(
             break;
         case LengthScaleMode::ADAPTIVE:
         default:
-            // Paper mode: extent-adaptive trace-based ℓ_j (Eq. adaptive_length);
+            // Paper mode: extent-adaptive trace-based ℓ_j;
             // the uncertainty is handled by κ_unc, so it must not also inflate ℓ.
             length_scale = computeAdaptiveLengthScale(covariance, max_trace);
             break;
@@ -341,7 +341,7 @@ double AdaptiveKernel::effectiveLengthScale(
             covariance, max_trace, uncertainty);
     }
 
-    // Eq. adaptive_length keeps ℓ_j growing with the primitive's extent, as
+    // the adaptive length scale keeps ℓ_j growing with the primitive's extent, as
     // the paper specifies; this is what stops that growth from turning into an
     // unbounded metric reach. For anything above a ~0.5 m primitive the cap is
     // the binding constraint, which is the intended behaviour.
@@ -349,6 +349,10 @@ double AdaptiveKernel::effectiveLengthScale(
 }
 
 Matrix3d AdaptiveKernel::kernelCovariance(const GaussianPrimitive& primitive) const {
+    if (config_.shape == "sphere") {
+        return primitive.covariance.trace() / 3.0 * Matrix3d::Identity();
+    }
+    if (config_.shape == "raw") return primitive.covariance;
     if (config_.use_fa_gating) {
         // Use the cached FA when available, else compute it on the fly.
         double fa = (primitive.fractional_anisotropy > 0.0)
@@ -397,7 +401,7 @@ Matrix3d AdaptiveKernel::gatedCovariance(const Matrix3d& covariance) const {
         const double l1 = std::max(l(2), 1e-12);
         g = std::clamp(2.0 * (std::max(l(1), 0.0) - std::max(l(0), 0.0)) / l1, 0.0, 1.0);
     } else {
-        g = fractionalAnisotropy(covariance);             // Eq. fa_gate, the default
+        g = fractionalAnisotropy(covariance);             // the FA gate, the default
     }
     return g * covariance + (1.0 - g) * mean * Matrix3d::Identity();
 }

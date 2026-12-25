@@ -5,7 +5,7 @@
  * @date 2026
  *
  * Header-only helper used by both hesfm_mapper_node and HESFMMapperNodelet to
- * load the Sec. III additions (FA gating, DST source fusion, functional layer,
+ * load the optional parts (FA gating, DST source fusion, functional layer,
  * affordance corridors) from the ROS parameter server into HESFMConfig.
  * Keeping the list in one place prevents node/nodelet drift.
  */
@@ -31,6 +31,14 @@ inline void loadClassSetParam(const ros::NodeHandle& pnh,
     }
 }
 
+/// The classes a robot can drive on. functional/traversable_classes is the key to use, @p navigation holds the
+/// value of the older navigation/traversable_classes.
+inline std::vector<int> traversableClasses(const ros::NodeHandle& pnh, const HESFMConfig& config,
+                                           const std::vector<int>& navigation) {
+    const std::set<int>& set = config.functional.traversable_classes;
+    return pnh.hasParam("functional/traversable_classes") ? std::vector<int>(set.begin(), set.end()) : navigation;
+}
+
 /**
  * @brief Load the evidential-extension parameters (kernel FA gating, source
  *        fusion, EMA decay, functional layer, corridors) into @p config.
@@ -39,15 +47,23 @@ inline void loadClassSetParam(const ros::NodeHandle& pnh,
  * but never clobber values the caller has already set elsewhere.
  */
 inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config) {
-    // --- Kernel: FA gating + paper kernel forms (Sec. III-E) ---------------
+    // --- Kernel: FA gating + paper kernel forms ---------------
     pnh.param("kernel/uncertainty_onset", config.kernel.uncertainty_onset,
               config.kernel.uncertainty_onset);
     pnh.param("kernel/use_fa_gating", config.kernel.use_fa_gating,
               config.kernel.use_fa_gating);
     pnh.param("kernel/use_paper_sparse_kernel", config.kernel.use_paper_sparse_kernel,
               config.kernel.use_paper_sparse_kernel);
+    pnh.param("kernel/shape", config.kernel.shape, config.kernel.shape);
+    pnh.param("kernel/anisotropy_gate", config.kernel.anisotropy_gate, config.kernel.anisotropy_gate);
+    std::string length;
+    if (pnh.getParam("kernel/length_scale_mode", length)) {
+        config.kernel.length_scale_mode = length == "fixed"  ? LengthScaleMode::FIXED
+                                        : length == "metric" ? LengthScaleMode::METRIC
+                                                             : LengthScaleMode::ADAPTIVE;
+    }
 
-    // --- Uncertainty: source fusion + geometric form (Sec. III-C) ----------
+    // --- Uncertainty: source fusion + geometric form ----------
     std::string fusion_mode =
         (config.uncertainty.fusion_mode == FusionMode::DST) ? "dst" : "averaging";
     pnh.param<std::string>("uncertainty/fusion_mode", fusion_mode, fusion_mode);
@@ -77,10 +93,22 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
     // --- Map: evidential accumulator aging ---------------------------------
     pnh.param("map/evidential_ema_decay", config.map.evidential_ema_decay,
               config.map.evidential_ema_decay);
+    // What feeds the map, how a cell fuses it, and the range-following kernel
+    pnh.param("map/evidence", config.map.evidence, config.map.evidence);
+    pnh.param("map/fusion", config.map.fusion, config.map.fusion);
+    pnh.param("map/dirichlet_prior", config.map.dirichlet_prior, config.map.dirichlet_prior);
+    pnh.param("map/reach_min", config.map.reach_min, config.map.reach_min);
+    pnh.param("map/reach_max", config.map.reach_max, config.map.reach_max);
+    pnh.param("map/reach_slope", config.map.reach_slope, config.map.reach_slope);
+    pnh.param("map/reach_dilution", config.map.reach_dilution, config.map.reach_dilution);
+    pnh.param("map/one_hot", config.map.one_hot, config.map.one_hot);
+    pnh.param("map/occupied_weight", config.map.occupied_weight, config.map.occupied_weight);
+    pnh.param("functional/risk_aversion", config.functional.risk_aversion,
+              config.functional.risk_aversion);
 
-    // --- Functional layer + evidential costmap (Sec. III-F) ----------------
+    // --- Functional layer + evidential costmap ----------------
     pnh.param("functional/enable", config.functional.enable, config.functional.enable);
-    // Deployment environment (Sec. III-B): f_supp/f_door indoors only.
+    // Deployment environment: f_supp/f_door indoors only.
     std::string environment =
         (config.functional.environment == Environment::OUTDOOR) ? "outdoor" : "indoor";
     pnh.param<std::string>("functional/environment", environment, environment);
@@ -129,7 +157,7 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
     pnh.param("functional/door_height_max", config.functional.door_height_max,
               config.functional.door_height_max);
 
-    // --- Affordance corridors (Sec. III-F, tractography) -------------------
+    // --- Affordance corridors (tractography) -------------------
     pnh.param("corridor/enable", config.corridor.enable, config.corridor.enable);
     pnh.param("corridor/step", config.corridor.step, config.corridor.step);
     pnh.param("corridor/max_steps", config.corridor.max_steps, config.corridor.max_steps);

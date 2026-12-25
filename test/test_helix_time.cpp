@@ -160,7 +160,7 @@ struct TimeFixture {
         // frames in time of the protocol file have their own tests below
         // (HelixTimeFrames, which set frame_period again).
         config.frame_period_s = 0.0;
-        EXPECT_TRUE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+        EXPECT_TRUE(loadMapperSettings(sourcePath("config/helix_sim_mapper.yaml"),
                                        config.mapper_overrides, kNumSun37, settings, &error))
             << error;
         bounds = startCentredBounds(Eigen::Vector3d(0.0, 0.0, 1.2), config.bounds_margin_xy,

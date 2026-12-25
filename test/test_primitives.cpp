@@ -182,7 +182,7 @@ TEST_F(PrimitivesTest, IncrementalUpdate) {
 }
 
 // =============================================================================
-// Conflict-driven split (paper Sec. III-D, delta_max) vs the legacy drop
+// Conflict-driven split (delta_max) vs the legacy drop
 // =============================================================================
 
 namespace {

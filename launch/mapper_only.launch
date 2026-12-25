@@ -56,7 +56,7 @@
           output="screen" respawn="false">
       <rosparam file="$(arg config_file)" command="load"/>
       <remap from="depth/image_rect_raw" to="$(arg camera_name)/aligned_depth_to_color/image_raw"/>
-      <remap from="color/camera_info" to="$(arg camera_name)/color/camera_info"/>
+      <remap from="depth/camera_info" to="$(arg camera_name)/aligned_depth_to_color/camera_info"/>
       <remap from="semantic/image" to="semantic_segmentation_node/semantic_image"/>
       <remap from="semantic/uncertainty" to="semantic_segmentation_node/uncertainty"/>
       <param name="esanet_dataset" value="$(arg esanet_dataset)"/>
@@ -68,7 +68,7 @@
           output="screen" respawn="false">
       <rosparam file="$(arg config_file)" command="load"/>
       <remap from="depth/image_rect_raw" to="$(arg camera_name)/aligned_depth_to_color/image_raw"/>
-      <remap from="color/camera_info" to="$(arg camera_name)/color/camera_info"/>
+      <remap from="depth/camera_info" to="$(arg camera_name)/aligned_depth_to_color/camera_info"/>
       <remap from="semantic/image" to="semantic_segmentation_node/semantic_image"/>
       <remap from="semantic/uncertainty" to="semantic_segmentation_node/uncertainty"/>
       <param name="esanet_dataset" value="$(arg esanet_dataset)"/>

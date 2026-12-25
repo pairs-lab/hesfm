@@ -1,473 +1,101 @@
-# =============================================================================
-# HESFM — Urban benchmark preset (KITTI-360, 11-class)   -> paper Table tab:kitti
-# =============================================================================
+# HESFM on KITTI-360: urban, 11 classes, 0.2 m cells. Same method settings as benchmark_rellis.yaml.
 #
-# Reproduces the E2-BKI urban mapping protocol so HESFM numbers are comparable
-# to the published BKI-family baselines (E2-BKI Table III). Page citations are
-# to paper/refs/"E2-BKI: Evidential Ellipsoidal Bayesian Kernel Inference ...".pdf
-# as extracted by pdftotext -layout on this machine.
-#
-# Schema, exactly as config/benchmark_rellis.yaml: the sections uncertainty /
-# primitives / kernel / map / navigation / functional / corridor / exploration /
-# processing / sensor are parsed by HESFMConfig::loadFromYAML
-# (src/hesfm_core/config.cpp); keys marked [node-only] are read by the ROS nodes
-# and the offline runner must set them on the struct. The `benchmark:` block is
-# read by src/tools/hesfm_benchmark.cpp and is restricted to the keys that
-# runner already knows (it warns on anything else). The `precompute:` block at
-# the bottom is read by nothing in C++; it records what
-# scripts/benchmark/kitti360_precompute.py must be told, so a frame set and this
-# preset cannot drift apart silently.
-#
-# Class order (urban11, scripts/datasets/kitti360_urban11.py = E2-BKI Table III
-# column order):
-#   0 road  1 sidewalk  2 building  3 fence  4 pole  5 sign/light
-#   6 vegetation  7 terrain  8 person  9 car  10 truck
-# Every one of the 11 is present in KITTI-360, so unlike RELLIS' `unpaved`
-# nothing is dashed and mIoU runs over all 11.
-#
-# STATUS: this preset is not yet backed by a measured row. No 11-class urban
-# checkpoint exists, so benchmark.checkpoint is a placeholder and no number has
-# been produced with this file. The geometry it depends on IS verified --
-# scripts/benchmark/kitti360_geometry_check.py, sequence 0010.
-# =============================================================================
+# Split of E2-BKI: sequence 10 is the test sequence, the network never saw it. Every fifth annotated
+# frame is inserted, all annotated frames are scored.
 
-# -----------------------------------------------------------------------------
-# Semantic map
-# -----------------------------------------------------------------------------
 map:
-  # E2-BKI Sec. V-B.1: "For 3D mapping frameworks, we set the voxel resolution
-  # to 0.2m" — the same 0.2 m as RELLIS-3D, not a per-dataset value. Reference
-  # queries are voxelised at one quarter of it (0.05 m, E2-BKI Sec. IX-B).
-  resolution: 0.2
-
-  frame_id: "map"
-
-  # Bounds must enclose the whole held-out sequence expressed in the benchmark
-  # world frame (a query outside them is reported unobserved by
-  # MapConfig::isInBounds). MEASURED on this machine for sequence 0010, over
-  # all 2,688 usable annotated frames, in the Velodyne frame of frame 10
-  # (scripts/benchmark/kitti360_lidar.py T_velo_bench):
-  #     x [-423.3, 410.2]   y [-1872.6, 0.5]   z [-0.0, 46.7]   metres
-  # KITTI-360 drives 1.9 km in one sequence, so the RELLIS box (640 m square)
-  # is far too small. Below adds >= 130 m on every side for the LiDAR returns
-  # themselves (HDL-64E, ~120 m). Cells are hash-allocated, so an oversized box
-  # costs nothing but the max_cells budget.
+  num_classes: 11
+  resolution: 0.2             # [m]
   origin_x: -600.0
   origin_y: -2050.0
   origin_z: -40.0
   size_x: 1200.0
   size_y: 2250.0
   size_z: 140.0
+  max_cells: 0                # no limit. A limit removes the least certain cells
+  # HESFM: every point spreads its evidence through the range-following kernel, and a cell keeps the
+  # mean of the opinions it was told.
+  evidence: points              # points | primitives | both
+  fusion: opinion               # opinion | counts | log_odds
+  reach_slope: 0.04             # metres of reach per metre of range
+  reach_min: 0.0                # [m] 0 = 1.5 cells, negative = no kernel
+  reach_max: 1.0                # [m]
+  reach_dilution: 2.0           # a point that reaches n times further weighs n^-2
+  evidential_ema_decay: 1.0     # 1 = never forget
 
-  num_classes: 11
-
-  log_odds_min: -10.0
-  log_odds_max: 10.0
-
-  # 1.0 = no forgetting: evidence accumulates over the whole sequence, as BKI
-  # does. An EMA would bias Conf = 1 - u used by the Brier score.
-  evidential_ema_decay: 1.0
-
-  # [node-only] the runner must set MapConfig::max_cells itself. MEASURED
-  # estimate: the 54 frames of sequence 0010 taken every 50th annotated frame
-  # (~35 m apart, covering the whole route) occupy 491,710 cells at 0.2 m;
-  # 120 consecutive every-5th frames (~a quarter of the route) occupy 579,848.
-  # Extrapolating the every-5th input over the full route lands at ~2-3 M
-  # occupied cells, so 20 M keeps the same safety factor as the RELLIS preset.
-  max_cells: 20000000
-  # [node-only] uniform prior 1/11.
-  prior_prob: 0.0909090909090909
-
-# -----------------------------------------------------------------------------
-# Uncertainty decomposition (HESFM Sec. III-C)
-# -----------------------------------------------------------------------------
-uncertainty:
-  fusion_mode: dst
-  w_semantic: 0.40
-  w_spatial: 0.20
-  w_observation: 0.25
-  w_temporal: 0.15
-
-  # Coherence neighbourhood = the kernel length scale l = 0.2 m (E2-BKI Table I).
-  spatial_radius: 0.2
-  min_neighbors: 3
-  coherence_sigma: 0.1
-
-  # CARRIED OVER from config/benchmark_rellis.yaml and NOT measured on
-  # KITTI-360. 30 m gives reliability 0.95 @ 10 m, 0.61 @ 20 m, 0.25 @ 50 m; an
-  # urban HDL-64E returns usefully to ~80 m, so this term may be too harsh here.
-  # Treat it as an open setting, not a tuned one.
-  use_paper_geometric: true
-  geo_range_sigma: 30.0
-  # [node-only] max_density: the runner must set UncertaintyConfig::max_density.
-  max_density: 50.0
-  sigma_range: 0.5
-  sigma_density: 0.3
-  sigma_angle: 0.2
-
-# -----------------------------------------------------------------------------
-# Gaussian primitives (E2-BKI Sec. IV-B/IV-C)
-# -----------------------------------------------------------------------------
-primitives:
-  # E2-BKI Sec. V-B.1: "We use 256 clusters for RELLIS-3D and 1024 for other
-  # datasets to account for variations in point density", and Sec. IX-B repeats
-  # it as "the only dataset-specific setting". KITTI-360 is an "other dataset".
-  target_primitives: 1024
-  min_points_per_primitive: 5
-
-  conflict_threshold: 0.6
-  split_on_conflict: true
-  max_split_depth: 2
-
-  class_partitioned: true
-  budget_voxel: 0.2             # = map resolution (share the budget by volume)
-
-  max_extent: 0.0
-  random_seed: 42
-  regularization: 0.001
-  uncertainty_weight_lambda: 1.0
-
-  use_incremental_updates: false
-  incremental_max_distance: 0.5
-  full_rebuild_interval: 0
-
-  num_classes: 11
-
-# -----------------------------------------------------------------------------
-# Adaptive (FA-gated) kernel (HESFM Sec. III-E)
-# -----------------------------------------------------------------------------
-kernel:
-  # Same metric-support reading as the RELLIS preset; see that file for the
-  # measurements behind `metric` and for why the Mahalanobis transcription of
-  # E2-BKI's "l = 0.2 m" does not work. Nothing here is re-measured on urban
-  # data yet.
-  length_scale_mode: metric
-  max_support_radius: 0.5
-  support_core_sigma: 1.0
-  min_support_radius: 0.0
-  length_scale_min: 1.0
-  length_scale_max: 4.0
-
-  # 1.0 disables the static gate; the runner writes the per-frame 90th
-  # percentile of primitive vacuity in (benchmark.drop_top_uncertain_pct).
-  uncertainty_threshold: 1.0
-  uncertainty_onset: 0.3
-  uncertainty_low: 0.3
-  gamma: 2.0
-  reachability_lambda: 1.0
-
-  use_fa_gating: true
-  # SHIPPED on RELLIS after measuring that performance is monotone in how much
-  # anisotropy the gate lets through (benchmark_rellis.yaml). Kept here for
-  # consistency; the urban sensor is a different one (HDL-64E, 64 scan lines
-  # against OS1-64) and the linear/planar mix has NOT been measured on it.
-  anisotropy_gate: none
-  use_paper_sparse_kernel: true
-
-  # urban11 indices: road, sidewalk, terrain (see `functional` below).
-  traversable_classes: [0, 1, 7]
-
-# -----------------------------------------------------------------------------
-# Functional layer (HESFM Sec. III-F) — outdoor scoping: f_trav / f_obs only.
-# Not part of the E2-BKI protocol; it does not affect the semantic metrics.
-# -----------------------------------------------------------------------------
 functional:
   enable: true
   environment: outdoor
-
-  # Y_trav — drivable ground for a UGV-scale platform:
-  #   0 road      the carriageway
-  #   1 sidewalk  kerb-height, drivable by a small tracked/legged platform
-  #   7 terrain   grass verges and unpaved shoulders (KITTI-360 'terrain')
-  # For a car-sized platform use `traversable_classes: [0]` and move 1 and 7
-  # into obstacle_classes; that is a different functional layer and must be
-  # stated with any f_trav number.
-  traversable_classes: [0, 1, 7]
-
-  # Y_obs — everything else, i.e. all 8 remaining classes:
-  #   2 building  3 fence  4 pole  5 sign/light  6 vegetation
-  #   8 person    9 car    10 truck
-  # Note 6 vegetation is KITTI-360 'vegetation' = trees and bushes (grass is
-  # 'terrain', class 7), so it is solid and belongs here, exactly as on RELLIS.
-  # The 11 classes are partitioned: traversable + obstacle = {0..10}, nothing
-  # is left unclassified by the functional layer.
+  traversable_classes: [0, 1, 7]     # road, sidewalk, terrain
   obstacle_classes: [2, 3, 4, 5, 6, 8, 9, 10]
+  support_classes: []
+  door_classes: []
+  risk_aversion: 0.5            # share of the vacuity that counts as risk
 
-  support_classes: []            # outdoor: no support surfaces
-  door_classes: []               # outdoor: no doorways
-  lambda_u: 0.3
-  lambda_delta: 0.3
-  normal_z_threshold: 0.9
-  w_trav: 1.0
-  w_obs: 1.0
-  w_unc: 0.5
-  w_conf: 0.5
-  w_door: 0.0
-  w_door_sem: 0.4
-  w_door_trav: 0.3
-  w_door_geo: 0.3
-
-# -----------------------------------------------------------------------------
-# Affordance corridors — not evaluated by the semantic benchmark; off.
-# -----------------------------------------------------------------------------
+# Gaussian primitives, only used by map.evidence=primitives (the ablation) and by corridors
+primitives:
+  target_primitives: 1024
+  min_points_per_primitive: 5
+  class_partitioned: true
+  budget_voxel: 0.2
+  conflict_threshold: 0.6
+  split_on_conflict: true
+  max_split_depth: 2
+  regularization: 0.001
+  use_incremental_updates: false
+  random_seed: 42
+uncertainty:
+  spatial_radius: 0.2
+  coherence_sigma: 0.1
+  max_density: 50.0
+  use_paper_geometric: true
+  geo_range_sigma: 30.0
+kernel:
+  shape: gated                  # gated | raw | sphere
+  length_scale_mode: metric
+  max_support_radius: 0.5    # [m]
+  support_core_sigma: 1.0
+  uncertainty_threshold: 1.0
+  uncertainty_onset: 0.3
+  gamma: 2.0
+  reachability_lambda: 1.0
+  use_fa_gating: true
+  anisotropy_gate: none
+  use_paper_sparse_kernel: true
+  traversable_classes: [0, 1, 7]
 corridor:
   enable: false
   step: 0.2
-  max_steps: 200
   search_radius: 1.0
-  fa_min: 0.15
-  conflict_max: 0.6
-  f_trav_min: 0.3
-  angle_max: 0.785
-  half_width_scale: 1.5
   half_width_max: 3.0
 
-# -----------------------------------------------------------------------------
-# Navigation — [node-only] except the four parsed by loadFromYAML.
-# -----------------------------------------------------------------------------
 navigation:
   relevant_classes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   traversable_classes: [0, 1, 7]
-  costmap_height_min: -1.0
-  costmap_height_max: 1.5
-  inflation_radius: 0.5
-  min_confidence: 0.3
 
-# -----------------------------------------------------------------------------
-# Exploration — unused by the benchmark.
-# -----------------------------------------------------------------------------
-exploration:
-  max_distance: 10.0
-  min_info_gain: 0.1
-  max_goals: 10
-  sensor_range: 120.0
-  # MEASURED from P_rect_00 of calibration/perspective.txt on this machine
-  # (fx = fy = 552.554261, 1408x376):
-  #   2*atan(1408/(2*552.554261)) = 1.81069 rad = 103.74 deg
-  #   2*atan( 376/(2*552.554261)) = 0.65590 rad =  37.58 deg
-  sensor_fov_horizontal: 1.81069
-  sensor_fov_vertical: 0.65590
-
-# -----------------------------------------------------------------------------
-# Processing
-# -----------------------------------------------------------------------------
 processing:
-  map_publish_rate: 0.0
-  costmap_publish_rate: 0.0
-  downsample_factor: 1
   num_threads: 8
-  use_async_processing: false
 
-# -----------------------------------------------------------------------------
-# Sensor model — Velodyne HDL-64E (E2-BKI Sec. IX-A). E2-BKI applies no range
-# cap; 120 m is the sensor's own maximum, i.e. no effective cap. min_range
-# 2.0 m drops the returns on the ego vehicle's own roof rack and bonnet, which
-# project into the bottom of the image and would otherwise take the label of
-# whatever is behind them. It must equal precompute.min_range below.
-# -----------------------------------------------------------------------------
 sensor:
   min_range: 2.0
   max_range: 120.0
 
-# =============================================================================
-# benchmark: protocol contract, read by src/tools/hesfm_benchmark.cpp.
-# Only keys in that runner's kKnownBenchmarkKeys set appear here; the
-# KITTI-360-specific precompute settings are in the `precompute:` block below,
-# which the runner does not parse and therefore does not warn about.
-#
-#   APPLIED  bin_frames, reset_map_per_bin, input_frame_stride,
-#            input_frame_offset, drop_top_uncertain_pct, query_voxel,
-#            query_consistent_only, class_partitioned_clustering,
-#            unobserved_query, miou_classes
-#   CHECKED  against <frames>/index.json: gt_source (mismatch = hard error),
-#            lidar, checkpoint, sequences (mismatch = warning)
-#   DECLARED the rest: a record of the protocol.
-# =============================================================================
 benchmark:
   dataset: kitti360
-  class_names: [road, sidewalk, building, fence, pole, sign/light,
-                vegetation, terrain, person, car, truck]
-  ignore_label: 255
-  # E2-BKI Table III dashes nothing: all 11 classes are scored.
+  class_names: [road, sidewalk, building, fence, pole, sign/light, vegetation, terrain, person, car, truck]
   miou_classes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-
-  # E2-BKI Appendix A: "we split the dataset into sequences 00 and 02-06 for
-  # training (45,220 frames); 07 and 09 for validation (13,372); and 10 for
-  # testing (2,688)". VERIFIED on this machine: counting the annotated
-  # image_00 frames per sequence under data_2d_semantics/train gives
-  #   train 10,238 + 10,876 + 988 + 8,033 + 6,060 + 9,025 = 45,220
-  #   val    2,664 + 10,708                               = 13,372
-  #   test   2,688                                        =  2,688
-  # i.e. "frames" means every annotated frame of the sequence, and KITTI-360 is
-  # a single fixed split, NOT the 5-fold protocol RELLIS uses. The full split is
-  # repeated machine-readably under precompute.split.
-  # MUST be the on-disk dirname: kitti360_precompute.py writes
-  # index.json "sequence" = sequence_dirname(seq), and hesfm_benchmark
-  # compares the two literally. With the bare "0010" this guard could
-  # never match and only warned, which on a dataset with a single fixed
-  # split is the one check standing between a test-sequence table and a
-  # frame set accidentally built from a training sequence.
-  sequences: ["2013_05_28_drive_0010_sync"]
-
-  # PLACEHOLDER. No 11-class urban checkpoint exists yet; nothing has been run
-  # with this preset. Unlike the RELLIS folds, 'best.pth' is admissible here
-  # because the validation split (07, 09) is not the test sequence (10).
-  # The 11-class front-end actually trained for this table (4 epochs on the
-  # E2-BKI train split; validation-selected on sequences 07 and 09, which
-  # are disjoint from test sequence 10, so best.pth leaks nothing).
-  checkpoint: checkpoints/kitti360_urban11_b2/best.pth
-
-  # Must equal index.json "lidar" written by kitti360_precompute.py.
+  gt_source: image_projection
   lidar: velodyne_hdl64e
-
-  # Frame set: the annotated frames that also have a scan, an image and a pose
-  # (2,688 of 2,688 for sequence 0010, measured). Map INPUT uses every 5th
-  # ("we build the map using every fifth frame", E2-BKI Sec. IX-B); REFERENCE
-  # queries use all of them.
   frame_source: annotated
-  input_frame_stride: 5
-  input_frame_offset: 0
-
-  # One map per held-out sequence; bin_frames only chunks the insertion and
-  # must NOT reset the map. `world_frame: first_pose` means the Velodyne frame
-  # of the first usable annotated frame (frame 10 for sequence 0010), recorded
-  # in index.json as world_frame_index.
   world_frame: first_pose
-  bin_frames: 30
-  reset_map_per_bin: false
-
-  # Camera projection: rectified image_00, so there is NO distortion model.
-  # Projection is P_rect_00 @ R_rect_00 @ inv(calib_cam_to_velo); the zeros
-  # below say "undistorted", they are not a RELLIS-style Brown-Conrady vector.
-  dist_coeff: [0.0, 0.0, 0.0, 0.0, 0.0]
-  # 1.0, not RELLIS' 0.5: the rectified frame is already only 1408x376 and at
-  # 0.5 the SegFormer feature map would be 176x47.
   inference_scale: 1.0
   inference_fp16: true
-
-  # Reference queries (E2-BKI Sec. IX-B): accumulate ALL annotated frames,
-  # voxelise at one quarter of the evaluation resolution (0.05 m), keep only
-  # voxels whose points carry one consistent label, query the map there.
-  # SCALE WARNING, measured: 120 every-5th frames of sequence 0010 already fill
-  # 2.35 M distinct 0.05 m voxels and they cover about a quarter of the route,
-  # so the full reference set is of the order of 10 M queries -- roughly an
-  # order of magnitude above a RELLIS sequence. Size the runner for it.
+  sequences: ["2013_05_28_drive_0010_sync"]
+  checkpoint: checkpoints/kitti360_urban11_b2/best.pth
+  input_frame_stride: 5
+  bin_frames: 0
+  reset_map_per_bin: false
   query_voxel: 0.05
   query_consistent_only: true
-
-  # KITTI-360 publishes no per-point Velodyne semantic label, so the reference
-  # is necessarily the 2-D annotation at the projected pixel. The runner
-  # hard-errors if the frames were written another way. The 11-class table
-  # applied to those pixels is in precompute.label_map, which the runner does
-  # not yet check -- see precompute.runner_todo.
-  gt_source: image_projection
-
-  # E2-BKI Table I: drop the top u~ = 10 % most uncertain primitives per update.
-  drop_top_uncertain_pct: 0.10
-  uncertainty_gate_level: primitive
-  class_partitioned_clustering: true
-
-  # Metrics, E2-BKI Eq. 34: per-query IoU_c, mIoU over miou_classes,
-  # Acc = sum_c TP_c / Q over ALL queries (unobserved = miss), BS over OCCUPIED
-  # queries with Conf = 1 - u. ECE is HESFM's own addition.
-  ece_bins: 15
-  ece_confidence: max_prob
-  brier_confidence: one_minus_vacuity
   unobserved_query: count_as_wrong
-  report_percent: true
-
-# =============================================================================
-# precompute: what scripts/benchmark/kitti360_precompute.py must be told.
-# Parsed by neither config.cpp nor hesfm_benchmark.cpp (so no "unknown key"
-# warning); this is the written-down contract for the frame set, and every key
-# here is also fingerprinted into <frames>/index.json so a frame set built with
-# other values is refused rather than mixed in.
-# =============================================================================
-precompute:
-  data_root: ~/hesfm_dataset/KITTI-360
-  sequence: "0010"
-  camera: image_00_rect                 # 1408x376, data_rect
-  script: scripts/benchmark/kitti360_precompute.py
-
-  # scripts/datasets/kitti360_urban11.py. 'strict' keeps only the 12 KITTI-360
-  # semanticIds the 11 column headers name (19 traffic light + 20 traffic sign
-  # both -> 5 sign/light); everything else becomes 255 and is excluded from the
-  # reference. 'folded' additionally folds wall(12)/gate(35) -> fence,
-  # garage(34) -> building, smallpole(37) -> pole, rider(25) -> person,
-  # bus(28)/caravan(29)/trailer(30) -> truck. E2-BKI does not state its table,
-  # so 'strict' is the default: it only asserts what the headers literally say.
-  # MEASURED on 269 frames of sequence 0010 (every 10th annotated frame):
-  # 'strict' labels 84.30 % of pixels and ignores 15.70 %, of which sky alone
-  # is 8.67 %. 'folded' labels 86.65 %, i.e. 2.35 pp more. Switching this key
-  # changes several IoUs; it is a protocol choice, not a cosmetic one.
-  label_map: strict
-
-  # cam0_to_world.txt (the dataset's own product, the pose of the RECTIFIED
-  # cam_0 frame) or poses.txt @ calib_cam_to_pose @ inv(R_rect_00). MEASURED on
-  # sequence 0010, 3,026 common frames: the two agree to 0.69 mm and 0.033 deg.
-  pose_source: cam0_to_world
-
-  # 'none' matches RELLIS and E2-BKI (neither applies an occlusion filter).
-  # 'zbuffer' keeps only the nearest return per pixel, which removes returns a
-  # 360 deg LiDAR sees behind a building corner inside the camera frustum.
-  occlusion_filter: none
-
-  inference_scale: 1.0
-  inference_fp16: true
-  min_range: 2.0                        # must equal sensor.min_range
-  max_range: 0.0                        # 0 = no far gate
-  keep_ignore: true                     # keep gt==255 marked 255; runner decides
-  pixel_gather: round
-
-  # The official E2-BKI split, as verified above. Sequence 0001 has no 2-D
-  # semantics and is in neither list.
-  split:
-    train: ["0000", "0002", "0003", "0004", "0005", "0006"]
-    val: ["0007", "0009"]
-    test: ["0010"]
-  annotated_frames_measured:            # 2-D semantic PNGs on disk, image_00
-    "0000": 10238
-    "0002": 10876
-    "0003": 988
-    "0004": 8033
-    "0005": 6060
-    "0006": 9025
-    "0007": 2664
-    "0009": 10708
-    "0010": 2688
-
-  # Disk budget, measured: 60 bytes per point for C = 11
-  # (12 xyz + 44 alpha + 1 gt + 3 rgb) plus a 36-byte header, and sequence 0010
-  # projects 25,957 points per frame on average over 6 sampled frames, so the
-  # full 2,688-frame set is about 4.2 GB.
-  bytes_per_point: 60
-  points_per_frame_measured: 25957
-
-  # What the C++ runner cannot check yet. Both are one-line additions to
-  # kKnownBenchmarkKeys / the index.json comparison in
-  # src/tools/hesfm_benchmark.cpp and are NOT applied:
-  runner_todo:
-    - "benchmark.label_map: check it against index.json label_map the way
-       gt_source is checked; two frame sets built with 'strict' and 'folded'
-       are not comparable and nothing currently says so."
-    - "benchmark.pose_source / occlusion_filter: record them in the results
-       JSON frames_index block for traceability."
-    # Both MEASURED on 2026-10-03 against a 5-frame seq-0010 frame set; see the
-    # run report of that date.
-    - "benchmark.sequences never matches: kitti360_precompute.py writes
-       index.json sequence = the full dirname ('2013_05_28_drive_0010_sync',
-       kitti360_precompute.py `\"sequence\": calib.seq`) while this file lists
-       '0010', so the check at hesfm_benchmark.cpp:1753-1754 warns on EVERY
-       KITTI-360 run and can never pass. It is only a warning, so it does not
-       block, but the guard is dead for this dataset. Fix one side: either list
-       the dirnames here or normalise with kl.sequence_dirname() in the runner."
-    - "is_oracle is not read by the runner: hesfm_benchmark.cpp knows nothing
-       about it (grep -i oracle finds nothing), unlike stone_eval.py which
-       refuses to pool oracle with non-oracle inputs. The stamp DOES survive
-       verbatim into the results JSON frames_index block (copied at
-       hesfm_benchmark.cpp:1608-1618), but the stdout table says nothing, and
-       worse: checkpoint 'oracle:gt-alpha' has no '/' so it takes the legacy
-       branch at hesfm_benchmark.cpp:1738-1747 and is reported as
-       'index.json predates checkpoint tagging' -- the message buries exactly
-       the fact that must not be missed. Print an ORACLE CEILING banner and
-       mirror is_oracle to the top level of the results JSON."
+  drop_top_uncertain_pct: 0.0

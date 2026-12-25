@@ -121,7 +121,7 @@ public:
     double sparseKernel(double distance, double length_scale) const;
 
     /**
-     * @brief Wendland C2 quintic sparse kernel (Eq. geo_factor).
+     * @brief Wendland C2 quintic sparse kernel.
      *
      * κ_s(r) = (1 − r)₊⁴ (4r + 1), r = distance/length_scale, zero for r ≥ 1.
      * This is the paper's geometric factor; selected when
@@ -194,7 +194,7 @@ public:
     // =========================================================================
     
     /**
-     * @brief Compute the paper's extent-adaptive length scale (Eq. adaptive_length)
+     * @brief Compute the paper's extent-adaptive length scale
      *
      * l = l_min + (l_max - l_min) * (trace(Σ) / max_trace)^(1/3)
      *
@@ -267,7 +267,7 @@ public:
      * @brief Effective length scale used by the geometric factor.
      *
      * When FA gating is enabled (paper mode), this is the extent-adaptive
-     * trace-based length scale ℓ_j (Eq. adaptive_length) — or a constant
+     * trace-based length scale ℓ_j — or a constant
      * ℓ_max under LengthScaleMode::FIXED; reliability is then handled
      * separately by κ_unc, avoiding double-counting. When FA gating is
      * disabled, falls back to the legacy uncertainty-scaled length scale.
@@ -284,7 +284,7 @@ public:
     /**
      * @brief Covariance used by the kernel's geometric factor.
      *
-     * Returns the fractional-anisotropy-gated covariance Σ̃ (Eq. fa_gate) when
+     * Returns the fractional-anisotropy-gated covariance Σ̃ when
      * KernelConfig::use_fa_gating is true, otherwise the raw covariance. This
      * is the single source of truth shared by AdaptiveKernel and the inlined
      * map update so both evaluate the same kernel.
@@ -385,16 +385,16 @@ private:
     Matrix3d safeInverse(const Matrix3d& covariance) const;
 
     /**
-     * @brief FA-gated covariance Σ̃ of a bare covariance matrix (Eq. fa_gate).
+     * @brief FA-gated covariance Σ̃ of a bare covariance matrix.
      *
      * Same quantity kernelCovariance() returns for a primitive, but computed
      * from Σ alone. Uses the closed form Σ̃ = FA·Σ + (1−FA)·(tr Σ/3)·I, which
      * is identical to V Λ̃ Vᵀ because the isotropic part is basis-free, and
-     * the invariant form of FA (Eq. fa), so no eigendecomposition is needed.
+     * the invariant form of FA, so no eigendecomposition is needed.
      */
     Matrix3d gatedCovariance(const Matrix3d& covariance) const;
 
-    /// Fractional anisotropy (Eq. fa) from matrix invariants:
+    /// Fractional anisotropy from matrix invariants:
     /// FA² = (3/2)·(tr(Σ²) − (tr Σ)²/3) / tr(Σ²).
     static double fractionalAnisotropy(const Matrix3d& covariance);
 };

@@ -4,20 +4,19 @@
  * @author Anonymous Authors
  * @date 2026
  *
- * Implements Sec. III-F of the paper: the functional layer reads the
+ * The functional layer reads the
  * task-relevant attributes a planner consumes directly from the evidential
  * semantic state (class probabilities p, fused vacuity u, conflict δ) plus
  * local geometry, replacing hand-coded class→cost tables.
  *
- *   f_trav (Eq. traversability)   = Σ_{c∈Y_trav} p^c (1−u)(1−δ)
- *   f_obs  (Eq. obstacle_risk)    = Σ_{c∈Y_obs}  p^c + λ_u u + λ_δ δ
- *   f_supp (Eq. support_surface)  = 1[n_z>τ_n] Σ_{c∈Y_supp} p^c (1−u)
- *   f_door (Eq. door_unified)     = w_sem Σ p^c + w_trav f^trav + w_geo f^geo
- *   C      (Eq. costmap)          = w_trav(1−f_trav) + w_obs f_obs + w_unc u
+ *   f_trav = Σ_{c∈Y_trav} p^c (1−u)(1−δ)
+ *   f_obs  = Σ_{c∈Y_obs}  p^c + λ_u u + λ_δ δ
+ *   f_supp = 1[n_z>τ_n] Σ_{c∈Y_supp} p^c (1−u)
+ *   f_door = w_sem Σ p^c + w_trav f^trav + w_geo f^geo
+ *   C      = w_trav(1−f_trav) + w_obs f_obs + w_unc u
  *                                   + w_conf(1−c) + w_door 1[door=closed]
  *
- * DoorwayReasoner implements the door-state and passage equations
- * (Eq. door_state, signed_distance, crossing_point, geometric_door).
+ * DoorwayReasoner implements the door-state and passage equations.
  */
 
 #ifndef HESFM_FUNCTIONAL_H_
@@ -45,14 +44,14 @@ public:
     // =========================================================================
 
     /**
-     * @brief Traversability (Eq. traversability): rewards a confident,
+     * @brief Traversability: rewards a confident,
      *        conflict-free traversable class.
      *        f_trav = Σ_{c∈Y_trav} p^c · (1−u) · (1−δ).
      */
     double traversability(const std::vector<double>& p, double u, double delta) const;
 
     /**
-     * @brief Obstacle risk (Eq. obstacle_risk): rises with obstacle-class
+     * @brief Obstacle risk: rises with obstacle-class
      *        probability AND with uncertainty/conflict, so uncertain regions
      *        are treated as potentially hazardous.
      *        f_obs = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ.
@@ -60,7 +59,7 @@ public:
     double obstacleRisk(const std::vector<double>& p, double u, double delta) const;
 
     /**
-     * @brief Support surface (Eq. support_surface): near-horizontal geometry
+     * @brief Support surface: near-horizontal geometry
      *        AND a confident support class.
      *        f_supp = 1[n_z>τ_n] · Σ_{c∈Y_supp} p^c · (1−u).
      * @param n_z z-component of the surface normal (1.0 ≈ horizontal up).
@@ -93,7 +92,21 @@ public:
                                  double door_score = 0.0) const;
 
     /**
-     * @brief Evidential navigation cost (Eq. costmap). Returns the raw weighted
+     * @brief Functional vector of an opinion (b, u) with sum_c b^c + u = 1.
+     *
+     * The belief that a cell belongs to a set of classes is the sum of their belief masses, so
+     * views that disagree inside the set (dirt or grass, both drivable) cost nothing:
+     * f_trav = Bel(Y_trav), f_obs = Bel(Y_obs) + u (what may be an obstacle), f_supp and f_door
+     * likewise, and the confidence is the belief in the label.
+     */
+    FunctionalAttributes computeFromBelief(const std::vector<double>& b, double u,
+                                           double n_z = 1.0) const;
+
+    /// Navigation risk 1 - f_trav - (1 - risk_aversion) u in [0, 1]; a closed door is 1.
+    double risk(const FunctionalAttributes& f, double u, bool door_closed = false) const;
+
+    /**
+     * @brief Evidential navigation cost. Returns the raw weighted
      *        cost; use costToOccupancy() to map to an occupancy-grid value.
      * @param door_closed True if a closed door covers this cell (DoorwayReasoner).
      */
@@ -125,8 +138,7 @@ private:
 };
 
 /**
- * @brief Door-state estimation and passage detection (Eq. door_state,
- *        signed_distance, crossing_point, geometric_door, door_unified).
+ * @brief Door-state estimation and passage detection.
  *
  * Operates on plane representations and camera-centre samples; the heavy
  * plane-fitting / trajectory bookkeeping lives in the ROS node, while the
@@ -146,7 +158,7 @@ public:
      * (n, d) satisfies nᵀx + d = 0 there. An eigenvector's sign is arbitrary,
      * so n is oriented deterministically into the +z hemisphere (ties broken
      * towards +x then +y): n_z is then directly the horizontality measure of
-     * Eq. support_surface, and estimateDoorState() already handles two planes
+     * the support-surface test, and estimateDoorState() already handles two planes
      * whose normals point in opposite directions.
      *
      * @return false — leaving @p plane untouched — for fewer than three points
@@ -157,7 +169,7 @@ public:
     static bool fitPlane(const std::vector<Vector3d>& points, Plane& plane);
 
     /**
-     * @brief Estimate the traversal state of a detected door (Eq. door_state).
+     * @brief Estimate the traversal state of a detected door.
      *
      * A closed door is approximately coplanar with its supporting wall (small
      * normal angle θ_d and small offset |d_d−d_w|); otherwise it is open. If
@@ -167,8 +179,7 @@ public:
                                 double vacuity) const;
 
     /**
-     * @brief Detect a wall-plane traversal between two camera centres
-     *        (Eq. signed_distance, crossing_point).
+     * @brief Detect a wall-plane traversal between two camera centres.
      *
      * Returns true when the signed distances of the two centres to the wall
      * plane have opposite sign, and fills @p crossing with the interpolated
@@ -179,14 +190,14 @@ public:
                              Vector3d& crossing) const;
 
     /**
-     * @brief Validate that a gap has doorway-like dimensions (Eq. geometric_door).
+     * @brief Validate that a gap has doorway-like dimensions.
      * @param width  Gap width (meters).
      * @param height Gap height (meters).
      */
     bool validateGeometricOpening(double width, double height) const;
 
     /**
-     * @brief Unified doorway score (Eq. door_unified):
+     * @brief Unified doorway score:
      *        f_door = w_sem·p_door + w_trav·f^trav + w_geo·f^geo.
      * @param p_door          Σ_{c∈C_door} p^c (semantic cue).
      * @param traversal_score Normalised traversal evidence ∈ [0,1].

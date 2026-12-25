@@ -36,7 +36,7 @@ double FunctionalLayer::confidence(double u, double delta) {
 
 double FunctionalLayer::traversability(const std::vector<double>& p,
                                        double u, double delta) const {
-    // Eq. traversability: f_trav = Σ_{c∈Y_trav} p^c · (1−u) · (1−δ).
+    // Traversability: f_trav = Σ_{c∈Y_trav} p^c · (1−u) · (1−δ).
     double p_trav = sumProb(p, config_.traversable_classes);
     double f = p_trav * (1.0 - std::clamp(u, 0.0, 1.0)) *
                         (1.0 - std::clamp(delta, 0.0, 1.0));
@@ -45,7 +45,7 @@ double FunctionalLayer::traversability(const std::vector<double>& p,
 
 double FunctionalLayer::obstacleRisk(const std::vector<double>& p,
                                      double u, double delta) const {
-    // Eq. obstacle_risk: f_obs = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ.
+    // Obstacle risk: f_obs = Σ_{c∈Y_obs} p^c + λ_u u + λ_δ δ.
     double p_obs = sumProb(p, config_.obstacle_classes);
     double f = p_obs + config_.lambda_u * std::clamp(u, 0.0, 1.0)
                      + config_.lambda_delta * std::clamp(delta, 0.0, 1.0);
@@ -54,7 +54,7 @@ double FunctionalLayer::obstacleRisk(const std::vector<double>& p,
 
 double FunctionalLayer::supportSurface(const std::vector<double>& p,
                                        double u, double n_z) const {
-    // Eq. support_surface: f_supp = 1[n_z>τ_n] · Σ_{c∈Y_supp} p^c · (1−u).
+    // Support-surface test: f_supp = 1[n_z>τ_n] · Σ_{c∈Y_supp} p^c · (1−u).
     if (n_z <= config_.normal_z_threshold) {
         return 0.0;
     }
@@ -73,7 +73,7 @@ FunctionalAttributes FunctionalLayer::compute(const std::vector<double>& p,
     FunctionalAttributes f;
     f.traversable = traversability(p, u, delta);
     f.obstacle    = obstacleRisk(p, u, delta);
-    // Sec. III-B: f_supp / f_door are instantiated only where such structures
+    // f_supp / f_door are instantiated only where such structures
     // exist — structured indoor scenes. Outdoors they stay 0.
     if (config_.environment == Environment::INDOOR) {
         f.support = supportSurface(p, u, n_z);
@@ -87,13 +87,31 @@ FunctionalAttributes FunctionalLayer::compute(const std::vector<double>& p,
     return f;
 }
 
+FunctionalAttributes FunctionalLayer::computeFromBelief(const std::vector<double>& b,
+                                                        double u, double n_z) const {
+    FunctionalAttributes f;
+    f.traversable = std::clamp(sumProb(b, config_.traversable_classes), 0.0, 1.0);
+    f.obstacle    = std::clamp(sumProb(b, config_.obstacle_classes) + u, 0.0, 1.0);
+    const bool indoor = config_.environment == Environment::INDOOR;
+    f.support = indoor && n_z > config_.normal_z_threshold
+        ? std::clamp(sumProb(b, config_.support_classes), 0.0, 1.0) : 0.0;
+    f.doorway = indoor ? doorwaySemantic(b) : 0.0;
+    f.confidence = b.empty() ? 0.0 : std::clamp(*std::max_element(b.begin(), b.end()), 0.0, 1.0);
+    return f;
+}
+
+double FunctionalLayer::risk(const FunctionalAttributes& f, double u, bool door_closed) const {
+    if (door_closed && config_.environment == Environment::INDOOR) return 1.0;
+    return std::clamp(1.0 - f.traversable - (1.0 - config_.risk_aversion) * u, 0.0, 1.0);
+}
+
 double FunctionalLayer::evidentialCost(const FunctionalAttributes& f,
                                        double u, double delta,
                                        bool door_closed) const {
-    // Eq. costmap:
+    // Evidential cost:
     //   C = w_trav(1−f_trav) + w_obs f_obs + w_unc u
     //       + w_conf(1−c) + w_door 1[door=closed].
-    // The closed-door term is an indoor affordance (Sec. III-B).
+    // The closed-door term is an indoor affordance.
     bool door_term = door_closed && config_.environment == Environment::INDOOR;
     double cost =
         config_.w_trav * (1.0 - f.traversable) +
@@ -183,7 +201,7 @@ bool DoorwayReasoner::fitPlane(const std::vector<Vector3d>& points, Plane& plane
 
 DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Plane& wall,
                                              double vacuity) const {
-    // Vacuity guard takes precedence (Eq. door_state, "unknown" branch).
+    // Vacuity guard takes precedence ("unknown" branch).
     if (vacuity > config_.door_vacuity_thresh) {
         return DoorState::UNKNOWN;
     }
@@ -208,7 +226,7 @@ DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Plane& wal
 bool DoorwayReasoner::detectWallTraversal(const Plane& wall,
                                           const Vector3d& c0, const Vector3d& c1,
                                           Vector3d& crossing) const {
-    // Signed distances (Eq. signed_distance).
+    // Signed distances.
     double s0 = wall.signedDistance(c0);
     double s1 = wall.signedDistance(c1);
 
@@ -217,7 +235,7 @@ bool DoorwayReasoner::detectWallTraversal(const Plane& wall,
         return false;
     }
 
-    // Linear interpolation of the crossing point (Eq. crossing_point).
+    // Linear interpolation of the crossing point.
     double denom = std::abs(s0) + std::abs(s1);
     double t = (denom > EPSILON) ? std::abs(s0) / denom : 0.5;
     crossing = c0 + t * (c1 - c0);
@@ -225,14 +243,14 @@ bool DoorwayReasoner::detectWallTraversal(const Plane& wall,
 }
 
 bool DoorwayReasoner::validateGeometricOpening(double width, double height) const {
-    // Eq. geometric_door: retain only gaps with doorway-like dimensions.
+    // Doorway-size test: retain only gaps with doorway-like dimensions.
     return width  >= config_.door_width_min  && width  <= config_.door_width_max &&
            height >= config_.door_height_min && height <= config_.door_height_max;
 }
 
 double DoorwayReasoner::unifiedDoorScore(double p_door, double traversal_score,
                                          double geometric_score) const {
-    // Eq. door_unified: multi-cue fusion of semantic, traversal, geometric.
+    // Unified door score: multi-cue fusion of semantic, traversal, geometric.
     double f = config_.w_door_sem  * std::clamp(p_door, 0.0, 1.0) +
                config_.w_door_trav * std::clamp(traversal_score, 0.0, 1.0) +
                config_.w_door_geo  * std::clamp(geometric_score, 0.0, 1.0);

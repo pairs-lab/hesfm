@@ -66,7 +66,7 @@ CorridorExtractor::LocalState CorridorExtractor::evaluate(
         double kappa = influenceWeight(std::sqrt(d2), radius);
         if (kappa < EPSILON) continue;
 
-        // κ-weighted local averages (influence-weighted, Eq. corridor_stop).
+        // κ-weighted local averages (influence-weighted).
         sum_w     += kappa;
         sum_fa    += kappa * g.fractional_anisotropy;
         sum_conf  += kappa * g.conflict;
@@ -74,7 +74,7 @@ CorridorExtractor::LocalState CorridorExtractor::evaluate(
         sum_l2    += kappa * g.secondEigenvalue();
         sum_cn    += kappa * std::clamp(1.0 - g.uncertainty - g.conflict, 0.0, 1.0);
 
-        // Direction contribution w_j σ_j v_{j,1} (Eq. dir_field), with
+        // Direction contribution w_j σ_j v_{j,1}, with
         // w_j = κ · FA_j · f_trav,j and σ_j aligning the axis to the heading.
         Vector3d v = g.principalAxis();
         double sigma = have_ref ? signOf(v.dot(ref)) : 1.0;
@@ -122,7 +122,7 @@ Corridor CorridorExtractor::trace(const std::vector<GaussianPrimitive>& primitiv
     for (int k = 0; k < config_.max_steps; ++k) {
         LocalState st = evaluate(primitives, s, d_prev);
 
-        // Stopping rules (Eq. corridor_stop) — the direct analogues of
+        // Stopping rules — the direct analogues of
         // tractography's anisotropy and curvature stopping criteria.
         if (st.sum_weight < EPSILON)            break;  // left the mapped field
         if (st.direction.norm() < EPSILON)      break;  // undirected evidence

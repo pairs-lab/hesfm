@@ -130,6 +130,10 @@
        mapper's private publish_evidential_map switch regardless of the
        defaults inside hesfm.launch (same node name in node/nodelet mode). -->
   <param name="hesfm_mapper_node/publish_evidential_map" value="true"/>
+  <!-- HELIX was evaluated on the log-odds map of Gaussian primitives (config/helix_sim_mapper.yaml). -->
+  <param name="hesfm_mapper_node/map/evidence" value="primitives"/>
+  <param name="hesfm_mapper_node/map/fusion" value="log_odds"/>
+  <param name="hesfm_mapper_node/map/evidential_ema_decay" value="0.9"/>
 
   <!-- Frame of the semantic cloud. semantic_cloud_node reads the nested key
        semantic_cloud/output_frame of the config file first and then this flat

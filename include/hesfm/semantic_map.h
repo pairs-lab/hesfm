@@ -1,17 +1,18 @@
 /**
  * @file semantic_map.h
- * @brief Semantic map with log-odds Bayesian update for HESFM
+ * @brief Voxel map of evidential opinions with functional attributes
  * @author Anonymous Authors
  * @date 2026
- * 
- * Implements the semantic map using log-odds representation:
- * h_{t+1} = h_t + Σ_j k̃(x, G_j) · w(U_j) · l^{score}(G_j)
- * 
- * Where:
- * - h: Log-odds vector for each class
- * - k̃: Adaptive kernel value
- * - w: Confidence weight
- * - l^{score}: Log-odds observation scores
+ *
+ * A cell keeps the kernel-weighted sums of the belief masses b_n and vacuities u_n of the points
+ * around it, so its state is the mean opinion
+ *
+ *   b(x) = sum_n k_n(x) b_n / W(x),   u(x) = sum_n k_n(x) u_n / W(x),   W(x) = sum_n k_n(x),
+ *
+ * with sum_c b^c + u = 1. The label is the largest belief, the conflict is the belief in the other
+ * classes, and the functional attributes are beliefs of class sets (functional.h).
+ * MapConfig::fusion also offers Dirichlet counts and clamped log-odds, and MapConfig::evidence the
+ * Gaussian primitives of E2-BKI, for comparison and for the HELIX experiments.
  */
 
 #ifndef HESFM_SEMANTIC_MAP_H_
@@ -33,21 +34,15 @@ namespace hesfm {
 
 /**
  * @brief Semantic map with voxel grid storage
- * 
- * Maintains semantic state for each voxel using log-odds representation.
- * Supports efficient updates from Gaussian primitives and queries.
- * 
+ *
  * @code
  * MapConfig config;
  * config.resolution = 0.05;
- * 
+ * config.fusion = "opinion";
+ *
  * SemanticMap map(config);
- * 
- * // Update with primitives
- * AdaptiveKernel kernel;
- * map.update(primitives, kernel);
- * 
- * // Query
+ * map.integratePoints(points, sensor_origin);   // one frame
+ *
  * auto state = map.query(position);
  * int cls = map.getClass(position);
  * @endcode
@@ -228,13 +223,28 @@ public:
         float   confidence;
         float  vacuity;    // DST vacuity kappa(x)
         float  conflict;   // DST conflict delta(x)
-        float  trav;       // f_trav, Eq. traversability
-        float  obs;        // f_obs,  Eq. obstacle_risk
+        float  trav;       // f_trav, the traversability
+        float  obs;        // f_obs,  the obstacle risk
         int8_t nav_cost;   // -1 unknown, 0 free .. 100 lethal
+        float  weight;     // effective number of points that told the cell (sum of kernel weights)
     };
 
     /**
-     * @brief Snapshot of all occupied cells as lightweight views.
+     * @brief Integrate one frame of points through the range-following kernel (MapConfig::reach_*).
+     *
+     * Points of one cell leave together from their mean position, reach further the farther they
+     * were measured, and update every cell they reach once. A point carries the evidence of an
+     * evidential head (SemanticPoint::evidence), or only its label and vacuity.
+     * The result does not depend on the number of OpenMP threads.
+     *
+     * @param sensor_origin Sensor position in the map frame, from which ranges are measured
+     * @param quintic       Compact quintic kernel; false = the trigonometric kernel of S-BKI
+     */
+    void integratePoints(const std::vector<SemanticPoint>& points, const Vector3d& sensor_origin,
+                         bool quintic = true);
+
+    /**
+     * @brief Snapshot of the cells above MapConfig::occupied_weight as lightweight views.
      * Called once per publish tick — avoids copying log_odds vectors.
      */
     std::vector<CellView> getCellViews() const;
@@ -420,7 +430,7 @@ public:
 
     /**
      * @brief Configure the functional layer used to derive the per-cell
-     *        evidential cost (Sec. III-F). When functional.enable is false the
+     *        evidential cost. When functional.enable is false the
      *        map falls back to the legacy discrete class→cost logic.
      */
     void setFunctionalConfig(const FunctionalConfig& config) {
@@ -444,11 +454,11 @@ private:
     MapConfig config_;
     std::set<int> traversable_classes_;
 
-    /// Functional layer + its configuration (evidential costmap, Sec. III-F).
+    /// Functional layer + its configuration (evidential costmap).
     FunctionalConfig functional_cfg_;
     FunctionalLayer functional_layer_;
 
-    /// Door-state estimator sharing that configuration (Eq. door_state).
+    /// Door-state estimator sharing that configuration.
     DoorwayReasoner doorway_reasoner_;
 
     /// (dx,dy,dz) index offsets of the plane-fit neighbourhood — the cells of
@@ -493,7 +503,7 @@ private:
     /**
      * @brief True when the map derives n_z and the door state from its own
      *        geometry: the functional layer and the doorway flag are both on,
-     *        the deployment is indoor (Sec. III-B), and at least one support or
+     *        the deployment is indoor, and at least one support or
      *        door class is configured. Evaluated once per update().
      */
     bool doorwayReasoningActive() const;
@@ -525,6 +535,16 @@ private:
      * Caller must hold the write lock.
      */
     void finalizeCell(MapCell& cell, bool doorway_active, bool update_dynamic);
+
+    /// Evidence a cell holds for no class at all: the vacuity its observations reported ("opinion", "evidence"), or
+    /// the constant prior K alpha0 that every further observation outweighs ("counts").
+    double ignoranceOf(const MapCell& cell) const;
+
+    /// Class evidence of a cell, started empty or recovered from the probabilities of a loaded map.
+    void ensureBelief(MapCell& cell) const;
+
+    /// Prune the least confident cells above MapConfig::max_cells. Caller holds the write lock.
+    void enforceMaxCells();
     
     /**
      * @brief Convert position to grid indices

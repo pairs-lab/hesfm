@@ -47,6 +47,7 @@
 
 #include "hesfm/hesfm.h"
 #include "hesfm/helix_frame_counter.h"
+#include "hesfm/ros_cloud.h"
 #include "hesfm/ros_params.h"
 #include "hesfm/ros_corridor_markers.h"
 
@@ -70,35 +71,6 @@ bool getParamWithLegacyFallback(const ros::NodeHandle& pnh,
 }
 
 }  // namespace
-
-// Mirror of SemanticPoint layout written by semantic_cloud_node / semantic_cloud_nodelet.
-// Must stay byte-for-byte identical to the struct in semantic_cloud_node.cpp.
-struct IncomingPoint {
-    float    x, y, z;
-    uint32_t rgb;
-    uint32_t label;
-    float    uncertainty;
-};
-static_assert(sizeof(IncomingPoint) == 24, "IncomingPoint layout mismatch");
-
-// Returns true if msg has the exact layout we expect (verified once per unique cloud source).
-static bool isKnownLayout(const sensor_msgs::PointCloud2& msg) {
-    if (msg.point_step != 24u) return false;  // sizeof(IncomingPoint)
-    if (msg.fields.size() < 6) return false;
-    for (const auto& f : msg.fields) {
-        uint32_t expected_offset = 0;
-        uint8_t  expected_type   = 0;
-        if      (f.name == "x")           { expected_offset =  0; expected_type = sensor_msgs::PointField::FLOAT32; }
-        else if (f.name == "y")           { expected_offset =  4; expected_type = sensor_msgs::PointField::FLOAT32; }
-        else if (f.name == "z")           { expected_offset =  8; expected_type = sensor_msgs::PointField::FLOAT32; }
-        else if (f.name == "rgb")         { expected_offset = 12; expected_type = sensor_msgs::PointField::UINT32;  }
-        else if (f.name == "label")       { expected_offset = 16; expected_type = sensor_msgs::PointField::UINT32;  }
-        else if (f.name == "uncertainty") { expected_offset = 20; expected_type = sensor_msgs::PointField::FLOAT32; }
-        else continue;
-        if (f.offset != expected_offset || f.datatype != expected_type) return false;
-    }
-    return true;
-}
 
 /**
  * @brief HESFM Mapper ROS Node
@@ -438,13 +410,16 @@ private:
         pnh_.param("publish_evidential_map",    publish_evidential_map_,   true);
 
         // Evidential extensions: FA gating, source fusion, functional layer,
-        // affordance corridors (Sec. III) — shared loader, see ros_params.h.
+        // affordance corridors — shared loader, see ros_params.h.
         hesfm::loadEvidentialParams(pnh_, config_);
+        config_.corridor.enable = config_.corridor.enable && publish_corridors_;  // nobody else needs them
+        traversable_classes_ = hesfm::traversableClasses(pnh_, config_, traversable_classes_);
     }
 
     void initializeHESFM() {
         // Create HESFM pipeline
         pipeline_ = std::make_unique<hesfm::HESFMPipeline>(config_);
+        pipeline_->showPrimitives(publish_primitives_ || publish_uncertainty_cloud_);
 
         // Frame count of the evidential map (num_obs), on the map's lattice
         frame_counter_ = hesfm::HelixFrameCounter(pipeline_->getMap().getConfig());
@@ -532,10 +507,9 @@ private:
             transform.transform.translation.y,
             transform.transform.translation.z);
         
-        // Convert point cloud to HESFM format
         std::vector<hesfm::SemanticPoint> points;
-        if (!convertPointCloud(msg, transform, points)) {
-            ROS_WARN_THROTTLE(1.0, "Failed to convert point cloud");
+        if (!hesfm::readSemanticCloud(*msg, tf2::transformToEigen(transform), config_.map.num_classes, traversable_set_, points)) {
+            ROS_WARN_THROTTLE(1.0, "The semantic cloud has no x, y and z");
             return;
         }
         
@@ -600,106 +574,6 @@ private:
         pipeline_->reset();
         frame_counter_.clear();
         ROS_INFO("Map reset");
-        return true;
-    }
-    
-    // =========================================================================
-    // Point Cloud Conversion
-    // =========================================================================
-    
-    bool convertPointCloud(const sensor_msgs::PointCloud2::ConstPtr& msg,
-                           const geometry_msgs::TransformStamped& transform,
-                           std::vector<hesfm::SemanticPoint>& points) {
-
-        const uint32_t N = msg->width * msg->height;
-        if (N == 0) return true;
-
-        // ── Fast path: known packed layout from our own cloud node ──────────────
-        if (!cloud_layout_checked_) {
-            cloud_layout_fast_ = isKnownLayout(*msg);
-            cloud_layout_checked_ = true;
-            ROS_INFO("[mapper] cloud layout: %s", cloud_layout_fast_ ? "fast (direct cast)" : "generic (field scan)");
-        }
-
-        const Eigen::Affine3d tf_eigen = tf2::transformToEigen(transform);
-        points.reserve(N);
-
-        if (cloud_layout_fast_) {
-            const IncomingPoint* in =
-                reinterpret_cast<const IncomingPoint*>(msg->data.data());
-
-            for (uint32_t i = 0; i < N; ++i) {
-                const IncomingPoint& p = in[i];
-                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
-                    continue;
-
-                hesfm::SemanticPoint sp;
-                sp.position             = tf_eigen * Eigen::Vector3d(p.x, p.y, p.z);
-                sp.depth                = std::sqrt(p.x*p.x + p.y*p.y + p.z*p.z);
-                sp.semantic_class       = static_cast<int>(p.label);
-                sp.semantic_confidence  = 1.0f - p.uncertainty;
-                sp.uncertainty_semantic = p.uncertainty;
-                sp.uncertainty_total    = p.uncertainty;
-                sp.r = (p.rgb >> 16) & 0xFF;
-                sp.g = (p.rgb >>  8) & 0xFF;
-                sp.b =  p.rgb        & 0xFF;
-                sp.is_traversable = traversable_set_.count(sp.semantic_class) > 0;
-                points.push_back(sp);
-            }
-            return true;
-        }
-
-        // ── Generic fallback: scan fields once, then parse per-point ────────────
-        int x_idx = -1, y_idx = -1, z_idx = -1;
-        int label_idx = -1, uncertainty_idx = -1, rgb_idx = -1;
-        for (size_t fi = 0; fi < msg->fields.size(); ++fi) {
-            const auto& f = msg->fields[fi];
-            if      (f.name == "x")           x_idx           = fi;
-            else if (f.name == "y")           y_idx           = fi;
-            else if (f.name == "z")           z_idx           = fi;
-            else if (f.name == "label")       label_idx       = fi;
-            else if (f.name == "uncertainty") uncertainty_idx = fi;
-            else if (f.name == "rgb")         rgb_idx         = fi;
-        }
-        if (x_idx < 0 || y_idx < 0 || z_idx < 0) {
-            ROS_ERROR("Point cloud missing xyz fields");
-            return false;
-        }
-
-        const uint32_t step = msg->point_step;
-        for (uint32_t i = 0; i < N; ++i) {
-            const uint8_t* ptr = msg->data.data() + i * step;
-            float x, y, z;
-            memcpy(&x, ptr + msg->fields[x_idx].offset, sizeof(float));
-            memcpy(&y, ptr + msg->fields[y_idx].offset, sizeof(float));
-            memcpy(&z, ptr + msg->fields[z_idx].offset, sizeof(float));
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
-
-            hesfm::SemanticPoint sp;
-            sp.position = tf_eigen * Eigen::Vector3d(x, y, z);
-            sp.depth    = std::sqrt(x*x + y*y + z*z);
-
-            if (label_idx >= 0) {
-                uint32_t label; memcpy(&label, ptr + msg->fields[label_idx].offset, sizeof(uint32_t));
-                sp.semantic_class = static_cast<int>(label);
-            }
-            if (uncertainty_idx >= 0) {
-                float unc; memcpy(&unc, ptr + msg->fields[uncertainty_idx].offset, sizeof(float));
-                sp.uncertainty_semantic = unc;
-                sp.uncertainty_total    = unc;
-            } else {
-                sp.uncertainty_semantic = 0.3f;
-                sp.uncertainty_total    = 0.3f;
-            }
-            if (rgb_idx >= 0) {
-                uint32_t rgb; memcpy(&rgb, ptr + msg->fields[rgb_idx].offset, sizeof(uint32_t));
-                sp.r = (rgb >> 16) & 0xFF;
-                sp.g = (rgb >>  8) & 0xFF;
-                sp.b =  rgb        & 0xFF;
-            }
-            sp.is_traversable = traversable_set_.count(sp.semantic_class) > 0;
-            points.push_back(sp);
-        }
         return true;
     }
     
@@ -878,11 +752,11 @@ private:
     }
 
     /**
-     * @brief Publish tractography-style affordance corridors (Sec. III-F).
+     * @brief Publish tractography-style affordance corridors.
      *
      * Corridors are traced from the latest sensor origin along the FA- and
      * traversability-weighted principal axes of the current primitives
-     * (Eq. dir_field) and visualized as line strips: line width follows the
+     * and visualized as line strips: line width follows the
      * mean corridor half-width, color encodes per-segment confidence
      * (green = confident, red = uncertain).
      */
@@ -1051,14 +925,11 @@ private:
     std::string map_frame_;
     std::string sensor_frame_;
     std::vector<int> traversable_classes_;
-    std::unordered_set<int> traversable_set_;   // O(1) lookup in convertPointCloud
+    std::unordered_set<int> traversable_set_;
     std::vector<int> relevant_classes_;
     std::set<int> relevant_set_;
     std::vector<std::array<uint8_t, 3>> class_colors_;
 
-    // Cloud layout detection (checked once on first message)
-    bool cloud_layout_checked_ = false;
-    bool cloud_layout_fast_    = false;
 
     // Visualization toggles
     bool publish_primitives_        = false;

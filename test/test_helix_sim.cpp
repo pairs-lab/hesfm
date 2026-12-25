@@ -2269,7 +2269,7 @@ MapperSettings protocolMapperSettings() {
     MapperSettings settings;
     std::string error;
     const SimConfig defaults = defaultSimConfig();
-    const bool ok = loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+    const bool ok = loadMapperSettings(sourcePath("config/helix_sim_mapper.yaml"),
                                        defaults.mapper_overrides, kNumSun37, settings, &error);
     EXPECT_TRUE(ok) << error;
     return settings;
@@ -3008,7 +3008,7 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     EXPECT_EQ(c.coverage_lengths, d.coverage_lengths);
     EXPECT_EQ(c.val_rooms, d.val_rooms);
     EXPECT_EQ(c.hash.size(), 16u);
-    EXPECT_EQ(c.base_config_path, sourcePath("config/benchmark_scannet.yaml"));
+    EXPECT_EQ(c.base_config_path, sourcePath("config/helix_sim_mapper.yaml"));
 
     // Shared layers and the planner sections.
     EXPECT_DOUBLE_EQ(c.drift_q_xy, 0.0125);
@@ -3055,7 +3055,7 @@ TEST(HelixSimConfig, YamlMatchesTheBuiltInProtocol) {
     ASSERT_TRUE(loadSimConfig(sourcePath("config/helix_sim_scannet.yaml"), again, &error));
     EXPECT_EQ(again.hash, c.hash);
     TempDir tmp;
-    writeText(tmp.path + "/benchmark_scannet.yaml", "map:\n  resolution: 0.05\n");
+    writeText(tmp.path + "/helix_sim_mapper.yaml", "map:\n  resolution: 0.05\n");
     writeText(tmp.path + "/typo.yaml", "camera:\n  widht: 100\n");
     EXPECT_FALSE(loadSimConfig(tmp.path + "/typo.yaml", again, &error));
     EXPECT_NE(error.find("camera.widht"), std::string::npos);
@@ -3129,12 +3129,12 @@ TEST(HelixSimMapper, ProtocolOverridesAndBounds) {
     EXPECT_TRUE(applyMapperOverride(scratch, "functional.obstacle_classes", "[0, 2,3]", error));
     EXPECT_EQ(scratch.functional.obstacle_classes, (std::set<int>{0, 2, 3}));
     MapperSettings gated;
-    ASSERT_TRUE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+    ASSERT_TRUE(loadMapperSettings(sourcePath("config/helix_sim_mapper.yaml"),
                                    {{"benchmark.drop_top_uncertain_pct", "0"}}, kNumSun37, gated,
                                    &error))
         << error;
     EXPECT_DOUBLE_EQ(gated.drop_top_uncertain_pct, 0.0);
-    EXPECT_FALSE(loadMapperSettings(sourcePath("config/benchmark_scannet.yaml"),
+    EXPECT_FALSE(loadMapperSettings(sourcePath("config/helix_sim_mapper.yaml"),
                                     {{"kernel.typo", "1"}}, kNumSun37, gated, &error));
 
     // Start-centred bounds are snapped outwards to the 0.05 m lattice.

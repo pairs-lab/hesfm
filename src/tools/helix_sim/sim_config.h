@@ -49,7 +49,7 @@ struct SimConfig {
     double z_flight = 1.2;            ///< [m]
 
     // ---- mapper ----
-    std::string base_config = "benchmark_scannet.yaml";  ///< resolved against the YAML's directory
+    std::string base_config = "helix_sim_mapper.yaml";  ///< resolved against the YAML's directory
     OverrideList mapper_overrides;    ///< "section.key=value", hesfm_benchmark --set names
     double bounds_margin_xy = 12.0;   ///< [m] half side of the map box around the start
     double bounds_z_min = -1.0;       ///< [m]

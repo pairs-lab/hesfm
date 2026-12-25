@@ -4,12 +4,11 @@
  * @author Anonymous Authors
  * @date 2026
  *
- * Implements Sec. III-F: mirroring diffusion tractography, navigable
- * "affordance corridors" are traced by integrating a streamline along the
+ * Navigable "affordance corridors" are traced by integrating a streamline along the
  * fractional-anisotropy- and traversability-weighted principal axes of the
  * map's Gaussian primitives, terminating where evidence becomes undirected
  * (low FA), where conflict marks a semantic boundary, where traversability
- * collapses, or on sharp turns (Eq. dir_field, corridor_stop).
+ * collapses, or on sharp turns.
  */
 
 #ifndef HESFM_CORRIDOR_H_
@@ -37,7 +36,7 @@ public:
 
     /**
      * @brief Trace a single corridor from a seed pose along the evidential
-     *        direction field (Eq. dir_field), stopping per Eq. corridor_stop.
+     *        direction field, with the stopping rules.
      *
      * @param primitives   Map primitives (traversable ones drive the field).
      * @param seed         Seed position s₀ (e.g. the robot pose).

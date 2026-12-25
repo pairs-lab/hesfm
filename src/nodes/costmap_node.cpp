@@ -10,7 +10,7 @@
  * Subscriptions:
  *   - evidential_map (sensor_msgs/PointCloud2): the mapper's evidential cloud,
  *     x,y,z,label,confidence,vacuity,conflict,nav_cost. When the cloud carries
- *     nav_cost it is used directly: the functional layer (Sec. III-F) has
+ *     nav_cost it is used directly: the functional layer has
  *     already folded semantics, vacuity and conflict into that cost, so
  *     recomputing one from label+confidence here would only make it worse.
  *     A legacy cloud with just label+confidence (or bare x,y,z) still works
