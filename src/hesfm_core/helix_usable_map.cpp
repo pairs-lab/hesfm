@@ -11,10 +11,30 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace hesfm {
 
 namespace {
+
+/// Natural logarithm of x >= 1, error below 1e-12. Only steps that a compiler
+/// can do for several numbers at a time.
+inline double logOf(double x) {
+    // x = 2^e m with m in [sqrt(1/2), sqrt(2)), and log m = 2 atanh((m - 1) / (m + 1)).
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint64_t e = (bits - 0x3fe6a09e667f3bcdULL) >> 52;
+    const uint64_t rest = bits - (e << 52);
+    const uint64_t shifted = e | 0x4330000000000000ULL;  // e + 2^52
+    double m, power;
+    std::memcpy(&m, &rest, sizeof(m));
+    std::memcpy(&power, &shifted, sizeof(power));
+    const double t = (m - 1.0) / (m + 1.0);
+    const double s = t * t;
+    const double series =
+        1.0 + s * (1.0 / 3 + s * (1.0 / 5 + s * (1.0 / 7 + s * (1.0 / 9 + s * (1.0 / 11 + s * (1.0 / 13 + s / 15))))));
+    return 2.0 * t * series + 0.6931471805599453 * (power - 4503599627370496.0);
+}
 
 /// Standard deviations of a planar covariance, larger one first.
 void principalDeviations(const Eigen::Matrix2d& c, double& large, double& small) {
@@ -54,7 +74,7 @@ double withinUnit(double large, double small) {
 }
 
 constexpr double kTableLow = 0.05;   ///< deviation / tolerance at the first step
-constexpr double kTableHigh = 50.0;  ///< and at the last one
+constexpr double kTableSpan = 6.907755278982137;  ///< log of the last one / the first, 1000
 
 int quadrantOf(float nx, float ny) {
     if (std::fabs(nx) >= std::fabs(ny)) {
@@ -89,8 +109,10 @@ double helixWithinTolerance(const Eigen::Matrix2d& covariance, double tolerance)
 }
 
 HelixToleranceTable::HelixToleranceTable(double tolerance) : tolerance_(tolerance) {
+    const double first = std::max(kTableLow * tolerance_, 1e-12);
+    scale_ = 1.0 / (first * first);
     value_.resize(static_cast<std::size_t>(kSteps) * kSteps);
-    const double step = std::log(kTableHigh / kTableLow) / (kSteps - 1);
+    const double step = kTableSpan / (kSteps - 1);
     for (int i = 0; i < kSteps; ++i) {
         for (int j = 0; j < kSteps; ++j) {
             const double a = kTableLow * std::exp(step * i);
@@ -101,24 +123,40 @@ HelixToleranceTable::HelixToleranceTable(double tolerance) : tolerance_(toleranc
     }
 }
 
-double HelixToleranceTable::operator()(const Eigen::Matrix2d& covariance) const {
-    double large = 0.0;
-    double small = 0.0;
-    principalDeviations(covariance, large, small);
-    const double scale = (kSteps - 1) / std::log(kTableHigh / kTableLow);
-    const auto position = [&](double deviation) {
-        const double at = scale * std::log(std::max(deviation / tolerance_, 1e-9) / kTableLow);
-        return std::min(std::max(at, 0.0), kSteps - 1.000001);
-    };
-    const double a = position(large);
-    const double b = position(small);
+inline double HelixToleranceTable::lookup(double xx, double xy, double yy) const {
+    // The variances along the two axes, 1 at the first step of the table.
+    const double mean = 0.5 * (xx + yy);
+    const double apart = 0.5 * (xx - yy);
+    const double half = std::sqrt(apart * apart + xy * xy);
+    const double large = std::max((mean + half) * scale_, 1.0);
+    const double small = std::max((mean - half) * scale_, 1.0);
+    const double steps = 0.5 * (kSteps - 1) / kTableSpan;
+    const double a = std::min(steps * logOf(large), kSteps - 1.000001);
+    const double b = std::min(steps * logOf(small), kSteps - 1.000001);
     const int i = static_cast<int>(a);
     const int j = static_cast<int>(b);
     const double u = a - i;
     const double v = b - j;
-    const double* row = &value_[static_cast<std::size_t>(i) * kSteps + static_cast<std::size_t>(j)];
-    return (1.0 - u) * ((1.0 - v) * row[0] + v * row[1]) +
-           u * ((1.0 - v) * row[kSteps] + v * row[kSteps + 1]);
+    const double* value = value_.data();
+    const int at = i * kSteps + j;
+    return (1.0 - u) * ((1.0 - v) * value[at] + v * value[at + 1]) +
+           u * ((1.0 - v) * value[at + kSteps] + v * value[at + kSteps + 1]);
+}
+
+double HelixToleranceTable::operator()(const Eigen::Matrix2d& covariance) const {
+    return lookup(covariance(0, 0), 0.5 * (covariance(0, 1) + covariance(1, 0)), covariance(1, 1));
+}
+
+void HelixToleranceTable::within(const double* xx, const double* xy, const double* yy, double* out, int n) const {
+#pragma omp simd
+    for (int i = 0; i < n; ++i) {
+        out[i] = lookup(xx[i], xy[i], yy[i]);
+    }
+}
+
+double helixLogDeterminant(const Eigen::Matrix3d& covariance) {
+    const Eigen::Matrix3d floored = covariance + Eigen::Vector3d(1e-6, 1e-6, 1e-8).asDiagonal().toDenseMatrix();
+    return std::log(std::max(floored.determinant(), 1e-30));
 }
 
 // =============================================================================
@@ -662,7 +700,7 @@ Eigen::Matrix3d HelixAccuracyModel::relativeCovariance(int from, int to) const {
 void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
                                  const std::vector<Eigen::Matrix3d>& odometry,
                                  const std::vector<HelixPredictedLoop>& loops,
-                                 Prediction& out, const Around& around) const {
+                                 Prediction& out) const {
     const int n = size();
     out.marginals.resize(static_cast<std::size_t>(n));
     out.frames.clear();
@@ -677,21 +715,6 @@ void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
     Eigen::Matrix<double, 3, Eigen::Dynamic> cross = covariance_.middleRows(3 * (n - 1), 3);
     Eigen::Matrix3d head = marginal(n - 1);
     HelixPlanarPose at = poses_.back();
-    // An information about the head itself.
-    const auto inform = [&](const Eigen::Matrix3d& information) {
-        if (information.isZero(0.0)) {
-            return;
-        }
-        Eigen::Matrix3d m = (Eigen::Matrix3d::Identity() + information * head).partialPivLu().solve(information);
-        m = 0.5 * (m + m.transpose()).eval();
-        out.changes.push_back({-1, cross.transpose(), m});
-        const Eigen::Matrix3d to_head = head * m;
-        cross -= (to_head * cross).eval();
-        head -= (to_head * head).eval();
-    };
-    inform(around.before);
-    cross = (around.keep.asDiagonal() * cross).eval();
-    head = (around.keep.asDiagonal() * head * around.keep.asDiagonal()).eval();
     std::size_t next = 0;
     for (std::size_t f = 0; f < frames.size(); ++f) {
         // ---- the step ----
@@ -722,7 +745,7 @@ void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
             b.noalias() += cross.transpose() * jf.transpose();
             const Eigen::Matrix3d bh = head_i * ji.transpose() + head * jf.transpose();
             const Eigen::Matrix3d p = ji * b.middleRows<3>(i) + jf * bh;
-            if (std::max(p(0, 0), p(1, 1)) > gate_xy_ * gate_xy_ || p(2, 2) > gate_yaw_ * gate_yaw_) {
+            if (!passes(p)) {
                 continue;
             }
             ++out.loops;
@@ -737,7 +760,6 @@ void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
         out.frames.push_back(head);
     }
     out.head = head;
-    inform(around.after);
     for (int k = 0; k < n; ++k) {
         Eigen::Matrix3d s = marginal(k);
         for (const Prediction::Change& c : out.changes) {
@@ -808,18 +830,6 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
     constexpr int kViews = 6;  // of every sample, for one entry of `kept`
     samples_.clear();
     closings_.clear();
-    gained_.setZero();
-    if (!mission.newest.empty()) {
-        Eigen::Matrix3d then = Eigen::Matrix3d::Zero();
-        Eigen::Matrix3d now = Eigen::Matrix3d::Zero();
-        for (const int k : mission.newest) {
-            const double yaw = mission.poses[static_cast<std::size_t>(k)].yaw;
-            then += turned(-yaw, mission.first[static_cast<std::size_t>(k)]) / static_cast<double>(mission.newest.size());
-            now += turned(-yaw, mission.covariance(k, k)) / static_cast<double>(mission.newest.size());
-        }
-        const Eigen::Matrix3d floor = 1e-12 * Eigen::Matrix3d::Identity();
-        gained_ = positivePart((now + floor).inverse() - (then + floor).inverse());
-    }
     step_ = step;
     later_.assign(static_cast<std::size_t>(std::max(entries, 0)), Later());
     away_.assign(later_.size() + 1, 0.0);
@@ -995,12 +1005,6 @@ HelixLookAhead::Later HelixLookAhead::later(double time) const {
     return out;
 }
 
-Eigen::Matrix3d HelixLookAhead::gained(double yaw) const { return turned(yaw, gained_); }
-
-Eigen::Matrix3d HelixLookAhead::settled(double yaw, const Eigen::Matrix3d& covariance) const {
-    return informed(covariance, gained(yaw));
-}
-
 void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
                             const HelixToleranceTable& table, std::vector<double>& sure,
                             std::vector<double>& kept) const {
@@ -1016,7 +1020,7 @@ void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen:
     sure.assign(entries, 0.0);
     for (const Sample& sample : samples_) {
         // The first pose of every run.
-        std::vector<Eigen::Matrix3d> from{informed(start, gained_)};
+        std::vector<Eigen::Matrix3d> from{start};
         for (const Stop& r : sample.runs) {
             from.push_back(r.keep * from.back() * r.keep.transpose() + r.add);
         }

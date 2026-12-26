@@ -1042,9 +1042,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"loop_spacing\": " << fixed(s.loop_spacing, 1)
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
-          << ", \"comes_alone\": " << fixed(s.comes_alone, 1)
           << ", \"came_old\": " << fixed(s.came_old, 1)
-          << ", \"came_lasting\": " << fixed(s.came_lasting, 1)
           << ", \"gain_all\": " << fixed(s.gain_all, 3) << ", \"rate\": " << fixed(s.rate, 1)
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
