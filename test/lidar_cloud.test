@@ -1,0 +1,19 @@
+<launch>
+  <!-- A LiDAR drives along a street with a camera whose calibration in tf is wrong by 2 deg -->
+  <node name="lidar_semantic_cloud_node" pkg="hesfm" type="lidar_semantic_cloud_node" output="screen">
+    <param name="cloud_topic" value="/points"/>
+    <param name="camera_info_topic" value="/camera_info"/>
+    <param name="self_calibration/frames" value="40"/>
+    <param name="self_calibration/spacing" value="0.5"/>
+  </node>
+  <!-- The same images with the true calibration and without a search -->
+  <node name="true_cloud_node" pkg="hesfm" type="lidar_semantic_cloud_node" output="screen">
+    <remap from="/hesfm/semantic_probs" to="/true/semantic_probs"/>
+    <remap from="/hesfm/semantic_uncertainty" to="/true/semantic_uncertainty"/>
+    <remap from="/hesfm/semantic_cloud" to="/true/semantic_cloud"/>
+    <param name="cloud_topic" value="/points"/>
+    <param name="camera_info_topic" value="/camera_info"/>
+    <param name="self_calibration/enabled" value="false"/>
+  </node>
+  <test test-name="lidar_cloud" pkg="hesfm" type="test_lidar_cloud.py" time-limit="90"/>
+</launch>

@@ -329,11 +329,12 @@ class SequenceCalib:
     img_w: int = IMG_W
     img_h: int = IMG_H
     timestamps: Dict[int, float] = field(default_factory=dict)
+    correction: np.ndarray = field(default_factory=lambda: np.eye(4))   # of the camera only, the scans keep their place
 
     @property
     def T_velo_rect(self) -> np.ndarray:
         """Projection extrinsic: Velodyne -> rectified cam_0."""
-        return self.R_rect @ np.linalg.inv(self.T_cam0_velo)
+        return self.correction @ self.R_rect @ np.linalg.inv(self.T_cam0_velo)
 
     @property
     def K(self) -> np.ndarray:
@@ -393,6 +394,23 @@ def load_sequence_calib(data_root: str, seq: str, cam_id: int = 0,
                          pose_source=pose_source, T_rect_world=T_rect_world,
                          T_velo_world=T_velo_world, img_w=w, img_h=h,
                          timestamps=timestamps)
+
+
+def compensate_motion(calib: SequenceCalib, xyz_velo: np.ndarray, index: int) -> np.ndarray:
+    """Points of a raw scan at the time of its image.
+
+    KITTI-360 stores the scans as measured. A turn takes one frame interval, the LiDAR turns clockwise and the image is
+    taken when it looks straight ahead, so a point at azimuth a (to the left) was measured a / (2 pi) intervals earlier.
+    The motion of the interval comes from the poses of the frame and the next one, or of the one before.
+    """
+    from scipy.spatial.transform import Rotation
+    a, b = (index, index + 1) if calib.has_pose(index + 1) else (index - 1, index)
+    xyz = np.asarray(xyz_velo, dtype=np.float64)
+    if not (calib.has_pose(a) and calib.has_pose(b)):
+        return xyz
+    step = np.linalg.inv(calib.T_velo_world[a]) @ calib.T_velo_world[b]
+    when = -np.arctan2(xyz[:, 1:2], xyz[:, :1]) / (2.0 * np.pi)
+    return Rotation.from_rotvec(when * Rotation.from_matrix(step[:3, :3]).as_rotvec()).apply(xyz) + when * step[:3, 3]
 
 
 def list_frames(data_root: str, seq: str, calib: Optional[SequenceCalib] = None,

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Reproduces the mapping results of the paper.
 #
-#   scripts/benchmark/reproduce.sh <rellis|rellis_3d|kitti360|scannet|stone> [method ...]
+#   scripts/benchmark/reproduce.sh <rellis|rellis_3d|rellis_2026|rellis_3d_2026|kitti360|scannet|stone> [method ...]
 #
 # A method is one row of a table, see method_flags. Without a method the rows of the main table run,
 # and the word "frames" stops after the network outputs. rellis_3d scores the RELLIS-3D maps against
-# the 3D point annotation instead of the image annotation. The cell size and the test sequences come
-# from config/benchmark_<dataset>.yaml.
+# the 3D point annotation instead of the image annotation. The two sets ending in _2026 use the calibration
+# and the scan poses that the authors of RELLIS-3D published in December 2026, the others those of 2021 as in
+# the published protocol. The cell size and the test sequences come from config/benchmark_<dataset>.yaml.
 # Network outputs and finished maps are kept, so an interrupted run continues where it stopped.
 #
 # Environment
 #   DATA     folder with the datasets            (default ~/hesfm_dataset)
+#   RELEASE  the two unpacked archives of 2026   (default DATA/Rellis-3D/release_2026)
 #   RUNS     network outputs, maps and results   (default ~/hesfm_runs/paper)
 #   SEQS     subset of the test sequences        (default all)
 #   STRIDE   insert every STRIDE-th frame        (default from the config; the sparsity study varies it)
@@ -22,15 +24,17 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); PKG=$(cd "$HERE/../.." && pwd)
 DATA=${DATA:-$HOME/hesfm_dataset}; RUNS=${RUNS:-$HOME/hesfm_runs/paper}; STRIDE=${STRIDE:-}
 JOBS=${JOBS:-2}; THREADS=${THREADS:-4}; PY=${PY:-python3}
-BIN=${BIN:-$PKG/../../devel/lib/hesfm/hesfm_benchmark}
+BIN=${BIN:-$PKG/../../devel/lib/hesfm/hesfm_benchmark}; RELEASE=${RELEASE:-$DATA/Rellis-3D/release_2026}
 
-[ $# -ge 1 ] || { sed -n '2,20p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,21p' "$0"; exit 2; }
 SET=$1; shift
 METHODS=${*:-no_kernel s_bki s_bki_tuned ebs hesfm}
-case $SET in rellis | rellis_3d | kitti360 | scannet | stone) ;; *) echo "unknown dataset: $SET" >&2; exit 2 ;; esac
-CONFIG=config/benchmark_${SET%_3d}.yaml; REFERENCE=image_projection
-[ "$SET" = rellis_3d ] && REFERENCE=lidar_label
-RULE=; [ "${SET%_3d}" = rellis ] && RULE=--average         # mean over the five folds, as published
+case $SET in rellis | rellis_3d | rellis_2026 | rellis_3d_2026 | kitti360 | scannet | stone) ;; *) echo "unknown dataset: $SET" >&2; exit 2 ;; esac
+CONFIG=config/benchmark_${SET%%_*}.yaml; REFERENCE=image_projection
+[[ $SET == rellis_3d* ]] && REFERENCE=lidar_label
+RULE=; [[ $SET == rellis* ]] && RULE=--average             # mean over the five folds, as published
+NEW=(); TUNED=2.5                                          # best constant radius of S-BKI on folds 0 and 2, in cells
+if [[ $SET == *_2026 ]]; then NEW=(--release "$RELEASE"); TUNED=3; fi
 FRAMES=$RUNS/$SET/frames; OUT=$RUNS/$SET${STRIDE:+/stride$STRIDE}; mkdir -p "$FRAMES" "$OUT"; cd "$PKG"
 read -r CELL ALL < <("$PY" -c 'import sys, yaml
 c = yaml.safe_load(open(sys.argv[1])); print(c["map"]["resolution"], *c["benchmark"]["sequences"])' "$CONFIG")
@@ -55,7 +59,7 @@ method_flags() {
     # Baselines, written from the code their authors released
     no_kernel)        echo "map.reach_min=-1 $occupied" ;;
     s_bki)            echo "$(constant 1.5) $classic $votes $occupied" ;;       # released radius
-    s_bki_tuned)      echo "$(constant 2.5) $classic $votes $occupied" ;;       # best radius on RELLIS-3D folds 0 and 2
+    s_bki_tuned)      echo "$(constant "$TUNED") $classic $votes $occupied" ;;
     ebs)              echo "$(constant 4.0775) $classic drop=0.1 $occupied" ;;  # leaves out the 10 % most uncertain points
     ebs_all)          echo "$(constant 4.0775) $classic $occupied" ;;           # keeps them
     # HESFM with one part changed
@@ -82,7 +86,7 @@ make_frames() {
   case $SET in
     rellis*)  "$PY" scripts/benchmark/rellis_precompute.py --data-root "$DATA/Rellis-3D" --seq "$s" --lidar os1 \
                 --checkpoint "checkpoints/edl_ff_f${s: -1}/last.pth" --gt-source $REFERENCE \
-                --frames annotated --scale 0.5 --fp16 --out "$f" ;;
+                --frames annotated --scale 0.5 --fp16 ${NEW[@]+"${NEW[@]}"} --out "$f" ;;
     kitti360) "$PY" scripts/benchmark/kitti360_precompute.py --data-root "$DATA/KITTI-360" --seq "$s" \
                 --checkpoint checkpoints/kitti360_urban11_b2/best.pth --out "$f" ;;
     scannet)  "$PY" scripts/benchmark/scannet_precompute.py --data-root "$DATA/ScanNet" --scene "$s" --step 10 \
@@ -100,7 +104,7 @@ make_map() {
   local args=(--frames "$FRAMES/$s" --config "$CONFIG" --accumulate --out "$r.tmp")
   for kv in "$@"; do case $kv in drop=*) args+=(--drop-top-uncertain-pct "${kv#drop=}") ;; *) args+=(--set "$kv") ;; esac; done
   [ -n "$STRIDE" ] && args+=(--input-stride "$STRIDE")
-  [ "$SET" = rellis_3d ] && args+=(--gt-source "$REFERENCE")
+  [[ $SET == rellis_3d* ]] && args+=(--gt-source "$REFERENCE")
   [ "$SET" = stone ] && mkdir -p "$r.map" && args+=(--dump-map "$r.map")
   OMP_NUM_THREADS=$THREADS "$BIN" "${args[@]}" > "$r.log" 2>&1 || failed "$r.log"
   if [ "$SET" = stone ]; then

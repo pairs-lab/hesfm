@@ -180,6 +180,7 @@ add_library(hesfm_core
   src/hesfm_core/functional.cpp
   src/hesfm_core/corridor.cpp
   src/hesfm_core/semantic_map.cpp
+  src/hesfm_core/self_calibration.cpp
   src/hesfm_core/config.cpp
   src/hesfm_core/exploration.cpp
   src/hesfm_core/helix_utility.cpp
@@ -333,6 +334,22 @@ target_link_libraries(semantic_cloud_node
   ${OpenCV_LIBRARIES}
 )
 
+## LiDAR Semantic Cloud Node (with the self-calibration of the camera)
+add_executable(lidar_semantic_cloud_node
+  src/nodes/lidar_semantic_cloud_node.cpp
+)
+
+add_dependencies(lidar_semantic_cloud_node
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+
+target_link_libraries(lidar_semantic_cloud_node
+  hesfm_core
+  ${catkin_LIBRARIES}
+  ${OpenCV_LIBRARIES}
+)
+
 ## Visualization Node
 add_executable(visualization_node
   src/nodes/visualization_node.cpp
@@ -368,6 +385,15 @@ target_link_libraries(hesfm_benchmark
   hesfm_core
   ${catkin_LIBRARIES}
   ${PCL_LIBRARIES}
+)
+
+## Camera to LiDAR calibration of a recorded sequence, same as hesfm_benchmark
+add_executable(hesfm_calibrate
+  src/tools/hesfm_calibrate.cpp
+)
+
+target_link_libraries(hesfm_calibrate
+  hesfm_core
 )
 
 ## ==========================================================================
@@ -491,8 +517,10 @@ install(TARGETS
   helix_planner_node
   hesfm_mapper_node
   semantic_cloud_node
+  lidar_semantic_cloud_node
   visualization_node
   hesfm_benchmark
+  hesfm_calibrate
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
@@ -603,6 +631,14 @@ if(CATKIN_ENABLE_TESTING)
     ${GTEST_LIBRARIES}
   )
 
+  ## Camera to LiDAR calibration from the disagreement of the map
+  catkin_add_gtest(test_self_calibration test/test_self_calibration.cpp)
+  target_link_libraries(test_self_calibration
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
   ## Tractography-style affordance corridors
   catkin_add_gtest(test_corridor test/test_corridor.cpp)
   target_link_libraries(test_corridor
@@ -669,6 +705,7 @@ if(CATKIN_ENABLE_TESTING)
   add_rostest(test/mapping_nodes.test DEPENDENCIES hesfm_mapper_node semantic_cloud_node)
   add_rostest(test/mapping_nodes.test ARGS nodelets:=true DEPENDENCIES hesfm_nodelets)
   add_rostest(test/mapping_nodes.test ARGS evidential:=true DEPENDENCIES hesfm_mapper_node)
+  add_rostest(test/lidar_cloud.test DEPENDENCIES lidar_semantic_cloud_node)
 endif()
 
 #==============================================================================

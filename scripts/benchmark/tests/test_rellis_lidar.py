@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -17,7 +18,8 @@ _SCRIPTS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from benchmark import rellis_lidar as rl  # noqa: E402
+from benchmark import rellis_lidar as rl       # noqa: E402
+from benchmark import rellis_precompute as rp  # noqa: E402
 
 
 # --- fixtures ----------------------------------------------------------------
@@ -215,12 +217,11 @@ def test_project_scan_world_transform_and_range():
     T_vel_os1 = np.eye(4)
     T_vel_os1[:3, 3] = [-0.25, 0.0, -0.09]
     calib = rl.SequenceCalib(seq_dir="", lidar="vel", K=K, T_os1_cam=T,
-                             T_lidar_os1=T_vel_os1, poses=poses, img_w=1920, img_h=1200)
+                             T_lidar_os1=T_vel_os1, poses=poses, img_w=1920, img_h=1200, dist=None)
     assert np.allclose(calib.T_lidar_cam, T @ T_vel_os1)
     p_cam = np.array([[0.0, 0.0, 5.0], [0.0, 0.0, 0.3], [0.0, 0.0, 80.0]])
     p_lidar = rl.transform_points(np.linalg.inv(calib.T_lidar_cam), p_cam)
-    g = rl.project_scan(calib, p_lidar, index=2, first_index=0, min_range=0.5,
-                        max_range=50.0, dist_coeff=None)
+    g = rl.project_scan(calib, p_lidar, index=2, first_index=0, min_range=0.5, max_range=50.0)
     assert g["mask"].tolist() == [True, False, False] and g["n_range"] == 1
     # world = inv(pose0) @ pose2 @ T_vel_os1 @ p_lidar
     T_lw = np.linalg.inv(poses[0]) @ poses[2] @ T_vel_os1
@@ -228,6 +229,93 @@ def test_project_scan_world_transform_and_range():
     assert np.allclose(g["origin"], T_lw[:3, 3], atol=1e-6)
     assert np.allclose(g["origin"], [4.0 - 0.25, 1.0, -0.09], atol=1e-6)
     assert np.allclose(g["uv"], [[960.0, 600.0]])
+    # The robot is 0.5 m ahead when the image is taken: same place in the world, 0.5 m nearer in the image
+    calib.image_poses = poses.copy()
+    calib.image_poses[2][:3, 3] += [0.5, 0.0, 0.0]
+    side = rl.transform_points(np.linalg.inv(calib.T_lidar_cam), np.array([[0.5, 0.0, 5.0]]))
+    late = rl.project_scan(calib, side, index=2, min_range=0.5)
+    assert np.allclose(late["xyz_world"], rl.transform_points(T_lw, side), atol=1e-5)
+    ahead = (T @ np.array([1.0, 0.0, 0.0, 0.0]))[:3]
+    moved = np.array([0.5, 0.0, 5.0]) - 0.5 * ahead
+    assert np.allclose(late["uv"], [[960.0 + K[0, 0] * moved[0] / moved[2], 600.0 + K[1, 1] * moved[1] / moved[2]]])
+
+
+def _two_releases(d):
+    """The files of 2021 of a sequence in d/data and those of 2026 in d/new."""
+    old = os.path.join(d, "data", "00002")
+    rig, poses = os.path.join(d, "new", "calibration"), os.path.join(d, "new", "Rellis-3D", "00002")
+    for folder in (old, os.path.join(rig, "00002"), poses):
+        os.makedirs(folder)
+    text = "%s:\n  q: {w: 0.5, x: -0.5, y: 0.5, z: -0.5}\n  t: {x: %f, y: 0.0, z: 0.0}\n"      # camera looks along x
+    row = "1 0 0 %f 0 1 0 0 0 0 1 0\n"
+    for path, content in ((os.path.join(old, "camera_info.txt"), "2800 2801 960 600"),
+                          (os.path.join(old, "transforms.yaml"), text % (rl.TRANSFORM_KEY_OS1_CAM, 1.0)),
+                          (os.path.join(old, "poses.txt"), row % 0.0 + row % 1.0),
+                          (os.path.join(rig, "camera_info.txt"), "2825 2822 908 633"),
+                          (os.path.join(rig, "pylon_camera_info.yaml"),
+                           "distortion_coefficients: {rows: 1, cols: 5, data: [-0.1, -0.07, 0.001, -0.003, 0.0]}"),
+                          (os.path.join(rig, "00002", "transforms.yaml"), text % (rl.TRANSFORM_KEY_OS1_CAM, 2.0)),
+                          (os.path.join(poses, "poses_mid.txt"), row % 0.1 + row % 1.1),
+                          (os.path.join(poses, "poses_image.txt"), row % 0.2 + row % 1.2)):
+        with open(path, "w") as f:
+            f.write(content)
+    return old, os.path.join(d, "new")
+
+
+def test_release_of_2026():
+    with tempfile.TemporaryDirectory() as d:
+        old, new = _two_releases(d)
+        a = rl.load_sequence_calib(old)
+        assert a.K[0, 0] == 2800 and np.array_equal(a.dist, rl.DIST_COEFF) and a.image_poses is None
+        assert np.array_equal(a.at_image_time(np.ones((1, 3)), 1), np.ones((1, 3)))
+        b = rl.load_sequence_calib(old, release=new)
+        assert b.K[0, 0] == 2825 and b.K[1, 2] == 633 and np.allclose(b.dist, [-0.1, -0.07, 0.001, -0.003, 0.0])
+        for calib, place in ((a, 1.0), (b, 2.0)):          # the file holds the place of the camera
+            assert np.allclose(rl.transform_points(calib.T_os1_cam, np.array([[place, 0.0, 0.0]])), 0.0)
+        assert np.isclose(b.poses[1, 0, 3], 1.1)
+        assert np.allclose(b.at_image_time(np.zeros((1, 3)), 1), [[-0.1, 0.0, 0.0]])
+        try:
+            rl.load_sequence_calib(old, release=os.path.join(d, "data"))
+            raise AssertionError("a folder without the release was accepted")
+        except FileNotFoundError:
+            pass
+
+
+def test_frames_of_two_calibrations_are_not_mixed():
+    """An interrupted run continues, and the index says which calibration was used."""
+    import cv2
+    with tempfile.TemporaryDirectory() as d:
+        old, new = _two_releases(d)
+        for folder in (rl.IMAGE_DIR, rl.LABEL_ID_DIR, rl.LIDAR_DIRS["os1"][0], rl.LIDAR_DIRS["os1"][1]):
+            os.makedirs(os.path.join(old, folder), exist_ok=True)
+        for i in range(2):
+            name = f"frame{i:06d}-158179167{i}_408"
+            cv2.imwrite(os.path.join(old, rl.IMAGE_DIR, name + ".jpg"), np.zeros((rl.IMG_H, rl.IMG_W, 3), np.uint8))
+            cv2.imwrite(os.path.join(old, rl.LABEL_ID_DIR, name + ".png"), np.full((rl.IMG_H, rl.IMG_W), 3, np.uint8))
+            scan, _ = rl.scan_paths(old, "os1", i)
+            np.array([[8, 0.1 * k, 0.1, 1] for k in range(5)], dtype=np.float32).tofile(scan)
+        found = os.path.join(d, "found.json")
+        with open(found, "w") as f:
+            f.write('{"correction": [0.5, 0, 0, 0, 0, 0], "accepted": true}')
+
+        def run(out, frames, *options):
+            return rp.main(["--data-root", os.path.join(d, "data"), "--seq", "00002", "--no-model", "--quiet",
+                            "--gt-source", "image_projection", "--out", os.path.join(d, out),
+                            "--max-frames", str(frames), *options])
+
+        for out, options, key in (("plain", (), None), ("new_files", ("--release", new), "release"),
+                                  ("found", ("--correction", found), "correction")):
+            assert run(out, 1, *options) == 0 and run(out, 2, *options) == 0, out
+            assert run(out, 2, "--check-only", *options) == 0, out
+            with open(os.path.join(d, out, "index.json")) as f:
+                index = json.load(f)
+            assert [r["index"] for r in index["frames"]] == [0, 1] and all(r["n"] == 5 for r in index["frames"])
+            assert [k for k in ("release", "correction") if k in index] == ([key] if key else []), out
+            with open(os.path.join(d, out, "precompute_stats.json")) as f:
+                assert d not in f.read()                    # no path of this computer in the output
+            for other in ((), ("--release", new), ("--correction", found)):
+                if other != options:
+                    assert run(out, 2, *other) == 3, (out, other)
 
 
 # --- frame pairing -----------------------------------------------------------

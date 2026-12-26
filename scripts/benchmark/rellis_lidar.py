@@ -29,16 +29,27 @@ Frame conventions
 * Benchmark "world" frame = frame of the FIRST pose of the sequence:
   ``T_world_i = inv(pose[first]) @ pose[i]`` (``world_transform``).
 
+Two releases
+------------
+The published baselines use the files of 2021, which lie in the sequence
+folders and are the default here.  In December 2026 the authors of RELLIS-3D
+published a new calibration (camera matrix, lens, one rotation per sequence)
+and new scan poses, one at mid-sweep and one at the time of the image.
+``load_sequence_calib(..., release=<folder with the unpacked archives>)`` reads
+them.  The returns are then brought to the time of the image before they are
+projected.
+
 Author: Anonymous Authors
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -77,7 +88,7 @@ except ImportError:  # pragma: no cover - torch-less environment
         34: 255,
     }
 
-# RELLIS-3D Basler camera distortion (k1, k2, p1, p2, k3), from lidar2img.
+# RELLIS-3D Basler camera distortion (k1, k2, p1, p2, k3) of 2021, from lidar2img.
 DIST_COEFF = np.array([-0.134313, -0.025905, 0.002181, 0.00084, 0.0],
                       dtype=np.float64)
 IMG_W, IMG_H = 1920, 1200
@@ -388,10 +399,19 @@ class SequenceCalib:
     poses: np.ndarray
     img_w: int = IMG_W
     img_h: int = IMG_H
+    dist: np.ndarray = field(default_factory=lambda: DIST_COEFF.copy())
+    image_poses: Optional[np.ndarray] = None    # Ouster at the time of the image, release of 2026 only
 
     @property
     def T_lidar_cam(self) -> np.ndarray:
         return self.T_os1_cam @ self.T_lidar_os1
+
+    def at_image_time(self, xyz_lidar: np.ndarray, index: int) -> np.ndarray:
+        """Returns of scan ``index`` in the LiDAR frame at the time of its image."""
+        if self.image_poses is None:
+            return xyz_lidar
+        T = np.linalg.inv(self.image_poses[index]) @ self.poses[index]
+        return transform_points(np.linalg.inv(self.T_lidar_os1) @ T @ self.T_lidar_os1, xyz_lidar)
 
     @property
     def num_poses(self) -> int:
@@ -402,32 +422,51 @@ class SequenceCalib:
         return world_transform(self.poses, index, first_index) @ self.T_lidar_os1
 
 
+def find_in_release(release: str, *name: str) -> str:
+    """The one file of this name in the unpacked archives of a release."""
+    found = glob.glob(os.path.join(os.path.expanduser(release), "**", *name), recursive=True)
+    if len(found) != 1:
+        raise FileNotFoundError(f"{release}: expected one {os.path.join(*name)}, found {len(found)}")
+    return found[0]
+
+
 def load_sequence_calib(seq_dir: str, lidar: str = "os1",
                         img_w: int = IMG_W, img_h: int = IMG_H,
-                        vel2os1_invert: bool = False) -> SequenceCalib:
+                        vel2os1_invert: bool = False,
+                        release: Optional[str] = None) -> SequenceCalib:
     """Load K, extrinsics and poses of ``seq_dir`` for ``lidar`` in os1|vel.
 
     ``vel2os1_invert=True`` selects EvSemMap's (inverting) reading of
     ``vel2os1.yaml``; the default is the direct reading (see ``load_vel2os1``).
+    ``release`` is the folder with the archives of December 2026, see the top.
     """
-    K = load_camera_intrinsics(os.path.join(seq_dir, "camera_info.txt"))
-    T_os1_cam = load_lidar_to_camera(os.path.join(seq_dir, "transforms.yaml"))
+    seq = os.path.basename(os.path.normpath(seq_dir))
+    camera_dir = os.path.dirname(find_in_release(release, "pylon_camera_info.yaml")) if release else seq_dir
+    K = load_camera_intrinsics(os.path.join(camera_dir, "camera_info.txt"))
+    T_os1_cam = load_lidar_to_camera(find_in_release(release, seq, "transforms.yaml") if release
+                                     else os.path.join(seq_dir, "transforms.yaml"))
     if lidar == "vel":
-        T_lidar_os1 = load_vel2os1(os.path.join(seq_dir, "vel2os1.yaml"),
+        T_lidar_os1 = load_vel2os1(os.path.join(camera_dir, "vel2os1.yaml"),
                                    invert=vel2os1_invert)
     elif lidar == "os1":
         T_lidar_os1 = np.eye(4, dtype=np.float64)
     else:
         raise ValueError(f"unknown lidar {lidar!r}")
-    poses = load_poses(os.path.join(seq_dir, "poses.txt"))
-    return SequenceCalib(seq_dir=seq_dir, lidar=lidar, K=K, T_os1_cam=T_os1_cam,
-                         T_lidar_os1=T_lidar_os1, poses=poses, img_w=img_w, img_h=img_h)
+    calib = SequenceCalib(seq_dir=seq_dir, lidar=lidar, K=K, T_os1_cam=T_os1_cam, T_lidar_os1=T_lidar_os1,
+                          poses=load_poses(find_in_release(release, seq, "poses_mid.txt") if release
+                                           else os.path.join(seq_dir, "poses.txt")),
+                          img_w=img_w, img_h=img_h)
+    if release:
+        import yaml
+        with open(os.path.join(camera_dir, "pylon_camera_info.yaml")) as f:
+            calib.dist = np.array(yaml.safe_load(f)["distortion_coefficients"]["data"], dtype=np.float64)
+        calib.image_poses = load_poses(find_in_release(release, seq, "poses_image.txt"))
+    return calib
 
 
 def project_scan(calib: SequenceCalib, xyz_lidar: np.ndarray, index: int,
                  first_index: int = 0, min_range: float = 0.0,
-                 max_range: float = 0.0, dist_coeff: Optional[np.ndarray] = DIST_COEFF
-                 ) -> Dict[str, np.ndarray]:
+                 max_range: float = 0.0) -> Dict[str, np.ndarray]:
     """Full per-scan geometry: range filter -> projection -> world transform.
 
     Returns a dict with ``mask`` (N,) bool of kept returns, ``uv`` (M, 2),
@@ -441,8 +480,8 @@ def project_scan(calib: SequenceCalib, xyz_lidar: np.ndarray, index: int,
     if max_range and max_range > 0:
         keep &= rng <= float(max_range)
     n_range = int(keep.sum())
-    uv, m_sub, depth = project_points(xyz[keep], calib.K, calib.T_lidar_cam,
-                                      dist_coeff, calib.img_w, calib.img_h)
+    uv, m_sub, depth = project_points(calib.at_image_time(xyz[keep], index), calib.K, calib.T_lidar_cam,
+                                      calib.dist, calib.img_w, calib.img_h)
     mask = np.zeros(xyz.shape[0], dtype=bool)
     mask[np.flatnonzero(keep)[m_sub]] = True
     T_lw = calib.T_lidar_world(index, first_index)

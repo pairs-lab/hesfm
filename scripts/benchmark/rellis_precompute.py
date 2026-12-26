@@ -89,7 +89,7 @@ FINGERPRINT_KEYS = ("sequence", "lidar", "num_classes", "lidar_chain",
                     "vel2os1_convention", "checkpoint", "checkpoint_sha256",
                     "scale", "fp16", "min_range", "max_range", "keep_ignore",
                     "gt_source", "pixel_gather", "world_pose_index", "image_size",
-                    "semantic_transport")
+                    "semantic_transport", "correction", "release")
 
 # What the stored alpha column means. "alpha" is the head's raw concentration, which
 # is the head's own uncertainty only for vanilla EDL; "alpha+tau*p" folds F-EDL's
@@ -98,7 +98,7 @@ FINGERPRINT_KEYS = ("sequence", "lidar", "num_classes", "lidar_chain",
 # pre-fix F-EDL frame set a MISMATCH rather than an unknown -- deliberately, because
 # those frames carry F-EDL alpha read as vanilla vacuity and are invalid. Reusing them
 # silently is exactly how the invalid numbers would come back wearing the fix's name.
-LEGACY_FINGERPRINT_DEFAULTS = {"semantic_transport": "alpha"}
+LEGACY_FINGERPRINT_DEFAULTS = {"semantic_transport": "alpha", "correction": None, "release": None}
 
 DEFAULT_DATA_ROOT = os.environ.get("RELLIS_ROOT") or os.path.join(
     os.path.expanduser("~"), "hesfm_dataset", "Rellis-3D", "Rellis-3D")
@@ -536,6 +536,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="keep gt==255 points, marked 255 (default; the runner decides)")
     g.add_argument("--drop-ignore", dest="keep_ignore", action="store_false",
                    help="drop gt==255 points before writing")
+    p.add_argument("--release", default=None,
+                   help="folder with the calibration and the scan poses that the authors of RELLIS-3D published in "
+                        "December 2026 (both archives unpacked); default: the files of 2021 in the sequence folder, "
+                        "as in the published protocol")
+    p.add_argument("--correction", default=None,
+                   help="JSON file of hesfm_calibrate, its correction is put on the calibration of the sequence")
     p.add_argument("--no-model", action="store_true",
                    help="skip inference, write vacuous alpha=1 (projection/visual check only)")
     p.add_argument("--viz-dir", default=None,
@@ -564,7 +570,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[precompute] sequence dir not found: {seq_dir}", file=sys.stderr)
         return 2
     calib = rl.load_sequence_calib(seq_dir, args.lidar,
-                                   vel2os1_invert=(args.vel2os1 == "inverted"))
+                                   vel2os1_invert=(args.vel2os1 == "inverted"), release=args.release)
+    if args.correction:
+        from benchmark.calibration_inputs import load_correction
+        calib.T_os1_cam = load_correction(args.correction) @ calib.T_os1_cam
     frames = select_frames(seq_dir, args.seq, args.frames, args.start, args.stop,
                            args.step, args.max_frames)
     if not frames:
@@ -612,6 +621,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "keep_ignore": bool(args.keep_ignore), "gt_source": args.gt_source,
         "pixel_gather": "round", "world_pose_index": 0,
         "semantic_transport": semantic_transport,
+        "correction": np.round(calib.T_os1_cam, 6).tolist() if args.correction else None,
+        "release": os.path.basename(os.path.dirname(rl.find_in_release(args.release, "pylon_camera_info.yaml")))
+        if args.release else None,
     })
 
     old_index = read_existing_index(args.out)
@@ -707,6 +719,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     # make_index reduces `checkpoint` to a basename ("best.pth" for every model);
     # the run-dir-qualified tag is what makes a result traceable.
     index["checkpoint"] = ckpt_name
+    # make_index does not know these; a missing key stands for the default.
+    index.update({k: fingerprint[k] for k, default in LEGACY_FINGERPRINT_DEFAULTS.items()
+                  if fingerprint[k] != default})
     stats = Stats(num_classes)
     skipped: Dict[str, int] = {}
 
@@ -839,8 +854,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["seconds_total"] = time.perf_counter() - t_start
     summary["seconds_model"] = t_model
     summary["frames_per_second"] = n_done / max(time.perf_counter() - t_loop, 1e-9)
-    summary["args"] = {k: (os.path.basename(v) if k in ("data_root", "checkpoint", "out", "viz_dir")
-                           and isinstance(v, str) else v) for k, v in vars(args).items()}
+    paths = ("data_root", "checkpoint", "out", "viz_dir", "release", "correction")
+    summary["args"] = {k: (os.path.basename(v) if k in paths and isinstance(v, str) else v)
+                       for k, v in vars(args).items()}
     with open(os.path.join(args.out, "precompute_stats.json"), "w") as f:
         json.dump(summary, f, indent=1)
 

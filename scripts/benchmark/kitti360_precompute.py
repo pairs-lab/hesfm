@@ -130,13 +130,13 @@ FINGERPRINT_KEYS = (
     "fp16", "min_range", "max_range", "keep_ignore", "gt_source",
     "pixel_gather", "image_size", "semantic_transport", "label_map",
     "pose_source", "occlusion_filter", "world_frame_index", "camera",
+    "correction", "compensate_motion",
     # alpha provenance: an oracle frame set may never be extended by, or
     # confused with, a checkpoint one (same rule as stone_precompute.py).
     "alpha_source", "is_oracle", "oracle_vacuity",
 )
-# KITTI-360 frame sets only exist from this script on, so there is no legacy
-# index that predates a fingerprint field.
-LEGACY_FINGERPRINT_DEFAULTS: Dict[str, Any] = {}
+# Frame sets from before these options have the calibration of the dataset and raw scans.
+LEGACY_FINGERPRINT_DEFAULTS: Dict[str, Any] = {"correction": None, "compensate_motion": False}
 
 
 def semantic_transport_of(checkpoint: Optional[str]) -> str:
@@ -242,6 +242,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="cam0_to_world.txt (default, the dataset's own product) or "
                         "poses.txt @ cam_to_pose @ inv(R_rect); they agree to "
                         "0.69 mm / 0.033 deg on seq 0010")
+    p.add_argument("--correction", default=None,
+                   help="JSON file of hesfm_calibrate, its correction is put on the calibration of the camera")
+    p.add_argument("--compensate-motion", action="store_true",
+                   help="move the points of each scan to the time of its image, off in the published protocol")
     p.add_argument("--occlusion-filter", choices=kl.OCCLUSION_FILTERS, default="none",
                    help="none (default, as RELLIS and E2-BKI) or zbuffer (keep only "
                         "the nearest return per pixel; removes returns that a 360 deg "
@@ -316,6 +320,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[precompute] sequence dir not found: {sdir}", file=sys.stderr)
         return 2
     calib = kl.load_sequence_calib(root, args.seq, 0, args.pose_source)
+    if args.correction:
+        from benchmark.calibration_inputs import load_correction
+        calib.correction = load_correction(args.correction)
     usable = kl.list_frames(root, args.seq, calib, annotated_only=True)
     if not usable:
         print(f"[precompute] no frame of {calib.seq} has annotation + scan + image "
@@ -370,6 +377,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gt_source": args.gt_source, "pixel_gather": "round",
         "label_map": args.label_map, "pose_source": args.pose_source,
         "occlusion_filter": args.occlusion_filter,
+        "correction": np.round(calib.correction, 6).tolist() if args.correction else None,
+        "compensate_motion": bool(args.compensate_motion),
         "world_frame_index": int(world_frame_index),
         "semantic_transport": ("oracle-onehot" if is_oracle else
                                "vacuous" if args.alpha_source == "vacuous" else
@@ -482,6 +491,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     # make_index reduces `checkpoint` to a basename ("last.pth" for every model);
     # the run-dir-qualified tag is what makes a result traceable.
     index["checkpoint"] = ckpt_name
+    # make_index does not know these; a missing key stands for the default.
+    index.update({k: fingerprint[k] for k, default in LEGACY_FINGERPRINT_DEFAULTS.items()
+                  if fingerprint[k] != default})
     # frame_format.make_index names the world frame "first-pose-of-sequence";
     # here it is the first ANNOTATED frame that also has scan+image+pose.
     index["world_frame"] = f"velodyne-frame-of-frame-{int(world_frame_index)}"
@@ -545,6 +557,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             skip("bad-scan", str(e))
             continue
 
+        if args.compensate_motion:
+            scan[:, :3] = kl.compensate_motion(calib, scan[:, :3], idx)
         geom = kl.project_scan(calib, scan[:, :3], idx, world_frame_index,
                                args.min_range, args.max_range,
                                args.occlusion_filter)
@@ -628,7 +642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary["seconds_model"] = t_model
     summary["frames_per_second"] = n_done / max(time.perf_counter() - t_loop, 1e-9)
     summary["args"] = {kk: (os.path.basename(vv)
-                            if kk in ("data_root", "checkpoint", "out", "viz_dir")
+                            if kk in ("data_root", "checkpoint", "out", "viz_dir", "correction")
                             and isinstance(vv, str) else vv)
                        for kk, vv in vars(args).items()}
     with open(os.path.join(args.out, "precompute_stats.json"), "w") as f:

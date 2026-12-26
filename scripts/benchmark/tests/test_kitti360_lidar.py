@@ -242,6 +242,36 @@ def test_stamp_falls_back_to_frame_rate():
     assert c.stamp(30) == 1234.5
 
 
+def test_compensate_motion():
+    """A point on the left was measured a quarter turn before the image, a point ahead with it."""
+    c = _calib()                                            # moves 2 m along z of the Velodyne per frame
+    pts = np.array([[8.0, 0.0, 1.0], [0.0, 8.0, 1.0], [0.0, -8.0, 1.0]])
+    want = pts + np.array([[0, 0, 0.0], [0, 0, -0.5], [0, 0, 0.5]])
+    assert np.allclose(kl.compensate_motion(c, pts, 0), want)
+    assert np.allclose(kl.compensate_motion(c, pts, 2), want)        # the last pose uses the interval before
+    assert np.allclose(kl.compensate_motion(c, pts, 40), pts)        # no pose, no change
+
+
+def test_correction_moves_the_camera_only():
+    from benchmark.calibration_inputs import load_correction
+    c, before = _calib(), _calib()
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "correction.json")
+        open(p, "w").write('{"correction": [0, 90, 0, 0.1, 0, 0], "accepted": true}')
+        c.correction = load_correction(p)
+        open(p, "w").write('{"correction": [0, 90, 0, 0.1, 0, 0], "accepted": false}')
+        try:
+            load_correction(p)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a rejected search was used")
+    x = np.array([[0.0, 0.0, 5.0]])
+    y = kl.transform_points(before.T_velo_rect, x)[0]
+    assert np.allclose(kl.transform_points(c.T_velo_rect, x)[0], [y[2] + 0.1, y[1], -y[0]])
+    assert np.allclose(c.T_velo_bench(2, 0), before.T_velo_bench(2, 0))
+
+
 # --- plain-python runner -----------------------------------------------------
 
 def _main() -> int:

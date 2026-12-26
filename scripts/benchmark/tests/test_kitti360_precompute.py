@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -186,6 +187,50 @@ def test_alpha_source_rejects_contradictory_flags():
             assert e.code == 2, (argv, e.code)
         else:
             raise AssertionError("accepted contradictory flags: %r" % (argv,))
+
+
+def test_frames_of_two_settings_are_not_mixed():
+    """An interrupted run continues, and the index says what was done to the calibration and the scans."""
+    import cv2
+    from benchmark import kitti360_lidar as kl
+    with tempfile.TemporaryDirectory() as d:
+        data = os.path.join(d, "data")
+        rows = {"perspective.txt": "S_rect_00: 64 48\nR_rect_00: 1 0 0 0 1 0 0 0 1\nP_rect_00: 40 0 32 0 0 40 24 0 0 0 1 0\n",
+                "calib_cam_to_velo.txt": "0 0 1 0 -1 0 0 0 0 -1 0 0\n",                  # camera looks along x
+                "calib_cam_to_pose.txt": "image_00: 1 0 0 0 0 1 0 0 0 0 1 0\n"}
+        os.makedirs(os.path.join(data, "calibration"))
+        for name, text in rows.items():
+            with open(os.path.join(data, "calibration", name), "w") as f:
+                f.write(text)
+        for i in range(2):
+            for path in (kl.scan_path(data, "10", i), kl.image_path(data, "10", i), k11.semantic_path(data, "10", i)):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            np.array([[8, 0.1 * k, 0.1, 1] for k in range(5)], dtype=np.float32).tofile(kl.scan_path(data, "10", i))
+            cv2.imwrite(kl.image_path(data, "10", i), np.zeros((48, 64, 3), np.uint8))
+            cv2.imwrite(k11.semantic_path(data, "10", i), np.full((48, 64), 7, np.uint8))
+        with open(os.path.join(kl.seq_dir(data, "10"), "cam0_to_world.txt"), "w") as f:
+            f.write("".join("%d 1 0 0 0 0 1 0 0 0 0 1 %d 0 0 0 1\n" % (i, i) for i in range(2)))
+        found = os.path.join(d, "found.json")
+        with open(found, "w") as f:
+            f.write('{"correction": [0.5, 0, 0, 0, 0, 0], "accepted": true}')
+
+        def run(out, frames, *options):
+            return kp.main(["--data-root", data, "--seq", "10", "--no-model", "--quiet", "--out", os.path.join(d, out),
+                            "--max-frames", str(frames), *options])
+
+        for out, options, key in (("plain", (), None), ("moved", ("--compensate-motion",), "compensate_motion"),
+                                  ("found", ("--correction", found), "correction")):
+            assert run(out, 1, *options) == 0 and run(out, 2, *options) == 0, out
+            assert run(out, 2, "--check-only", *options) == 0, out
+            with open(os.path.join(d, out, "index.json")) as f:
+                index = json.load(f)
+            assert [r["index"] for r in index["frames"]] == [0, 1] and all(r["n"] == 5 for r in index["frames"])
+            assert [k for k in ("compensate_motion", "correction") if k in index] == ([key] if key else []), out
+            with open(os.path.join(d, out, "precompute_stats.json")) as f:
+                assert d not in f.read()                    # no path of this computer in the output
+            for other in ((), ("--compensate-motion",), ("--correction", found)):
+                if other != options:
+                    assert run(out, 2, *other) == 3, (out, other)
 
 
 def _main() -> int:

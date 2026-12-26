@@ -16,6 +16,7 @@ leaves open.
 | **Range-following kernel** | A measurement reaches as far as the sensor leaves gaps at its range, and its weight shrinks so that every measurement adds the same evidence. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Opinion map** | A cell keeps the mean of the opinions that reach it. The label is that of counting, but belief, vacuity and conflict stay apart. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Functional readout** | Traversability, obstacle risk and navigation cost are beliefs in sets of classes, without a cost table. | [functional.cpp](src/hesfm_core/functional.cpp) |
+| **Self-calibration** | Frames that disagree about the same place reveal a wrong camera to LiDAR calibration. A search corrects it while driving, without labels or targets. | [self_calibration.cpp](src/hesfm_core/self_calibration.cpp) |
 
 The package is written in C++ for ROS Noetic and runs with LiDARs and RGB-D cameras with one setting.
 
@@ -44,6 +45,17 @@ two folds of RELLIS-3D.
 | S-BKI, tuned | <ins>44.7</ins> | 26.5 | **47.4** | 24.7 | <ins>80.0</ins> | <ins>84.4</ins> | <ins>51.3</ins> | <ins>89.0</ins> | 10.9 |
 | EBS | 43.3 | **31.5** | <ins>47.1</ins> | 20.5 | 79.7 | 84.3 | 51.1 | <ins>89.0</ins> | <ins>8.5</ins> |
 | **HESFM (ours)** | **45.8** | <ins>29.7</ins> | 46.4 | <ins>25.5</ins> | **80.2** | **85.0** | **52.1** | **89.3** | **8.4** |
+
+**RELLIS-3D with the corrected files.** In December 2026 the authors of the dataset published a new calibration and new
+poses. Every map gains about 7 to 8 points, and the order stays the same.
+
+| Method | mIoU ↑ | Acc ↑ | Brier ↓ | wrong labels, AUROC ↑ | hazards, FPR95 ↓ | 3D annotation, mIoU ↑ | 3D annotation, Acc ↑ |
+|---|---|---|---|---|---|---|---|
+| No kernel | 50.6 | 82.2 | 7.4 | <ins>86.3</ins> | 13.8 | 39.8 | 78.2 |
+| S-BKI | 57.1 | 90.3 | 9.4 | 79.0 | 9.4 | 44.5 | <ins>85.8</ins> |
+| S-BKI, tuned | <ins>59.1</ins> | <ins>91.0</ins> | 8.9 | 82.8 | <ins>8.8</ins> | 46.9 | **86.7** |
+| EBS | 58.8 | <ins>91.0</ins> | **6.9** | 85.9 | 9.0 | <ins>47.4</ins> | **86.7** |
+| **HESFM (ours)** | **60.3** | **91.3** | <ins>7.1</ins> | **86.9** | **8.2** | **47.6** | **86.7** |
 
 **Other datasets**, identical input and the setting of RELLIS-3D.
 
@@ -104,6 +116,7 @@ Finished maps are kept, so an interrupted run continues where it stopped.
 ```bash
 scripts/benchmark/reproduce.sh rellis                          # main table: no_kernel s_bki s_bki_tuned ebs hesfm
 scripts/benchmark/reproduce.sh kitti360                        # also: scannet, stone, rellis_3d (3D annotation)
+scripts/benchmark/reproduce.sh rellis_2026                     # calibration and poses that the authors published in 2026
 scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution counts log_odds evidence   # ablation
 STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, every 50th frame
 ```
@@ -111,12 +124,25 @@ STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, e
 The settings of each dataset are in `config/benchmark_<dataset>.yaml`, and `method_flags` in the script
 lists what each row changes. `hesfm_benchmark --help` explains the runner behind it.
 
+### Calibrate a recorded sequence
+
+The search needs the images, the scans and the poses of one drive, at least 100 frames over 100 m with some structure
+around. It keeps the given calibration unless another one explains the map clearly better, and it rejects its own result
+when the minimum is flat. In our tests it reduced errors of one degree and more to about half a degree. Smaller errors
+may stay.
+
+```bash
+~/.venvs/edl-train/bin/python scripts/benchmark/calibration_inputs.py rellis --seq 00002 \
+    --checkpoint checkpoints/edl_ff_f2/last.pth --out /tmp/seq2
+rosrun hesfm hesfm_calibrate /tmp/seq2.bin /tmp/seq2.npy --json /tmp/seq2.json   # prints the correction and its check
+~/.venvs/edl-train/bin/python scripts/benchmark/rellis_precompute.py ... --correction /tmp/seq2.json   # new network output
+```
+
 ## Run on a robot
 
-The mapper needs a depth image registered to the camera, the network output and the pose in TF. Project a LiDAR
-scan into the camera first. The pose of the first command comes from
-[OpenVINS](https://github.com/rpng/open_vins) (`ov_msckf`). Add `launch_ov_msckf:=false` if another source
-publishes it.
+The mapper needs the network output, the pose in TF, and either a depth image registered to the camera or motion-compensated
+LiDAR scans. The pose of the first command comes from [OpenVINS](https://github.com/rpng/open_vins) (`ov_msckf`). Add
+`launch_ov_msckf:=false` if another source publishes it.
 
 ```bash
 # RealSense D455, visual-inertial odometry, segmentation, map, costmap and RViz
@@ -126,6 +152,10 @@ roslaunch hesfm hesfm.launch launch_segmentation:=true semantic_cloud:=true laun
 # evidential network with the off-road preset of the map, on image and depth topics that already exist
 roslaunch hesfm hesfm_evidential.launch model:=segformer segformer_checkpoint:=<checkpoint>
 
+# the same with a LiDAR, the calibration from TF is refined after the first 100 m (add rectified:=true for rectified images)
+roslaunch hesfm hesfm_evidential.launch model:=segformer segformer_checkpoint:=<checkpoint> \
+    lidar_topic:=<scans> info_topic:=<camera_info>
+
 # map only, for a network that already publishes the three image topics below
 roslaunch hesfm hesfm_evidential.launch model:=none map_num_classes:=<classes> map_config:=<config file>
 ```
@@ -133,6 +163,7 @@ roslaunch hesfm hesfm_evidential.launch model:=none map_num_classes:=<classes> m
 | Topic | Type | Contents |
 |---|---|---|
 | `/hesfm/semantic_image`, `/hesfm/semantic_probs`, `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` | label, class probabilities and vacuity of the network |
+| `lidar_semantic_cloud_node/calibration` | `geometry_msgs/TransformStamped` | camera to LiDAR calibration in use |
 | `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict and navigation cost of every cell |
 | `semantic_map` | `sensor_msgs/PointCloud2` | labeled map |
 | `costmap` | `nav_msgs/OccupancyGrid` | largest risk over the height of the robot |
@@ -171,7 +202,7 @@ the test data.
 |---|---|
 | `src/hesfm_core/`, `include/hesfm/` | map, functional layer, primitives of the ablation, HELIX planner |
 | `src/nodes/`, `src/nodelets/`, `launch/` | ROS nodes and launch files |
-| `src/tools/hesfm_benchmark.cpp` | offline mapping benchmark |
+| `src/tools/hesfm_benchmark.cpp`, `src/tools/hesfm_calibrate.cpp` | offline mapping benchmark and calibration of a recorded sequence |
 | `scripts/evidential/`, `scripts/training/`, `scripts/datasets/` | evidential heads, trainer, dataset loaders |
 | `scripts/benchmark/` | network output, scoring and the script that reproduces the tables |
 | `scripts/tools/` | figures of the paper, export tools, Gazebo worlds of HELIX |
