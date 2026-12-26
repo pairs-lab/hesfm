@@ -162,21 +162,21 @@ struct HelixUsablePlannerConfig {
     bool same_clock = true;          ///< a loop is closed when a frame sees the place, now as later; false: a later one
                                      ///< when its delay is over, the one at hand at the goal
     bool restore = true;             ///< later loops can restore what this motion gives
-    bool steady_rate = true;         ///< surface to come from the mean rate of the last motions
+    bool steady_rate = true;         ///< surface to come as fast as the map grew during the last motions; false: at
+                                     ///< the rate of the best goal of the moment
     bool own_loops = true;           ///< the explorer goes on to close loops on its way as it did so far;
                                      ///< false: it closes none
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
-    /// A flight to an old place also shows new surface, more than the explorer's
-    /// gain says, so a second of it delays the exploration only by this much [s],
-    /// measured (all rules).
-    double look_share = 0.5;
+    /// A second of a flight to an old place delays the exploration by this much
+    /// [s] (all rules). The rule has none (1), for checks.
+    double look_share = 1.0;
     bool know_time = true;           ///< false: nobody tells the planner when the mission ends
     double loop_weight = 1.0;        ///< on lost surface; the rule has none (1), for checks
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
 
     // ---- baselines ----
     double interval = 45.0;          ///< TIMER [s]
-    double max_delay = 2.0;          ///< DETOUR [s], as `delay` below; one more motion costs `look_share * overhead` or more
+    double max_delay = 4.0;          ///< DETOUR [s], as `delay` below; one more motion costs at least `overhead`
     double max_deviation = 0.15;     ///< THRESHOLD [m]
     double trace_factor = 6.0;       ///< TRACE
     double priority = 0.5;           ///< PARETO: 0 = time, 1 = accuracy
@@ -319,6 +319,8 @@ public:
     const HelixAccuracyModel& accuracy() const { return accuracy_; }
     const HelixUsablePlannerConfig& config() const { return config_; }
     const HelixLoopSchedule& schedule() const { return schedule_; }
+    /// Per keyframe: 1 when it was taken in a motion with a look back (a glance or a revisit).
+    const std::vector<char>& lookedBack() const { return looked_; }
     double kappa() const { return kappa_gain_ > 0.0 ? kappa_surface_ / kappa_gain_ : 0.0; }
 
 private:
@@ -357,6 +359,8 @@ private:
     /// The time [s] by which a motion of the explorer leaves it behind one that
     /// always shows new surface at the best rate of now.
     double behind(double time, double surface) const;
+    /// New surface per second from which the exploration still to come starts.
+    double steadyRate() const;
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
@@ -443,8 +447,11 @@ private:
     double kappa_surface_ = 0.0;
     double kappa_gain_ = 0.0;
     int new_surface_ = 0;          ///< since the last settle()
+    double grown_ = 0.0;           ///< new surface of the last motions, with forgetting [units]
+    double grown_time_ = 0.0;      ///< and their time [s]
     HelixMotionGoal flown_;
     bool flown_open_ = false;      ///< flown_ is not settled yet
+    int flown_from_ = 0;           ///< keyframes there were when it started
     std::size_t loops_seen_ = 0;   ///< records of the back end settled so far
     int looked_back_ = 0;          ///< keyframes there were after the last revisit
     /// What a loop closure cost at a decision.
@@ -459,7 +466,9 @@ private:
     /// Odds that the back end closes no loops here at all, whatever the frames
     /// show. Every promise that fails raises them, a loop takes them back.
     double doubt_ = 1e-3;
-    std::vector<char> looked_;     ///< per keyframe: taken while the robot looked back
+    /// Per keyframe: taken in a motion with a look back. The explorer alone might have closed the
+    /// loops of a glance as well, but it cannot tell, so none of them counts for the time to come.
+    std::vector<char> looked_;
     std::vector<int> newest_;      ///< the keyframes that were the newest at a decision
     std::vector<Eigen::Matrix3d> first_;  ///< covariance of every keyframe in own_ when it was new
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
@@ -475,8 +484,6 @@ private:
     double head_deviation_ = 0.0;
     double surfels_ = 0.0;
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
-    double rate_sum_ = 0.0;        ///< the same over the last decisions, with forgetting
-    double rate_count_ = 0.0;
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
     HelixAccuracyModel own_;       ///< without the loops that this planner flew for

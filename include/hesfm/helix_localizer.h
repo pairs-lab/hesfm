@@ -45,6 +45,9 @@ struct HelixLocalizerConfig {
     double index_cell = 0.15;            ///< [m] cell of the nearest-surfel grid
     /// A loop with a submap inherits the errors of the poses inside it.
     bool submap_error = true;
+    /// Every surfel of a submap ties the keyframe to the view it comes from,
+    /// one factor per view (false: one factor to the centre of the submap).
+    bool per_view = true;
 
     // ---- factors ----
     bool sequential = true;
@@ -79,6 +82,8 @@ struct HelixLoopRecord {
     int to = 0;                     ///< newer keyframe
     double overlap = 0.0;
     double prior_xy = 0.0;          ///< [m] standard deviation of the prediction
+    std::size_t first_factor = 0;   ///< in the graph
+    std::size_t factors = 0;
     HelixRegistration registration;
 };
 

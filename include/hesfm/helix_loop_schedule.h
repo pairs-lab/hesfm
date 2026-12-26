@@ -124,7 +124,7 @@ private:
     void solve(const std::vector<Decision>& path, double behind, std::vector<Best>& value) const;
 
     double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
-    double rateAt(double left) const;
+    double paceAt(double left) const;  ///< rate of the exploration then, as a share of the one now
     Input input_;
     std::vector<std::vector<double>> loss_;  ///< [offer][i]: least loss with i steps left, just after this loop
 };

@@ -213,6 +213,11 @@ TEST(Registration, RecoversAKnownMotion) {
     const Eigen::Matrix3d cov = r.information.inverse();
     EXPECT_GE(cov(0, 0), 0.01 * 0.01 * 0.999);
     EXPECT_GE(cov(2, 2), 0.003 * 0.003 * 0.999);
+    // All pairs are with the one view, so it says the same alone.
+    ASSERT_EQ(r.views.size(), 1U);
+    EXPECT_EQ(r.views[0].pairs, r.inliers);
+    EXPECT_NEAR(r.views[0].measurement.distanceTo(r.measurement), 0.0, 1e-9);
+    EXPECT_NEAR((r.views[0].information - r.information).norm(), 0.0, 1e-6 * r.information.norm());
 }
 
 TEST(Registration, TheMeasurementDoesNotRepeatThePrior) {
@@ -533,6 +538,24 @@ TEST(Localizer, ALoopInheritsTheErrorsOfItsSubmap) {
     EXPECT_GT(mean[0], 10.0);
     EXPECT_LT(mean[1], 5.0);
     EXPECT_GT(mean[1], 0.5);
+}
+
+TEST(Localizer, EveryViewOfASubmapHoldsItsOwnSurfels) {
+    // Again a distorted submap. Loops to all of its views straighten it as
+    // well, a loop to its centre cannot.
+    HelixLocalizerConfig config;
+    config.sequential = false;
+    config.submap_keyframes = 3;
+    config.loop_min_path = 4.0;
+    double mean[2] = {0.0, 0.0};
+    for (const int on : {0, 1}) {
+        config.per_view = on != 0;
+        for (unsigned seed = 1; seed <= 20; ++seed) {
+            HelixLocalizerStats stats;
+            mean[on] += walkAround(config, seed, stats).first / 20.0;
+        }
+    }
+    EXPECT_LT(mean[1], 0.7 * mean[0]) << mean[0];
 }
 
 TEST(Localizer, SequentialRegistrationKeepsTheSubmapsSharp) {

@@ -191,7 +191,7 @@ private:
     /// The goals of the host as candidates_.
     void askHost(const PolicyInput& input);
     /// The goal of the host that the executor would fly: its first one that is not where the robot is.
-    int nextOfHost(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) const;
+    int nextOfHost(const PolicyInput& input) const;
     /// Pass on what became of the goals of the host.
     void tellHost(const CycleFeedback& feedback);
     /// Replace candidates_ by the ranking of the goal rule.

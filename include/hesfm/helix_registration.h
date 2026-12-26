@@ -175,7 +175,13 @@ struct HelixRegistration {
     double inlier_ratio = 0.0;
     double rms = 0.0;
     double contradiction = 0.0;        ///< share of surfels in the free space of the other side
-    std::vector<double> views;         ///< share of the pairs with each view of the target
+    /// What the pairs with one view of the target say alone.
+    struct View {
+        int pairs = 0;
+        HelixPlanarPose measurement;   ///< as above
+        Eigen::Matrix3d information = Eigen::Matrix3d::Zero();
+    };
+    std::vector<View> views;
     int iterations = 0;
 };
 

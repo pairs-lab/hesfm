@@ -333,6 +333,7 @@ bool parseLocalization(const std::string& text, LocalizationConfig& config, std:
         else if (key == "draw") config.draw = static_cast<uint64_t>(number);
         else if (key == "sequential") config.backend.sequential = number != 0.0;
         else if (key == "loops") config.backend.loops = number != 0.0;
+        else if (key == "per_view") config.backend.per_view = number != 0.0;
         else if (key == "covariance_scale") config.backend.registration.covariance_scale = number;
         else if (key == "max_contradiction") config.backend.registration.max_contradiction = number;
         else if (key == "time_step") config.time_step = number;

@@ -813,27 +813,17 @@ void HelixPolicy::askHost(const PolicyInput& input) {
     }
 }
 
-int HelixPolicy::nextOfHost(const PolicyInput& input, const hesfm::HelixOccupancy& occupancy) const {
-    // The executor refuses a goal where the robot already is, and one without a
-    // path, and flies the next one of the list.
+int HelixPolicy::nextOfHost(const PolicyInput& input) const {
+    // The executor refuses a goal where the robot already is and flies the next one of the list.
     const ExecutorConfig executor;
-    const Eigen::Vector2d from(input.pose.x, input.pose.y);
-    hesfm::HelixFreePaths paths;
-    paths.build(occupancy, from, input.pose.z, rule_->config().path_margin);
-    int apart = -1;
     for (std::size_t i = 0; i < host_goals_.size(); ++i) {
         const Goal& g = host_goals_[i];
-        const Eigen::Vector2d to(g.x, g.y);
-        if ((to - from).norm() < executor.min_move &&
-            std::fabs(wrapAngle(g.yaw - input.pose.yaw)) < executor.min_turn_deg * M_PI / 180.0) {
-            continue;
-        }
-        if (std::isfinite(paths.distance(to))) {
+        if (std::hypot(g.x - input.pose.x, g.y - input.pose.y) >= executor.min_move ||
+            std::fabs(wrapAngle(g.yaw - input.pose.yaw)) >= executor.min_turn_deg * M_PI / 180.0) {
             return static_cast<int>(i);
         }
-        apart = apart < 0 ? static_cast<int>(i) : apart;
     }
-    return std::max(apart, 0);
+    return 0;
 }
 
 void HelixPolicy::tellHost(const CycleFeedback& feedback) {
@@ -877,7 +867,7 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
         return g;
     };
     std::vector<HelixMotionGoal> explorer;
-    const int next = host_ != nullptr ? nextOfHost(input, occupancy) : -1;
+    const int next = host_ != nullptr ? nextOfHost(input) : -1;
     for (std::size_t i = 0; i < candidates_.size(); ++i) {
         if (host_ != nullptr && static_cast<int>(i) != next) {
             continue;

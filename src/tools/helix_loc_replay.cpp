@@ -595,7 +595,10 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
             continue;
         }
         const Eigen::Vector3d e = hesfm::helixFactorError(truthOf(f.from), truthOf(f.to), f.measurement);
-        const hesfm::HelixLoopRecord record = f.robust ? localizer.loops()[loop++] : hesfm::HelixLoopRecord();
+        while (f.robust && i >= localizer.loops()[loop].first_factor + localizer.loops()[loop].factors) {
+            ++loop;
+        }
+        const hesfm::HelixLoopRecord record = f.robust ? localizer.loops()[loop] : hesfm::HelixLoopRecord();
         if (factors != nullptr) {
             Eigen::Matrix3d info = f.information;
             info.diagonal() += Eigen::Vector3d(1e-6, 1e-6, 1e-6);
@@ -696,6 +699,7 @@ int main(int argc, char** argv) {
         else if (key == "--independent") config.registration.independent = std::atoi(value.c_str()) != 0;
         else if (key == "--normal-noise") config.registration.normal_noise = std::atof(value.c_str());
         else if (key == "--submap-error") config.submap_error = std::atoi(value.c_str()) != 0;
+        else if (key == "--per-view") config.per_view = std::atoi(value.c_str()) != 0;
         else if (key == "--covariance-scale") config.registration.covariance_scale = std::atof(value.c_str());
         else if (key == "--eps") {
             eps.clear();

@@ -333,6 +333,7 @@ int HelixUsablePlanner::addKeyframe(const HelixPlanarPose& pose, double z, doubl
 void HelixUsablePlanner::noteFlown(const HelixMotionGoal& goal) {
     flown_ = goal;
     flown_open_ = true;
+    flown_from_ = surface_.size();
 }
 
 bool HelixUsablePlanner::takeCovariance(const HelixLocalizer& backend) {
@@ -373,6 +374,8 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
     const std::size_t first = std::min(loops_seen_, loops.size());
     loops_seen_ = loops.size();
     if (flown_open_) {
+        grown_ = 0.8 * grown_ + new_surface_;
+        grown_time_ = 0.8 * grown_time_ + (surface_.size() - flown_from_) * config_.frame_period;
         // ---- surface per unit of gain ----
         // Explorer goals only: nobody counted the gain of a revisit.
         if (flown_.gain > 0.0 && flown_.source >= 0) {
@@ -779,6 +782,10 @@ Eigen::Matrix3d HelixUsablePlanner::drifted(const Eigen::Matrix3d& covariance, c
     return there;
 }
 
+double HelixUsablePlanner::steadyRate() const {
+    return config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : rate_;
+}
+
 double HelixUsablePlanner::behind(double time, double surface) const {
     return time - (rate_ > 0.0 ? surface / rate_ : 0.0);
 }
@@ -919,7 +926,7 @@ bool HelixUsablePlanner::nextOnTour(const HelixMotionGoal& goal, const std::vect
 HelixLoopSchedule HelixUsablePlanner::scheduleFrom(double yaw, const Eigen::Matrix3d& head) const {
     HelixLoopSchedule::Input in;
     in.time_left = time_left_;
-    in.rate = config_.steady_rate ? rate_sum_ / rate_count_ : rate_;
+    in.rate = steadyRate();
     in.decline = config_.decline;
     in.step = later_step_;
     ahead_.shares(yaw, head, head, table_, in.fresh, in.kept);
@@ -1401,10 +1408,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         best_gain_rate = std::max(best_gain_rate, g.gain / std::max(g.time, 1e-6));
     }
     rate_ = surfacePerGain() * best_gain_rate;
-    rate_sum_ = 0.8 * rate_sum_ + rate_;
-    rate_count_ = 0.8 * rate_count_ + 1.0;
     st.gain_rate = best_gain_rate;
-    st.rate = config_.steady_rate ? rate_sum_ / rate_count_ : rate_;
+    st.rate = steadyRate();
     for (HelixMotionGoal& g : goals) {
         g.surface = newSurface(g);
         g.delay = behind(g.time, g.surface);
@@ -1564,9 +1569,17 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             credit(g, followers, since, gain);
         }
         score(g);
-        return (config_.rule != HelixGoalRule::DETOUR || g.delay <= config_.max_delay) &&
-               (config_.rule != HelixGoalRule::PARETO || g.source >= 0 || nextOnTour(g, followers));
+        return config_.rule != HelixGoalRule::PARETO || g.source >= 0 || nextOnTour(g, followers);
     });
+    if (config_.rule == HelixGoalRule::DETOUR) {
+        // A detour is allowed for a loop that is worth it. A place has to bring
+        // half of what the best one does, as in noteOffer().
+        double worth = 0.0;
+        for (const HelixMotionGoal& g : kept) {
+            worth = std::max(worth, g.value_old);
+        }
+        filter([&](HelixMotionGoal& g) { return g.delay <= config_.max_delay && g.value_old >= 0.5 * worth; });
+    }
     for (const HelixMotionGoal& g : kept) {
         ++(g.source < 0 ? st.revisit_goals : st.glance_goals);
         st.trace_drop = std::max(st.trace_drop, g.trace_drop);

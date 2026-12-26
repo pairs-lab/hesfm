@@ -24,14 +24,13 @@ double HelixLoopSchedule::entry(const std::vector<double>& table, double x) cons
     return w < 1e-9 ? table[i] : (1.0 - w) * table[i] + w * table[i + 1];
 }
 
-double HelixLoopSchedule::rateAt(double left) const {
-    const double share = input_.time_left > 0.0 ? left / input_.time_left : 1.0;
-    return input_.rate * (1.0 - input_.decline + input_.decline * share);
+double HelixLoopSchedule::paceAt(double left) const {
+    return 1.0 - input_.decline + input_.decline * (input_.time_left > 0.0 ? left / input_.time_left : 1.0);
 }
 
 double HelixLoopSchedule::surfaceLeft(double left) const {
     const double r = std::max(left, 0.0);
-    return 0.5 * r * (rateAt(r) + rateAt(0.0));
+    return 0.5 * r * input_.rate * (paceAt(r) + paceAt(0.0));
 }
 
 double HelixLoopSchedule::delayLoss(double delay, double left, double behind) const {
@@ -100,7 +99,7 @@ double HelixLoopSchedule::withLoop(const Decision& at, std::size_t offer, double
         // The table is for an exploration that is not late, with a lower rate.
         // Compared at two thirds of the time: the mean, weighted with the time left.
         const double centre = 2.0 / 3.0 * then;
-        loss += entry(loss_[offer], then / input_.step) * rateAt(centre + loop + behind) / rateAt(centre);
+        loss += entry(loss_[offer], then / input_.step) * paceAt(centre + loop + behind) / paceAt(centre);
     }
     return loss;
 }

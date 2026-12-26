@@ -418,7 +418,13 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
     HelixPlanarPose x = start;
     Eigen::Matrix3d h = Eigen::Matrix3d::Zero();
     Eigen::Matrix3d h_noise = Eigen::Matrix3d::Zero();  // the part of h that noisy normals make up
-    std::vector<int> pairs;  // with each view of the target
+    struct ViewTerms {
+        Eigen::Matrix3d h = Eigen::Matrix3d::Zero();
+        Eigen::Matrix3d h_noise = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+        int pairs = 0;
+    };
+    std::vector<ViewTerms> views;  // the same for the pairs with each view of the target
     // One pass over the pairs at pose x: normal equations and inlier count.
     auto accumulate = [&](double r, Eigen::Vector3d& g, int& inliers, double& sum_sq) {
         h.setZero();
@@ -426,7 +432,7 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
         g.setZero();
         inliers = 0;
         sum_sq = 0.0;
-        pairs.clear();
+        views.clear();
         const double c = std::cos(x.yaw);
         const double s = std::sin(x.yaw);
         const float cf = static_cast<float>(c);
@@ -459,14 +465,18 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
             // The mean of two normals has a quarter of the summed variances.
             const Eigen::Vector3d k(-normal.y(), normal.x(),
                                     normal.y() * (q.y() - x.y) + normal.x() * (q.x() - x.x));
-            h_noise.selfadjointView<Eigen::Lower>().rankUpdate(
-                k, 0.25 * weight * (static_cast<double>(surfel->turn) * surfel->turn +
-                                    static_cast<double>(t->turn) * t->turn));
+            const double turn = 0.25 * weight * (static_cast<double>(surfel->turn) * surfel->turn +
+                                                 static_cast<double>(t->turn) * t->turn);
+            h_noise.selfadjointView<Eigen::Lower>().rankUpdate(k, turn);
             g += weight * residual * j;
             ++inliers;
             sum_sq += residual * residual;
-            pairs.resize(std::max(pairs.size(), static_cast<std::size_t>(t->view) + 1), 0);
-            ++pairs[static_cast<std::size_t>(t->view)];
+            views.resize(std::max(views.size(), static_cast<std::size_t>(t->view) + 1));
+            ViewTerms& view = views[static_cast<std::size_t>(t->view)];
+            view.h += weight * j * j.transpose();
+            view.h_noise += turn * k * k.transpose();
+            view.g += weight * residual * j;
+            ++view.pairs;
         }
         h = h.selfadjointView<Eigen::Lower>();
         h_noise = h_noise.selfadjointView<Eigen::Lower>();
@@ -502,21 +512,22 @@ HelixRegistration refine(const std::vector<const HelixSurfel*>& used, const Heli
         radius = std::max(radius * config.radius_decay, config.min_radius);
     }
     accumulate(config.min_radius, g, inliers, sum_sq);
-    out.measurement = x;
-    if (config.independent) {
-        // At x the pull of the prior balances the pull of the surfaces. One
-        // step on the surfaces alone gives their own optimum (exact for linear
-        // residuals); directions they do not see at all stay.
-        Eigen::Matrix3d a = h / config.covariance_scale;
+    // At x the pull of the prior balances the pull of the surfaces, and of all
+    // views. One step on some surfaces alone gives their own optimum (exact for
+    // linear residuals); directions they do not see at all stay.
+    const auto alone = [&](const Eigen::Matrix3d& of, const Eigen::Vector3d& pull) {
+        Eigen::Matrix3d a = of / config.covariance_scale;
         a.diagonal() += Eigen::Vector3d(1.0, 1.0, 8.0);
-        const Eigen::Vector3d d = a.ldlt().solve(-g / config.covariance_scale);
-        if (d.allFinite()) {
-            out.measurement = HelixPlanarPose(x.x + d.x(), x.y + d.y(), helixWrapAngle(x.yaw + d.z()));
-        }
-    }
-
-    for (const int p : pairs) {
-        out.views.push_back(static_cast<double>(p) / inliers);
+        const Eigen::Vector3d d = a.ldlt().solve(-pull / config.covariance_scale);
+        return d.allFinite() ? HelixPlanarPose(x.x + d.x(), x.y + d.y(), helixWrapAngle(x.yaw + d.z())) : x;
+    };
+    out.measurement = config.independent ? alone(h, g) : x;
+    for (const ViewTerms& v : views) {
+        HelixRegistration::View view;
+        view.pairs = v.pairs;
+        view.measurement = alone(v.h, v.g);
+        view.information = helixRegistrationInformation(withoutNoise(v.h, config.normal_noise * v.h_noise), config);
+        out.views.push_back(view);
     }
 
     // The common part of the two views.

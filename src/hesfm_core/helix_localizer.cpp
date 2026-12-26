@@ -172,8 +172,8 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
         Eigen::Matrix3d inside = Eigen::Matrix3d::Zero();
         for (std::size_t i = 0; i < r.views.size(); ++i) {
             Eigen::Matrix3d c;
-            if (r.views[i] > 0.0 && graph_.relativeCovariance(from, members[i], c)) {
-                inside += r.views[i] * c;
+            if (r.views[i].pairs > 0 && graph_.relativeCovariance(from, members[i], c)) {
+                inside += static_cast<double>(r.views[i].pairs) / r.inliers * c;
             }
         }
         information = helixAddCovariance(information, inside);
@@ -189,13 +189,36 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
         stats_.rejected_gate += loop ? 1 : 0;
         return false;
     }
-    HelixPoseFactor f;
-    f.from = from;
-    f.to = to;
-    f.measurement = r.measurement;
-    f.information = information;
-    f.robust = loop;
-    graph_.addFactor(f);
+    const std::size_t before = graph_.factors().size();
+    const auto add = [&](int at, const HelixPlanarPose& measurement, const Eigen::Matrix3d& known) {
+        HelixPoseFactor f;
+        f.from = at;
+        f.to = to;
+        f.measurement = measurement;
+        f.information = known;
+        f.robust = loop;
+        graph_.addFactor(f);
+    };
+    if (config_.per_view) {
+        int most = 0;
+        for (const HelixRegistration::View& v : r.views) {
+            most = std::max(most, v.pairs);
+        }
+        for (std::size_t i = 0; i < r.views.size(); ++i) {
+            // A view with next to no pairs says nothing.
+            const HelixRegistration::View& v = r.views[i];
+            if (v.pairs < std::min(25, most)) {
+                continue;
+            }
+            const HelixPlanarPose at = graph_.pose(from).between(graph_.pose(members[i]));
+            Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+            turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(at.yaw).toRotationMatrix();
+            const Eigen::Matrix3d known = turn.transpose() * v.information * turn;
+            add(members[i], at.between(v.measurement), 0.5 * (known + known.transpose()));
+        }
+    } else {
+        add(from, r.measurement, information);
+    }
     if (loop) {
         ++stats_.loops_added;
         HelixLoopRecord record;
@@ -203,6 +226,8 @@ bool HelixLocalizer::tryFactor(int from, int to, int low, int high, bool loop, d
         record.to = to;
         record.overlap = overlap;
         record.prior_xy = std::sqrt(std::max(prior(0, 0), prior(1, 1)));
+        record.first_factor = before;
+        record.factors = graph_.factors().size() - before;
         record.registration = r;
         record.registration.information = information;
         loops_.push_back(record);
