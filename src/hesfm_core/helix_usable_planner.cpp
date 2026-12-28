@@ -558,7 +558,7 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
                                     moved(head / some, from, goal.pose, goal.last_step));
     const double sure = sureOf(goal.pose, goal.head);
     const double sure_loops = sureOf(goal.pose, goal.head_loops);
-    goal.missed = config_.new_surface ? std::max(sure_loops * recent_ - recent / some, 0.0) : 0.0;
+    goal.recent = recent / some;
     goal.sure = sure + goal.success * (sure_loops - sure);
     goal.value_new = newSurface(goal) * goal.sure;
 }
@@ -598,7 +598,7 @@ double HelixUsablePlanner::lasts(double time) const {
 }
 
 double HelixUsablePlanner::waitingCost(const HelixMotionGoal& goal) const {
-    return goal.success * (goal.owed + lasts(time_left_) * goal.missed);
+    return goal.success * (goal.owed + lasts(time_left_) * lost_);
 }
 
 void HelixUsablePlanner::weigh(HelixMotionGoal& goal) const {
@@ -981,7 +981,7 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     goal.delay = goal.source < 0 ? config_.look_share * goal.time : delayOf(goal.time, goal.surface);
     goal.loops = 0;
     goal.success = 1.0;
-    goal.value_old = goal.owed = goal.missed = goal.price = 0.0;
+    goal.value_old = goal.owed = goal.recent = goal.price = 0.0;
     goal.usable_loops = usable_now_;
     goal.trace_drop = goal.log_det_drop = 0.0;
     if (!loops.empty()) {
@@ -1374,6 +1374,14 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         }
         kept.resize(in);
     };
+    /// Surface since the last look back that not even the best look at hand brings back is lost for good.
+    const auto giveUp = [&]() {
+        double most = 0.0;
+        for (const HelixMotionGoal& g : kept) {
+            most = std::max(most, g.recent);
+        }
+        lost_ = config_.new_surface && !kept.empty() ? std::max(recent_ - most, 0.0) : 0.0;
+    };
     /// First the motions that no other one beats in delay, in what they bring
     /// back and in what waiting for them has cost, then those that one beats, ...
     const auto shortlist = [&](int size) {
@@ -1404,6 +1412,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         }
         return true;
     });
+    giveUp();
     shortlist(config_.judged);
     filter([&](HelixMotionGoal& g) {
         promise(g, false);
@@ -1430,6 +1439,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
 
     // ---- when ----
     t0 = Clock::now();
+    giveUp();
+    st.lost = lost_;
     if (judged && !config_.greedy) {
         for (HelixMotionGoal& g : kept) {
             weigh(g);

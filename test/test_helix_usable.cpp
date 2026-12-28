@@ -889,10 +889,12 @@ TEST_F(CorridorFlight, ATransitOfAnotherExplorerIsNoReasonToLookBack) {
 }
 
 TEST_F(CorridorFlight, TheToleranceDecidesBetweenExploringAndRevisiting) {
-    const auto choose = [&](HelixGoalRule rule, double tolerance, HelixUsablePlannerStats& stats, double time_left) {
+    const auto choose = [&](HelixGoalRule rule, double tolerance, HelixUsablePlannerStats& stats, double time_left,
+                            bool new_surface = true) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
         config.tolerance = tolerance;
+        config.new_surface = new_surface;
         HelixUsablePlanner planner = start(config);
         const std::vector<HelixMotionGoal> ranked =
             planner.rank(backend, map, poses.back(), z, {ahead}, views, &stats, time_left);
@@ -915,12 +917,16 @@ TEST_F(CorridorFlight, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_EQ(c.source, 0);
     EXPECT_LT(tight.usable_share, 0.8);
     EXPECT_GT(loose.usable_share, 0.99);
-    // With 4 s left nothing far can be reached, and with 300 s left the delay
-    // costs more than waiting has so far.
-    HelixUsablePlannerStats soon, early;
+    // With 4 s left nothing far can be reached. With 300 s left the delay costs
+    // more than the old surface has so far, but the new surface that no look
+    // brings back any more is lost for all this time.
+    HelixUsablePlannerStats soon, early, lost;
     EXPECT_GT(choose(HelixGoalRule::USABLE, 0.1, soon, 4.0).pose.x, 15.0);
-    EXPECT_EQ(choose(HelixGoalRule::USABLE, 0.1, early, 300.0).source, 0);
+    EXPECT_EQ(choose(HelixGoalRule::USABLE, 0.1, early, 300.0, false).source, 0);
     EXPECT_LT(early.loop_owed, early.loop_price);
+    EXPECT_LT(choose(HelixGoalRule::USABLE, 0.1, lost, 300.0).source, 0);
+    EXPECT_GT(lost.loop_owed, lost.loop_price);
+    EXPECT_GT(lost.lost, 0.0);
 }
 
 TEST_F(CorridorFlight, ATurnCostsCertainty) {
@@ -1774,7 +1780,7 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
     // The robot flies on and closes no loop. Every keyframe has an account, how
     // long ago it was taken and how much of this time it was usable. What a look
     // back would pay adds up until it has reached the price, then it is due. New
-    // surface that it cannot save any more counts for the time to come.
+    // surface that no look brings back any more counts for the time to come.
     HelixUsablePlannerConfig config = base;
     config.glance = false;
     config.judged = 100000;
@@ -1816,6 +1822,16 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
             held[i] = std::max(held[i], age[i] * now);
             before[i] = now;
         }
+        double recent = 0.0, saved_most = 0.0;
+        for (int k = since; k < model.size(); ++k) {
+            recent += planner.surface().weight(k);
+        }
+        for (const HelixMotionGoal& g : ranked) {
+            saved_most = g.source < 0 && g.loops > 0 ? std::max(saved_most, g.recent) : saved_most;
+        }
+        const double lost = std::max(recent - saved_most, 0.0);
+        EXPECT_NEAR(st.lost, lost, 1e-6 * (1.0 + recent));
+        final_ones += lost > 1.0 ? 1 : 0;
         double most = 0.0, best = -1e9, own = 0.0;
         bool due = false;
         for (const HelixMotionGoal& g : ranked) {
@@ -1827,7 +1843,7 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
             const double price = st.usable_share * std::min(g.delay, left) * 0.5 * st.rate * left;
             EXPECT_NEAR(g.price, price, 1e-6 * price);
             const auto lasts = [&](double time) { return std::max(-std::expm1(-st.wear * time) / st.wear, 0.0); };
-            const bool now = g.success * (g.owed + lasts(left) * g.missed) >= price;
+            const bool now = g.success * (g.owed + lasts(left) * lost) >= price;
             due = due || now;
             best = now ? std::max(best, g.score) : best;
             most = g.pose.x < 5.0 ? std::max(most, g.owed) : most;
@@ -1835,7 +1851,7 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
                 continue;  // the planner does not go through all sets
             }
             // The average over the sets of its loops.
-            double owed = 0.0, back = 0.0, some = 0.0, saved = 0.0, recent = 0.0;
+            double owed = 0.0, back = 0.0, some = 0.0, saved = 0.0;
             for (unsigned set = 1; set < 1U << g.promised.size(); ++set) {
                 double chance = 1.0;
                 std::vector<HelixPredictedLoop> closed;
@@ -1857,16 +1873,12 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
                     saved += k >= since ? chance * w * p : 0.0;
                 }
             }
-            for (int k = since; k < model.size(); ++k) {
-                recent += planner.surface().weight(k);
-            }
             const auto sure = [&](const Eigen::Matrix3d& head) {  // of new surface half the camera range ahead
                 const Eigen::Vector2d ahead_of(g.pose.x + 0.5 * config.surface.range * std::cos(g.pose.yaw),
                                                g.pose.y + 0.5 * config.surface.range * std::sin(g.pose.yaw));
                 return table(helixPointCovariance(g.pose, head, ahead_of));
             };
-            EXPECT_NEAR(g.missed, std::max(recent * sure(g.head_loops) - saved / some, 0.0), 1e-6 * (1.0 + recent));
-            final_ones += g.missed > 1.0 ? 1 : 0;
+            EXPECT_NEAR(g.recent, saved / some, 1e-6 * (1.0 + recent));
             several += g.promised.size() > 1 ? 1 : 0;
             EXPECT_NEAR(g.owed, owed / some, 1e-6 * (1.0 + owed));
             const double more = recent * (sure(g.head_loops) - sure(g.head));
@@ -1880,9 +1892,9 @@ TEST_F(CorridorFlight, ALookIsDueWhenWaitingHasCostAsMuch) {
         fly(poses[k], seen[k], 0.045);
     }
     rank(0);
-    planner.noteFlown(ahead);  // which shows little, so a delay costs little
+    planner.noteFlown(ahead);  // which shows a little, so a delay has a price
     HelixSurfelList little;
-    addWall(poses[13], Eigen::Vector2d(poses[13].x + 2.8, -0.8), Eigen::Vector2d(poses[13].x + 3.0, -0.8), little);
+    addWall(poses[13], Eigen::Vector2d(poses[13].x + 2.8, -0.8), Eigen::Vector2d(poses[13].x + 3.9, -0.8), little);
     fly(poses[13], little, 0.045);
     // It waits where it is, so nothing changes but the time.
     double paid = rank(1).first;

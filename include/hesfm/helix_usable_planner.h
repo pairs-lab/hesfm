@@ -22,9 +22,10 @@
  * far. The surface that the look brings back could have been usable earlier,
  *     sum over the keyframes of surface x (p x age - time it was usable),
  * with the probability p to be usable after its loops. Some of the surface that
- * was seen since the last look stays out of tolerance even then, although an
- * earlier look would have saved it. This is lost for the time to come,
- *     surface it can no longer save x time for which the effect of a look lasts.
+ * was seen since the last look stays out of tolerance even after the best look at
+ * hand, because a loop does not make every pose on the way to it certain again.
+ * This is lost for the time to come,
+ *     surface that no look brings back x time for which a look has an effect.
  * The sum of both is W. The delay D of the look takes D seconds from all surface
  * that is still to come, as far as this will be usable,
  *     C = D x surface still to come x usable share of the map.
@@ -173,8 +174,9 @@ struct HelixUsablePlannerConfig {
     bool wears_off = true;           ///< what a look back does to the map is undone by later loops, at the rate of the
                                      ///< mission so far; false: it lasts until the end
     double wear_start = 100.0;       ///< [s] for which the start value of this rate counts, three times per mission
-    bool new_surface = true;         ///< a better pose keeps new surface usable: what this look can no longer save has been
-                                     ///< a cost of waiting, and as much as that will be saved after it is its worth
+    bool new_surface = true;         ///< a better pose keeps new surface usable: what no look can save any more of the
+                                     ///< surface since the last one is a cost of waiting, and that as much new surface will
+                                     ///< be seen with the better pose is a part of the worth of a look
     bool usable_only = true;         ///< a delay costs the surface still to come that will be usable, as much of it as of
                                      ///< the map so far; false: all of it
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
@@ -219,7 +221,7 @@ struct HelixMotionGoal {
     double delay = 0.0;      ///< [s] by which it delays the exploration
     double owed = 0.0;       ///< what waiting for its loops has cost: the old surface that they bring back x the time
                              ///< that this has been out of tolerance [units s]
-    double missed = 0.0;     ///< surface since the last look back that they do not bring back, but an earlier look would [units]
+    double recent = 0.0;     ///< surface since the last look back that is usable after them [units]
     double price = 0.0;      ///< what its delay costs [units s]
     double score = 0.0;    ///< of the rule
     double sure = 1.0;     ///< probability that new surface seen at the end is usable
@@ -249,6 +251,7 @@ struct HelixUsablePlannerStats {
     double kappa = 0.0;           ///< [units of surface per unit of gain]
     double gain_rate = 0.0;       ///< best gain per second of the explorer's goals
     double trace_drop = 0.0;      ///< largest of the revisit goals
+    double lost = 0.0;            ///< surface since the last look back that no look at hand brings back [units]
     double loop_owed = 0.0;       ///< what waiting has cost for the look back that is next to its price, times its success [units s]
     double loop_price = 0.0;      ///< and this price [units s]
     double success = 1.0;         ///< motions that closed a loop so far / promised (sum of their success)
@@ -491,6 +494,7 @@ private:
     double best_behind_ = 0.0;     ///< behind() of its best goal [s], 0 unless rate_ is another one
     double time_left_ = 0.0;
     double recent_ = 0.0;          ///< surface since the last look back that closed a loop [units]
+    double lost_ = 0.0;            ///< and what no look at hand brings back of it [units]
     double wear_ = 0.0;            ///< wearRate()
     std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion
 };
