@@ -12,7 +12,7 @@ A map also fills cells above and below the ground. A figure therefore asks the m
 that a sensor has measured, which is also where the maps are scored.
 
 Folders: network outputs under $RUNS (~/hesfm_runs/paper), maps as hesfm_benchmark --dump-map writes them
-in $MAPS/<method>_<sequence>/map_final.csv (~/hesfm_runs/figures/maps), datasets in $DATA (~/hesfm_dataset).
+in $MAPS/<method>_<sequence>/map_final.csv (~/hesfm_runs/final/maps), datasets in $DATA (~/hesfm_dataset).
 """
 import glob
 import heapq
@@ -28,7 +28,7 @@ from frame_format import read_frame                                             
 from render_map import CLASS_RGB, DISPLAY_NAMES, LEGEND_CLASSES                          # noqa: E402
 
 RUNS = os.path.expanduser(os.environ.get("RUNS", "~/hesfm_runs/paper"))
-MAPS = os.path.expanduser(os.environ.get("MAPS", "~/hesfm_runs/figures/maps"))
+MAPS = os.path.expanduser(os.environ.get("MAPS", "~/hesfm_runs/final/maps"))
 DATA = os.path.expanduser(os.environ.get("DATA", "~/hesfm_dataset"))
 CACHE = os.path.join(os.path.dirname(MAPS), "surface")
 TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI", "s_bki_tuned": "S-BKI (tuned)", "ebs": "EBS", "ebs_tuned": "EBS (tuned)", "hesfm": "HESFM"}
