@@ -632,6 +632,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "steady_rate") config.steady_rate = number != 0.0;
         else if (key == "own_loops") config.own_loops = number != 0.0;
         else if (key == "whole_map") config.whole_map = number != 0.0;
+        else if (key == "fit_passes") config.fit_passes = static_cast<int>(number);
         else if (key == "schedule") config.schedule = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
@@ -640,6 +641,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "offer_stay") config.offer_stay = number;
         else if (key == "offer_rise") config.offer_rise = number != 0.0;
         else if (key == "offer_effect") config.offer_effect = number != 0.0;
+        else if (key == "gaps") config.gaps = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -1037,6 +1039,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"loop_since\": " << fixed(s.loop_since, 1)
           << ", \"loop_offer\": " << fixed(s.loop_offer, 2)
           << ", \"loop_more\": " << fixed(s.loop_more, 2)
+          << ", \"gaps\": " << fixed(s.gaps, 1)
           << ", \"loop_limit\": " << fixed(s.loop_limit, 2)
           << ", \"loop_time\": " << fixed(s.loop_time, 2)
           << ", \"loop_share\": " << fixed(s.loop_share, 4)
@@ -1161,6 +1164,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"offers\": " << (r.offers ? "true" : "false")
           << ", \"offer_rise\": " << (r.offer_rise ? "true" : "false")
           << ", \"offer_effect\": " << (r.offer_effect ? "true" : "false")
+          << ", \"gaps\": " << (r.gaps ? "true" : "false")
           << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
@@ -1168,7 +1172,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"side_view\": " << (r.side_view ? "true" : "false")
           << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")
           << ", \"glances\": " << glances_
-          << ", \"whole_map\": " << (r.whole_map ? "true" : "false")
+          << ", \"whole_map\": " << (r.whole_map ? "true" : "false") << ", \"fit_passes\": " << r.fit_passes
           << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
           << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";

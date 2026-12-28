@@ -123,6 +123,9 @@ struct HelixUsablePlannerConfig {
     /// Errors count from the best place of the map as a whole (all rules);
     /// false: from the first pose, which is as arbitrary as any other.
     bool whole_map = true;
+    /// Passes of this fit at most, each holds on to what the last one expects to be usable. It ends when no more
+    /// surface becomes usable.
+    int fit_passes = 40;
 
     // ---- the vehicle ----
     double overhead = 2.12;          ///< [s] per motion
@@ -168,6 +171,8 @@ struct HelixUsablePlannerConfig {
     bool restore = true;             ///< later loops can restore what this motion gives
     bool steady_rate = true;         ///< surface to come as fast as the map grew during the last motions; false: at
                                      ///< the rate of the best goal of the moment
+    bool gaps = true;                ///< a look back shows gaps of the known map that no goal announces, as much per
+                                     ///< second as the looks so far; false: only what the explorer counts
     bool own_loops = true;           ///< loops that the explorer closes on its way hold the surface between two
                                      ///< later loops together; false: nothing but the drift is between them
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
@@ -209,6 +214,8 @@ struct HelixMotionGoal {
     double time_next = 0.0;  ///< [s]
     double value_next = 0.0; ///< its expected usable new surface [units]
     double surface = 0.0;    ///< new surface it shows, with its follower [units]
+    double shown = -1.0;     ///< of this on the frames of a revisit alone, as the explorer counts it [units];
+                             ///< known for the first motion of the list, negative: not counted
     double delay = 0.0;      ///< [s] by which it delays the exploration
     double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
     double score = 0.0;    ///< of the rule
@@ -252,6 +259,7 @@ struct HelixUsablePlannerStats {
     double came_old = 0.0;        ///< what the last motion brought back of the surface before it [units]
     double gain_all = 0.0;        ///< gain of all goals of the explorer together
     double rate = 0.0;            ///< new surface per second that the schedule starts from [units/s]
+    double gaps = 0.0;            ///< new surface per second of a look back that no goal announces [units/s]
     double step_share = 1.0;      ///< variance of a step after the matches / of its odometry
     bool due = false;             ///< the rule wants to look back, if there is a loop to be had
     double ms_covariance = 0.0;
@@ -366,6 +374,8 @@ private:
     double delayOf(double time, double surface) const { return behind(time, surface) - best_behind_; }
     /// New surface per second from which the exploration still to come starts.
     double steadyRate() const;
+    /// New surface per second that looks back show beyond what the explorer counts on them [units/s].
+    double gapsRate() const;
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
@@ -490,6 +500,8 @@ private:
     int new_surface_ = 0;          ///< since the last settle()
     double grown_ = 0.0;           ///< new surface of the last motions, with forgetting [units]
     double grown_time_ = 0.0;      ///< and their time [s]
+    double gaps_seen_ = 0.0;       ///< new surface of the last looks back that nobody counted, with forgetting [units]
+    double gaps_time_ = 0.0;       ///< and their time [s]
     HelixMotionGoal flown_;
     bool flown_open_ = false;      ///< flown_ is not settled yet
     int flown_from_ = 0;           ///< keyframes there were when it started

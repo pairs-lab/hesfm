@@ -228,6 +228,9 @@ public:
     /// same before and after a rigid displacement, so relative covariances and
     /// predict() stay exact.
     void place(const std::vector<Eigen::Matrix3d>& placement);
+    /// The marginal covariances that place() would leave, one per keyframe. The
+    /// last place counts alone, whatever the model was placed by before.
+    std::vector<Eigen::Matrix3d> placed(const std::vector<Eigen::Matrix3d>& placement) const;
 
     int size() const { return static_cast<int>(poses_.size()); }
     bool empty() const { return poses_.empty(); }
@@ -278,6 +281,9 @@ public:
                  const std::vector<HelixPredictedLoop>& loops, Prediction& out) const;
 
 private:
+    /// Displacement of the whole map that fits pose errors best, as a function of these (3 x 3n), false: none.
+    bool fitOf(const std::vector<Eigen::Matrix3d>& placement, Eigen::Matrix<double, 3, Eigen::Dynamic>& fit) const;
+
     std::vector<HelixPlanarPose> poses_;
     Eigen::MatrixXd covariance_;
     double gate_xy_ = 1e9;

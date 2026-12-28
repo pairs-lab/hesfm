@@ -452,6 +452,13 @@ TEST(AccuracyModel, PredictionEqualsTheGraphAfterTheLoopsExist) {
     twice.place(hold);
     EXPECT_LT((twice.marginal(25) - whole.marginal(25)).norm(), 1e-9);
     EXPECT_GT(whole.marginal(0).trace(), 1e-4);
+    // Its marginals can be had without the change, whatever was fitted before.
+    for (const std::vector<Eigen::Matrix3d>& marginals : {model.placed(hold), twice.placed(hold)}) {
+        ASSERT_EQ(marginals.size(), 26u);
+        for (int k = 0; k < 26; ++k) {
+            EXPECT_LT((marginals[static_cast<std::size_t>(k)] - whole.marginal(k)).norm(), 1e-9);
+        }
+    }
 
     // Outside the gate nothing changes.
     model.setGate(1e-4, 1e-4);
@@ -1911,6 +1918,101 @@ TEST_F(CorridorFlight, NewSurfaceShortensTheDelay) {
     }
 }
 
+TEST_F(CorridorFlight, TheMapHoldsOnToItsLargestConsistentPart) {
+    // One bad step between two parts of the flight that are accurate in themselves.
+    HelixLocalizer back_end(rules);
+    double larger = 0.0, all = 0.0;
+    HelixUsablePlanner planner = start(base);
+    for (std::size_t k = 0; k < poses.size(); ++k) {
+        const double q = k == 13 ? 0.1 : 1e-6;
+        back_end.addKeyframe(k == 0 ? poses[0] : poses[k - 1].between(poses[k]), Eigen::Vector3d(q, q, 1e-9).asDiagonal(),
+                             static_cast<double>(k), seen[k], poses[k]);
+        larger += k < 13 ? planner.surface().weight(static_cast<int>(k)) : 0.0;
+        all += planner.surface().weight(static_cast<int>(k));
+    }
+    ASSERT_GT(larger, 0.55 * all);
+    ASSERT_LT(larger, 0.8 * all);
+    std::vector<double> share;
+    for (const int passes : {0, 1, 2, 4, 40}) {
+        HelixUsablePlannerConfig config = base;
+        config.fit_passes = passes;
+        HelixUsablePlannerStats st;
+        planner = start(config);
+        planner.rank(back_end, map, poses.back(), z, {ahead}, views, &st);
+        share.push_back(st.usable_share);
+    }
+    for (std::size_t i = 1; i < share.size(); ++i) {
+        EXPECT_GE(share[i], share[i - 1] - 1e-3);
+    }
+    EXPECT_LT(share.front(), 0.8 * larger / all);  // the best place for all of it suits neither part
+    EXPECT_GT(share.back(), 0.98 * larger / all);
+}
+
+TEST_F(CorridorFlight, ALookShowsGapsThatNobodyAnnounced) {
+    // The explorer counts little on the way back, and more comes than it said.
+    const auto gain = [](const std::vector<HelixPlanarPose>& frames) { return 0.001 * static_cast<double>(frames.size()); };
+    HelixUsablePlannerConfig config = base;
+    config.glance = false;
+    HelixUsablePlannerConfig without = config, trace = config;
+    without.gaps = false;
+    trace.rule = HelixGoalRule::TRACE;
+    HelixUsablePlannerStats st;
+    std::vector<HelixMotionGoal> lists[3];
+    HelixMotionGoal look;
+    double gaps = 0.0, rate = 0.0;
+    int which = 0;
+    for (const HelixUsablePlannerConfig& c : {config, without, trace}) {
+        HelixUsablePlanner planner = start(c);
+        HelixLocalizer back_end(rules);
+        fly(back_end);
+        double path = 20.0, seen_so_far = 0.0, time = 0.0;
+        const double per_gain = static_cast<double>(planner.surface().units()) / planner.surface().size();
+        const std::vector<HelixMotionGoal> first = planner.rank(back_end, map, poses.back(), z, {}, views, &st, 200.0, 0.0, gain);
+        if (which == 0) {
+            ASSERT_FALSE(first.empty());
+            look = first.front();
+            ASSERT_LT(look.source, 0);
+            EXPECT_NEAR(look.shown, per_gain * gain(look.frames), 1e-9);
+            EXPECT_GT(look.shown, 0.0);
+        }
+        EXPECT_EQ(st.gaps, 0.0);  // nobody knows before the first one
+        for (const int frames : {2, 3}) {
+            planner.noteFlown(look);
+            const int before = planner.surface().units();
+            for (int f = 0; f < frames; ++f) {
+                const HelixPlanarPose pose(22.0, 0.1 * ++path - 2.1, M_PI / 2.0);
+                HelixSurfelList surfels;
+                addWall(pose, Eigen::Vector2d(6.0 + path, 0.8), Eigen::Vector2d(7.0 + path, 0.8), surfels);
+                planner.addKeyframe(pose, z, path, surfels);
+                back_end.addKeyframe(HelixPlanarPose(0.0, 0.1, 0.0), Eigen::Vector3d(2e-4, 2e-4, 1e-6).asDiagonal(), path, surfels, pose);
+            }
+            const double more = planner.surface().units() - before - look.shown;
+            EXPECT_GT(more, 0.0);
+            seen_so_far = 0.8 * seen_so_far + more;
+            time = 0.8 * time + frames;
+            lists[which] = planner.rank(back_end, map, planner.surface().pose(planner.surface().size() - 1), z, {ahead}, views, &st, 200.0, 0.0, gain);
+            EXPECT_NEAR(st.gaps, c.gaps && c.rule == HelixGoalRule::USABLE ? seen_so_far / time : 0.0, 1e-9 * seen_so_far);
+        }
+        gaps = std::max(gaps, st.gaps);
+        rate = per_gain * st.gain_rate;
+        ++which;
+    }
+    // Every look costs less by the time in which the explorer sees as much.
+    int looks = 0;
+    for (const HelixMotionGoal& g : lists[0]) {
+        const auto plain = std::find_if(lists[1].begin(), lists[1].end(), [&](const HelixMotionGoal& o) {
+            return o.source == g.source && o.pose.x == g.pose.x && o.pose.yaw == g.pose.yaw;
+        });
+        if (plain == lists[1].end()) {
+            continue;  // on one of the two lists only
+        }
+        EXPECT_NEAR(g.delay, plain->delay - (g.source < 0 ? gaps * g.time / rate : 0.0), 1e-6);
+        EXPECT_NEAR(g.surface, plain->surface + (g.source < 0 ? gaps * g.time : 0.0), 1e-6 * g.surface);
+        looks += g.source < 0 ? 1 : 0;
+    }
+    EXPECT_GT(looks, 5);
+}
+
 TEST_F(CorridorFlight, AGlanceIsCheaperThanAStop) {
     // On the way to a goal the camera turns to the end wall, which only the
     // first keyframe saw: cheaper than a stop, as good as one from there. The
@@ -2345,14 +2447,15 @@ TEST_F(CorridorFlight, AnOldPlaceCostsMoreThanAYoungOne) {
     EXPECT_NEAR(in.step, 4.0, 1e-9);
     ASSERT_EQ(in.offers.size(), 8U);
     double before = 0.0;
-    for (std::size_t i = 0; i < 21; ++i) {
-        // The mission is 20 s old. Beyond half of that the price grows on in proportion.
+    for (std::size_t i = 0; i < 26; ++i) {
+        // The mission is 20 s old. Beyond half of that the price grows on in proportion,
+        // up to 100 s, the age of its start when it ends.
         const double after = 4.0 * static_cast<double>(i);
         double price = priceOf(planner, ranked, std::min(after, 10.0)) * std::max(after / 10.0, 1.0);
         price = before = std::max(price, before);
         double chance = 0.0;
         for (const HelixLoopSchedule::Offer& o : in.offers) {
-            ASSERT_EQ(o.price.size(), 21U);
+            ASSERT_EQ(o.price.size(), 26U);
             EXPECT_NEAR(o.price[i], price, 1e-9 * price) << after;
             chance += o.chance;
         }
@@ -2393,6 +2496,33 @@ TEST_F(CorridorFlight, AnOldPlaceCostsMoreThanAYoungOne) {
             }
         }
         EXPECT_EQ(later.front().price.front() == later.front().price.back(), !c.rise);
+    }
+}
+
+TEST_F(CorridorFlight, NothingToLookBackAtIsNoPrice) {
+    // The first decision comes before there is an old place, and later loops
+    // cost what the second one says.
+    std::vector<HelixLoopSchedule::Offer> offers[2];
+    for (const bool early : {false, true}) {
+        HelixUsablePlanner planner(base);
+        HelixLocalizer young(rules);
+        for (std::size_t k = 0; k < poses.size(); ++k) {
+            if (early && k == 3) {
+                planner.rank(young, map, poses[2], z, {ahead}, views, nullptr, 97.0);
+                EXPECT_TRUE(planner.schedule().input().offers.empty());
+            }
+            planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
+            young.addKeyframe(k == 0 ? poses[0] : poses[k - 1].between(poses[k]), Eigen::Vector3d(2e-3, 2e-3, 1e-5).asDiagonal(),
+                              static_cast<double>(k), seen[k], poses[k]);
+        }
+        planner.rank(backend, map, poses.back(), z, {ahead}, views, nullptr, 80.0);
+        offers[early ? 1 : 0] = planner.schedule().input().offers;
+    }
+    ASSERT_EQ(offers[0].size(), 8U);
+    ASSERT_EQ(offers[1].size(), 8U);
+    for (std::size_t k = 0; k < 8; ++k) {
+        EXPECT_TRUE(std::isfinite(offers[0][k].price[2]));
+        EXPECT_EQ(offers[0][k].price, offers[1][k].price) << k;
     }
 }
 

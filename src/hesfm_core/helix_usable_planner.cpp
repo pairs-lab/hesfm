@@ -349,20 +349,31 @@ void HelixUsablePlanner::placeWhole(HelixAccuracyModel& model) const {
         return;
     }
     // First the place that fits all of the surface, then the one that fits
-    // what is expected to be usable there.
+    // what is expected to be usable there, until no more becomes usable. So
+    // the map holds on to its largest consistent part when another one drifts.
     std::vector<Eigen::Matrix3d> all;
     for (int k = 0; k < surface_.size(); ++k) {
         all.push_back(surface_.placement(k));
     }
-    model.place(all);
-    for (int pass = 0; pass < 2; ++pass) {
-        std::vector<Eigen::Matrix3d> sure;
-        for (int k = 0; k < surface_.size(); ++k) {
-            sure.push_back(table_(helixPointCovariance(surface_.pose(k), model.marginal(k), surface_.centre(k))) *
-                           all[static_cast<std::size_t>(k)]);
+    std::vector<Eigen::Matrix3d> sure = all;
+    double most = 0.0;
+    for (int pass = 0; pass < config_.fit_passes; ++pass) {
+        const std::vector<Eigen::Matrix3d> marginals = model.placed(sure);
+        std::vector<Eigen::Matrix3d> next;
+        double now = 0.0;
+        for (int k = 0; k < std::min(surface_.size(), model.size()); ++k) {
+            const std::size_t i = static_cast<std::size_t>(k);
+            const double p = table_(helixPointCovariance(surface_.pose(k), marginals[i], surface_.centre(k)));
+            now += std::max(surface_.weight(k), 0.0) * p;
+            next.push_back(p * all[i]);
         }
-        model.place(sure);
+        if (pass > 1 && now < most + 1e-3 * surface_.units()) {
+            break;
+        }
+        most = now;
+        sure.swap(next);
     }
+    model.place(sure);
 }
 
 void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
@@ -385,6 +396,10 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
             looked_back_ = surface_.size();
         }
         aside_ = flown_.source < 0;
+        if (aside_ && flown_.shown >= 0.0) {
+            gaps_seen_ = 0.8 * gaps_seen_ + new_surface_ - flown_.shown;
+            gaps_time_ = 0.8 * gaps_time_ + (surface_.size() - flown_from_) * config_.frame_period;
+        }
         const bool closed = loops.size() > first;
         if (flown_.loops > 0) {
             promised_ += flown_.success;
@@ -797,6 +812,10 @@ double HelixUsablePlanner::steadyRate() const {
     return config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : rate_;
 }
 
+double HelixUsablePlanner::gapsRate() const {
+    return config_.gaps && config_.rule == HelixGoalRule::USABLE && gaps_time_ > 0.0 ? std::max(gaps_seen_ / gaps_time_, 0.0) : 0.0;
+}
+
 double HelixUsablePlanner::behind(double time, double surface) const {
     return time - (rate_ > 0.0 ? surface / rate_ : 0.0);
 }
@@ -819,7 +838,8 @@ void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Followe
     goal.next = -1;
     goal.value_next = goal.length_next = goal.time_next = 0.0;
     goal.surface = 0.0;
-    goal.delay = config_.look_share * goal.time;
+    const double alone = behind(config_.look_share * goal.time, gapsRate() * goal.time);
+    goal.delay = alone;
     double best = -kInfinity;
     for (const Follower& f : followers) {
         const double length = f.distance(here);
@@ -836,7 +856,7 @@ void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Followe
         // little later: it counts with the pose uncertainty of today.
         pair.value_next = f.surface * sureOf(f.pose, carry(pair, goal.head));
         pair.surface = f.surface;
-        pair.delay = config_.look_share * (time - f.time) + delayOf(f.time, f.surface);
+        pair.delay = alone + config_.look_share * (pair.time_next - f.time) + delayOf(f.time, f.surface);
         const double value = config_.schedule ? -pair.delay
                                               : (config_.loop_weight * goal.value_old + pair.value_next) / time;
         if (value > best) {
@@ -913,7 +933,7 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
         more = std::max(more, -goal.gain);
         goal.gain += more;
     }
-    const double surface = surfacePerGain() * more;
+    const double surface = surfacePerGain() * more + (goal.source < 0 ? gapsRate() * goal.time : 0.0);
     goal.surface += surface;
     goal.value_new += surface * goal.sure;
     goal.delay = delayOf(straight, seen) +
@@ -1073,7 +1093,8 @@ std::vector<HelixLoopSchedule::Offer> HelixUsablePlanner::laterOffers(double sin
         offer.late.clear();
     }
     const double half = std::max(0.5 * prices_.time, config_.frame_period);
-    const int entries = static_cast<int>(std::lround(time_left_ / later_step_));
+    // Up to the age that the oldest place has at the end.
+    const int entries = static_cast<int>(std::lround((prices_.time + time_left_) / later_step_));
     std::vector<Prices::Step> at;
     for (int i = 0; i <= entries; ++i) {
         const double after = config_.offer_rise ? i * later_step_ : since;
@@ -1538,6 +1559,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const double worth_rate = best_behind_ > 0.0 ? rate_ / std::max(surfacePerGain(), 1e-9) : best_gain_rate;
     st.gain_rate = best_gain_rate;
     st.rate = steadyRate();
+    st.gaps = gapsRate();
     for (HelixMotionGoal& g : goals) {
         g.surface = newSurface(g);
         g.delay = delayOf(g.time, g.surface);
@@ -1761,7 +1783,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             }
         }
         prices_ = pricesOf(motions);
-        if (!aside_) {
+        // Before there is a first old place no loop has a price. That says nothing about later ones.
+        if (!aside_ && !(past_.empty() && prices_.steps.empty())) {
             past_.push_back(prices_);
         }
     }
@@ -1827,6 +1850,9 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     std::stable_sort(goals.begin(), goals.end(),
                      [](const HelixMotionGoal& a, const HelixMotionGoal& b) { return a.score > b.score; });
+    if (gain && config_.side_view && goals.front().source < 0) {
+        goals.front().shown = surfacePerGain() * gain(goals.front().frames);  // what comes beyond it are gaps
+    }
     st.ms_second = msSince(t0);
     if (config_.explain && !goals.empty() && goals.front().loops > 0) {
         HelixAccuracyModel::Prediction prediction;

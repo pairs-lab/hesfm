@@ -637,7 +637,20 @@ void HelixAccuracyModel::set(const std::vector<HelixPlanarPose>& poses,
     covariance_ = covariance;
 }
 
-void HelixAccuracyModel::place(const std::vector<Eigen::Matrix3d>& placement) {
+namespace {
+
+/// Motion of a pose when the whole map is displaced, its inverse for sign = -1.
+Eigen::Matrix3d liftOf(const HelixPlanarPose& pose, double sign) {
+    Eigen::Matrix3d l = Eigen::Matrix3d::Identity();
+    l(0, 2) = -sign * pose.y;
+    l(1, 2) = sign * pose.x;
+    return l;
+}
+
+}  // namespace
+
+bool HelixAccuracyModel::fitOf(const std::vector<Eigen::Matrix3d>& placement,
+                               Eigen::Matrix<double, 3, Eigen::Dynamic>& fit) const {
     const int n = size();
     Eigen::Matrix3d all = Eigen::Matrix3d::Zero();
     for (const Eigen::Matrix3d& a : placement) {
@@ -645,7 +658,7 @@ void HelixAccuracyModel::place(const std::vector<Eigen::Matrix3d>& placement) {
     }
     const double held = all(0, 0);
     if (static_cast<int>(placement.size()) != n || held < 1e-9) {
-        return;
+        return false;
     }
     // At least a spread of 0.1 m, so that a single spot does not turn the map.
     all(2, 2) = std::max(all(2, 2), all.block<2, 1>(0, 2).squaredNorm() / held + 0.01 * held);
@@ -653,16 +666,43 @@ void HelixAccuracyModel::place(const std::vector<Eigen::Matrix3d>& placement) {
     // displace the surface of keyframe k by the rigid motion L_k^-1 e_k, and
     // the fit to all of them is g = all^-1 sum_k placement_k L_k^-1 e_k.
     const Eigen::Matrix3d inverse = all.inverse();
-    Eigen::Matrix<double, Eigen::Dynamic, 3> lift(3 * n, 3);
-    Eigen::Matrix<double, 3, Eigen::Dynamic> fit(3, 3 * n);
+    fit.resize(3, 3 * n);
     for (int k = 0; k < n; ++k) {
-        Eigen::Matrix3d l = Eigen::Matrix3d::Identity();
-        l(0, 2) = -pose(k).y;
-        l(1, 2) = pose(k).x;
-        lift.middleRows<3>(3 * k) = l;
-        l(0, 2) = -l(0, 2);
-        l(1, 2) = -l(1, 2);
-        fit.middleCols<3>(3 * k) = inverse * placement[static_cast<std::size_t>(k)] * l;
+        fit.middleCols<3>(3 * k) = inverse * placement[static_cast<std::size_t>(k)] * liftOf(pose(k), -1.0);
+    }
+    return true;
+}
+
+std::vector<Eigen::Matrix3d> HelixAccuracyModel::placed(const std::vector<Eigen::Matrix3d>& placement) const {
+    std::vector<Eigen::Matrix3d> out;
+    Eigen::Matrix<double, 3, Eigen::Dynamic> fit;
+    const bool fits = fitOf(placement, fit);
+    Eigen::Matrix<double, 3, Eigen::Dynamic> g(3, 3 * size());
+    Eigen::Matrix3d of = Eigen::Matrix3d::Zero();
+    if (fits) {
+        g.noalias() = fit * covariance_;
+        of = g * fit.transpose();
+    }
+    for (int k = 0; k < size(); ++k) {
+        out.push_back(marginal(k));
+        if (fits) {
+            const Eigen::Matrix3d l = liftOf(pose(k), 1.0);
+            const Eigen::Matrix3d mixed = l * g.middleCols<3>(3 * k);
+            out.back() += l * of * l.transpose() - mixed - mixed.transpose();
+        }
+    }
+    return out;
+}
+
+void HelixAccuracyModel::place(const std::vector<Eigen::Matrix3d>& placement) {
+    const int n = size();
+    Eigen::Matrix<double, 3, Eigen::Dynamic> fit;
+    if (!fitOf(placement, fit)) {
+        return;
+    }
+    Eigen::Matrix<double, Eigen::Dynamic, 3> lift(3 * n, 3);
+    for (int k = 0; k < n; ++k) {
+        lift.middleRows<3>(3 * k) = liftOf(pose(k), 1.0);
     }
     // S <- (I - lift fit) S (I - lift fit)^T, as two rank-3 changes.
     Eigen::Matrix<double, 3, Eigen::Dynamic> g = fit * covariance_;
