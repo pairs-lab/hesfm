@@ -703,17 +703,20 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
     };
     const double none = std::numeric_limits<double>::infinity();
     using Offers = std::vector<HelixLoopSchedule::Offer>;
-    double same = 0.0, soon = 0.0;
+    double same = 0.0, soon = 0.0, hurry = 0.0;
     for (const Offers& offers :
          {Offers{offerOf({5.0}, 1.0)}, Offers{offerOf({5.0}, 0.3), offerOf({10.0}, 0.5)},
           Offers{offerOf({0.0}, 0.4), offerOf({5.0}, 0.2), offerOf({10.0}, 0.4)}, Offers{offerOf({5.0}, 1.0, {4.0})},
           Offers{offerOf({0.0}, 0.4, {7.0}), offerOf({10.0}, 0.4, {2.0})}, Offers{offerOf({0.0, 5.0, 5.0, 10.0, 15.0}, 1.0)},
           Offers{offerOf({0.0, 0.0, 5.0, 5.0, 10.0}, 0.5, {3.0, 2.0, -2.0, -4.0, -30.0}), offerOf({5.0, 10.0, 15.0, none}, 0.3)},
           Offers{offerOf({10.0, 15.0, 20.0, 20.0, 30.0}, 1.0, {-5.0, -8.0, -10.0, -12.0, -15.0})}, Offers()}) {
-        for (const std::array<double, 3>& kind : {std::array<double, 3>{0.0, 0.0, 0.0}, {1.0, 0.0, 5.0}, {1.0, 0.0, 0.0}, {0.0, 8.0, 0.0}, {1.0, 8.0, 0.0}}) {
+        for (const std::array<double, 4>& kind :
+             {std::array<double, 4>{0.0, 0.0, 0.0, 0.0}, {1.0, 0.0, 5.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, {0.0, 8.0, 0.0, 0.0},
+              {1.0, 8.0, 0.0, 0.0}, {0.0, 8.0, 0.0, 0.05}}) {
             const double decline = in.decline = kind[0];
             const double lasts = in.stay = kind[1];
             now.behind = kind[2];  // so it is where it would have been that long ago, and faster
+            in.wear = kind[3];
             in.offers = offers;
             HelixLoopSchedule schedule;
             schedule.set(in);
@@ -722,12 +725,16 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
             for (double delay = 5.0; delay < 90.0; delay += 5.0) {
                 EXPECT_GE(schedule.delayLoss(delay, 40.0), schedule.delayLoss(delay - 5.0, 40.0));
             }
+            // What a loop leaves out of tolerance is worse off than the rest for a while.
+            const auto left = [&](double seconds) { return std::exp(-in.wear * seconds); };
+            const auto lostFor = [&](double seconds) { return in.wear > 0.0 ? (1.0 - left(seconds)) / in.wear : seconds; };
             // New surface after e seconds of exploring, and its integral.
             const auto surface = [&](double e) { return in.rate * (e - 0.5 * decline * e * e / 50.0); };
             const auto area = [&](double e) { return in.rate * (0.5 * e * e - decline * e * e * e / 300.0); };
             // Most usable surface x time from step k on, `since` steps after the
             // last loop and after e seconds of exploring, for every offer that
-            // step k may have. The last entry is for none.
+            // step k may have. The last entry is for none. `gone` is what the
+            // loops so far left out of tolerance, `lost` the rest that is.
             const auto drawn = [&](const std::vector<double>& value) {
                 double mean = value.back();
                 for (std::size_t j = 0; j < offers.size(); ++j) {
@@ -745,23 +752,25 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
                     const std::size_t i = static_cast<std::size_t>(since);
                     const double fresh = surface(e + 5.0) - surface(e);
                     const double out = fresh * (1.0 - (first ? now.sure : in.fresh)[i]);
-                    const std::vector<double> next = most(k + 1, since + 1, first, e + 5.0, lost + out, open + fresh, gone);
+                    const std::vector<double> next = most(k + 1, since + 1, first, e + 5.0, lost + out, open + fresh, gone * left(5.0));
                     for (std::size_t j = 0; j < value.size(); ++j) {
-                        value[j] = area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * out) + carried * next[j] + (1.0 - carried) * drawn(next);
+                        value[j] = area(e + 5.0) - area(e) - 5.0 * (lost + 0.5 * out) - gone * lostFor(5.0) + carried * next[j] +
+                                   (1.0 - carried) * drawn(next);
                     }
                     const int known = since + (first ? 2 : 1);  // the robot knew its place this many steps ago
                     for (std::size_t j = 0; j < offers.size(); ++j) {
-                        const double price = entryOf(offers[j].price, known), left = 5.0 * (10 - k);
+                        const double price = entryOf(offers[j].price, known), end = 5.0 * (10 - k);
                         if (price <= 0.0 && since == 0 && !first) {
                             continue;  // a second loop at the same place
                         }
-                        const int steps = static_cast<int>(std::lround(std::min(price, left) / 5.0));
+                        const int steps = static_cast<int>(std::lround(std::min(price, end) / 5.0));
                         const double kept = (first ? now.kept : in.kept)[static_cast<std::size_t>(std::max(since - 1, 0))];
-                        const double stay = gone + open * (1.0 - kept) + (first ? now.stays[i] : 0.0);
+                        const double stay = open * (1.0 - kept) + (first ? now.stays[i] : 0.0);
                         // What comes back is still lost then, or comes back before the end of the stop.
-                        const double late = std::min(std::max(price + entryOf(offers[j].late, known), 0.0), left) - 5.0 * steps;
-                        value[j] = std::max(value[j], 5.0 * steps * (surface(e) - lost) - late * std::max(lost - stay, 0.0) +
-                                                          most(k + steps, 0, false, e, stay, 0.0, stay)[j]);
+                        const double late = std::min(std::max(price + entryOf(offers[j].late, known), 0.0), end) - 5.0 * steps;
+                        value[j] = std::max(value[j], 5.0 * steps * (surface(e) - lost) - gone * lostFor(5.0 * steps) -
+                                                          late * std::max(lost - stay, 0.0) +
+                                                          most(k + steps, 0, false, e, 0.0, 0.0, gone * left(5.0 * steps) + stay)[j]);
                     }
                     return value;
                 };
@@ -777,13 +786,17 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
                 const int offer = j < offers.size() ? static_cast<int>(j) : HelixLoopSchedule::kNone;
                 const double seen = ideal - value[j];
                 EXPECT_NEAR(schedule.best(now, 50.0, offer).loss, seen, close * seen) << j << " " << decline << " " << lasts;
-                const double left = lasts > 0.0 ? std::exp(-3.0 / lasts) : 0.0;
-                EXPECT_NEAR(schedule.best(now, 50.0, offer, 3.0).loss, least + left * (seen - least), close * least);
+                const double there = lasts > 0.0 ? std::exp(-3.0 / lasts) : 0.0;
+                EXPECT_NEAR(schedule.best(now, 50.0, offer, 3.0).loss, least + there * (seen - least), close * least);
             }
             // The limit is the price at which the loop and waiting are worth the same.
             const std::vector<std::pair<double, double>> limits = schedule.limits(now, 50.0);
             ASSERT_EQ(limits.size(), 10U);
             EXPECT_GT(limits.front().second, 0.0);
+            if (in.wear > 0.0) {
+                EXPECT_LT(limits.front().second, hurry);  // a loop now makes less of a difference
+            }
+            hurry = limits.front().second;
             EXPECT_LE(limits.back().second, 5.0);
             {
                 const double price = limits.front().second;
@@ -1358,6 +1371,7 @@ TEST_F(CorridorFlight, TheToleranceDecidesBetweenExploringAndRevisiting) {
         config.tolerance = tolerance;
         config.q_xy = 2e-3;
         config.q_psi = 1e-5;
+        config.wears_off = false;  // a mission with one look back
         HelixUsablePlanner planner = start(config);
         const std::vector<HelixMotionGoal> ranked =
             planner.rank(backend, map, poses.back(), z, {ahead}, views, &stats, time_left);
@@ -2066,6 +2080,7 @@ TEST_F(CorridorFlight, AGlanceIsCheaperThanAStop) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
         config.look_share = 1.0;  // delays in plain seconds
+        config.wears_off = false;  // a mission with one look back
         HelixUsablePlanner planner(config);
         for (std::size_t k = 0; k < places.size(); ++k) {
             planner.addKeyframe(places[k], z, static_cast<double>(k), shown[k]);
@@ -2614,6 +2629,75 @@ TEST_F(CorridorFlight, FarPlacesAreThinnedAndNotForgotten) {
     EXPECT_LE(looks[1], 240);
     EXPECT_GT(looks[1], 120);
     EXPECT_LT(first[1], first[0] + 2.0);  // 240 looks at the nearest places would end 17 m earlier
+}
+
+TEST_F(CorridorFlight, TheEffectOfALookBackWearsOff) {
+    // It leaves some keyframes better off than others. Later loops even this
+    // out, and the rate at which they did so far is the one to expect.
+    double limit = 0.0;
+    for (const bool wears_off : {true, false}) {
+        HelixLocalizer flown(rules);
+        fly(flown);
+        HelixUsablePlannerConfig config = base;
+        config.wears_off = wears_off;
+        HelixUsablePlanner planner = start(config);
+        HelixUsablePlannerStats st;
+        HelixPlanarPose last = poses.back();
+        const auto flyTo = [&](const HelixPlanarPose& pose, int source, const HelixSurfelList& sees, double sigma) {
+            HelixMotionGoal goal;
+            goal.pose = pose;
+            goal.source = source;
+            planner.noteFlown(goal);
+            const double path = 20.0 + planner.surface().size();
+            flown.addKeyframe(last.between(pose), Eigen::Vector3d(sigma * sigma, sigma * sigma, 1e-2 * sigma * sigma).asDiagonal(), path, sees, pose);
+            planner.addKeyframe(pose, z, path, sees);
+            last = pose;
+        };
+        const HelixToleranceTable table(base.tolerance);
+        const auto rank = [&] {
+            planner.rank(flown, map, last, z, {ahead}, views, &st, 300.0 - planner.surface().size());
+            EXPECT_EQ(planner.schedule().input().wear, st.wear);
+            std::vector<double> lost;
+            for (int k = 0; k < planner.surface().size(); ++k) {
+                lost.push_back(1.0 - table(helixPointCovariance(planner.surface().pose(k), planner.accuracy().marginal(k), planner.surface().centre(k))));
+            }
+            return lost;
+        };
+        rank();
+        const double usual = wears_off ? 3.0 / 300.0 : 0.0;
+        EXPECT_NEAR(st.wear, usual, 1e-12);
+        EXPECT_GT(st.loop_limit, 1.2 * limit);  // so a look back may cost less
+        limit = st.loop_limit;
+        flyTo(HelixPlanarPose(2.0, 0.0, M_PI), -1, seen[0], 0.2);
+        ASSERT_EQ(flown.loops().size(), 1U);
+        const std::vector<double> after = rank();
+        EXPECT_NEAR(st.wear, usual, 1e-12);
+        double weights = 0.0, mean = 0.0, made = 0.0;
+        for (std::size_t k = 0; k < after.size(); ++k) {
+            weights += planner.surface().weight(static_cast<int>(k));
+            mean += planner.surface().weight(static_cast<int>(k)) * after[k];
+        }
+        mean /= weights;
+        std::vector<double> effect;
+        for (std::size_t k = 0; k < after.size(); ++k) {
+            effect.push_back(planner.surface().weight(static_cast<int>(k)) * (after[k] - mean));
+            made += effect.back() * (after[k] - mean);
+        }
+        ASSERT_GT(made, 0.0);
+        // A look at a place halfway, then a frame that brings nothing.
+        double time = 0.0;
+        for (const int source : {-1, 0}) {
+            flyTo(HelixPlanarPose(source < 0 ? 12.0 : 12.01, 0.0, 0.0), source, seen[10], 1e-3);
+            const std::vector<double> now = rank();
+            double left = 0.0;
+            for (std::size_t k = 0; k < effect.size(); ++k) {
+                left += effect[k] * now[k];
+            }
+            EXPECT_LT(left, made);
+            time += left;
+            EXPECT_NEAR(st.wear, wears_off ? (made - left + config.wear_start * made * usual) / (time + config.wear_start * made) : 0.0, 1e-9);
+        }
+    }
 }
 
 TEST_F(CorridorFlight, TheMapGoesOnToGrowAsItDid) {

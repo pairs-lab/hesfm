@@ -8,10 +8,12 @@
  * within the tolerance with a falling probability a(t). The next loop closure
  * brings most of it back, but not all: the pose of the robot is known again,
  * the poses halfway between two loop closures are not. Only a share k(x) of
- * the surface seen in the x seconds between them is usable afterwards, and
- * the rest is lost for good. A loop also delays the exploration by its price
- * in seconds, and with it all the surface that is still to come. And it is
- * closed only when the robot sees the old place, some time after it decided to.
+ * the surface seen in the x seconds between them is usable afterwards. This
+ * makes a difference for a while only, because later loop closures bring some
+ * of the rest back and move other parts of the map. A loop also delays the
+ * exploration by its price in seconds, and with it all the surface that is
+ * still to come. And it is closed only when the robot sees the old place, some
+ * time after it decided to.
  *
  * The price changes along the way. While the robot explores it flies away from
  * what it knows, so a loop closure costs more the longer the last one is ago.
@@ -69,6 +71,7 @@ public:
         double stay = 0.0;          ///< [s] for which an offer stays on average; 0: every decision has a new one
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
         std::vector<double> kept;   ///< k(x) for x = step, 2 step, ...
+        double wear = 0.0;          ///< [1/s] rate at which it wears off what a loop left lost and what not; 0: never
     };
 
     /// Where the schedule starts from.
@@ -131,6 +134,8 @@ private:
     void solve(const std::vector<Decision>& path, double behind, std::vector<Best>& value) const;
 
     double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
+    /// [s] in the `time` after a loop for which surface that it left lost is worse off than the rest, on average.
+    double lasts(double time) const;
     double paceAt(double left) const;  ///< rate of the exploration then, as a share of the one now
     Input input_;
     std::vector<std::vector<double>> loss_;  ///< [offer][i]: least loss with i steps left, just after this loop

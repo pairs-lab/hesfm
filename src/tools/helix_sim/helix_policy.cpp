@@ -643,6 +643,8 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "offer_effect") config.offer_effect = number != 0.0;
         else if (key == "gaps") config.gaps = number != 0.0;
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
+        else if (key == "wears_off") config.wears_off = number != 0.0;
+        else if (key == "wear_start") config.wear_start = number;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -1041,6 +1043,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"loop_offer\": " << fixed(s.loop_offer, 2)
           << ", \"loop_more\": " << fixed(s.loop_more, 2)
           << ", \"gaps\": " << fixed(s.gaps, 1)
+          << ", \"wear\": " << fixed(s.wear, 5)
           << ", \"loop_limit\": " << fixed(s.loop_limit, 2)
           << ", \"loop_time\": " << fixed(s.loop_time, 2)
           << ", \"loop_share\": " << fixed(s.loop_share, 4)
@@ -1167,6 +1170,8 @@ std::string HelixPolicy::describeJson() const {
           << ", \"offer_effect\": " << (r.offer_effect ? "true" : "false")
           << ", \"gaps\": " << (r.gaps ? "true" : "false")
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
+          << ", \"wears_off\": " << (r.wears_off ? "true" : "false")
+          << ", \"wear_start\": " << fixed(r.wear_start, 1)
           << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")

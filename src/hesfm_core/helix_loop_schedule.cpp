@@ -24,6 +24,11 @@ double HelixLoopSchedule::entry(const std::vector<double>& table, double x) cons
     return w < 1e-9 ? table[i] : (1.0 - w) * table[i] + w * table[i + 1];
 }
 
+double HelixLoopSchedule::lasts(double time) const {
+    const double x = input_.wear * time;
+    return x > 1e-9 ? -std::expm1(-x) / input_.wear : time;
+}
+
 double HelixLoopSchedule::paceAt(double left) const {
     return 1.0 - input_.decline + input_.decline * (input_.time_left > 0.0 ? left / input_.time_left : 1.0);
 }
@@ -97,7 +102,7 @@ double HelixLoopSchedule::withLoop(const Decision& at, std::size_t offer, double
     const double loop = std::min(price, at.left);
     const double then = at.left - loop;
     const double closed = std::min(std::max(price + entry(o.late, at.since / input_.step), 0.0), at.left);
-    double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * then +
+    double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * lasts(then) +
                   std::max(at.lost - at.stays, 0.0) * (closed - loop);
     if (then > 1e-9) {
         // The table is for an exploration that is not late, with a lower rate.

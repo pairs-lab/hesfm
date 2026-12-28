@@ -177,6 +177,9 @@ struct HelixUsablePlannerConfig {
                                      ///< second as the looks so far; false: only what the explorer counts
     bool own_loops = true;           ///< loops that the explorer closes on its way hold the surface between two
                                      ///< later loops together; false: nothing but the drift is between them
+    bool wears_off = true;           ///< later loops undo what a look back did to the map, at the rate of the mission so
+                                     ///< far; false: what it leaves out of tolerance is lost for good
+    double wear_start = 100.0;       ///< [s] for which the start value of this rate counts, three times per mission
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     /// A second of a flight to an old place delays the exploration by this much
     /// [s] (all rules). The rule has none (1), for checks.
@@ -262,6 +265,7 @@ struct HelixUsablePlannerStats {
     double gain_all = 0.0;        ///< gain of all goals of the explorer together
     double rate = 0.0;            ///< new surface per second that the schedule starts from [units/s]
     double gaps = 0.0;            ///< new surface per second of a look back that no goal announces [units/s]
+    double wear = 0.0;            ///< rate at which the effect of a look back wears off [1/s]
     double step_share = 1.0;      ///< variance of a step after the matches / of its odometry
     bool due = false;             ///< the rule wants to look back, if there is a loop to be had
     double ms_covariance = 0.0;
@@ -378,6 +382,10 @@ private:
     double steadyRate() const;
     /// New surface per second that looks back show beyond what the explorer counts on them [units/s].
     double gapsRate() const;
+    /// Note how much of what the looks back did to the map is still there.
+    void measureWear(const std::vector<Eigen::Matrix3d>& marginals);
+    /// Rate at which it wore off so far [1/s].
+    double wearRate() const;
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
@@ -519,6 +527,14 @@ private:
     /// Per keyframe: taken in a motion with a look back. The explorer alone might have closed the
     /// loops of a glance as well, but it cannot tell, so none of them counts for the time to come.
     std::vector<char> looked_;
+    /// The surface seen between two looks back that closed a loop: the second one left some of it out of
+    /// tolerance. Per keyframe, how much more than on average [units]. Later on these differences vanish.
+    std::vector<double> effect_;
+    int repaired_to_ = 0;                 ///< keyframes there were after the last such look
+    double effect_made_ = 0.0;            ///< sum of the squares: what the differences were at first [units]
+    double effect_left_ = 0.0;            ///< what is left of them now, by the present belief [units]
+    double effect_time_ = 0.0;            ///< and its sum over the time so far [units s]
+    int effect_until_ = 0;                ///< keyframes there were when it was summed
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
     double usable_before_ = 0.0;          ///< and how much of it was expected to be usable
 

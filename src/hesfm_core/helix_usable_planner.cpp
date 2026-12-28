@@ -403,6 +403,9 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
             gaps_time_ = 0.8 * gaps_time_ + (surface_.size() - flown_from_) * config_.frame_period;
         }
         const bool closed = loops.size() > first;
+        if (closed && (flown_.source < 0 || flown_.glance_time >= 0.0)) {
+            repaired_to_ = surface_.size();
+        }
         if (flown_.loops > 0) {
             promised_ += flown_.success;
             kept_ += closed ? 1 : 0;
@@ -818,6 +821,51 @@ double HelixUsablePlanner::gapsRate() const {
     return config_.gaps && config_.rule == HelixGoalRule::USABLE && gaps_time_ > 0.0 ? std::max(gaps_seen_ / gaps_time_, 0.0) : 0.0;
 }
 
+void HelixUsablePlanner::measureWear(const std::vector<Eigen::Matrix3d>& marginals) {
+    const auto lost = [&](std::size_t k) {
+        const int i = static_cast<int>(k);
+        return 1.0 - table_(helixPointCovariance(surface_.pose(i), marginals[k], surface_.centre(i)));
+    };
+    const std::size_t from = effect_.size(), to = std::min(static_cast<std::size_t>(repaired_to_), marginals.size());
+    effect_left_ = 0.0;
+    for (std::size_t k = 0; k < from; ++k) {
+        effect_left_ += effect_[k] * lost(k);
+    }
+    effect_time_ += std::max(effect_left_, 0.0) * (surface_.size() - effect_until_) * config_.frame_period;
+    effect_until_ = surface_.size();
+    if (to <= from) {
+        return;
+    }
+    // A look back has closed a loop since.
+    std::vector<double> share;
+    double weights = 0.0, mean = 0.0;
+    for (std::size_t k = from; k < to; ++k) {
+        share.push_back(lost(k));
+        effect_.push_back(std::max(surface_.weight(static_cast<int>(k)), 0.0));
+        weights += effect_.back();
+        mean += effect_.back() * share.back();
+    }
+    mean /= std::max(weights, 1e-9);
+    for (std::size_t k = from; k < to; ++k) {
+        const double more = share[k - from] - mean;
+        effect_made_ += effect_[k] * more * more;
+        effect_left_ += effect_[k] * more * more;
+        effect_[k] *= more;
+    }
+}
+
+double HelixUsablePlanner::wearRate() const {
+    if (!config_.wears_off) {
+        return 0.0;
+    }
+    const double usual = 3.0 / (surface_.size() * config_.frame_period + time_left_);
+    if (effect_made_ <= 1e-9) {
+        return usual;
+    }
+    const double start = config_.wear_start * effect_made_;
+    return std::max(effect_made_ - effect_left_ + start * usual, 0.0) / (effect_time_ + start);
+}
+
 double HelixUsablePlanner::behind(double time, double surface) const {
     return time - (rate_ > 0.0 ? surface / rate_ : 0.0);
 }
@@ -1010,6 +1058,7 @@ HelixLoopSchedule HelixUsablePlanner::scheduleFrom(const LaterLoop& loop) const 
         }
     }
     in.stay = config_.offer_stay;
+    in.wear = wearRate();
     HelixLoopSchedule schedule;
     schedule.set(in);
     return schedule;
@@ -1463,6 +1512,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             surface_before_.push_back(std::max(surface_.weight(k), 0.0));
         }
         usable_before_ = usable_now_;
+        measureWear(marginals);
         head_deviation_ = planarDeviation(marginals.back());
         known_.clear();
         for (int k = 0; k < accuracy_.size(); ++k) {
@@ -1578,6 +1628,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     st.gain_rate = best_gain_rate;
     st.rate = steadyRate();
     st.gaps = gapsRate();
+    st.wear = wearRate();
     for (std::size_t i = 0; i < goals.size(); ++i) {
         HelixMotionGoal& g = goals[i];
         g.surface = newSurface(g);
