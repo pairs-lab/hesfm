@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Do paths of least risk avoid the real hazards? Offline test of the risk that every map reports.
+
+    path_eval.py rellis/00000 --maps <folder with <method>_<sequence>/map_final.csv> --out paths_00000.json
+    path_eval.py --merge paths_*.json
+
+A planner gets the risk of one map at a time and connects random pairs of places. The reference annotation then tells
+whether the path touches a hazard. All maps share the geometry, the pairs, the planner and its parameters.
+
+Columns   0.2 m wide outdoors, 0.05 m indoors, over the voxels that any scan has measured (scripts/tools/scenes.py). A column
+          holds the voxels up to the height of the robot above its lowest one. Its risk is the largest risk that the map gives to one
+          of them, and one where the map does not know a voxel. It is a hazard if most of its voxels are annotated as not traversable.
+Robot     a disc. A place has the largest risk under the disc, and it is a hazard if one lies under the disc.
+Planner   Dijkstra over eight neighbors, where a step costs its length times (0.05 + risk).
+Pairs     starts drawn at random among the places without a hazard, at most 20 m from the driven path, and goals within the given
+          distances that the reference connects to the start without a hazard. A path without contact therefore always exists.
+Scores    share of the paths that touch a hazard, meters on hazards per 100 m of path, and length relative to the path that the
+          same planner finds with the reference as risk. A contact is silent if the map gives the hazard a risk below one half.
+          The share of paths with a silent contact shows how often the robot meets a danger that its map did not report.
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+from scipy import ndimage
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+from scenes import COLUMNS, MAPS, open_scene, transform                                    # noqa: E402
+
+FREE = {"rellis": ("paved", "unpaved", "dirt", "grass"), "kitti360": ("road", "sidewalk", "terrain"), "scannet": ("floor", "floor mat")}
+#          column, radius of the robot, its height, shortest and longest straight line to a goal [m]
+ROBOT = {"rellis": (0.2, 0.6, 2.0, 20.0, 50.0), "kitti360": (0.2, 0.6, 2.0, 20.0, 50.0), "scannet": (0.05, 0.2, 1.0, 1.5, 6.0)}
+STEP = 0.05                                                                                # cost of a meter without risk
+
+
+def disc(radius, side):
+    r = int(round(radius / side))
+    y, x = np.mgrid[-r:r + 1, -r:r + 1]
+    return x * x + y * y <= r * r
+
+
+def highest(values, column, shape):
+    """Largest value per column, NaN where the column holds no voxel."""
+    out = np.full(shape[0] * shape[1], -np.inf)
+    np.maximum.at(out, column, values)
+    return np.where(np.isfinite(out), out, np.nan).reshape(shape)
+
+
+def under(layer, robot):
+    """Largest value under the disc of the robot. A column that no scan has measured counts as one."""
+    return ndimage.maximum_filter(np.nan_to_num(layer, nan=1.0), footprint=robot, mode="constant", cval=1.0)
+
+
+def graph(cost, side):
+    """Steps between the eight neighbors, each with its length times the mean cost of both ends."""
+    n = np.arange(cost.size).reshape(cost.shape)
+    a, b, w = [], [], []
+    for di, dj in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        p = (slice(0, cost.shape[0] - di), slice(max(0, -dj), cost.shape[1] - max(0, dj)))
+        q = (slice(di, cost.shape[0]), slice(max(0, dj), cost.shape[1] + min(0, dj)))
+        a.append(n[p].ravel())
+        b.append(n[q].ravel())
+        w.append((0.5 * side * np.hypot(di, dj) * (cost[p] + cost[q])).ravel())
+    return coo_matrix((np.concatenate(w), (np.concatenate(a), np.concatenate(b))), shape=(cost.size, cost.size)).tocsr()
+
+
+def follow(back, goal):
+    path = [goal]
+    while back[path[-1]] >= 0:
+        path.append(back[path[-1]])
+    return np.array(path[::-1])
+
+
+def evaluate(a, name):
+    scene = open_scene(name)
+    side, radius, tall, near, far = ROBOT[scene.dataset]
+    xyz, truth = scene.surface()
+    up = transform(scene.upright, xyz)
+    ij = np.floor((up[:, :2] - up[:, :2].min(0)) / side + 1e-6).astype(int)
+    shape = tuple(ij.max(0) + 1)
+    column = ij[:, 0] * shape[1] + ij[:, 1]
+    ground = np.full(shape[0] * shape[1], np.inf)
+    np.minimum.at(ground, column, up[:, 2])
+    low = up[:, 2] < ground[column] + tall
+    xyz, truth, column = xyz[low], truth[low], column[low]
+    robot = disc(radius, side)
+    free = np.isin(truth, [scene.names.index(c) for c in FREE[scene.dataset]])
+    count = np.bincount(column, minlength=shape[0] * shape[1])
+    share = np.bincount(column, weights=~free, minlength=len(count)) / np.maximum(count, 1)
+    danger = under(np.where(count > 0, share > 0.5, np.nan).reshape(shape), robot)         # the reference as risk
+    risk = {}
+    for m in a.methods.split(","):
+        cells = scene.map(m, a.maps)
+        at = scene.answer(cells, xyz)
+        value = np.where(at >= 0, cells[at, COLUMNS.index("nav_cost")] / 100.0, 1.0)
+        risk[m] = under(highest(value, column, shape), robot)
+    way = transform(scene.upright, np.array([scene.pose(i)[:3, 3] for i in scene.frames]))[:, :2] - up[:, :2].min(0)
+    seen = np.ones(shape, bool)
+    i = np.floor(way / side).astype(int)
+    i = i[((i >= 0) & (i < shape)).all(1)]
+    seen[tuple(i.T)] = False
+    danger = np.where(side * ndimage.distance_transform_edt(seen) > a.near, 1.0, danger)
+    part, _ = ndimage.label(danger < 0.5, np.ones((3, 3)))
+    places = np.argwhere(danger < 0.5)
+    risk["reference"] = danger
+    rng = np.random.default_rng(a.seed)
+    rows = {m: [] for m in risk}                                                           # start, goal, length, meters on hazards, on silent ones
+    starts, reach, margin = 0, int(far / side), int(a.margin / side)
+    for k in rng.permutation(len(places)):
+        if starts == a.starts:
+            break
+        s = places[k]
+        d = side * np.hypot(*(places - s).T)
+        goals = np.flatnonzero((d >= near) & (d <= far) & (part[tuple(places.T)] == part[tuple(s)]))
+        if len(goals) < 50:                                                                # a corner without space to drive
+            continue
+        goals = places[rng.choice(goals, a.goals, replace=False)]
+        lo = np.maximum(s - reach - margin, 0)
+        hi = np.minimum(s + reach + margin + 1, shape)
+        box = (slice(lo[0], hi[0]), slice(lo[1], hi[1]))
+        wide = hi[1] - lo[1]
+        hazard = danger[box].ravel() >= 0.5
+        for m, layer in risk.items():
+            _, back = dijkstra(graph(STEP + layer[box], side), directed=False, indices=int((s - lo) @ [wide, 1]), return_predecessors=True)
+            for g in goals:
+                p = follow(back, int((g - lo) @ [wide, 1]))
+                step = side * np.hypot(*np.diff(np.stack([p // wide, p % wide], 1), axis=0).T)
+                hit, told = hazard[p[1:]] | hazard[p[:-1]], np.where(hazard[p[1:]], layer[box].ravel()[p[1:]], layer[box].ravel()[p[:-1]])
+                rows[m].append([starts, int(g @ [shape[1], 1]), float(step.sum()), float((step * hit).sum()), float((step * (hit & (told < 0.5))).sum())])
+        starts += 1
+    return dict(scene=name, columns=[int(v) for v in shape], free_share=float((danger < 0.5).mean()), starts=starts, goals=a.goals, seed=a.seed, paths=rows)
+
+
+def table(docs):
+    """Mean over the recordings, and the paired difference to the last method."""
+    names = [m for m in docs[0]["paths"] if m != "reference"]
+    print(f"{sum(d['starts'] * d['goals'] for d in docs)} paths on {len(docs)} recordings")
+    print(f"{'':<14}{'paths with contact (%)':>24}{'on hazards (m per 100 m)':>27}{'length (1 = reference)':>25}{'silent contact (%)':>21}")
+    out = {}
+    for m in names:
+        per = []
+        for d in docs:
+            r, ref = np.array(d["paths"][m]), np.array(d["paths"]["reference"])
+            per.append([100 * (r[:, 3] > 0).mean(), 100 * r[:, 3].sum() / r[:, 2].sum(), r[:, 2].sum() / ref[:, 2].sum(), 100 * (r[:, 4] > 0).mean()])
+        out[m] = np.mean(per, 0)
+        print(f"{m:<14}{out[m][0]:24.1f}{out[m][1]:27.2f}{out[m][2]:25.3f}{out[m][3]:21.1f}")
+    ours, rng = names[-1], np.random.default_rng(0)
+    print(f"\n{ours} minus the other map, 95 % interval over the starts")
+    result = {m: dict(contact=float(v[0]), meters=float(v[1]), length=float(v[2]), silent=float(v[3])) for m, v in out.items()}
+    for m in names[:-1]:
+        boot = []
+        for _ in range(2000):
+            per = []
+            for d in docs:
+                pick = rng.integers(0, d["starts"], d["starts"])
+                x, y = (np.array(d["paths"][q]).reshape(d["starts"], d["goals"], -1)[pick] for q in (ours, m))
+                per.append([100 * ((x[..., 3] > 0).mean() - (y[..., 3] > 0).mean()), 100 * (x[..., 3].sum() / x[..., 2].sum() - y[..., 3].sum() / y[..., 2].sum())])
+            boot.append(np.mean(per, 0))
+        lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
+        d = out[ours] - out[m]
+        print(f"{m:<14}{d[0]:+8.1f} [{lo[0]:+.1f}, {hi[0]:+.1f}]{d[1]:+12.2f} [{lo[1]:+.2f}, {hi[1]:+.2f}]")
+        result[m]["ours_minus"] = dict(contact=[float(v) for v in (d[0], lo[0], hi[0])], meters=[float(v) for v in (d[1], lo[1], hi[1])])
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("scene", nargs="?", help="dataset/sequence")
+    p.add_argument("--maps", default=MAPS)
+    p.add_argument("--methods", default="no_kernel,s_bki,s_bki_tuned,ebs,ebs_tuned,hesfm", help="ours last")
+    p.add_argument("--starts", type=int, default=40)
+    p.add_argument("--goals", type=int, default=5, help="per start")
+    p.add_argument("--margin", type=float, default=10.0, help="space for a detour beyond the farthest goal [m]")
+    p.add_argument("--near", type=float, default=20.0, help="largest distance of a place from the driven path [m]")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--merge", nargs="+", help="result files to put into one table")
+    p.add_argument("--out")
+    a = p.parse_args()
+    if a.merge:
+        result = table([json.load(open(f)) for f in a.merge])
+        if a.out:
+            json.dump(result, open(a.out, "w"), indent=1)
+        return
+    result = evaluate(a, a.scene)
+    table([result])
+    if a.out:
+        json.dump(result, open(a.out, "w"))
+
+
+if __name__ == "__main__":
+    main()
