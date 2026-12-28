@@ -634,12 +634,10 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
-        else if (key == "gaps") config.gaps = number != 0.0;
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "comes_back") config.comes_back = number != 0.0;
         else if (key == "first_return") config.first_return = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
-        else if (key == "new_surface") config.new_surface = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else {
@@ -1033,7 +1031,6 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
-          << ", \"gaps\": " << fixed(s.gaps, 1)
           << ", \"lost\": " << fixed(s.lost, 1)
           << ", \"returns\": " << fixed(s.returns, 5)
           << ", \"look_worth\": " << fixed(s.look_worth, 1)
@@ -1155,12 +1152,10 @@ std::string HelixPolicy::describeJson() const {
           << ", \"twice\": " << (r.twice ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
-          << ", \"gaps\": " << (r.gaps ? "true" : "false")
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"comes_back\": " << (r.comes_back ? "true" : "false")
           << ", \"first_return\": " << fixed(r.first_return, 3)
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
-          << ", \"new_surface\": " << (r.new_surface ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"side_view\": " << (r.side_view ? "true" : "false")
           << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")

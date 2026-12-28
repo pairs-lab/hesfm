@@ -381,8 +381,7 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
     const std::size_t first = std::min(loops_seen_, loops.size());
     loops_seen_ = loops.size();
     if (flown_open_) {
-        aside_ = flown_.source < 0;
-        if (!aside_ || !config_.explore_rate) {
+        if (flown_.source >= 0 || !config_.explore_rate) {
             grown_ = 0.8 * grown_ + new_surface_;
             grown_time_ = 0.8 * grown_time_ + (surface_.size() - flown_from_) * config_.frame_period;
         }
@@ -398,14 +397,7 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
         if (flown_.source < 0 || flown_.glance_time >= 0.0) {
             looked_back_ = surface_.size();
         }
-        if (aside_ && flown_.shown >= 0.0) {
-            gaps_seen_ = 0.8 * gaps_seen_ + new_surface_ - flown_.shown;
-            gaps_time_ = 0.8 * gaps_time_ + (surface_.size() - flown_from_) * config_.frame_period;
-        }
         const bool closed = loops.size() > first;
-        if (closed && (flown_.source < 0 || flown_.glance_time >= 0.0)) {
-            repaired_to_ = surface_.size();
-        }
         if (flown_.loops > 0) {
             promised_ += flown_.success;
             kept_ += closed ? 1 : 0;
@@ -571,9 +563,7 @@ void HelixUsablePlanner::weigh(HelixMotionGoal& goal) const {
     const double units = std::max(static_cast<double>(surface_.units()), 1.0);
     const double share = config_.usable_only ? std::min(usable_now_ / units, 1.0) : 1.0;
     goal.price = std::min(goal.delay, time_left_) * share * stillToCome();
-    // As much new surface as since the last look back will be seen with the better pose.
-    const double saved = config_.new_surface ? surer(goal) * recent_ : 0.0;
-    goal.worth = lasts(time_left_ - (goal.glance_time >= 0.0 ? goal.glance_time : goal.time)) * (goal.value_old + saved);
+    goal.worth = lasts(time_left_ - (goal.glance_time >= 0.0 ? goal.glance_time : goal.time)) * goal.value_old;
     goal.score = (goal.worth - goal.price) / time_left_;
 }
 
@@ -701,14 +691,10 @@ double HelixUsablePlanner::steadyRate() const {
     return config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : rate_;
 }
 
-double HelixUsablePlanner::gapsRate() const {
-    return config_.gaps && config_.rule == HelixGoalRule::USABLE && gaps_time_ > 0.0 ? std::max(gaps_seen_ / gaps_time_, 0.0) : 0.0;
-}
-
 double HelixUsablePlanner::noteLost(const std::vector<Eigen::Matrix3d>& marginals) {
     lost_time_ += lost_ * (surface_.size() - lost_until_) * config_.frame_period;
     lost_until_ = surface_.size();
-    lost_ = recent_ = 0.0;
+    lost_ = 0.0;
     double change = 0.0;
     surface_before_.resize(marginals.size(), 0.0);
     share_before_.resize(marginals.size(), 0.0);
@@ -721,7 +707,6 @@ double HelixUsablePlanner::noteLost(const std::vector<Eigen::Matrix3d>& marginal
         surface_before_[k] = std::max(surface_.weight(i), 0.0);
         share_before_[k] = share;
         lost_ += surface_before_[k] * (1.0 - share);
-        recent_ += i >= repaired_to_ ? surface_before_[k] : 0.0;
     }
     return change;
 }
@@ -757,7 +742,7 @@ void HelixUsablePlanner::follow(HelixMotionGoal& goal, const std::vector<Followe
     goal.next = -1;
     goal.value_next = goal.length_next = goal.time_next = 0.0;
     goal.surface = 0.0;
-    const double alone = behind(config_.look_share * goal.time, gapsRate() * goal.time);
+    const double alone = config_.look_share * goal.time;
     goal.delay = alone;
     double best = -kInfinity;
     for (const Follower& f : followers) {
@@ -851,7 +836,7 @@ void HelixUsablePlanner::credit(HelixMotionGoal& goal, const std::vector<Followe
         more = std::max(more, -goal.gain);
         goal.gain += more;
     }
-    const double surface = surfacePerGain() * more + (goal.source < 0 ? gapsRate() * goal.time : 0.0);
+    const double surface = surfacePerGain() * more;
     goal.surface += surface;
     goal.value_new += surface * goal.sure;
     goal.delay = delayOf(straight, seen) +
@@ -1154,7 +1139,6 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const double worth_rate = best_behind_ > 0.0 ? rate_ / std::max(surfacePerGain(), 1e-9) : best_gain_rate;
     st.gain_rate = best_gain_rate;
     st.rate = steadyRate();
-    st.gaps = gapsRate();
     for (std::size_t i = 0; i < goals.size(); ++i) {
         HelixMotionGoal& g = goals[i];
         g.surface = newSurface(g);
@@ -1304,7 +1288,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const auto shortlist = [&](int size) {
         std::vector<Eigen::Vector3d> of;
         for (const HelixMotionGoal& g : kept) {
-            of.emplace_back(-g.delay, worthOf(g), judged ? surer(g) : sureOf(g.pose, g.head_loops));
+            of.emplace_back(-g.delay, worthOf(g), sureOf(g.pose, g.head_loops));
         }
         std::vector<std::pair<long, std::size_t>> order;
         for (std::size_t i = 0; i < kept.size(); ++i) {
@@ -1335,6 +1319,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         if (gain && (g.source >= 0 || config_.side_view)) {
             credit(g, followers, since, gain);
         }
+        g.delay = std::max(g.delay, 0.0);  // a look back never speeds up the exploration
         score(g);
         return config_.rule != HelixGoalRule::PARETO || g.source >= 0 || nextOnTour(g, followers);
     });
@@ -1406,9 +1391,6 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     std::stable_sort(goals.begin(), goals.end(),
                      [](const HelixMotionGoal& a, const HelixMotionGoal& b) { return a.score > b.score; });
-    if (gain && config_.side_view && goals.front().source < 0) {
-        goals.front().shown = surfacePerGain() * gain(goals.front().frames);  // what comes beyond it are gaps
-    }
     st.ms_second = msSince(t0);
     if (config_.explain && !goals.empty() && goals.front().loops > 0) {
         HelixAccuracyModel::Prediction prediction;

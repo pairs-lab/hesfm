@@ -1423,78 +1423,52 @@ TEST_F(CorridorFlight, TheMapHoldsOnToItsLargestConsistentPart) {
     EXPECT_GT(share.back(), 0.98 * larger / all);
 }
 
-TEST_F(CorridorFlight, ALookShowsGapsThatNobodyAnnounced) {
-    // The explorer counts little on the way back, and more comes than it said.
-    const auto gain = [](const std::vector<HelixPlanarPose>& frames) { return 0.001 * static_cast<double>(frames.size()); };
+TEST_F(CorridorFlight, ALookBackNeverSpeedsUpTheExploration) {
+    // The explorer counts much in the part of the corridor that the robot knows best. The time that a look back
+    // seems to save there is not believed.
+    const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
+        double sum = 0.0;
+        for (const HelixPlanarPose& p : frames) {
+            sum += p.x < 12.0 ? 0.3 : 0.001;
+        }
+        return sum;
+    };
     HelixUsablePlannerConfig config = base;
-    config.glance = false;
-    HelixUsablePlannerConfig without = config, trace = config;
-    without.gaps = false;
-    trace.rule = HelixGoalRule::TRACE;
+    config.judged = 100000;
+    HelixUsablePlanner planner = start(config);
+    HelixLocalizer back_end(rules);
+    fly(back_end);
     HelixUsablePlannerStats st;
-    std::vector<HelixMotionGoal> lists[3];
-    HelixMotionGoal look;
-    double gaps = 0.0, rate = 0.0;
-    int which = 0;
-    for (const HelixUsablePlannerConfig& c : {config, without, trace}) {
-        HelixUsablePlanner planner = start(c);
-        HelixLocalizer back_end(rules);
-        fly(back_end);
-        double path = 20.0, seen_so_far = 0.0, time = 0.0;
-        const double per_gain = static_cast<double>(planner.surface().units()) / planner.surface().size();
-        const std::vector<HelixMotionGoal> first = planner.rank(back_end, map, poses.back(), z, {}, views, &st, 200.0, 0.0, gain);
-        if (which == 0) {
-            ASSERT_FALSE(first.empty());
-            look = first.front();
-            ASSERT_LT(look.source, 0);
-            EXPECT_NEAR(look.shown, per_gain * gain(look.frames), 1e-9);
-            EXPECT_GT(look.shown, 0.0);
+    const double left = 200.0;
+    const std::vector<HelixMotionGoal> ranked = planner.rank(back_end, map, poses.back(), z, {ahead}, views, &st, left, 0.0, gain);
+    const double rate = static_cast<double>(planner.surface().units()) / planner.surface().size() * st.gain_rate;
+    ASSERT_GT(rate, 0.0);
+    int saves = 0, costs = 0;
+    for (const HelixMotionGoal& g : ranked) {
+        EXPECT_GE(g.delay, 0.0);
+        EXPECT_GE(g.price, 0.0);
+        if (g.source >= 0) {
+            continue;
         }
-        EXPECT_EQ(st.gaps, 0.0);  // nobody knows before the first one
-        for (const int frames : {2, 3}) {
-            planner.noteFlown(look);
-            const int before = planner.surface().units();
-            for (int f = 0; f < frames; ++f) {
-                const HelixPlanarPose pose(22.0, 0.1 * ++path - 2.1, M_PI / 2.0);
-                HelixSurfelList surfels;
-                addWall(pose, Eigen::Vector2d(6.0 + path, 0.8), Eigen::Vector2d(7.0 + path, 0.8), surfels);
-                planner.addKeyframe(pose, z, path, surfels);
-                back_end.addKeyframe(HelixPlanarPose(0.0, 0.1, 0.0), Eigen::Vector3d(2e-4, 2e-4, 1e-6).asDiagonal(), path, surfels, pose);
-            }
-            const double more = planner.surface().units() - before - look.shown;
-            EXPECT_GT(more, 0.0);
-            seen_so_far = 0.8 * seen_so_far + more;
-            time = 0.8 * time + frames;
-            lists[which] = planner.rank(back_end, map, planner.surface().pose(planner.surface().size() - 1), z, {ahead}, views, &st, 200.0, 0.0, gain);
-            EXPECT_NEAR(st.gaps, c.gaps && c.rule == HelixGoalRule::USABLE ? seen_so_far / time : 0.0, 1e-9 * seen_so_far);
-        }
-        gaps = std::max(gaps, st.gaps);
-        rate = per_gain * st.gain_rate;
-        ++which;
+        const double counted = g.time + g.time_next - g.surface / rate;  // the best goal of the explorer has no delay
+        EXPECT_NEAR(g.delay, std::max(counted, 0.0), 1e-6);
+        const double price = st.usable_share * std::min(g.delay, left) * 0.5 * st.rate * left;
+        EXPECT_NEAR(g.price, price, 1e-6 * price);
+        saves += counted < -1.0 ? 1 : 0;
+        costs += counted > 1.0 ? 1 : 0;
     }
-    // Every look costs less by the time in which the explorer sees as much.
-    int looks = 0;
-    for (const HelixMotionGoal& g : lists[0]) {
-        const auto plain = std::find_if(lists[1].begin(), lists[1].end(), [&](const HelixMotionGoal& o) {
-            return o.source == g.source && o.pose.x == g.pose.x && o.pose.yaw == g.pose.yaw;
-        });
-        if (plain == lists[1].end()) {
-            continue;  // on one of the two lists only
-        }
-        EXPECT_NEAR(g.delay, plain->delay - (g.source < 0 ? gaps * g.time / rate : 0.0), 1e-6);
-        EXPECT_NEAR(g.surface, plain->surface + (g.source < 0 ? gaps * g.time : 0.0), 1e-6 * g.surface);
-        looks += g.source < 0 ? 1 : 0;
-    }
-    EXPECT_GT(looks, 5);
+    EXPECT_GT(saves, 5);
+    EXPECT_GT(costs, 5);
 }
 
 TEST_F(CorridorFlight, AGlanceIsCheaperThanAStop) {
     // On the way to a goal the camera turns to the end wall, which only the
     // first keyframe saw: cheaper than a stop, almost as good as one from there.
+    // The goal shows little, so a second is worth less than the wall.
     HelixMotionGoal there = ahead;
     there.pose = HelixPlanarPose(1.0, 0.0, 0.0);
-    there.gain = 1.0;
-    const auto gain = [](const std::vector<HelixPlanarPose>& frames) { return frames.empty() ? 0.0 : 1.0; };
+    there.gain = 0.2;
+    const auto gain = [&](const std::vector<HelixPlanarPose>& frames) { return frames.empty() ? 0.0 : there.gain; };
     // It looked from 4 m, so nothing between the end wall and the next keyframe is unknown.
     std::vector<HelixPlanarPose> places = poses;
     std::vector<HelixSurfelList> shown = seen;
@@ -1776,7 +1750,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
             last = pose;
         };
         HelixUsablePlannerStats st;
-        int several = 0, since = 0, on = 0, back_again = 0;
+        int several = 0, on = 0, back_again = 0;
         const auto rank = [&](int passed) {
             const double left = mission - planner.surface().size();
             const std::vector<HelixMotionGoal> ranked = planner.rank(flown, map, last, z, {ahead}, views, &st, left);
@@ -1787,7 +1761,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
             // ---- the surface of the last decision, then all of it ----
             lost_time += passed * lost;
             lost = 0.0;
-            double change = 0.0, recent = 0.0;
+            double change = 0.0;
             for (std::size_t k = 0; k < static_cast<std::size_t>(model.size()); ++k) {
                 const double now = share(static_cast<int>(k), model.marginal(static_cast<int>(k)));
                 if (k < before.size()) {
@@ -1800,7 +1774,6 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
                 before[k] = now;
                 weights[k] = planner.surface().weight(static_cast<int>(k));
                 lost += weights[k] * (1.0 - now);
-                recent += static_cast<int>(k) >= since ? weights[k] : 0.0;
             }
             EXPECT_NEAR(st.lost, lost, 1e-9 * (1.0 + lost));
             EXPECT_NEAR(st.came_old, change, 1e-9 * (1.0 + lost));
@@ -1843,12 +1816,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
                     }
                 }
                 several += g.promised.size() > 1 ? 1 : 0;
-                const auto sure = [&](const Eigen::Matrix3d& head) {  // of new surface half the camera range ahead
-                    const Eigen::Vector2d ahead_of(g.pose.x + 0.5 * config.surface.range * std::cos(g.pose.yaw),
-                                                   g.pose.y + 0.5 * config.surface.range * std::sin(g.pose.yaw));
-                    return table(helixPointCovariance(g.pose, head, ahead_of));
-                };
-                const double worth = lasts(left - g.time) * g.success * (back / some + recent * (sure(g.head_loops) - sure(g.head)));
+                const double worth = lasts(left - g.time) * g.success * back / some;
                 EXPECT_NEAR(g.worth, worth, 1e-6 * (1.0 + std::fabs(worth)));
             }
             EXPECT_EQ(ranked.front().source < 0, best > own);
@@ -1879,7 +1847,6 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
         planner.noteFlown(look);
         fly(look.pose, seen[0], 0.2);
         ASSERT_EQ(flown.loops().size(), 1U);
-        since = planner.surface().size();
         EXPECT_GE(rank(1), comes_back ? 1.05 * waited : 0.0);
         // It flies on with much drift.
         for (int k = 1; k <= 3; ++k) {
