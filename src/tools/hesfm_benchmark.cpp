@@ -1470,18 +1470,28 @@ void evalVoxels(const hesfm::SemanticMap& map, const QueryVoxels& qv, bool consi
     qv.forEach(consistent_only, [&](const hesfm::Vector3d& c, int gt) { evalAt(map, c, gt, acc); });
 }
 
+/** Writes one line per cell. The threads format blocks of cells, the file keeps their order. %g prints what a stream prints. */
 bool dumpMap(const hesfm::SemanticMap& map, const std::string& path) {
-    std::ofstream dump(path);
+    std::ofstream dump(path, std::ios::binary);
     if (!dump) return false;
     dump << "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost,weight,point,space,time,shape,measured\n";
-    for (const auto& v : map.getCellViews()) {
-        dump << v.x << ',' << v.y << ',' << v.z << ',' << static_cast<int>(v.pred_class) << ','
-             << v.confidence << ',' << v.vacuity << ',' << v.conflict << ','
-             << v.trav << ',' << v.obs << ',' << static_cast<int>(v.nav_cost) << ',' << v.weight << ','
-             << v.sources.point << ',' << v.sources.space << ',' << v.sources.time << ','
-             << static_cast<int>(v.shape) << ',' << v.measured << '\n';
+    const auto cells = map.getCellViews();
+    const size_t block = 1 << 15;
+    const int n_blocks = static_cast<int>((cells.size() + block - 1) / block);
+    #pragma omp parallel for ordered schedule(static, 1)
+    for (int b = 0; b < n_blocks; ++b) {
+        std::string text;
+        char line[512];
+        for (size_t i = b * block; i < std::min(cells.size(), (b + 1) * block); ++i) {
+            const auto& v = cells[i];
+            text.append(line, std::snprintf(line, sizeof(line), "%g,%g,%g,%d,%g,%g,%g,%g,%g,%d,%g,%g,%g,%g,%d,%d\n", v.x, v.y, v.z, v.pred_class,
+                                            v.confidence, v.vacuity, v.conflict, v.trav, v.obs, v.nav_cost, v.weight, v.sources.point,
+                                            v.sources.space, v.sources.time, v.shape, v.measured));
+        }
+        #pragma omp ordered
+        dump.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
-    return true;
+    return static_cast<bool>(dump.flush());
 }
 
 // =============================================================================
@@ -2115,7 +2125,8 @@ static int run(int argc, char** argv) {
         // --accumulate the map is cumulative, so the snapshots are the map building
         // up over the sequence, which is what a supplementary video shows. Writing
         // is gated on --dump-map, a diagnostic flag, so no measured path changes.
-        if (!opt.dump_dir.empty()) {
+        // A single snapshot would repeat map_final.csv, so it is left out.
+        if (!opt.dump_dir.empty() && (reset_per_bin || bins.size() > 1)) {
             char name[64];
             std::snprintf(name, sizeof(name), "/bin_%03d.csv", b.id);
             if (!dumpMap(pipeline->getMap(), opt.dump_dir + name)) {
