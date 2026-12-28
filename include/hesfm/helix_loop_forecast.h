@@ -45,8 +45,8 @@ public:
              const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table, bool poses);
 
     /// What every keyframe is owed when its surface becomes usable with
-    /// probability p, max(slope p - zero, 0), and the surface of the recent
-    /// ones. One entry per keyframe, after set().
+    /// probability p, max(slope p - zero, 0), and the surface of the recent ones.
+    /// One entry per keyframe, after set().
     void owe(const std::vector<double>& slope, const std::vector<double>& zero, const std::vector<double>& recent);
 
     /// Surface expected within the tolerance without any loop.
@@ -60,26 +60,22 @@ public:
         std::vector<Eigen::Matrix3d> root;  ///< G with G G^T = information of the loop
         Eigen::MatrixXd head_loops;   ///< cov(last frame, z_l)
         Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< of the last frame, without a loop
-        std::vector<double> times;    ///< at which every loop is closed
         Eigen::MatrixXd columns;      ///< S(:, Q), with poses only
     };
-    /// `times[f]` is when frame f is taken.
     void begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
-               const std::vector<HelixPredictedLoop>& loops, const std::vector<double>& times, Motion& motion) const;
+               const std::vector<HelixPredictedLoop>& loops, Motion& motion) const;
 
     struct Outcome {
         double usable = 0.0;       ///< surface expected within the tolerance
         double owed = 0.0;         ///< see owe(), sum over all keyframes
-        double recent = 0.0;       ///< surface of the recent keyframes expected within the tolerance
-        /// When it comes back: the mean time of the loops, each one with what it adds to those before it.
-        double when = 0.0;
+        double recent = 0.0;       ///< of the recent surface, how much is within the tolerance
         double trace = 0.0;        ///< of the covariances of all keyframes, with poses only
         double log_det = 0.0;      ///< mean over all keyframes, with poses only
         Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the last frame
         std::vector<int> closed;   ///< the loops that pass the gate of the back end
     };
-    /// Close the given loops of the motion, in ascending order. `when` is found on request.
-    void close(const Motion& motion, const std::vector<int>& loops, bool when, Outcome& out) const;
+    /// Close the given loops of the motion, in ascending order.
+    void close(const Motion& motion, const std::vector<int>& loops, Outcome& out) const;
 
 private:
     const HelixAccuracyModel* model_ = nullptr;
@@ -91,7 +87,6 @@ private:
     std::vector<int> with_;       ///< these keyframes
     Eigen::ArrayXd weight_;
     Eigen::ArrayXd slope_, zero_, recent_;
-    double recent_now_ = 0.0;
     Eigen::ArrayXd xx_, xy_, yy_; ///< R S R^T
 };
 

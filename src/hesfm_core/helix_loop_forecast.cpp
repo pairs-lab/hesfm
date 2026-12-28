@@ -106,14 +106,10 @@ void HelixLoopForecast::owe(const std::vector<double>& slope, const std::vector<
         zero_(r) = zero[k];
         recent_(r) = recent[k];
     }
-    Eigen::ArrayXd share(rows);
-    table_->within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
-    recent_now_ = (recent_ * share).sum();
 }
 
 void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
-                              const std::vector<HelixPredictedLoop>& loops, const std::vector<double>& times,
-                              Motion& motion) const {
+                              const std::vector<HelixPredictedLoop>& loops, Motion& motion) const {
     const Eigen::MatrixXd& s = model_->covariance();
     const int newest = model_->size() - 1;
     const HelixPlanarPose& start = model_->pose(newest);
@@ -150,7 +146,6 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
     const long count = static_cast<long>(loops.size());
     motion.coefficients.setZero(q, 3 * count);
     motion.root.clear();
-    motion.times.clear();
     std::vector<Eigen::Matrix3d> jt;
     for (long l = 0; l < count; ++l) {
         const HelixPredictedLoop& loop = loops[static_cast<std::size_t>(l)];
@@ -161,7 +156,6 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
         motion.coefficients.block<3, 3>(0, 3 * l) = leverOf(start, to).transpose() * jf.transpose();
         motion.coefficients.block<3, 3>(3 * place[static_cast<std::size_t>(l)], 3 * l) = ji.transpose();
         motion.root.push_back(rootOf(loop.information));
-        motion.times.push_back(times[static_cast<std::size_t>(loop.frame)]);
         jt.push_back(jf);
     }
     const Eigen::MatrixXd of = known * motion.coefficients;
@@ -192,7 +186,7 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
     }
 }
 
-void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loops, bool when, Outcome& out) const {
+void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loops, Outcome& out) const {
     // ---- the loops, one after another ----
     // What loop a tells beyond the ones before it, scaled to unit variance, is
     // w_a. cross(a, b) = cov(z_a, w_b), and w_a changes a keyframe k by
@@ -238,14 +232,13 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
         out.closed.push_back(l);
     }
     const long count = static_cast<long>(out.closed.size());
-    out.usable = usable_;
-    out.when = out.owed = 0.0;
+    out.usable = count > 0 ? 0.0 : usable_;
+    out.owed = out.recent = 0.0;
     const bool owe = slope_.size() > 0;
-    out.recent = owe && count == 0 ? recent_now_ : 0.0;
 
     // ---- the surface of every keyframe ----
-    std::vector<double> after(static_cast<std::size_t>(count), 0.0);
-    const Eigen::MatrixXd all = when ? Eigen::MatrixXd() : Eigen::MatrixXd(v.leftCols(3 * count) * v.leftCols(3 * count).transpose());
+    // All loops at once: x^T M x with the symmetric M = V V^T.
+    const Eigen::MatrixXd all = v.leftCols(3 * count) * v.leftCols(3 * count).transpose();
     const long rows = weight_.size();
     for (long first = 0; first < rows && count > 0; first += kBlock) {
         const int n = static_cast<int>(std::min<long>(kBlock, rows - first));
@@ -256,104 +249,54 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
         const auto column = [&](const Eigen::MatrixXd& m, long c) {
             return m.data() + (3L * motion.about[static_cast<std::size_t>(c / 3)] + c % 3) * m.rows() + first;
         };
-        const auto sum = [&] {
-            table_->within(xx, xy, yy, share, n);
-            const double* w = weight_.data() + first;
-            double total = 0.0;
-#pragma omp simd reduction(+ : total)
+        for (long p = 0; p < q; ++p) {
+            const double* xp = column(x_, p);
+            const double* yp = column(y_, p);
+            double tx[kBlock], ty[kBlock];
+            const double half = 0.5 * all(p, p);
+#pragma omp simd
             for (int i = 0; i < n; ++i) {
-                total += w[i] * share[i];
+                tx[i] = half * xp[i];
+                ty[i] = half * yp[i];
             }
-            return total;
-        };
-        const auto pay = [&] {
-            const double* s = slope_.data() + first;
-            const double* z = zero_.data() + first;
-            const double* r = recent_.data() + first;
+            for (long r = 0; r < p; ++r) {
+                const double* xr = column(x_, r);
+                const double* yr = column(y_, r);
+                const double m = all(r, p);
+#pragma omp simd
+                for (int i = 0; i < n; ++i) {
+                    tx[i] += m * xr[i];
+                    ty[i] += m * yr[i];
+                }
+            }
+#pragma omp simd
+            for (int i = 0; i < n; ++i) {
+                xx[i] -= 2.0 * xp[i] * tx[i];
+                xy[i] -= xp[i] * ty[i] + yp[i] * tx[i];
+                yy[i] -= 2.0 * yp[i] * ty[i];
+            }
+        }
+        table_->within(xx, xy, yy, share, n);
+        const double* w = weight_.data() + first;
+        double usable = 0.0;
+#pragma omp simd reduction(+ : usable)
+        for (int i = 0; i < n; ++i) {
+            usable += w[i] * share[i];
+        }
+        out.usable += usable;
+        if (owe) {
+            const double* slope = slope_.data() + first;
+            const double* zero = zero_.data() + first;
+            const double* fresh = recent_.data() + first;
             double owed = 0.0, recent = 0.0;
 #pragma omp simd reduction(+ : owed, recent)
             for (int i = 0; i < n; ++i) {
-                owed += std::max(s[i] * share[i] - z[i], 0.0);
-                recent += r[i] * share[i];
+                owed += std::max(slope[i] * share[i] - zero[i], 0.0);
+                recent += fresh[i] * share[i];
             }
             out.owed += owed;
             out.recent += recent;
-        };
-        if (!when) {
-            // All loops at once: x^T M x with the symmetric M = V V^T.
-            for (long p = 0; p < q; ++p) {
-                const double* xp = column(x_, p);
-                const double* yp = column(y_, p);
-                double tx[kBlock], ty[kBlock];
-                const double half = 0.5 * all(p, p);
-#pragma omp simd
-                for (int i = 0; i < n; ++i) {
-                    tx[i] = half * xp[i];
-                    ty[i] = half * yp[i];
-                }
-                for (long r = 0; r < p; ++r) {
-                    const double* xr = column(x_, r);
-                    const double* yr = column(y_, r);
-                    const double m = all(r, p);
-#pragma omp simd
-                    for (int i = 0; i < n; ++i) {
-                        tx[i] += m * xr[i];
-                        ty[i] += m * yr[i];
-                    }
-                }
-#pragma omp simd
-                for (int i = 0; i < n; ++i) {
-                    xx[i] -= 2.0 * xp[i] * tx[i];
-                    xy[i] -= xp[i] * ty[i] + yp[i] * tx[i];
-                    yy[i] -= 2.0 * yp[i] * ty[i];
-                }
-            }
-            after.back() += sum();
-            if (owe) {
-                pay();
-            }
-            continue;
         }
-        for (long a = 0; a < count; ++a) {
-            double x[3][kBlock] = {}, y[3][kBlock] = {};
-            for (long c = 0; c < q; ++c) {
-                const double* xc = column(x_, c);
-                const double* yc = column(y_, c);
-                const double m0 = v(c, 3 * a), m1 = v(c, 3 * a + 1), m2 = v(c, 3 * a + 2);
-#pragma omp simd
-                for (int i = 0; i < n; ++i) {
-                    x[0][i] += m0 * xc[i];
-                    x[1][i] += m1 * xc[i];
-                    x[2][i] += m2 * xc[i];
-                    y[0][i] += m0 * yc[i];
-                    y[1][i] += m1 * yc[i];
-                    y[2][i] += m2 * yc[i];
-                }
-            }
-#pragma omp simd
-            for (int i = 0; i < n; ++i) {
-                xx[i] -= x[0][i] * x[0][i] + x[1][i] * x[1][i] + x[2][i] * x[2][i];
-                xy[i] -= x[0][i] * y[0][i] + x[1][i] * y[1][i] + x[2][i] * y[2][i];
-                yy[i] -= y[0][i] * y[0][i] + y[1][i] * y[1][i] + y[2][i] * y[2][i];
-            }
-            after[static_cast<std::size_t>(a)] += sum();
-        }
-        if (owe) {
-            pay();
-        }
-    }
-    if (count > 0) {
-        out.usable = after.back();
-    }
-    if (when && count > 0) {
-        double before = usable_, parts = 0.0;
-        for (long a = 0; a < count; ++a) {
-            const double part = std::max(after[static_cast<std::size_t>(a)] - before, 0.0) + 1e-9;
-            parts += part;
-            out.when += part * motion.times[static_cast<std::size_t>(out.closed[static_cast<std::size_t>(a)])];
-            before = after[static_cast<std::size_t>(a)];
-        }
-        out.when /= parts;
     }
 
     // ---- the poses of all keyframes ----

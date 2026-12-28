@@ -21,7 +21,6 @@
  *
  * HelixSurfaceGrid    what the keyframes saw, and what a view would show again
  * HelixAccuracyModel  joint covariance and its prediction along a motion
- * HelixLookAhead      accuracy of the surface that will be seen after it
  *
  * helix_loop_forecast.h gives the numbers of the second one faster.
  */
@@ -37,7 +36,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -288,106 +286,6 @@ private:
     Eigen::MatrixXd covariance_;
     double gate_xy_ = 1e9;
     double gate_yaw_ = 1e9;
-};
-
-// =============================================================================
-// Accuracy further ahead
-// =============================================================================
-
-/// The flight after now. Nobody knows it, so it is taken to go on like the
-/// mission so far: every sample repeats the motions, the views and the
-/// accuracy of the mission from another keyframe s on, and starts again when
-/// it reaches the end.
-///
-/// The accuracy is the joint covariance C of the mission, of a graph without
-/// loop closures or with those that the explorer closes on its way. What
-/// differs from the mission is only what is known of a pose. An information J about pose a changes all
-/// others by
-///     C_bc <- C_bc - C_ba J (I + C_aa J)^-1 C_ac .
-/// At the start of a sample the pose is known with the covariance of now. A
-/// later loop closure makes a pose of the sample as certain as it leaves the
-/// robot. Without loops on the way the errors are a random walk, and between
-/// two loop closures they follow a Brownian bridge.
-///
-/// All errors of a sample are written as rigid displacements about the place
-/// of the robot now.
-class HelixLookAhead {
-public:
-    /// The mission so far, one entry per keyframe.
-    struct Mission {
-        std::vector<HelixPlanarPose> poses;
-        std::vector<Eigen::Vector2d> centres;   ///< of the new surface it saw [map]
-        std::vector<double> surface;            ///< how much that is [units]
-        /// Covariance of the errors of the keyframes i and j, both about their own place [map axes].
-        std::function<Eigen::Matrix3d(int i, int j)> covariance;
-    };
-    /// What becomes of the error of the pose while the robot explores: the part
-    /// that is left of it, and the variance that is added, in the position [m^2]
-    /// and in the heading [rad^2].
-    struct Later {
-        double keep_xy = 1.0;
-        double keep_yaw = 1.0;
-        double add_xy = 0.0;
-        double add_yaw = 0.0;
-        /// Covariance (about the later place) of a pose that has `covariance` now.
-        Eigen::Matrix3d after(const Eigen::Matrix3d& covariance) const;
-    };
-
-    /// Tables with `entries` entries, one for every `step` seconds after now.
-    /// The keyframes of the mission are `period` seconds apart.
-    void build(const Mission& mission, double period, double step, int entries);
-    void clear() { samples_.clear(); }
-    bool empty() const { return samples_.empty(); }
-
-    /// `time` seconds after now, linear between the entries.
-    Later later(double time) const;
-
-    /// Usable share of the surface that is seen between i and i + 1 entries after
-    /// a pose with heading `yaw` and covariance `now` (map axes).
-    std::vector<double> sure(double yaw, const Eigen::Matrix3d& now, const HelixToleranceTable& table) const;
-    /// The same of all surface seen until i + 1 entries after it, once a loop
-    /// closure at that time has left the robot with the covariance `closed`.
-    std::vector<double> kept(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
-                             const HelixToleranceTable& table) const;
-
-private:
-    /// A pose of a sample, which follows from the start of its run by
-    /// error = keep * (error at the start) + noise with the covariance add.
-    struct Stop {
-        int run = 0;
-        int keyframe = 0;
-        Eigen::Vector2d at = Eigen::Vector2d::Zero();  ///< frame of now
-        Eigen::Matrix3d keep = Eigen::Matrix3d::Identity();
-        Eigen::Matrix3d add = Eigen::Matrix3d::Zero();
-        /// Its covariance when the first poses of the runs have the covariances `from`.
-        Eigen::Matrix3d after(const std::vector<Eigen::Matrix3d>& from) const {
-            return keep * from[static_cast<std::size_t>(run)] * keep.transpose() + add;
-        }
-    };
-    struct View {
-        Stop stop;
-        Eigen::Vector2d centre = Eigen::Vector2d::Zero();  ///< what it sees, frame of now
-        double surface = 0.0;
-    };
-    struct Sample {
-        std::vector<Stop> runs;    ///< the last pose of every stretch that is repeated without a break
-        std::vector<View> views;   ///< in the middle of every entry
-        std::vector<Stop> ends;    ///< at the closings
-        /// For the views of all closings, one after another: covariance of their
-        /// noise with that of the closing, or of the end of their run before that.
-        std::vector<Eigen::Matrix3d> shared;
-    };
-    /// Covariance of the first pose of every run of a sample that starts with `now`.
-    std::vector<Eigen::Matrix3d> starts(const Sample& sample, const Eigen::Matrix3d& now) const;
-    /// Entries at which `kept` is evaluated, linear in between, and the views it takes.
-    struct Closing {
-        int entry = 0;
-        std::vector<int> views;
-    };
-    std::vector<Sample> samples_;
-    std::vector<Later> later_;
-    std::vector<Closing> closings_;
-    double step_ = 1.0;
 };
 
 /// Covariance of a pose with the covariance `known`, after the measurements that

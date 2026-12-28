@@ -212,7 +212,6 @@ target_sources(hesfm_core PRIVATE
   src/hesfm_core/helix_localizer.cpp
   src/hesfm_core/helix_usable_map.cpp
   src/hesfm_core/helix_loop_forecast.cpp
-  src/hesfm_core/helix_loop_schedule.cpp
   src/hesfm_core/helix_usable_planner.cpp
 )
 

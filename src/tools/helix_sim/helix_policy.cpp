@@ -624,34 +624,25 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "glance_all") config.glance_all = number != 0.0;
         else if (key == "may_fail") config.may_fail = number != 0.0;
         else if (key == "twice") config.twice = number != 0.0;
-        else if (key == "same_clock") config.same_clock = number != 0.0;
         else if (key == "detour") config.detour = number != 0.0;
         else if (key == "rerank") config.rerank = number != 0.0;
-        else if (key == "offers") config.offers = number != 0.0;
-        else if (key == "restore") config.restore = number != 0.0;
         else if (key == "steady_rate") config.steady_rate = number != 0.0;
-        else if (key == "own_loops") config.own_loops = number != 0.0;
         else if (key == "whole_map") config.whole_map = number != 0.0;
         else if (key == "fit_passes") config.fit_passes = static_cast<int>(number);
-        else if (key == "schedule") config.schedule = number != 0.0;
+        else if (key == "greedy") config.greedy = number != 0.0;
+        else if (key == "patience") config.patience = number;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
-        else if (key == "offer_stay") config.offer_stay = number;
-        else if (key == "offer_rise") config.offer_rise = number != 0.0;
-        else if (key == "offer_effect") config.offer_effect = number != 0.0;
         else if (key == "gaps") config.gaps = number != 0.0;
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "wears_off") config.wears_off = number != 0.0;
         else if (key == "wear_start") config.wear_start = number;
-        else if (key == "loops_wear") config.loops_wear = number != 0.0;
-        else if (key == "bring_back") config.bring_back = number != 0.0;
         else if (key == "usable_only") config.usable_only = number != 0.0;
-        else if (key == "balance") config.balance = static_cast<int>(number);
+        else if (key == "new_surface") config.new_surface = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
-        else if (key == "loop_weight") config.loop_weight = number;
         else {
             error = "--goal-rule: unknown key \"" + key + "\"";
             return false;
@@ -1043,16 +1034,10 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
-          << ", \"loop_since\": " << fixed(s.loop_since, 1)
-          << ", \"loop_offer\": " << fixed(s.loop_offer, 2)
-          << ", \"loop_more\": " << fixed(s.loop_more, 2)
           << ", \"gaps\": " << fixed(s.gaps, 1)
           << ", \"wear\": " << fixed(s.wear, 5)
-          << ", \"loop_limit\": " << fixed(s.loop_limit, 2)
-          << ", \"loop_time\": " << fixed(s.loop_time, 2)
-          << ", \"loop_share\": " << fixed(s.loop_share, 4)
-          << ", \"loop_due\": " << fixed(s.loop_due, 1)
-          << ", \"loop_spacing\": " << fixed(s.loop_spacing, 1)
+          << ", \"loop_owed\": " << fixed(s.loop_owed, 1)
+          << ", \"loop_price\": " << fixed(s.loop_price, 1)
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
           << ", \"came_old\": " << fixed(s.came_old, 1)
@@ -1065,15 +1050,16 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
               << ", \"loops\": " << g.loops << ", \"views\": " << g.promised.size()
-              << ", \"success\": " << fixed(g.success, 3) << ", \"repaired\": " << fixed(g.repaired, 3)
+              << ", \"success\": " << fixed(g.success, 3)
               << ", \"value_new\": " << fixed(g.value_new, 2)
               << ", \"sure\": " << fixed(g.sure, 4)
               << ", \"value_old\": " << fixed(g.value_old, 2)
               << ", \"value_next\": " << fixed(g.value_next, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"surface\": " << fixed(g.surface, 1)
-              << ", \"owed\": " << fixed(g.owed, 1) << ", \"missed\": " << fixed(g.missed, 1)
-              << ", \"delay\": " << fixed(g.delay, 3) << ", \"loss\": " << fixed(g.loss, 2)
+              << ", \"delay\": " << fixed(g.delay, 3)
+              << ", \"owed\": " << fixed(g.owed, 1) << ", \"missed\": " << fixed(g.missed, 1) << ", \"price\": " << fixed(g.price, 1)
+              << ", \"score\": " << fixed(g.score, 3)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
               << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
               << ", \"deviation\": " << fixed(g.deviation, 4) << "}";
@@ -1157,7 +1143,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
-          << ", \"schedule\": " << (r.schedule ? "true" : "false")
+          << ", \"greedy\": " << (r.greedy ? "true" : "false") << ", \"patience\": " << fixed(r.patience, 3)
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
@@ -1167,29 +1153,19 @@ std::string HelixPolicy::describeJson() const {
           << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
           << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
           << ", \"twice\": " << (r.twice ? "true" : "false")
-          << ", \"same_clock\": " << (r.same_clock ? "true" : "false")
           << ", \"detour\": " << (r.detour ? "true" : "false")
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
-          << ", \"offers\": " << (r.offers ? "true" : "false")
-          << ", \"offer_rise\": " << (r.offer_rise ? "true" : "false")
-          << ", \"offer_effect\": " << (r.offer_effect ? "true" : "false")
           << ", \"gaps\": " << (r.gaps ? "true" : "false")
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"wears_off\": " << (r.wears_off ? "true" : "false")
           << ", \"wear_start\": " << fixed(r.wear_start, 1)
-          << ", \"loops_wear\": " << (r.loops_wear ? "true" : "false")
-          << ", \"bring_back\": " << (r.bring_back ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
-          << ", \"balance\": " << r.balance
-          << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
-          << ", \"restore\": " << (r.restore ? "true" : "false")
+          << ", \"new_surface\": " << (r.new_surface ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
-          << ", \"own_loops\": " << (r.own_loops ? "true" : "false")
           << ", \"side_view\": " << (r.side_view ? "true" : "false")
           << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")
           << ", \"glances\": " << glances_
           << ", \"whole_map\": " << (r.whole_map ? "true" : "false") << ", \"fit_passes\": " << r.fit_passes
-          << ", \"loop_weight\": " << fixed(r.loop_weight, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
           << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";
     }
