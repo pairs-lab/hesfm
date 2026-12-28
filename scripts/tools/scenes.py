@@ -5,7 +5,7 @@
     K, size, T = scene.camera(320)                # intrinsics, image size, world -> camera
     photo = scene.photo(320)                      # undistorted RGB image
     xyz, reference = scene.surface()              # voxels with a return, and their annotation
-    cells = scene.map("hesfm")                    # x y z label conf vacuity conflict f_trav f_obs nav_cost weight
+    cells = scene.map("hesfm")                    # one row per cell with the columns COLUMNS
     row = scene.answer(cells, xyz)                # the row of `cells` at each position, -1 if unknown
 
 A map also fills cells above and below the ground. A figure therefore asks the map only at the voxels
@@ -33,7 +33,8 @@ DATA = os.path.expanduser(os.environ.get("DATA", "~/hesfm_dataset"))
 CACHE = os.path.join(os.path.dirname(MAPS), "surface")
 TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI", "s_bki_tuned": "S-BKI (tuned)", "ebs": "EBS", "hesfm": "HESFM"}
 ACCENT = "#D55E00"                                                                       # the color of HESFM
-COLUMNS = ["x", "y", "z", "label", "conf", "vacuity", "conflict", "f_trav", "f_obs", "nav_cost", "weight"]
+COLUMNS = ["x", "y", "z", "label", "conf", "vacuity", "conflict", "f_trav", "f_obs", "nav_cost", "weight",
+           "point", "space", "time", "shape", "measured"]
 
 
 def keys(xyz, size, origin=0.0):

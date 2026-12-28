@@ -63,7 +63,7 @@ def main():
     cells = cells[inside(cells, -2.0)].astype(float)
     at = scene.answer(cells, xyz)
     xyz, at = xyz[at >= 0], at[at >= 0]
-    m = {k: cells[at, j] for j, k in enumerate(COLUMNS)}
+    m = dict(zip(COLUMNS, cells[at].T))
     goal = drive[longest[-1]]
     route, risk = scene.plan(cells, drive[frame], goal)
     print(f"{name} frame {frame}: {len(xyz)} surface voxels, least-risk path of {np.linalg.norm(np.diff(route, axis=0), axis=1).sum():.0f} m, "

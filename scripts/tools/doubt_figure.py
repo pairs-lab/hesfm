@@ -2,7 +2,7 @@
 """Does the map know where it is wrong? Doubt and risk of the maps on RELLIS-3D.
 
 Left, one place from above: the label of HESFM, its wrong labels, the doubt of S-BKI and of HESFM (1 minus
-the largest class probability), and the risk. Right, averaged over the five folds: the accuracy that remains when the
+the probability of the label), and the risk. Right, averaged over the five folds: the accuracy that remains when the
 most doubtful places are left out, and the hazards found against false alarms.
 
     doubt_figure.py --out paper/figures/qualitative/doubt.pdf [--window 00003:x:y]
