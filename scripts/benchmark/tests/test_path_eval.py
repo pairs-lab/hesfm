@@ -99,6 +99,17 @@ class PathEval(unittest.TestCase):
             self.assertEqual(bool(path_eval.around(wide, (5, 3)) & path_eval.around(wide, (25, 16))), space)
             self.assertTrue(path_eval.around(wide, (5, 3)) & path_eval.around(wide, (1, 1)))        # a place at the border of the same room
 
+    def test_interval_is_drawn_over_the_recordings(self):
+        def recording(ours, other):                                                         # 20 starts with two goals each, all paths alike
+            rows = {m: [[0, 1, 10.0, hit, hit]] * 40 for m, hit in (("other", other), ("ours", ours), ("reference", 0.0))}
+            return dict(starts=20, goals=2, space=[True] * 40, paths=rows)
+        split = path_eval.table([recording(0.0, 1.0), recording(1.0, 0.0)])["other"]["ours_minus"]      # each map wins one recording
+        for score in ("contact", "contact_space", "silent"):
+            self.assertEqual(split[score], [0, -100, 100])
+        alike = path_eval.table([recording(0.0, 1.0)] * 2)["other"]["ours_minus"]
+        self.assertEqual(alike["contact"], [-100, -100, -100])
+        self.assertAlmostEqual(alike["meters"][1], -10)
+
     def test_same_pairs_for_every_map(self):
         pairs = [[r[:2] for r in rows] for rows in self.result["paths"].values()]
         self.assertTrue(all(p == pairs[0] for p in pairs))

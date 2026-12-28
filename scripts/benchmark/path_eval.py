@@ -152,6 +152,25 @@ def evaluate(a, name):
                 space=space, paths=rows)
 
 
+def interval(docs, ours, other, draws=2000):
+    """95 % interval of the paired difference. A draw takes recordings first and then starts within them, because all paths of a
+    recording meet the same places. Contact, meters on hazards, contact of the pairs with space, silent contact."""
+    rng, boot = np.random.default_rng(0), []
+    rows = [[np.array(v).reshape(d["starts"], d["goals"], -1) for v in (d["paths"][ours], d["paths"][other])]
+            + [np.array(d["space"], bool).reshape(d["starts"], d["goals"])] for d in docs]
+    for _ in range(draws):
+        per, more, n = [], 0, 0
+        for i in rng.integers(0, len(docs), len(docs)):
+            pick = rng.integers(0, docs[i]["starts"], docs[i]["starts"])
+            x, y, w = (q[pick] for q in rows[i])
+            per.append([100 * ((x[..., 3] > 0).mean() - (y[..., 3] > 0).mean()), 100 * (x[..., 3].sum() / x[..., 2].sum() - y[..., 3].sum() / y[..., 2].sum()),
+                        100 * ((x[..., 4] > 0).mean() - (y[..., 4] > 0).mean())])
+            more, n = more + (x[w][:, 3] > 0).sum() - (y[w][:, 3] > 0).sum(), n + w.sum()
+        contact, meters, silent = np.mean(per, 0)
+        boot.append([contact, meters, 100 * more / max(n, 1), silent])
+    return np.percentile(boot, [2.5, 97.5], axis=0)
+
+
 def table(docs):
     """Mean over the recordings, and the paired difference to the last method. The contacts of the pairs with and without space
     are shares of all such pairs, because some recordings have only few of one kind."""
@@ -169,25 +188,16 @@ def table(docs):
             per.append([100 * (r[:, 3] > 0).mean(), 100 * r[:, 3].sum() / r[:, 2].sum(), r[:, 2].sum() / ref[:, 2].sum(), 100 * (r[:, 4] > 0).mean()])
         out[m] = np.r_[np.mean(per, 0), [100 * hits[m][w].mean() if w.any() else np.nan for w in (space, ~space)]]
         print(f"{m:<14}{out[m][0]:24.1f}{out[m][1]:27.2f}{out[m][2]:25.3f}{out[m][3]:21.1f}{out[m][4]:17.1f}{out[m][5]:14.1f}")
-    ours, rng = names[-1], np.random.default_rng(0)
-    print(f"\n{ours} minus the other map, 95 % interval over the starts. Contact, meters on hazards, contact of the pairs with space")
+    ours = names[-1]
+    print(f"\n{ours} minus the other map, 95 % interval over recordings and starts. Contact, meters on hazards, contact of the pairs with space, "
+          "silent contact")
     result = {m: dict(zip(("contact", "meters", "length", "silent", "contact_space", "contact_narrow"), map(float, v))) for m, v in out.items()}
     result["pairs"] = dict(all=len(space), space=int(space.sum()))
     for m in names[:-1]:
-        boot = []
-        for _ in range(2000):
-            per, more, n = [], 0, 0
-            for d in docs:
-                pick = rng.integers(0, d["starts"], d["starts"])
-                x, y = (np.array(d["paths"][q]).reshape(d["starts"], d["goals"], -1)[pick] for q in (ours, m))
-                per.append([100 * ((x[..., 3] > 0).mean() - (y[..., 3] > 0).mean()), 100 * (x[..., 3].sum() / x[..., 2].sum() - y[..., 3].sum() / y[..., 2].sum())])
-                w = np.array(d["space"], bool).reshape(d["starts"], d["goals"])[pick]
-                more, n = more + (x[w][:, 3] > 0).sum() - (y[w][:, 3] > 0).sum(), n + w.sum()
-            boot.append([*np.mean(per, 0), 100 * more / max(n, 1)])
-        lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
-        d = (out[ours] - out[m])[[0, 1, 4]]
-        print(f"{m:<14}{d[0]:+8.1f} [{lo[0]:+.1f}, {hi[0]:+.1f}]{d[1]:+12.2f} [{lo[1]:+.2f}, {hi[1]:+.2f}]{d[2]:+12.1f} [{lo[2]:+.1f}, {hi[2]:+.1f}]")
-        result[m]["ours_minus"] = {q: [float(v) for v in (d[k], lo[k], hi[k])] for k, q in enumerate(("contact", "meters", "contact_space"))}
+        lo, hi = interval(docs, ours, m)
+        d = (out[ours] - out[m])[[0, 1, 4, 3]]
+        print(f"{m:<14}" + "".join(f"{d[k]:+{w}.{q}f} [{lo[k]:+.{q}f}, {hi[k]:+.{q}f}]" for k, (w, q) in enumerate(((8, 1), (12, 2), (12, 1), (12, 1)))))
+        result[m]["ours_minus"] = {q: [float(v) for v in (d[k], lo[k], hi[k])] for k, q in enumerate(("contact", "meters", "contact_space", "silent"))}
     return result
 
 
