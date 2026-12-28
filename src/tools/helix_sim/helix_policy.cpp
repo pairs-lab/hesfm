@@ -630,15 +630,14 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "whole_map") config.whole_map = number != 0.0;
         else if (key == "fit_passes") config.fit_passes = static_cast<int>(number);
         else if (key == "greedy") config.greedy = number != 0.0;
-        else if (key == "patience") config.patience = number;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
         else if (key == "gaps") config.gaps = number != 0.0;
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
-        else if (key == "wears_off") config.wears_off = number != 0.0;
-        else if (key == "wear_start") config.wear_start = number;
+        else if (key == "comes_back") config.comes_back = number != 0.0;
+        else if (key == "first_return") config.first_return = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
         else if (key == "new_surface") config.new_surface = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
@@ -1035,10 +1034,10 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
           << ", \"gaps\": " << fixed(s.gaps, 1)
-          << ", \"wear\": " << fixed(s.wear, 5)
           << ", \"lost\": " << fixed(s.lost, 1)
-          << ", \"loop_owed\": " << fixed(s.loop_owed, 1)
-          << ", \"loop_price\": " << fixed(s.loop_price, 1)
+          << ", \"returns\": " << fixed(s.returns, 5)
+          << ", \"look_worth\": " << fixed(s.look_worth, 1)
+          << ", \"look_price\": " << fixed(s.look_price, 1)
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
           << ", \"came_old\": " << fixed(s.came_old, 1)
@@ -1059,7 +1058,7 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"surface\": " << fixed(g.surface, 1)
               << ", \"delay\": " << fixed(g.delay, 3)
-              << ", \"owed\": " << fixed(g.owed, 1) << ", \"recent\": " << fixed(g.recent, 1) << ", \"price\": " << fixed(g.price, 1)
+              << ", \"worth\": " << fixed(g.worth, 1) << ", \"price\": " << fixed(g.price, 1)
               << ", \"score\": " << fixed(g.score, 3)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
               << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
@@ -1144,7 +1143,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
-          << ", \"greedy\": " << (r.greedy ? "true" : "false") << ", \"patience\": " << fixed(r.patience, 3)
+          << ", \"greedy\": " << (r.greedy ? "true" : "false")
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
@@ -1158,8 +1157,8 @@ std::string HelixPolicy::describeJson() const {
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"gaps\": " << (r.gaps ? "true" : "false")
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
-          << ", \"wears_off\": " << (r.wears_off ? "true" : "false")
-          << ", \"wear_start\": " << fixed(r.wear_start, 1)
+          << ", \"comes_back\": " << (r.comes_back ? "true" : "false")
+          << ", \"first_return\": " << fixed(r.first_return, 3)
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
           << ", \"new_surface\": " << (r.new_surface ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")

@@ -91,21 +91,6 @@ void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<d
     Eigen::ArrayXd share(rows);
     table.within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
     usable_ = (weight_ * share).sum();
-    with_ = std::move(with);
-    slope_.resize(0);
-}
-
-void HelixLoopForecast::owe(const std::vector<double>& slope, const std::vector<double>& zero, const std::vector<double>& recent) {
-    const long rows = static_cast<long>(with_.size());
-    slope_.resize(rows);
-    zero_.resize(rows);
-    recent_.resize(rows);
-    for (long r = 0; r < rows; ++r) {
-        const std::size_t k = static_cast<std::size_t>(with_[static_cast<std::size_t>(r)]);
-        slope_(r) = slope[k];
-        zero_(r) = zero[k];
-        recent_(r) = recent[k];
-    }
 }
 
 void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
@@ -233,8 +218,6 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
     }
     const long count = static_cast<long>(out.closed.size());
     out.usable = count > 0 ? 0.0 : usable_;
-    out.owed = out.recent = 0.0;
-    const bool owe = slope_.size() > 0;
 
     // ---- the surface of every keyframe ----
     // All loops at once: x^T M x with the symmetric M = V V^T.
@@ -284,19 +267,6 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
             usable += w[i] * share[i];
         }
         out.usable += usable;
-        if (owe) {
-            const double* slope = slope_.data() + first;
-            const double* zero = zero_.data() + first;
-            const double* fresh = recent_.data() + first;
-            double owed = 0.0, recent = 0.0;
-#pragma omp simd reduction(+ : owed, recent)
-            for (int i = 0; i < n; ++i) {
-                owed += std::max(slope[i] * share[i] - zero[i], 0.0);
-                recent += fresh[i] * share[i];
-            }
-            out.owed += owed;
-            out.recent += recent;
-        }
     }
 
     // ---- the poses of all keyframes ----
