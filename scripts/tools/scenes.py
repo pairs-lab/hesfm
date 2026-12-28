@@ -31,7 +31,7 @@ RUNS = os.path.expanduser(os.environ.get("RUNS", "~/hesfm_runs/paper"))
 MAPS = os.path.expanduser(os.environ.get("MAPS", "~/hesfm_runs/figures/maps"))
 DATA = os.path.expanduser(os.environ.get("DATA", "~/hesfm_dataset"))
 CACHE = os.path.join(os.path.dirname(MAPS), "surface")
-TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI", "s_bki_tuned": "S-BKI (tuned)", "ebs": "EBS", "hesfm": "HESFM"}
+TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI", "s_bki_tuned": "S-BKI (tuned)", "ebs": "EBS", "ebs_tuned": "EBS (tuned)", "hesfm": "HESFM"}
 ACCENT = "#D55E00"                                                                       # the color of HESFM
 COLUMNS = ["x", "y", "z", "label", "conf", "vacuity", "conflict", "f_trav", "f_obs", "nav_cost", "weight",
            "point", "space", "time", "shape", "measured"]
@@ -283,7 +283,7 @@ class Kitti360(Scene):
 
 class ScanNet(Scene):
     dataset, cell, voxel, reach = "scannet", 0.05, 0.025, 10.0
-    # Colors of the ScanNet benchmark by the 37 classes of SUN RGB-D, gray for classes that the benchmark leaves out
+    # Colors of the ScanNet benchmark by the 37 classes of SUN RGB-D. Of the classes that it leaves out, shelves and tv get a color, the others are gray
     names = ["wall", "floor", "cabinet", "bed", "chair", "sofa", "table", "door", "window", "bookshelf", "picture", "counter", "blinds",
              "desk", "shelves", "curtain", "dresser", "pillow", "mirror", "floor mat", "clothes", "ceiling", "books", "fridge", "tv",
              "paper", "towel", "shower curtain", "box", "whiteboard", "person", "night stand", "toilet", "sink", "lamp", "bathtub", "bag"]
@@ -291,7 +291,7 @@ class ScanNet(Scene):
     for _k, _rgb in {0: (174, 199, 232), 1: (152, 223, 138), 2: (31, 119, 180), 3: (255, 187, 120), 4: (188, 189, 34), 5: (140, 86, 75),
                      6: (255, 152, 150), 7: (214, 39, 40), 8: (197, 176, 213), 9: (148, 103, 189), 10: (196, 156, 148), 11: (23, 190, 207),
                      13: (247, 182, 210), 15: (219, 219, 141), 23: (255, 127, 14), 27: (158, 218, 229), 32: (44, 160, 44),
-                     33: (112, 128, 144), 35: (227, 119, 194)}.items():
+                     33: (112, 128, 144), 35: (227, 119, 194), 14: (96, 207, 209), 24: (70, 70, 70)}.items():
         colors[_k] = np.array(_rgb) / 255.0
     legend = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15]
 

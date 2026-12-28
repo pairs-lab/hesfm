@@ -249,7 +249,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["rank", "draw"])
     p.add_argument("names", nargs="+", help="dataset/sequence[@folder], for draw with the place :x:y:azimuth")
-    p.add_argument("--methods", default="hesfm,s_bki,ebs", help="ours first")
+    p.add_argument("--methods", default="hesfm,s_bki_tuned,ebs_tuned", help="ours first")
     p.add_argument("--maps", default=MAPS)
     p.add_argument("--classes", type=int, default=4, help="fewest classes of a place in the ranking")
     p.add_argument("--filled", type=float, default=0.5, help="fewest voxels of a place, relative to a full one")

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Does the map know where it is wrong? Doubt and risk of the maps on RELLIS-3D.
 
-Left, one place from above: the label of HESFM, its wrong labels, the doubt of S-BKI and of HESFM (1 minus
+Left, one place from above: the label of HESFM, its wrong labels, the doubt of a baseline and of HESFM (1 minus
 the probability of the label), and the risk. Right, averaged over the five folds: the accuracy that remains when the
 most doubtful places are left out, and the hazards found against false alarms.
 
     doubt_figure.py --out paper/figures/qualitative/doubt.pdf [--window 00003:x:y]
 
 The place is the window along the drives that shows the most classes. Among those with as many classes, the
-doubt of HESFM ranks its wrong labels better than the doubt of S-BKI by the largest margin of AUROC there.
+doubt of HESFM ranks its wrong labels better than the doubt of the baseline by the largest margin of AUROC there.
 The ranking is printed.
 """
 import argparse
@@ -23,12 +23,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scenes import ACCENT, MAPS, RUNS, TITLES, open_scene                    # noqa: E402
+from scenes import ACCENT, COLUMNS, MAPS, RUNS, TITLES, open_scene                  # noqa: E402
 
 plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
                      "mathtext.fontset": "stix", "pdf.fonttype": 42, "font.size": 7.5, "axes.linewidth": 0.5,
                      "xtick.major.width": 0.5, "ytick.major.width": 0.5, "xtick.major.size": 2, "ytick.major.size": 2})
-COLORS = {"no_kernel": "0.6", "s_bki": "#0072B2", "ebs": "#009E73", "hesfm": ACCENT}
+COLORS = {"no_kernel": "0.6", "s_bki": "#0072B2", "s_bki_tuned": "#0072B2", "ebs": "#009E73", "ebs_tuned": "#009E73", "hesfm": ACCENT}
 SIZE, PIXEL = (20.0, 14.6), 0.2                                             # of the place and of its picture [m]
 
 
@@ -70,23 +70,25 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--maps", default=MAPS)
     p.add_argument("--runs", default=os.path.join(RUNS, "rellis"))
+    p.add_argument("--baselines", default="s_bki_tuned,ebs_tuned", help="in the curves, and the first one in the maps")
     p.add_argument("--window", default="", help="sequence:x:y of the lower left corner instead of the rule")
     p.add_argument("--seqs", default="00000,00001,00002,00003,00004")
     p.add_argument("--filled", type=float, default=0.75, help="share of the place that has a surface")
     p.add_argument("--classes", type=int, default=4, help="that cover at least 2 % of the place each")
     p.add_argument("--out", required=True)
     a = p.parse_args()
+    base = a.baselines.split(",")
 
     best = []
     for seq in [a.window.split(":")[0]] if a.window else a.seqs.split(","):
         scene = open_scene("rellis/" + seq)
         colors, K = scene.colors, len(scene.names)
         xyz, truth = scene.surface()
-        cells = {m: scene.map(m, a.maps) for m in ("hesfm", "s_bki")}
+        cells = {m: scene.map(m, a.maps) for m in ("hesfm", base[0])}
         at = {m: scene.answer(cells[m], xyz) for m in cells}
-        known = (at["hesfm"] >= 0) & (at["s_bki"] >= 0)
+        known = (at["hesfm"] >= 0) & (at[base[0]] >= 0)
         wrong = {m: cells[m][at[m], 3].astype(int) != truth for m in at}
-        doubt = {m: (1 - 1 / K) * cells[m][at[m], 5] + cells[m][at[m], 6] for m in at}      # vacuity and conflict: 1 - max p
+        doubt = {m: 1 - cells[m][at[m], COLUMNS.index("conf")] for m in at}
         if a.window:
             corners = [np.array([float(v) for v in a.window.split(":")[1:]])]
         else:                                                               # windows whose ground is seen almost everywhere
@@ -106,13 +108,13 @@ def main():
                 continue
             some = np.flatnonzero(inside)[::1 if a.window else 5]           # every fifth voxel ranks as well as all
             q = {m: auroc(doubt[m][some], wrong[m][some]) for m in at}
-            best.append((q["hesfm"] - q["s_bki"], seq, tuple(c), q, share, classes))
+            best.append((q["hesfm"] - q[base[0]], seq, tuple(c), q, share, classes))
         if a.window:
             break
     best.sort(key=lambda b: (-b[5], -b[0]))
     for b in best[:12]:
-        print("AUROC margin %+.3f  %s  corner %.1f %.1f  hesfm %.3f s_bki %.3f  wrong %.1f %%  %d classes"
-              % (b[0], b[1], *b[2], b[3]["hesfm"], b[3]["s_bki"], 100 * b[4], b[5]))
+        print("AUROC margin %+.3f  %s  corner %.1f %.1f  hesfm %.3f baseline %.3f  wrong %.1f %%  %d classes"
+              % (b[0], b[1], *b[2], b[3]["hesfm"], b[3][base[0]], 100 * b[4], b[5]))
     if not a.window:
         print(f"{len(best)} windows, HESFM ahead in {100 * np.mean([b[0] > 0 for b in best]):.0f} %")
         a.window = ":".join([best[0][1]] + [f"{v:.1f}" for v in best[0][2]])
@@ -131,7 +133,7 @@ def main():
     viridis, risk = plt.get_cmap("viridis"), plt.get_cmap("RdYlGn_r")
     panels = [("reference", colors[truth]), ("label, HESFM", colors[label]),
               ("wrong labels, HESFM", np.where(wrong["hesfm"][:, None], np.array([0.8, 0.1, 0.1]), grey)),
-              ("doubt, S-BKI", viridis(doubt["s_bki"])[:, :3]), ("doubt, HESFM", viridis(doubt["hesfm"])[:, :3]),
+              ("doubt, " + TITLES[base[0]], viridis(doubt[base[0]])[:, :3]), ("doubt, HESFM", viridis(doubt["hesfm"])[:, :3]),
               ("risk, HESFM", risk(cells["hesfm"][at["hesfm"], 9] / 100)[:, :3])]
 
     W, gap, top, foot = 7.16, 0.05, 0.16, 0.20
@@ -165,7 +167,7 @@ def main():
     cw = (W - x0 - 0.50) / 2
     axes = [fig.add_axes([(x0 + k * (cw + 0.40)) / W, 0.31 / H, cw / W, (H - 0.31 - top) / H]) for k in range(2)]
     share = np.linspace(0, 1, 501)                                          # of the map kept, of the hazards found
-    for m in ("s_bki", "ebs", "hesfm"):
+    for m in base + ["hesfm"]:
         accuracy, alarms = [], []                                           # one curve per fold, their mean is drawn
         for bad, good in histograms(a.runs, m):
             kept = (bad + good).cumsum()
