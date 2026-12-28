@@ -875,12 +875,13 @@ TEST(LoopSchedule, LeastExpectedLossOfAllRules) {
 
 TEST(LoopSchedule, SquareRootLaw) {
     // `dearer`: what the loop costs more for every second since the last one.
-    const auto spacing = [](double time_left, double loop_time, double lost_share, double per_second, double dearer = 0.0) {
+    const auto spacing = [](double time_left, double loop_time, double lost_share, double per_second, double dearer = 0.0, double wear = 0.0) {
         HelixLoopSchedule::Input in;
         in.time_left = time_left;
         in.rate = 1.0;
         in.decline = 0.0;
         in.step = 2.0;
+        in.wear = wear;
         in.offers = {offerOf({loop_time}, 1.0)};
         for (double x = in.step; dearer > 0.0 && x <= time_left; x += in.step) {
             in.offers[0].price.push_back(loop_time + dearer * x);
@@ -910,8 +911,14 @@ TEST(LoopSchedule, SquareRootLaw) {
                 EXPECT_NEAR(rising.when, then, 0.1 * then) << loop_time << " " << q << " " << c;
                 EXPECT_GT(rising.loss, all.loss);
             }
+            // A loop misses a share x / 1000, and this makes a difference for a while only.
+            for (const double wear : {0.003, 0.03}) {
+                const double lasts = (1.0 - std::exp(-wear * 2000.0)) / wear;
+                const double then = std::sqrt(2.0 * loop_time * 2000.0 / (q + 2.0 / 1000.0 * lasts));
+                EXPECT_NEAR(spacing(2000.0, loop_time, q, 1.0 / 1000.0, 0.0, wear).when, then, 0.1 * then) << loop_time << " " << q << " " << wear;
+            }
         }
-        // A share x / 400 is lost for good: that sets the pace of a long mission,
+        // When a share x / 400 is lost for good, this sets the pace of a long mission,
         // least (loop_time + x x / 400) / (loop_time + x).
         const double pace = std::sqrt(loop_time * (loop_time + 400.0)) - loop_time;
         EXPECT_NEAR(spacing(4000.0, loop_time, 0.8, 1.0 / 400.0).when, pace, 0.1 * pace) << loop_time;
