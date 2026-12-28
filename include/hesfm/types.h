@@ -997,6 +997,19 @@ inline std::size_t voxelKey(int ix, int iy, int iz) {
     return static_cast<std::size_t>((x << 42) | (y << 21) | z) + 1u;
 }
 
+/**
+ * @brief The conflict of a cell by source. The three parts sum to MapCell::conflict.
+ *
+ * The largest entry of a sum is at most the sum of the largest entries. So the conflict inside the points is
+ * at most the conflict inside the frames, and this is at most the conflict of the cell. The two differences
+ * arise between the points of a frame and between the frames.
+ */
+struct ConflictSources {
+    float point = 0.0f;  ///< inside single points, the network itself hesitates between classes
+    float space = 0.0f;  ///< between the points of one frame, as at the border of two objects
+    float time = 0.0f;   ///< between frames, the place looked different from another view
+};
+
 struct MapCell {
     /// Grid indices
     int ix = 0, iy = 0, iz = 0;
@@ -1018,12 +1031,16 @@ struct MapCell {
     /// Rises at semantic boundaries.
     double conflict = 0.0;
 
+    /// The conflict by source. Only points fill it, the conflict that primitives bring counts as time.
+    ConflictSources sources;
+
     /// Continuous functional attributes f(x), derived from the
     /// evidential state (p, u, δ) by the FunctionalLayer during map update.
     FunctionalAttributes functional;
 
-    /// Local surface normal, fitted by PCA over this cell's occupied
-    /// neighbourhood during the map update. Oriented into the +z
+    /// Local surface normal, from the scatter of the measured points around
+    /// the cell (MapConfig::base_rate "shape"), or fitted by PCA to the measured
+    /// cells of its neighbourhood during the map update. Oriented into the +z
     /// hemisphere, so n_z = surface_normal.z() ∈ [0,1] is exactly the
     /// horizontality measure 1[n_z > τ_n] of the support-surface test. Meaningful
     /// only when surface_normal_valid; otherwise the map falls back to the
@@ -1041,12 +1058,35 @@ struct MapCell {
     /// Kernel-weighted EMA accumulators for the fused vacuity and conflict.
     /// On a cell's first touch per SemanticMap::update() call, all three are
     /// multiplied by MapConfig::evidential_ema_decay before the new frame's
-    /// contributions are added, so the reported vacuity = vacuity_acc/weight_acc
-    /// and conflict = conflict_acc/weight_acc track recent scene conditions
-    /// (weight_acc stays bounded by the geometric series).
+    /// contributions are added, so vacuity_acc/weight_acc and conflict_acc/weight_acc
+    /// track recent scene conditions (weight_acc stays bounded by the geometric series).
+    /// These means are the reported vacuity and conflict under "log_odds". The other
+    /// fusions report the opinion that SemanticMap derives from the sums and the views.
     double vacuity_acc = 0.0;
     double conflict_acc = 0.0;
     double weight_acc = 0.0;
+
+    /// Kernel-weighted sums of the conflict inside the points and of the conflict inside the frames, which
+    /// give the sources of the conflict. They fade like the accumulators above.
+    double point_conflict = 0.0, frame_conflict = 0.0;
+
+    /// Number of frames that told the cell something. It fades like the accumulators above.
+    double views = 0.0;
+
+    /// Kernel-weighted number of measured points around the cell, and sums of the offset d from every point
+    /// to the centre and of d d^T (n, x, y, z, xx, xy, xz, yy, yz, zz), kept for MapConfig::base_rate "shape".
+    std::array<double, 10> scatter{};
+
+    /// A point was measured inside the cell. The others are filled by the kernel and say nothing about how
+    /// common a class is or where a surface lies. In a map of primitives, every cell that one reached counts.
+    bool measured = false;
+
+    /// Shape and label of the cell as an index into the class shares of the map, -1 = not settled yet, and
+    /// where the cell is counted there, -1 = nowhere.
+    int place = -1, counted = -1;
+
+    /// In the list of SemanticMap::popDirtyViews().
+    bool dirty = false;
 
     /// Kernel-weighted sum of the class evidence the cell was told: belief masses under "opinion"
     /// fusion, evidence under "evidence", class probabilities under "counts" (empty under "log_odds"). finalizeCell() derives

@@ -35,9 +35,11 @@ map:
   # HESFM: every point spreads its evidence as far as the sensor leaves gaps at its range, and a cell
   # keeps the mean of the opinions it was told.
   evidence: points         # points | primitives | both
-  fusion: opinion          # opinion | evidence | counts | log_odds
+  fusion: opinion          # opinion | evidence | counts | log_odds (needs base_rate uniform)
+  view_correlation: 0.4    # n views count as n / (1 + 0.4 (n - 1)) independent ones, 1 = as a single one
+  base_rate: shape         # what is unknown: uniform | class (its share in the map) | shape (share for this surface shape)
   reach_slope: 0.04        # metres of reach per metre of range
-  reach_min: 0.0           # [m] 0 = 1.5 cells, negative = no kernel
+  reach_min: 0.3           # [m] at least 1.5 cells, negative = no kernel
   reach_max: 1.0           # [m]
   reach_dilution: 2.0      # a point that reaches n times further weighs n^-2
   occupied_weight: 0.0     # a cell with less evidence than this stays unknown
@@ -106,7 +108,8 @@ kernel:
 # -----------------------------------------------------------------------------
 # Functional Layer
 # A function is a set of classes: its belief is the sum of the beliefs in the set, and the navigation
-# cost is the risk 1 - Bel(traversable) - (1 - risk_aversion) u.
+# cost is the risk 1 - Bel(traversable) - a u. The share a of the vacuity is the base rate of the
+# traversable classes, and 1 - risk_aversion with map/base_rate uniform.
 # Class indices are in the *remapped* 13-class space (see navigation/relevant_classes):
 #   wall=0, floor=1, cabinet=2, chair=3, table=4, door=5, window=6, desk=7,
 #   ceiling=8, tv=9, paper=10, person=11, other=12.
@@ -118,7 +121,7 @@ functional:
   obstacle_classes: [0, 11]       # wall, person
   support_classes: [4, 7]         # table, desk
   door_classes: [5]               # door
-  risk_aversion: 0.5              # share of the vacuity that counts as risk, 1 = the unknown is a hazard
+  risk_aversion: 0.5              # only with map/base_rate uniform, 1 = the unknown is a hazard
   normal_z_threshold: 0.9         # a support surface is this close to horizontal (normal z)
 
 # -----------------------------------------------------------------------------

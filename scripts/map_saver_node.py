@@ -15,7 +15,8 @@ Supported formats:
     - NPZ: NumPy compressed archive
 
 Input layouts (both accepted, fields detected per message):
-    - evidential_map: x,y,z,label,confidence,vacuity,conflict,nav_cost
+    - evidential_map: x,y,z,label,confidence,vacuity,conflict,nav_cost and the
+                      parts conflict_point, conflict_space, conflict_time
     - semantic_map:   x,y,z,rgb
 Whichever evidential fields are present are carried through to the NPZ and PCD
 outputs; absent ones are simply omitted rather than saved as fabricated
@@ -48,6 +49,9 @@ EVIDENTIAL_CHANNELS = (
     ('vacuity',  'vacuity',  'F', np.float32),
     ('conflict', 'conflict', 'F', np.float32),
     ('nav_cost', 'nav_cost', 'F', np.float32),
+    ('conflict_point', 'conflict_point', 'F', np.float32),
+    ('conflict_space', 'conflict_space', 'F', np.float32),
+    ('conflict_time',  'conflict_time',  'F', np.float32),
 )
 
 
@@ -70,6 +74,9 @@ class MapPoint:
     vacuity: Optional[float] = None
     conflict: Optional[float] = None
     nav_cost: Optional[float] = None
+    conflict_point: Optional[float] = None
+    conflict_space: Optional[float] = None
+    conflict_time: Optional[float] = None
 
 
 class MapSaverNode:
@@ -140,15 +147,14 @@ class MapSaverNode:
         """Parse a PointCloud2 into MapPoints, for either mapper layout.
 
         Reads only the fields the message actually declares, so the
-        ``evidential_map`` cloud (x,y,z,label,confidence,vacuity,conflict,
-        nav_cost) and the ``semantic_map`` cloud (x,y,z,rgb) both work. NaNs are
+        ``evidential_map`` cloud (x,y,z,label,confidence and the evidential
+        channels) and the ``semantic_map`` cloud (x,y,z,rgb) both work. NaNs are
         filtered on x/y/z only: a NaN in an optional channel must not throw away
         otherwise good geometry.
         """
         available = {f.name for f in msg.fields}
         wanted = ['x', 'y', 'z']
-        for name in ('rgb', 'label', 'confidence',
-                     'vacuity', 'conflict', 'nav_cost'):
+        for name in ('rgb', 'label', 'confidence', *(ch[0] for ch in EVIDENTIAL_CHANNELS)):
             if name in available:
                 wanted.append(name)
 
@@ -178,12 +184,9 @@ class MapSaverNode:
                 mp.r, mp.g, mp.b = self._unpack_rgb(row[col['rgb']])
 
             # Evidential channels: kept as None when the cloud lacks them.
-            if has('vacuity'):
-                mp.vacuity = self._finite(row[col['vacuity']], 0.0)
-            if has('conflict'):
-                mp.conflict = self._finite(row[col['conflict']], 0.0)
-            if has('nav_cost'):
-                mp.nav_cost = self._finite(row[col['nav_cost']], -1.0)
+            for name, *_ in EVIDENTIAL_CHANNELS:
+                if has(name):
+                    setattr(mp, name, self._finite(row[col[name]], -1.0 if name == 'nav_cost' else 0.0))
 
             points.append(mp)
 
@@ -249,7 +252,7 @@ class MapSaverNode:
     
     def _write_pcd(self, filepath: str, points: List[MapPoint]):
         """Write points to PCD file, appending whichever evidential channels
-        the source cloud carried (vacuity, conflict, nav_cost)."""
+        the source cloud carried."""
         channels = self._present_channels(points)
 
         names = ['x', 'y', 'z', 'rgb', 'label', 'confidence']

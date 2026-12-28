@@ -8,7 +8,7 @@
 # (include/hesfm/helix_planner.h, helix_utility.h, helix_occupancy.h).
 #
 # The planner consumes the mapper's `evidential_map` PointCloud2 (fields x y z
-# label confidence vacuity conflict nav_cost num_obs), an optional depth cloud
+# label confidence vacuity conflict nav_cost num_obs, more are ignored), an optional depth cloud
 # for free space (`occupancy_cloud`; launch/helix.launch feeds it
 # /semantic_cloud) and the object landmarks of helix_object_layer_node
 # (`object_landmarks`). The robot pose is TF map_frame -> robot_frame unless a

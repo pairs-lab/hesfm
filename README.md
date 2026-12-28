@@ -14,7 +14,8 @@ leaves open.
 | Part | What it does | Code |
 |---|---|---|
 | **Range-following kernel** | A measurement reaches as far as the sensor leaves gaps at its range, and its weight shrinks so that every measurement adds the same evidence. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
-| **Opinion map** | A cell keeps the mean of the opinions that reach it. The label is that of counting, but belief, vacuity and conflict stay apart. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
+| **Opinion map** | A cell keeps the mean of the opinions that reach it. The label is that of counting. The doubt falls with the number of independent views, and it splits into its sources: missing evidence, and conflict inside a point, between points and between views. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
+| **Shape prior** | What a cell does not know falls back on the share of each class among the cells of the map with the same surface shape. No label from outside is needed. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Functional readout** | Traversability, obstacle risk and navigation cost are beliefs in sets of classes, without a cost table. | [functional.cpp](src/hesfm_core/functional.cpp) |
 | **Self-calibration** | Frames that disagree about the same place reveal a wrong camera to LiDAR calibration. A search corrects it while driving, without labels or targets. | [self_calibration.cpp](src/hesfm_core/self_calibration.cpp) |
 
@@ -114,10 +115,10 @@ One command runs the network once per sequence, builds the map of every method a
 Finished maps are kept, so an interrupted run continues where it stopped.
 
 ```bash
-scripts/benchmark/reproduce.sh rellis                          # main table: no_kernel s_bki s_bki_tuned ebs hesfm
+scripts/benchmark/reproduce.sh rellis                          # main table: no_kernel s_bki s_bki_tuned ebs ebs_tuned hesfm
 scripts/benchmark/reproduce.sh kitti360                        # also: scannet, stone, rellis_3d (3D annotation)
 scripts/benchmark/reproduce.sh rellis_2026                     # calibration and poses that the authors published in 2026
-scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution counts log_odds evidence   # ablation
+scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution one_view class_rate uniform_rate counts log_odds   # ablation
 STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, every 50th frame
 ```
 
@@ -164,7 +165,7 @@ roslaunch hesfm hesfm_evidential.launch model:=none map_num_classes:=<classes> m
 |---|---|---|
 | `/hesfm/semantic_image`, `/hesfm/semantic_probs`, `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` | label, class probabilities and vacuity of the network |
 | `lidar_semantic_cloud_node/calibration` | `geometry_msgs/TransformStamped` | camera to LiDAR calibration in use |
-| `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict and navigation cost of every cell |
+| `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict with its three sources, and navigation cost of every cell |
 | `semantic_map` | `sensor_msgs/PointCloud2` | labeled map |
 | `costmap` | `nav_msgs/OccupancyGrid` | largest risk over the height of the robot |
 
@@ -174,11 +175,13 @@ Parameters live in YAML files, and launch arguments only choose what starts.
 |---|---|---|
 | `map.resolution` | 0.05 m | cell size |
 | `map.reach_slope` | 0.04 | reach of a measurement per meter of range |
-| `map.reach_min`, `map.reach_max` | 1.5 cells, 1 m | limits of the reach |
-| `map.fusion` | `opinion` | mean of the opinions. `evidence` averages the evidence instead, which calibrates the probabilities but costs about one point of mIoU. `counts` and `log_odds` are the usual rules |
+| `map.reach_min`, `map.reach_max` | 0.3 m, 1 m | limits of the reach, the lower one is at least 1.5 cells unless the upper one is smaller |
+| `map.fusion` | `opinion` | mean of the opinions. `evidence` averages the evidence instead, which calibrates the probabilities but costs about one point of mIoU. `counts` and `log_odds` are the usual rules, `log_odds` needs `map.base_rate: uniform` |
+| `map.view_correlation` | 0.4 | n views of a cell count as n / (1 + 0.4 (n - 1)) independent ones |
+| `map.base_rate` | `shape` | what the vacuity falls back on. `shape` takes the share of a class among the cells with the same surface shape, `class` the share in the whole map, `uniform` one over the number of classes |
 | `map.occupied_weight` | 0 | cells with fewer effective points are not published |
 | `functional.traversable_classes` | floor | the set of classes the robot can drive on |
-| `functional.risk_aversion` | 0.5 | share of the vacuity that counts as risk, 1 treats the unknown as a hazard |
+| `functional.risk_aversion` | 0.5 | only with `map.base_rate: uniform`, share of the vacuity that counts as risk |
 
 ## Training
 

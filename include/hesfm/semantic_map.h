@@ -11,6 +11,8 @@
  *
  * with sum_c b^c + u = 1. The label is the largest belief, the conflict is the belief in the other
  * classes, and the functional attributes are beliefs of class sets (functional.h).
+ * With MapConfig::view_correlation below 1 the vacuity falls with the number of views, and with
+ * MapConfig::base_rate "shape" the map itself says what an unknown share of a cell most likely is.
  * MapConfig::fusion also offers Dirichlet counts and clamped log-odds, and MapConfig::evidence the
  * Gaussian primitives of E2-BKI, for comparison and for the HELIX experiments.
  */
@@ -155,6 +157,12 @@ public:
      * @brief Get confidence at position
      */
     double getConfidence(const Vector3d& position) const;
+
+    /// Confidence of the label of a cell of this map, b + a u with the base rate a (MapConfig::base_rate)
+    double getConfidence(const MapCell& cell) const;
+
+    /// Navigation risk of a cell of this map, 1 - Bel(traversable) - a u, and 1 for a closed door
+    double getRisk(const MapCell& cell) const;
     
     /**
      * @brief Get uncertainty at position (1 - confidence)
@@ -184,6 +192,8 @@ public:
     /**
      * @brief Call visit(const MapCell&) on the cell at a position, without
      *        the copy of getCell(). The visitor must not call the map.
+     *        With a learned base rate (MapConfig::base_rate) nav_cost is the
+     *        cost at the last visit of a frame. getCell() gives the present one.
      * @return false if the map has no cell there
      */
     template <class Visitor>
@@ -200,7 +210,7 @@ public:
     /**
      * @brief Call visit(const MapCell&) on every observed cell, in no
      *        particular order, without the copies of getOccupiedCells().
-     *        The visitor must not call the map.
+     *        The visitor must not call the map. nav_cost as in visitCell().
      */
     template <class Visitor>
     void visitCells(Visitor&& visit) const {
@@ -223,9 +233,12 @@ public:
         float   confidence;
         float  vacuity;    // DST vacuity kappa(x)
         float  conflict;   // DST conflict delta(x)
+        ConflictSources sources;  // the conflict by source
         float  trav;       // f_trav, the traversability
         float  obs;        // f_obs,  the obstacle risk
         int8_t nav_cost;   // -1 unknown, 0 free .. 100 lethal
+        int8_t shape;      // of the surface: 3 x slope step + (0 line, 1 plane, 2 volume), 18 none, -1 not kept
+        bool   measured;   // a point lies inside the cell
         float  weight;     // effective number of points that told the cell (sum of kernel weights)
     };
 
@@ -234,7 +247,8 @@ public:
      *
      * Points of one cell leave together from their mean position, reach further the farther they
      * were measured, and update every cell they reach once. A point carries the evidence of an
-     * evidential head (SemanticPoint::evidence), or only its label and vacuity.
+     * evidential head (SemanticPoint::evidence), or only its label and vacuity. A point without any
+     * evidence, which no camera sees, adds to the weight of a cell but never to its label.
      * The result does not depend on the number of OpenMP threads.
      *
      * @param sensor_origin Sensor position in the map frame, from which ranges are measured
@@ -252,6 +266,8 @@ public:
     /**
      * @brief Return only cells modified since last call, then clear the dirty set.
      * Enables incremental map publishing — only updated voxels are retransmitted.
+     * With a learned base rate, confidence and cost of the other cells change a
+     * little as well, so a reader of these two values needs getCellViews().
      */
     std::vector<CellView> popDirtyViews();
     
@@ -419,6 +435,7 @@ public:
      * @brief Set traversable classes
      */
     void setTraversableClasses(const std::set<int>& classes) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         traversable_classes_ = classes;
         // Keep the functional layer's traversable set aligned with the map's,
         // so f_trav uses the deployment's class indices even when the
@@ -426,6 +443,7 @@ public:
         functional_cfg_.traversable_classes = classes;
         functional_layer_.setConfig(functional_cfg_);
         doorway_reasoner_.setConfig(functional_cfg_);
+        if (learnsBaseRate()) renewBaseRates();
     }
 
     /**
@@ -434,6 +452,7 @@ public:
      *        map falls back to the legacy discrete class→cost logic.
      */
     void setFunctionalConfig(const FunctionalConfig& config) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
         functional_cfg_ = config;
         functional_layer_.setConfig(config);
         doorway_reasoner_.setConfig(config);
@@ -442,6 +461,7 @@ public:
         plane_offsets_.clear();
         plane_offsets_radius_ = -1.0;
         plane_offsets_res_ = -1.0;
+        if (learnsBaseRate()) renewBaseRates();
     }
 
     const FunctionalConfig& getFunctionalConfig() const { return functional_cfg_; }
@@ -509,7 +529,7 @@ private:
     bool doorwayReasoningActive() const;
 
     /**
-     * @brief Collect the occupied hash-neighbours of @p cell inside
+     * @brief Collect the measured hash-neighbours of @p cell inside
      *        functional.plane_fit_radius, as world positions.
      *
      * Pure hash lookups over the neighbourhood sphere — never a scan over the
@@ -518,11 +538,11 @@ private:
      * supporting wall; with need_wall the two sets are disjoint, so a wall
      * beside an open door cannot drag the door's own normal towards it.
      *
-     * Caller must hold the write lock: this refreshes plane_offsets_.
+     * Caller must hold the write lock and have called preparePlaneOffsets().
      */
     void gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
                                std::vector<Vector3d>& patch,
-                               std::vector<Vector3d>& wall);
+                               std::vector<Vector3d>& wall) const;
 
     /**
      * @brief Derive one cell's functional attributes, door state and navigation
@@ -535,6 +555,42 @@ private:
      * Caller must hold the write lock.
      */
     void finalizeCell(MapCell& cell, bool doorway_active, bool update_dynamic);
+
+    /// First half of finalizeCell(): the probabilities, the vacuity and the label of the cell. It reads and
+    /// writes this cell only, so different cells may be settled at the same time.
+    void settleState(MapCell& cell, bool update_dynamic);
+
+    /// Second half: functional attributes and cost. It reads the labels of the neighbours when
+    /// @p doorway_active. integratePoints() settles all of them first, update() goes cell by cell,
+    /// so there a door is judged by some labels of the last frame.
+    void settleCost(MapCell& cell, bool doorway_active);
+
+    /// Offsets of the plane-fit neighbourhood for the current resolution and radius.
+    void preparePlaneOffsets();
+
+    /// Number of independent views that the views of a cell are worth (MapConfig::view_correlation)
+    double independentViews(const MapCell& cell) const;
+
+    // Base rate from the map (MapConfig::base_rate): the cells with a measured point are counted by shape
+    // and label while they are settled, and the shares are renewed after every change of the map.
+    static constexpr int kShapes = 19;       ///< 6 slopes x 3 spreads of the points, and cells without a shape
+    bool learnsBaseRate() const { return config_.base_rate != "uniform"; }
+    bool keepsShapes() const { return config_.base_rate == "shape"; }  ///< without them all cells have one shape
+    /// Shape of the surface at a cell, and its normal with z >= 0, which stays as it is where hasNormal() is false
+    static int shapeOf(const MapCell& cell, Vector3d& normal);
+    static bool hasNormal(int shape) { return shape < kShapes - 1 && shape % 3 != 0; }  ///< a plane or a volume
+    int placeOf(const MapCell& cell, int shape) const;           ///< index of shape and label, -1 if told nothing
+    static bool showsLabel(const MapCell& cell) { return cell.measured && cell.vacuity < 1.0; }  ///< measured, with a belief
+    void recountLabels();
+    void renewBaseRates();
+    double confidenceOf(const MapCell& cell) const;
+    double riskOf(const MapCell& cell) const;
+    int8_t costOf(const MapCell& cell) const;
+    CellView viewOf(const MapCell& cell) const;
+    MapCell copyOf(const MapCell& cell) const;  ///< with the cost under the present base rate
+    std::vector<int64_t> label_cells_;          ///< kShapes x K
+    std::vector<double> base_rate_;             ///< kShapes x K, the share of every class for a shape
+    std::vector<double> base_free_;             ///< kShapes, the share of the traversable classes together
 
     /// Evidence a cell holds for no class at all: the vacuity its observations reported ("opinion", "evidence"), or
     /// the constant prior K alpha0 that every further observation outweighs ("counts").

@@ -11,8 +11,12 @@
 #include <limits>
 #include <cstdio>
 #include <deque>
+#include <fstream>
+#include <functional>
 #include <random>
+#include <set>
 #include <stdexcept>
+#include <string>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -879,6 +883,773 @@ TEST(SemanticMap, UnknownModesAreRefused) {
     cfg = pointMapConfig();
     cfg.evidence = "point";
     EXPECT_THROW(SemanticMap{cfg}, std::invalid_argument);
+    cfg = pointMapConfig();
+    cfg.base_rate = "map";
+    EXPECT_THROW(SemanticMap{cfg}, std::invalid_argument);
+    cfg = pointMapConfig("log_odds");
+    cfg.base_rate = "shape";  // log-odds hold no vacuity
+    EXPECT_THROW(SemanticMap{cfg}, std::invalid_argument);
+    cfg = pointMapConfig();
+    cfg.view_correlation = 1.1;
+    EXPECT_THROW(SemanticMap{cfg}, std::invalid_argument);
+    cfg = pointMapConfig();
+    cfg.reach_max = 0.0;
+    EXPECT_THROW(SemanticMap{cfg}, std::invalid_argument);
+}
+
+// -----------------------------------------------------------------------------
+// Independent views, sources of the conflict and base rate of the map
+// -----------------------------------------------------------------------------
+
+namespace {
+
+/// The settings of the paper on the map of pointMapConfig().
+MapConfig hesfmConfig() {
+    MapConfig cfg = pointMapConfig();
+    cfg.view_correlation = 0.4;
+    cfg.base_rate = "shape";
+    return cfg;
+}
+
+/// Off road, with the classes 0 and 1 as ground and 2 as an obstacle.
+FunctionalConfig groundConfig() {
+    FunctionalConfig fc;
+    fc.environment = Environment::OUTDOOR;
+    fc.traversable_classes = {0, 1};
+    fc.obstacle_classes = {2};
+    fc.support_classes = {};
+    fc.door_classes = {};
+    return fc;
+}
+
+/// Frames of a random scene with slopes, steps and doubt.
+std::vector<std::vector<SemanticPoint>> randomFrames(int frames, int points, int classes = 3) {
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> xy(-3.0, 3.0), noise(-0.05, 0.05), ev(0.0, 6.0);
+    std::vector<std::vector<SemanticPoint>> out(static_cast<size_t>(frames));
+    for (auto& frame : out) {
+        for (int i = 0; i < points; ++i) {
+            const double x = xy(rng), y = xy(rng);
+            const double z = (x > 1.0 ? 2.0 * (x - 1.0) : 0.0) + noise(rng);  // level ground, then a steep slope
+            const int likely = x > 1.0 ? 2 : y > 0.0 ? 1 : 0;
+            std::vector<double> e{ev(rng), ev(rng), ev(rng)};
+            e[static_cast<size_t>(likely)] += 6.0;
+            while (static_cast<int>(e.size()) < classes) e.push_back(ev(rng));
+            frame.push_back(pointWithEvidence(Vector3d(x, y, z), e));
+        }
+    }
+    return out;
+}
+
+/// The shape of the surface at a cell, written from its definition: whether the measured points spread along a
+/// line, a plane or a volume, and the slope of this line or plane in steps of 15 degrees.
+int shapeByDefinition(const MapCell& cell) {
+    const auto& q = cell.scatter;
+    const double n = q[0];
+    if (n <= 0.0) return 18;
+    Matrix3d second;
+    second << q[4], q[5], q[6], q[5], q[7], q[8], q[6], q[8], q[9];
+    const Vector3d mean = Vector3d(q[1], q[2], q[3]) / n;
+    const Eigen::SelfAdjointEigenSolver<Matrix3d> es(second / n - mean * mean.transpose());
+    const Vector3d s = es.eigenvalues().cwiseMax(0.0).cwiseSqrt();
+    if (s(2) < 1e-4) return 18;
+    const double linear = (s(2) - s(1)) / s(2), planar = (s(1) - s(0)) / s(2), scattered = s(0) / s(2);
+    const int spread = linear >= std::max(planar, scattered) ? 0 : planar >= scattered ? 1 : 2;
+    const Vector3d up = Vector3d::UnitZ(), normal = es.eigenvectors().col(0), along = es.eigenvectors().col(2);
+    const double slope = 180.0 / M_PI * (spread == 0 ? std::asin(std::min(1.0, std::abs(up.dot(along))))
+                                                     : std::acos(std::min(1.0, std::abs(up.dot(normal)))));
+    return 3 * std::min(5, static_cast<int>(std::floor(slope / 15.0))) + spread;
+}
+
+/// Confidence and risk of every cell against class shares counted here from all cells with a measured point.
+void expectSharesOfTheMap(const SemanticMap& map, const std::set<int>& free) {
+    constexpr int K = 3;
+    double cells[19][K] = {}, all[K] = {}, total = 0.0;
+    for (const MapCell& c : map.getOccupiedCells()) {
+        if (!c.measured || c.vacuity >= 1.0) continue;
+        const int label = c.state.getPredictedClass();
+        cells[shapeByDefinition(c)][label] += 1.0;
+        all[label] += 1.0;
+        total += 1.0;
+    }
+    ASSERT_GT(total, 0.0);
+    size_t compared = 0;
+    for (const MapCell& c : map.getOccupiedCells()) {
+        const int s = shapeByDefinition(c), label = c.state.getPredictedClass();
+        double of_shape = 0.0, a_free = 0.0, belief_free = 0.0, a_label = 0.0, belief = 0.0;
+        for (int k = 0; k < K; ++k) of_shape += cells[s][k];
+        const VectorXd p = c.state.getProbabilities();
+        for (int k = 0; k < K; ++k) {
+            const double a = (cells[s][k] + K * (all[k] + 1.0) / (total + K)) / (of_shape + K);
+            const double b = p(k) - c.vacuity / K;
+            if (k == label) { a_label = a; belief = b; }
+            if (free.count(k)) { a_free += a; belief_free += b; }
+        }
+        ASSERT_NEAR(map.getConfidence(c), belief + a_label * c.vacuity, 1e-6);
+        ASSERT_NEAR(map.getRisk(c), 1.0 - belief_free - a_free * c.vacuity, 1e-6);
+        ++compared;
+    }
+    EXPECT_EQ(compared, map.getNumCells());
+}
+
+}  // namespace
+
+TEST(SemanticMap, AgreeingViewsShrinkTheVacuityOnlySoFar) {
+    // b = (0, .75, 0), u = .25. Five views that correlate with 0.4 count as g = 5 / 2.6 independent ones, and
+    // u = .25 / (.75 g + .25). Any number of views is worth less than 1 / 0.4 = 2.5 of them.
+    MapConfig cfg = pointMapConfig();
+    cfg.view_correlation = 0.4;
+    SemanticMap map(cfg);
+    const std::vector<SemanticPoint> view{pointWithEvidence(kCell, {0, 9, 0}), pointWithEvidence(kCell, {0, 9, 0})};
+    map.integratePoints(view, Vector3d::Zero());
+    expectOpinion(map, kCell, {0.0, 0.75, 0.0}, 0.25);  // two points of one frame are one view
+    for (int i = 1; i < 5; ++i) map.integratePoints(view, Vector3d::Zero());
+    const double g = 5.0 / 2.6, u = 0.25 / (0.75 * g + 0.25);
+    expectOpinion(map, kCell, {0.0, 1.0 - u, 0.0}, u);
+    for (int i = 5; i < 5000; ++i) map.integratePoints(view, Vector3d::Zero());
+    EXPECT_NEAR(map.getCell(kCell)->vacuity, 0.25 / (0.75 * 2.5 + 0.25), 1e-4);
+}
+
+TEST(SemanticMap, IndependentViewsAndBaseRateKeepTheLabel) {
+    SemanticMap plain(pointMapConfig()), hesfm(hesfmConfig());
+    for (const auto& frame : randomFrames(6, 1500)) {
+        plain.integratePoints(frame, Vector3d(0, 0, 8));
+        hesfm.integratePoints(frame, Vector3d(0, 0, 8));
+    }
+    ASSERT_EQ(plain.getNumCells(), hesfm.getNumCells());
+    size_t surer = 0;
+    plain.visitCells([&](const MapCell& a) {
+        const auto b = hesfm.getCell(a.position);
+        ASSERT_TRUE(b.has_value());
+        ASSERT_EQ(a.state.getPredictedClass(), b->state.getPredictedClass());
+        ASSERT_LE(b->vacuity, a.vacuity + 1e-12);
+        surer += b->vacuity < a.vacuity - 1e-3;
+    });
+    EXPECT_GT(surer, plain.getNumCells() / 2);
+}
+
+TEST(SemanticMap, TheLowerLimitOfTheReachIsInMetres) {
+    auto farthest = [](double cell, double reach_min, double reach_max = 1.0) {
+        MapConfig cfg = pointMapConfig();
+        cfg.resolution = cell;
+        cfg.reach_min = reach_min;
+        cfg.reach_max = reach_max;
+        SemanticMap map(cfg);
+        const Vector3d at = Vector3d::Constant(0.5 * cell);
+        map.integratePoints({pointWithEvidence(at, {0, 9, 0})}, at - Vector3d(0, 0, 1.0));
+        double d = 0.0;
+        map.visitCells([&](const MapCell& c) { d = std::max(d, (c.position - at).norm()); });
+        return d;
+    };
+    EXPECT_LT(farthest(0.05, 0.0), 0.075);  // 1.5 cells
+    EXPECT_GT(farthest(0.05, 0.3), 0.25);   // 0.3 m, six small cells
+    EXPECT_LT(farthest(0.05, 0.3), 0.30);
+    EXPECT_NEAR(farthest(0.4, 0.3), farthest(0.4, 0.0), 1e-12);  // not below 1.5 cells
+    EXPECT_NEAR(farthest(0.4, 0.3), 0.4 * std::sqrt(2.0), 1e-12);
+    EXPECT_NEAR(farthest(0.4, 0.3, 0.45), 0.4, 1e-12);           // unless the upper limit is smaller
+}
+
+TEST(SemanticMap, TheConflictOfACellHasThreeSources) {
+    const auto sourcesOf = [](const std::vector<std::vector<SemanticPoint>>& frames) {
+        SemanticMap map(pointMapConfig());
+        for (const auto& f : frames) map.integratePoints(f, Vector3d::Zero());
+        return *map.getCell(kCell);
+    };
+    const SemanticPoint grass = pointWithEvidence(kCell, {9, 0, 0}), dirt = pointWithEvidence(kCell, {0, 9, 0});
+    const SemanticPoint torn = pointWithEvidence(kCell, {4, 3, 0});  // b = (.4, .3, 0), u = .3
+    MapCell c = sourcesOf({{torn}, {torn}});           // the network hesitates in every point
+    EXPECT_NEAR(c.sources.point, 0.3, 1e-6);
+    EXPECT_NEAR(c.sources.space + c.sources.time, 0.0, 1e-6);
+    c = sourcesOf({{grass, dirt}, {grass, dirt}});     // two classes side by side, the same in every frame
+    EXPECT_NEAR(c.sources.space, 0.375, 1e-6);
+    EXPECT_NEAR(c.sources.point + c.sources.time, 0.0, 1e-6);
+    c = sourcesOf({{grass}, {dirt}});                  // another class in another frame
+    EXPECT_NEAR(c.sources.time, 0.375, 1e-6);
+    EXPECT_NEAR(c.sources.point + c.sources.space, 0.0, 1e-6);
+
+    for (const char* fusion : {"opinion", "evidence", "counts"}) {
+        MapConfig cfg = pointMapConfig(fusion);
+        cfg.view_correlation = 0.4;
+        cfg.evidential_ema_decay = 0.9;
+        SemanticMap map(cfg);
+        for (const auto& frame : randomFrames(5, 800)) map.integratePoints(frame, Vector3d(0, 0, 8));
+        double point = 0.0, space = 0.0, time = 0.0;
+        map.visitCells([&](const MapCell& x) {
+            ASSERT_GE(std::min({x.sources.point, x.sources.space, x.sources.time}), 0.0f);
+            ASSERT_NEAR(x.sources.point + x.sources.space + x.sources.time, x.conflict, 1e-5);
+            point += x.sources.point; space += x.sources.space; time += x.sources.time;
+        });
+        EXPECT_GT(std::min({point, space, time}), 0.1) << fusion;
+    }
+}
+
+TEST(SemanticMap, ShapesOfKnownSurfaces) {
+    // Points on a surface through the middle of the map, told from straight above and near.
+    const auto shapeAt = [](const std::function<Vector3d(double, double)>& surface, bool line = false) {
+        std::vector<SemanticPoint> points;
+        for (int i = -10; i <= 10; ++i) {
+            for (int j = line ? 0 : -10; j <= (line ? 0 : 10); ++j) {
+                points.push_back(pointWithEvidence(kCell + surface(0.05 * i, 0.05 * j), {0, 9, 0}));
+            }
+        }
+        SemanticMap map(hesfmConfig());
+        map.integratePoints(points, kCell + Vector3d(0, 0, 3));
+        return map.getCell(kCell)->place / 3;  // place = shape x K + label
+    };
+    const auto tilted = [](double degrees) {
+        const double t = degrees * M_PI / 180.0;
+        return [t](double a, double b) { return Vector3d(a * std::cos(t), b, a * std::sin(t)); };
+    };
+    EXPECT_EQ(shapeAt(tilted(2)), 1);        // level plane
+    EXPECT_EQ(shapeAt(tilted(22)), 3 + 1);   // slope of 15 to 30 degrees
+    EXPECT_EQ(shapeAt(tilted(88)), 15 + 1);  // wall
+    EXPECT_EQ(shapeAt([](double a, double) { return Vector3d(0, 0, a); }, true), 15);  // pole
+    EXPECT_EQ(shapeAt([](double a, double) { return Vector3d(a, 0, 0); }, true), 0);   // one ring of a scanner
+    SemanticMap map(hesfmConfig());
+    map.integratePoints({pointWithEvidence(kCell, {0, 9, 0})}, Vector3d::Zero());
+    EXPECT_EQ(map.getCell(kCell)->place / 3, 18);  // a single point has no shape
+}
+
+TEST(SemanticMap, TheBaseRateIsTheShareOfTheClassAmongCellsOfTheSameShape) {
+    FunctionalConfig fc = groundConfig();
+    MapConfig cfg = hesfmConfig();
+    SemanticMap map(cfg);
+    map.setFunctionalConfig(fc);
+    for (const auto& frame : randomFrames(4, 1500)) {
+        map.integratePoints(frame, Vector3d(0, 0, 8));
+        expectSharesOfTheMap(map, fc.traversable_classes);  // after every frame
+    }
+    // The cost of the views is this risk, and other traversable classes change it without a new frame.
+    const auto expectCosts = [&] {
+        for (const auto& v : map.getCellViews()) {
+            const auto c = map.getCell(Vector3d(v.x, v.y, v.z));
+            ASSERT_TRUE(c.has_value());
+            ASSERT_NEAR(v.nav_cost, 100.0 * map.getRisk(*c), 0.51);
+            ASSERT_EQ(v.nav_cost, c->nav_cost);
+        }
+    };
+    expectCosts();
+    fc.traversable_classes = {1};
+    map.setFunctionalConfig(fc);
+    map.refreshFunctionalState();
+    expectSharesOfTheMap(map, fc.traversable_classes);
+    expectCosts();
+
+    // Without the shape every cell gets the shares of the whole map.
+    MapConfig whole = hesfmConfig();
+    whole.base_rate = "class";
+    SemanticMap shapeless(whole);
+    for (const auto& frame : randomFrames(4, 1500)) shapeless.integratePoints(frame, Vector3d(0, 0, 8));
+    double cells[3] = {}, total = 0.0;
+    for (const MapCell& c : shapeless.getOccupiedCells()) {
+        if (c.measured) { cells[c.state.getPredictedClass()] += 1.0; total += 1.0; }
+    }
+    for (const MapCell& c : shapeless.getOccupiedCells()) {
+        const double n = cells[c.state.getPredictedClass()];
+        const double a = (n + 3.0 * (n + 1.0) / (total + 3.0)) / (total + 3.0);
+        ASSERT_NEAR(shapeless.getConfidence(c), 1.0 - c.vacuity - c.conflict + a * c.vacuity, 1e-9);
+    }
+
+    // The counts follow the cells that leave the map.
+    cfg.max_cells = static_cast<int>(map.getNumCells() / 2);
+    SemanticMap small(cfg);
+    small.setFunctionalConfig(fc);
+    for (const auto& frame : randomFrames(4, 1500)) small.integratePoints(frame, Vector3d(0, 0, 8));
+    EXPECT_LT(small.getNumCells(), map.getNumCells());
+    expectSharesOfTheMap(small, fc.traversable_classes);
+}
+
+TEST(SemanticMap, TheMapOfThePaperDoesNotDependOnThreads) {
+#ifdef _OPENMP
+    // Nor on where the sums lie in memory. Seven classes, because vector instructions add four numbers at once.
+    MapConfig cfg = hesfmConfig();
+    cfg.num_classes = 7;
+    const int threads = omp_get_max_threads();
+    std::deque<SemanticMap> maps;
+    std::deque<std::vector<char>> between;  // moves the memory of the next map
+    for (int n : {1, 5, 1, 1}) {
+        omp_set_num_threads(n);
+        maps.emplace_back(cfg);
+        for (const auto& frame : randomFrames(4, 1000, 7)) {
+            between.emplace_back(1000 + 24 * between.size());
+            maps.back().integratePoints(frame, Vector3d(0, 0, 8));
+        }
+    }
+    omp_set_num_threads(threads);
+    for (size_t i = 1; i < maps.size(); ++i) {
+        ASSERT_EQ(maps[0].getNumCells(), maps[i].getNumCells());
+        for (const MapCell& a : maps[0].getOccupiedCells()) {
+            const auto b = maps[i].getCell(a.position);
+            ASSERT_TRUE(b.has_value());
+            ASSERT_EQ(a.vacuity, b->vacuity);
+            ASSERT_EQ(a.place, b->place);
+            ASSERT_EQ(a.point_conflict, b->point_conflict);
+            ASSERT_EQ(a.frame_conflict, b->frame_conflict);
+            ASSERT_EQ(a.scatter, b->scatter);
+            ASSERT_EQ(a.sources.time, b->sources.time);
+            ASSERT_EQ(maps[0].getConfidence(a), maps[i].getConfidence(*b));
+            ASSERT_EQ(maps[0].getRisk(a), maps[i].getRisk(*b));
+        }
+    }
+#endif
+}
+
+TEST(SemanticMap, AReloadedMapOfThePaperIsTheSameMap) {
+    const auto frames = randomFrames(4, 600);
+    SemanticMap map(hesfmConfig()), loaded(pointMapConfig("counts"));  // the file brings its rules along
+    for (size_t i = 0; i < 3; ++i) map.integratePoints(frames[i], Vector3d(0, 0, 8));
+    const std::string path = ::testing::TempDir() + "hesfm_paper.yaml";
+    ASSERT_TRUE(map.save(path));
+    ASSERT_TRUE(loaded.load(path));
+    const auto expectSame = [&] {
+        ASSERT_EQ(map.getNumCells(), loaded.getNumCells());
+        for (const MapCell& a : map.getOccupiedCells()) {
+            const auto b = loaded.getCell(a.position);
+            ASSERT_TRUE(b.has_value());
+            ASSERT_NEAR(a.vacuity, b->vacuity, 1e-9);
+            ASSERT_NEAR(a.sources.point, b->sources.point, 1e-6);
+            ASSERT_NEAR(a.sources.space, b->sources.space, 1e-6);
+            ASSERT_NEAR(a.sources.time, b->sources.time, 1e-6);
+            ASSERT_EQ(a.measured, b->measured);
+            ASSERT_NEAR(map.getConfidence(a), loaded.getConfidence(*b), 1e-9);
+            ASSERT_NEAR(map.getRisk(a), loaded.getRisk(*b), 1e-9);
+        }
+    };
+    expectSame();
+    map.integratePoints(frames[3], Vector3d(0, 0, 8));
+    loaded.integratePoints(frames[3], Vector3d(0, 0, 8));
+    expectSame();
+
+    // A file from before these parts holds the mean opinion of all frames, whatever their number.
+    SemanticMap before(pointMapConfig()), after(hesfmConfig());
+    for (size_t i = 0; i < 3; ++i) before.integratePoints(frames[i], Vector3d(0, 0, 8));
+    ASSERT_TRUE(before.save(path));
+    std::ifstream in(path);
+    std::vector<std::string> kept;
+    for (std::string line; std::getline(in, line);) {
+        bool is_new = false;
+        for (const char* key : {"view_correlation:", "base_rate:", "views:", "sources:", "scatter:", "measured:"}) {
+            is_new = is_new || line.find(key) != std::string::npos;
+        }
+        if (!is_new) kept.push_back(line);
+    }
+    in.close();
+    std::ofstream old(path);
+    for (const std::string& line : kept) old << line << "\n";
+    old.close();
+    ASSERT_TRUE(after.load(path));
+    ASSERT_EQ(before.getNumCells(), after.getNumCells());
+    for (const MapCell& a : before.getOccupiedCells()) {
+        const auto b = after.getCell(a.position);
+        ASSERT_TRUE(b.has_value());
+        ASSERT_EQ(a.state.getPredictedClass(), b->state.getPredictedClass());
+        const double n = static_cast<double>(a.state.observation_count), g = n / (1.0 + 0.4 * (n - 1.0));
+        ASSERT_NEAR(b->vacuity, a.vacuity / (g * (1.0 - a.vacuity) + a.vacuity), 1e-9);
+        ASSERT_GE(after.getConfidence(*b), 0.0);
+        ASSERT_LE(after.getConfidence(*b), 1.0);
+    }
+    // Saved in the present format it stays this map, also after a further frame.
+    SemanticMap again(hesfmConfig());
+    ASSERT_TRUE(after.save(path));
+    ASSERT_TRUE(again.load(path));
+    std::remove(path.c_str());
+    for (SemanticMap* m : {&after, &again}) m->integratePoints(frames[3], Vector3d(0, 0, 8));
+    for (const MapCell& a : after.getOccupiedCells()) {
+        const auto b = again.getCell(a.position);
+        ASSERT_TRUE(b.has_value());
+        ASSERT_NEAR(a.vacuity, b->vacuity, 1e-9);
+        ASSERT_NEAR(a.conflict, b->conflict, 1e-9);
+    }
+}
+
+TEST(SemanticMap, ASupportSurfaceIsLevel) {
+    // A table (2) of the size of the sensor view, its top at z = 0.1 and its front at x = -1.1.
+    FunctionalConfig fc;
+    fc.environment = Environment::INDOOR;
+    fc.traversable_classes = {1};
+    fc.obstacle_classes = {0, 2};
+    fc.support_classes = {2};
+    fc.door_classes = {};
+    fc.enable_doorway_reasoning = true;
+    fc.plane_fit_radius = 0.45;
+    std::vector<SemanticPoint> table;
+    for (int i = -20; i <= 20; ++i) {
+        for (int j = -20; j <= 20; ++j) {
+            table.push_back(pointWithEvidence(Vector3d(-0.1 + 0.05 * i, 0.05 * j, 0.1), {0, 0, 60}));
+            table.push_back(pointWithEvidence(Vector3d(-1.1, 0.05 * j, 0.1 - 0.05 * (i + 20)), {0, 0, 60}));
+        }
+    }
+    for (const char* rate : {"uniform", "shape"}) {
+        MapConfig cfg = hesfmConfig();
+        cfg.base_rate = rate;
+        SemanticMap map(cfg);
+        map.setFunctionalConfig(fc);
+        map.integratePoints(table, Vector3d(-3, 0, 1));
+        const auto top = map.getCell(Vector3d(0.1, 0.1, 0.1)), front = map.getCell(Vector3d(-1.1, 0.1, -0.9));
+        ASSERT_TRUE(top && front) << rate;
+        EXPECT_GT(top->functional.support, 0.9) << rate;
+        EXPECT_EQ(front->functional.support, 0.0) << rate;
+        EXPECT_GT(top->surface_normal.z(), 0.95) << rate;
+        EXPECT_LT(front->surface_normal.z(), 0.3) << rate;
+
+        // Nor does a cell beside the front that only the kernel fills.
+        std::vector<SemanticPoint> only_front, line;
+        for (size_t i = 1; i < table.size(); i += 2) only_front.push_back(table[i]);
+        SemanticMap upright(cfg);
+        upright.setFunctionalConfig(fc);
+        upright.integratePoints(only_front, Vector3d(-3, 0, 1));
+        size_t filled = 0;
+        for (const MapCell& c : upright.getOccupiedCells()) {
+            if (std::abs(c.position.y()) > 0.6 || c.position.z() < -1.4 || c.position.z() > -0.4) continue;
+            filled += !c.measured;
+            ASSERT_LT(c.functional.support, 0.5) << rate << " at " << c.position.transpose();
+        }
+        EXPECT_GT(filled, 20u) << rate;
+
+        // One scan line over the table does not say how the surface is inclined, so it stays a support.
+        for (int i = -20; i <= 20; ++i) line.push_back(pointWithEvidence(Vector3d(0.045 * i, 0.02 * i, 0.1), {0, 0, 60}));
+        SemanticMap scan(cfg);
+        scan.setFunctionalConfig(fc);
+        scan.integratePoints(line, Vector3d(-3, 0, 1));
+        for (const MapCell& c : scan.getOccupiedCells()) {
+            ASSERT_GT(c.functional.support, 0.9) << rate << " at " << c.position.transpose();
+        }
+    }
+}
+
+TEST(SemanticMap, ADoorThatBecomesAWallIsNoLongerClosed) {
+    // A door (2) in the plane of a wall (0) is closed and blocks. Later views call its cells a floor (1).
+    FunctionalConfig fc;
+    fc.environment = Environment::INDOOR;
+    fc.traversable_classes = {1};
+    fc.obstacle_classes = {0};
+    fc.support_classes = {};
+    fc.door_classes = {2};
+    fc.enable_doorway_reasoning = true;
+    fc.plane_fit_radius = 0.45;  // two cells
+    SemanticMap map(hesfmConfig());
+    map.setFunctionalConfig(fc);
+    const auto view = [](const std::vector<double>& patch) {
+        std::vector<SemanticPoint> points;
+        for (int y = -8; y < 8; ++y) {
+            for (int z = -6; z < 6; ++z) {
+                const bool door = y >= 0 && z >= -3 && z < 3;
+                points.push_back(pointWithEvidence(kCell + Vector3d(0, 0.2 * y, 0.2 * z),
+                                                   door ? patch : std::vector<double>{60, 0, 0}));
+            }
+        }
+        return points;
+    };
+    const Vector3d at = kCell, sensor = kCell + Vector3d(3, 0, 0);  // in the first column of the door
+    for (int i = 0; i < 3; ++i) map.integratePoints(view({0, 0, 60}), sensor);
+    ASSERT_EQ(map.getClass(at), 2);
+    ASSERT_EQ(map.getCell(at)->door_state, DoorState::CLOSED);
+    EXPECT_EQ(map.getRisk(*map.getCell(at)), 1.0);
+    EXPECT_EQ(map.getCell(at)->nav_cost, 100);
+    // Without the door test nothing says that it is closed.
+    FunctionalConfig off = fc;
+    off.enable_doorway_reasoning = false;
+    map.setFunctionalConfig(off);
+    map.refreshFunctionalState();
+    EXPECT_EQ(map.getCell(at)->door_state, DoorState::UNKNOWN);
+    EXPECT_LT(map.getRisk(*map.getCell(at)), 1.0);
+    map.setFunctionalConfig(fc);
+    for (int i = 0; i < 12; ++i) map.integratePoints(view({0, 60, 0}), sensor);
+    ASSERT_EQ(map.getClass(at), 1);
+    EXPECT_EQ(map.getCell(at)->door_state, DoorState::UNKNOWN);
+    EXPECT_LT(map.getRisk(*map.getCell(at)), 0.5);
+    EXPECT_LT(map.getCell(at)->nav_cost, 50);
+}
+
+TEST(SemanticMap, ALoneReturnHasNoShape) {
+    // It reaches one metre, and the sums of its cells hold nothing but one place far from their centres.
+    SemanticMap map(hesfmConfig());
+    map.integratePoints({pointWithEvidence(Vector3d(3.13, 2.71, 0.37), {0, 9, 0})}, Vector3d(-19, -15, 3));
+    const auto cells = map.getOccupiedCells();
+    EXPECT_GT(cells.size(), 300u);
+    for (const MapCell& c : cells) {
+        ASSERT_EQ(c.place / 3, 18);
+        ASSERT_FALSE(c.surface_normal_valid);
+    }
+}
+
+TEST(SemanticMap, CellsWithoutABeliefDoNotCountInTheBaseRate) {
+    FunctionalConfig fc = groundConfig();
+    SemanticMap map(hesfmConfig()), told_nothing(hesfmConfig());
+    for (SemanticMap* m : {&map, &told_nothing}) m->setFunctionalConfig(fc);
+    for (auto frame : randomFrames(3, 1000)) {
+        map.integratePoints(frame, Vector3d(0, 0, 8));
+        for (int i = 0; i < 400; ++i) {
+            frame.push_back(pointWithEvidence(Vector3d(8.0 + 0.1 * (i % 20), 0.1 * (i / 20), 0.1), {0, 0, 0}));
+        }
+        told_nothing.integratePoints(frame, Vector3d(0, 0, 8));
+    }
+    EXPECT_GT(told_nothing.getNumCells(), map.getNumCells());
+    for (const MapCell& a : map.getOccupiedCells()) {
+        const auto b = told_nothing.getCell(a.position);
+        ASSERT_TRUE(b.has_value());
+        ASSERT_NEAR(map.getConfidence(a), told_nothing.getConfidence(*b), 1e-12);
+    }
+    // Forgetting moves labels and beliefs, and the shares follow at once.
+    map.applyTemporalDecay(0.3, 100.0, 10.0);
+    expectSharesOfTheMap(map, fc.traversable_classes);
+    map.applyTemporalDecay(1.0, 100.0, 10.0);
+    for (const MapCell& c : map.getOccupiedCells()) {
+        ASSERT_NEAR(map.getConfidence(c), 1.0 / 3.0, 1e-9);
+        ASSERT_NEAR(map.getRisk(c), 1.0 / 3.0, 1e-9);
+        ASSERT_EQ(c.nav_cost, 33);
+    }
+}
+
+TEST(SemanticMap, TheRiskWithoutTheFunctionalLayerIsTheCostOfTheClass) {
+    FunctionalConfig fc;
+    fc.enable = false;
+    SemanticMap map(hesfmConfig());
+    map.setFunctionalConfig(fc);
+    map.setTraversableClasses({1});
+    const Vector3d wall = kCell + Vector3d(4, 0, 0);
+    map.integratePoints({pointWithEvidence(kCell, {0, 60, 0}), pointWithEvidence(wall, {60, 0, 0})}, Vector3d::Zero());
+    EXPECT_LT(map.getRisk(*map.getCell(kCell)), 0.5);
+    EXPECT_GT(map.getRisk(*map.getCell(wall)), 0.5);
+}
+
+TEST(SemanticMap, AReloadedMapWithoutAnyDoubtKeepsItsLabels) {
+    SemanticPoint sure;
+    sure.position = kCell;
+    sure.semantic_class = 2;
+    sure.uncertainty_semantic = 0.0;
+    SemanticMap map(pointMapConfig("evidence")), loaded(pointMapConfig("evidence"));
+    const std::string path = ::testing::TempDir() + "hesfm_sure.yaml";
+    for (int i = 0; i < 3; ++i) map.integratePoints({sure}, Vector3d::Zero());
+    ASSERT_TRUE(map.save(path));
+    ASSERT_TRUE(loaded.load(path));
+    std::remove(path.c_str());
+    loaded.integratePoints({pointWithEvidence(kCell, {1, 0, 0})}, Vector3d::Zero());
+    const auto cell = loaded.getCell(kCell);
+    ASSERT_TRUE(cell.has_value());
+    EXPECT_TRUE(cell->state.log_odds.allFinite());
+    EXPECT_EQ(cell->state.getPredictedClass(), 2);
+}
+
+TEST(SemanticMap, FewerClassesInAFilledMapStayInBounds) {
+    MapConfig wide = hesfmConfig();
+    wide.num_classes = 13;
+    SemanticMap map(wide);
+    std::vector<double> e(13, 0.0);
+    e[12] = 60.0;
+    map.integratePoints({pointWithEvidence(kCell, e)}, Vector3d::Zero());
+    map.setConfig(hesfmConfig());  // three classes
+    EXPECT_EQ(map.getCell(kCell)->place, -1);
+    EXPECT_NO_THROW(map.getConfidence(kCell));
+}
+
+TEST(HESFMPipeline, PointsAndPrimitivesOfAFrameAreOneView) {
+    HESFMConfig cfg;
+    cfg.map = hesfmConfig();
+    cfg.map.evidential_ema_decay = 0.8;
+    cfg.primitive.num_classes = 3;
+    cfg.primitive.target_primitives = 8;
+    cfg.corridor.enable = false;
+    HESFMPipeline points(cfg);
+    cfg.map.evidence = "both";
+    HESFMPipeline both(cfg);
+    double views = 0.0;
+    for (const auto& frame : randomFrames(4, 800)) {
+        std::vector<SemanticPoint> first = frame, second = frame;
+        points.process(first, Vector3d(0, 0, 8));
+        both.process(second, Vector3d(0, 0, 8));
+        views = 0.8 * views + 1.0;
+        size_t filled = 0;
+        for (const MapCell& c : both.getMap().getOccupiedCells()) {
+            const auto p = points.getMap().getCell(c.position);
+            ASSERT_LE(c.views, views + 1e-12);
+            ASSERT_EQ(c.measured, p.has_value() && p->measured);
+            ASSERT_NEAR(c.sources.point + c.sources.space + c.sources.time, c.conflict, 1e-6);
+            filled += !p.has_value();
+        }
+        EXPECT_GT(filled, 0u);  // the primitives reach further
+    }
+}
+
+TEST(SemanticMap, TheConflictOfPrimitivesCountsAsTime) {
+    GaussianPrimitive prim = makeIsotropicPrimitive(0.15, 0.2);
+    prim.centroid = kCell;
+    prim.class_probabilities = {0.3, 0.6, 0.1};
+    prim.conflict = 0.3;
+    MapConfig cfg = pointMapConfig("log_odds");
+    cfg.evidence = "primitives";
+    SemanticMap map(cfg);
+    map.update({prim}, AdaptiveKernel(KernelConfig()));
+    ASSERT_GT(map.getNumCells(), 0u);
+    for (const MapCell& c : map.getOccupiedCells()) {
+        ASSERT_NEAR(c.conflict, 0.3, 1e-9);
+        ASSERT_EQ(c.sources.point + c.sources.space, 0.0f);
+        ASSERT_FLOAT_EQ(c.sources.time, static_cast<float>(c.conflict));
+        ASSERT_TRUE(c.measured);  // the tests of doors and support surfaces need such cells
+    }
+}
+
+TEST(SemanticMap, TheSourcesOfCorrelatedViews) {
+    // Two views that correlate with 0.4 count as g = 2 / 1.4. Each holds two points with b = (.4, .3, 0), u = .3.
+    MapConfig cfg = pointMapConfig();
+    cfg.view_correlation = 0.4;
+    SemanticMap map(cfg);
+    const SemanticPoint torn = pointWithEvidence(kCell, {4, 3, 0});
+    for (int i = 0; i < 2; ++i) map.integratePoints({torn, torn}, Vector3d::Zero());
+    const MapCell c = *map.getCell(kCell);
+    const double g = 2.0 / 1.4, whole = 0.7 * g + 0.3;
+    EXPECT_NEAR(c.vacuity, 0.3 / whole, 1e-9);
+    EXPECT_NEAR(c.conflict, 0.3 * g / whole, 1e-9);
+    EXPECT_NEAR(c.sources.point, 0.3 * g / whole, 1e-6);
+    EXPECT_NEAR(c.sources.space + c.sources.time, 0.0, 1e-6);
+}
+
+TEST(SemanticMap, VotesTakeEveryViewInFull) {
+    MapConfig cfg = pointMapConfig("counts");
+    SemanticMap full(cfg);
+    cfg.view_correlation = 0.4;
+    SemanticMap same(cfg);
+    for (int i = 0; i < 3; ++i) {
+        for (SemanticMap* m : {&full, &same}) m->integratePoints({pointWithEvidence(kCell, {4, 3, 0})}, Vector3d::Zero());
+    }
+    EXPECT_EQ(full.getCell(kCell)->vacuity, same.getCell(kCell)->vacuity);
+    EXPECT_EQ(full.getCell(kCell)->conflict, same.getCell(kCell)->conflict);
+}
+
+TEST(SemanticMap, OldViewsFadeWithTheirPoints) {
+    MapConfig cfg = hesfmConfig();
+    cfg.evidential_ema_decay = 0.5;
+    SemanticMap map(cfg);
+    const auto frame = randomFrames(1, 1500)[0];
+    for (int i = 0; i < 3; ++i) map.integratePoints(frame, Vector3d(0, 0, 8));
+    for (const MapCell& c : map.getOccupiedCells()) {
+        ASSERT_NEAR(c.views, 1.75, 1e-12);
+        ASSERT_NEAR(c.scatter[0], c.weight_acc, 1e-9 * c.weight_acc);  // a point has the same weight in both
+    }
+}
+
+TEST(SemanticMap, TheBaseRateForgetsTheCellsThatLeave) {
+    const auto frames = randomFrames(4, 1500);
+    const std::vector<std::function<void(SemanticMap&)>> removals{
+        [&](SemanticMap& m) { m.reset(); m.integratePoints(frames[3], Vector3d(0, 0, 8)); },
+        [](SemanticMap& m) { m.resetRegion(Vector3d(1, -4, -4), Vector3d(4, 4, 6)); },
+        [](SemanticMap& m) { m.pruneByConfidence(0.7); },
+        [](SemanticMap& m) { m.pruneByObservationCount(3); }};
+    for (const auto& remove : removals) {
+        SemanticMap map(hesfmConfig());
+        map.setFunctionalConfig(groundConfig());
+        for (size_t i = 0; i < 3; ++i) map.integratePoints(frames[i], Vector3d(0, 0, 8));
+        const size_t before = map.getNumCells();
+        remove(map);
+        EXPECT_LT(map.getNumCells(), before);
+        expectSharesOfTheMap(map, groundConfig().traversable_classes);
+    }
+}
+
+TEST(SemanticMap, AViewTellsTheSameAsItsCell) {
+    SemanticMap map(hesfmConfig());
+    map.setFunctionalConfig(groundConfig());
+    for (const auto& frame : randomFrames(3, 1500)) map.integratePoints(frame, Vector3d(0, 0, 8));
+    const auto views = map.getCellViews();
+    ASSERT_EQ(views.size(), map.getNumCells());
+    std::set<int> shapes;
+    size_t unmeasured = 0;
+    for (const auto& v : views) {
+        const MapCell c = *map.getCell(Vector3d(v.x, v.y, v.z));
+        ASSERT_EQ(v.pred_class, c.state.getPredictedClass());
+        ASSERT_FLOAT_EQ(v.confidence, static_cast<float>(map.getConfidence(c)));
+        ASSERT_FLOAT_EQ(v.vacuity, static_cast<float>(c.vacuity));
+        ASSERT_FLOAT_EQ(v.conflict, static_cast<float>(c.conflict));
+        ASSERT_EQ(v.sources.point, c.sources.point);
+        ASSERT_EQ(v.sources.space, c.sources.space);
+        ASSERT_EQ(v.sources.time, c.sources.time);
+        ASSERT_EQ(v.nav_cost, std::lround(100.0 * map.getRisk(c)));
+        ASSERT_EQ(v.shape, shapeByDefinition(c));
+        ASSERT_EQ(v.measured, c.measured);
+        shapes.insert(v.shape);
+        unmeasured += !v.measured;
+    }
+    EXPECT_GT(shapes.size(), 3u);
+    EXPECT_GT(unmeasured, 0u);
+    EXPECT_LT(unmeasured, views.size());
+}
+
+TEST(SemanticMap, APointWithoutEvidenceTellsOnlyThatItsPlaceIsOccupied) {
+    const SemanticPoint seen = pointWithEvidence(kCell, {0, 9, 0}), blind = pointWithEvidence(kCell, {0, 0, 0});
+    for (const bool votes : {false, true}) {
+        MapConfig cfg = pointMapConfig(votes ? "counts" : "opinion");
+        cfg.one_hot = votes;
+        SemanticMap map(cfg), only_blind(cfg), loaded(cfg);
+        map.integratePoints({blind, seen, blind}, Vector3d::Zero());
+        EXPECT_EQ(map.getClass(kCell), 1);
+        EXPECT_NEAR(map.getCell(kCell)->weight_acc, 3.0, 1e-9);
+        EXPECT_NEAR(map.getCell(kCell)->belief.sum(), votes ? 1.0 : 0.75, 1e-9);
+        only_blind.integratePoints({blind}, Vector3d::Zero());
+        EXPECT_NEAR(only_blind.getCell(kCell)->weight_acc, 1.0, 1e-9);
+        EXPECT_EQ(only_blind.getCell(kCell)->vacuity, 1.0);
+        const std::string path = ::testing::TempDir() + "hesfm_blind.yaml";  // the file keeps the difference as well
+        ASSERT_TRUE(map.save(path));
+        ASSERT_TRUE(loaded.load(path));
+        std::remove(path.c_str());
+        for (SemanticMap* m : {&map, &loaded}) m->integratePoints({pointWithEvidence(kCell, {0, 3, 3})}, Vector3d::Zero());
+        EXPECT_NEAR(map.getCell(kCell)->vacuity, loaded.getCell(kCell)->vacuity, 1e-9);
+        EXPECT_NEAR(map.getCell(kCell)->conflict, loaded.getCell(kCell)->conflict, 1e-9);
+    }
+}
+
+TEST(SemanticMap, OnlyChangedCellsAreSentAgain) {
+    SemanticMap map(pointMapConfig());
+    const std::vector<SemanticPoint> here{pointWithEvidence(kCell, {0, 9, 0})};
+    map.integratePoints(here, Vector3d::Zero());
+    map.integratePoints({pointWithEvidence(Vector3d(4.1, 0.1, 0.1), {9, 0, 0})}, Vector3d::Zero());
+    EXPECT_EQ(map.popDirtyViews().size(), map.getNumCells());
+    EXPECT_TRUE(map.popDirtyViews().empty());
+    map.integratePoints(here, Vector3d::Zero());
+    const auto again = map.popDirtyViews();
+    EXPECT_FALSE(again.empty());
+    for (const auto& v : again) EXPECT_LT(v.x, 2.0f);
+}
+
+TEST(SemanticMap, AnOldOpinionKeepsTheSharesOfItsConflict) {
+    SemanticMap map(pointMapConfig());
+    map.integratePoints({pointWithEvidence(kCell, {4, 3, 0})}, Vector3d::Zero());
+    map.integratePoints({pointWithEvidence(kCell, {0, 7, 0}), pointWithEvidence(kCell, {0, 0, 7})}, Vector3d::Zero());
+    const MapCell before = *map.getCell(kCell);
+    map.applyTemporalDecay(0.5, /*current_time=*/100.0, /*max_age=*/10.0);
+    const MapCell after = *map.getCell(kCell);  // half of all belief is vacuity now
+    EXPECT_NEAR(after.conflict, 0.5 * before.conflict, 1e-9);
+    for (float s : {before.sources.point, before.sources.space, before.sources.time}) EXPECT_GT(s, 0.03f);
+    EXPECT_NEAR(after.sources.point, 0.5 * before.sources.point, 1e-6);
+    EXPECT_NEAR(after.sources.space, 0.5 * before.sources.space, 1e-6);
+    EXPECT_NEAR(after.sources.time, 0.5 * before.sources.time, 1e-6);
+}
+
+TEST(SemanticMap, ADistributionOrASetOfPrimitivesIsOneView) {
+    MapConfig cfg = pointMapConfig();
+    cfg.view_correlation = 0.4;
+    const double g = 2.0 / 1.4;  // of two views
+    SemanticMap map(cfg);
+    map.integratePoints({pointWithEvidence(kCell, {4, 3, 0})}, Vector3d::Zero());  // b = (.4, .3, 0), u = .3
+    map.updateCell(kCell, {0.1, 0.8, 0.1}, 1.0);
+    const MapCell c = *map.getCell(kCell);
+    EXPECT_NEAR(c.vacuity, 0.3 / (1.7 * g + 0.3), 1e-9);
+    EXPECT_NEAR(c.conflict, 0.6 * g / (1.7 * g + 0.3), 1e-9);
+    EXPECT_NEAR(c.sources.point, 0.5 * g / (1.7 * g + 0.3), 1e-6);
+    EXPECT_NEAR(c.sources.space, 0.0, 1e-6);
+
+    GaussianPrimitive prim = makeIsotropicPrimitive(0.15, 0.2);
+    prim.centroid = kCell;
+    prim.class_probabilities = {0.3, 0.6, 0.1};
+    cfg.evidence = "primitives";
+    SemanticMap once(cfg), twice(cfg);
+    const AdaptiveKernel kernel{KernelConfig()};
+    for (SemanticMap* m : {&once, &twice, &twice}) m->update({prim}, kernel);
+    ASSERT_GT(once.getNumCells(), 0u);
+    for (const MapCell& one : once.getOccupiedCells()) {
+        const double ratio = one.vacuity / (1.0 - one.vacuity);
+        ASSERT_GT(ratio, 0.0);
+        ASSERT_NEAR(twice.getCell(one.position)->vacuity, ratio / (g + ratio), 1e-9);
+    }
 }
 
 TEST(HESFMPipeline, PointEvidenceNeedsNoPrimitives) {
@@ -979,6 +1750,9 @@ TEST(Config, SaveAndLoadYAML) {
     cfg.map.evidence = "points";
     cfg.map.fusion = "opinion";
     cfg.map.reach_slope = 0.05;
+    cfg.map.reach_min = 0.25;
+    cfg.map.view_correlation = 0.4;
+    cfg.map.base_rate = "shape";
     cfg.functional.risk_aversion = 0.25;
     cfg.kernel.uncertainty_threshold = 0.65;
 
@@ -992,6 +1766,9 @@ TEST(Config, SaveAndLoadYAML) {
     EXPECT_EQ(loaded.map.evidence, "points");
     EXPECT_EQ(loaded.map.fusion, "opinion");
     EXPECT_NEAR(loaded.map.reach_slope, 0.05, 1e-6);
+    EXPECT_NEAR(loaded.map.reach_min, 0.25, 1e-6);
+    EXPECT_NEAR(loaded.map.view_correlation, 0.4, 1e-6);
+    EXPECT_EQ(loaded.map.base_rate, "shape");
     EXPECT_NEAR(loaded.functional.risk_aversion, 0.25, 1e-6);
     EXPECT_NEAR(loaded.kernel.uncertainty_threshold, 0.65, 1e-6);
 }

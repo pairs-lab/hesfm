@@ -97,6 +97,8 @@ inline void loadEvidentialParams(const ros::NodeHandle& pnh, HESFMConfig& config
     pnh.param("map/evidence", config.map.evidence, config.map.evidence);
     pnh.param("map/fusion", config.map.fusion, config.map.fusion);
     pnh.param("map/dirichlet_prior", config.map.dirichlet_prior, config.map.dirichlet_prior);
+    pnh.param("map/view_correlation", config.map.view_correlation, config.map.view_correlation);
+    pnh.param("map/base_rate", config.map.base_rate, config.map.base_rate);
     pnh.param("map/reach_min", config.map.reach_min, config.map.reach_min);
     pnh.param("map/reach_max", config.map.reach_max, config.map.reach_max);
     pnh.param("map/reach_slope", config.map.reach_slope, config.map.reach_slope);

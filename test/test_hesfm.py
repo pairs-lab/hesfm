@@ -89,14 +89,19 @@ class TestMappingNodes(unittest.TestCase):
             self.send(blind=True)
             rospy.sleep(0.2)
         self.assertFalse(self.maps)
-        while not self.maps and rospy.Time.now() < end:
+        def views():
+            msg = self.maps[-1]
+            return np.median(np.frombuffer(msg.data, "<f4").reshape(-1, msg.point_step // 4)[:, 8])
+        while rospy.Time.now() < end and not (self.maps and views() >= 4):
             self.send()
             rospy.sleep(0.5)
         self.assertTrue(self.maps, "the mapper published no map")
+        self.assertGreaterEqual(views(), 4)
         msg = self.maps[-1]
         self.assertEqual(msg.header.frame_id, "map")
         names = [f.name for f in msg.fields]
-        self.assertEqual(names, ["x", "y", "z", "label", "confidence", "vacuity", "conflict", "nav_cost", "num_obs"])
+        self.assertEqual(names, ["x", "y", "z", "label", "confidence", "vacuity", "conflict", "nav_cost", "num_obs",
+                                 "conflict_point", "conflict_space", "conflict_time"])
         return np.frombuffer(msg.data, dtype=[(n, "<u4" if n == "label" else "<f4") for n in names])
 
     def test_room(self):
@@ -109,15 +114,23 @@ class TestMappingNodes(unittest.TestCase):
 
         self.assertGreater((c["label"][floor] == FLOOR).mean(), 0.99)
         self.assertGreater((c["label"][wall] == WALL).mean(), 0.99)
-        # The doubt of the network arrives in the map, and with it the belief in the other classes.
-        self.assertAlmostEqual(np.median(c["vacuity"][sure]), SURE, delta=0.05)
-        self.assertAlmostEqual(np.median(c["vacuity"][unsure]), HALF if self.evidential else UNSURE, delta=0.05)
-        self.assertAlmostEqual(np.median(c["conflict"][unsure]), 0.2 if self.evidential else 0.0, delta=0.05)
-        # A sure floor is cheap, a wall is expensive, and a doubtful floor lies between them.
+        # The doubt of the network arrives in the map, and with it the belief in the other classes. The n frames
+        # that a cell has seen count as n / (1 + 0.4 (n - 1)) independent views (map/view_correlation).
+        views = c["num_obs"] / (1 + 0.4 * (c["num_obs"] - 1))
+        for place, u, other in ((sure, SURE, 0.0), (unsure, HALF, 0.2) if self.evidential else (unsure, UNSURE, 0.0)):
+            whole = views[place] * (1 - u) + u
+            self.assertAlmostEqual(np.median(c["vacuity"][place] - u / whole), 0, delta=0.05)
+            self.assertAlmostEqual(np.median(c["conflict"][place] - views[place] * other / whole), 0, delta=0.05)
+        # Every pixel on the left believes in two classes, so the conflict lies inside the points.
+        parts = [c["conflict_" + k] for k in ("point", "space", "time")]
+        self.assertLess(np.abs(sum(parts) - c["conflict"]).max(), 1e-4)
+        self.assertGreater(np.median(parts[0][unsure] - 0.9 * c["conflict"][unsure]), -1e-6)
+        # A sure floor is cheap and a wall is expensive. A doubtful floor costs what speaks against it, because
+        # the other level surfaces of the room are floor as well (map/base_rate shape).
         cost = [np.median(c["nav_cost"][k]) for k in (sure, unsure, wall)]
         self.assertLess(cost[0], 20)
         self.assertGreater(cost[2], 80)
-        self.assertTrue(cost[0] + 20 < cost[1] < cost[2] - 20, cost)
+        self.assertAlmostEqual(cost[1], np.median(100 * c["conflict"][unsure]), delta=10)
 
         rospy.wait_for_service("reset_map", timeout=5)
         rospy.ServiceProxy("reset_map", Empty)()

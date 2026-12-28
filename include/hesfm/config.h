@@ -447,11 +447,29 @@ struct MapConfig {
     std::string fusion = "log_odds";
     double dirichlet_prior = 1.0;
 
+    /// The views of a cell are not independent: the same network looks at the same place again. n views whose
+    /// errors correlate with rho count as n / (1 + (n - 1) rho) independent ones (the design effect), and the
+    /// evidence of the mean opinion grows with this number, so u falls with every view, but never below the
+    /// share that 1 / rho independent views leave. Views that contradict each other show as conflict.
+    /// 1 = n views are worth one ("opinion" and "evidence").
+    double view_correlation = 1.0;
+
+    /// Base rate, what the vacuity of a cell falls back on. It decides the confidence b + a u of the label and
+    /// the navigation risk, the label itself stays the largest belief.
+    ///   "uniform" a = 1 / K, and 1 - risk_aversion for the traversable classes together.
+    ///   "class"   the share of the class among the measured cells of the map. No label from outside is needed.
+    ///   "shape"   (HESFM) the same share among the cells whose surface has the same shape, that is, whether the
+    ///             measured points around the cell spread along a line, a plane or a volume, and the slope of
+    ///             this line or plane in steps of 15 degrees.
+    /// The last two need a cell with a vacuity, not "log_odds".
+    std::string base_rate = "uniform";
+
     /// Range-following kernel. A sensor samples at a fixed angle, so the gap between its points
     /// grows with range: a point at range r reaches clamp(reach_slope * r, reach_min, reach_max)
-    /// metres and its weight falls as (reach_min / reach)^reach_dilution. reach_min 0 means 1.5
-    /// cells, the smallest reach that always covers the neighbouring cell centres, and a negative
-    /// one switches the kernel off, so that a point tells only its own cell (the control).
+    /// metres and its weight falls as (reach_min / reach)^reach_dilution. reach_min is at least 1.5
+    /// cells, the smallest reach that always covers the neighbouring cell centres (so 0 means 1.5 cells),
+    /// unless reach_max is smaller. A negative one switches the kernel off, so that a point tells only its
+    /// own cell (the control).
     /// reach_slope 0 gives every point reach_min, the fixed length scale of S-BKI.
     double reach_min = 0.0;
     double reach_max = 1.0;
@@ -573,7 +591,8 @@ struct FunctionalConfig {
     double lambda_delta = 0.3;   ///< λ_δ  on conflict
 
     /// Share of the vacuity counted as risk under "opinion" fusion: cost = 1 - Bel(Y_trav)
-    /// - (1 - risk_aversion) u. 1 treats the unknown as a hazard, 0 as free.
+    /// - (1 - risk_aversion) u. 1 treats the unknown as a hazard, 0 as free. With a MapConfig::base_rate
+    /// from the map, the base rate of the traversable classes takes the place of 1 - risk_aversion.
     double risk_aversion = 0.5;
 
     /// Support-surface near-horizontal threshold τ_n on n_z.
@@ -615,7 +634,7 @@ struct FunctionalConfig {
 
     /// Derive n_z and the door state
     /// from the live map's own geometry: SemanticMap::update() fits a local
-    /// plane by PCA over the occupied neighbours of every support-class or
+    /// plane by PCA over the measured neighbours of every support-class or
     /// door-class cell it touches. Only ever active when environment ==
     /// INDOOR; with it false the map keeps the legacy behaviour (n_z = 1, door
     /// state unknown), so the horizontality test and the closed-door cost term
@@ -625,7 +644,7 @@ struct FunctionalConfig {
     /// Radius of that local plane fit, in meters.
     double plane_fit_radius = 0.30;
 
-    /// Minimum number of occupied neighbour cells a plane fit needs. Below it
+    /// Minimum number of measured neighbour cells a plane fit needs. Below it
     /// the fit is declined and the legacy fallback applies. Never below 3.
     int plane_fit_min_cells = 6;
 };

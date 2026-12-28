@@ -102,8 +102,9 @@ public:
     FunctionalAttributes computeFromBelief(const std::vector<double>& b, double u,
                                            double n_z = 1.0) const;
 
-    /// Navigation risk 1 - f_trav - (1 - risk_aversion) u in [0, 1]; a closed door is 1.
-    double risk(const FunctionalAttributes& f, double u, bool door_closed = false) const;
+    /// Navigation risk 1 - f_trav - a u in [0, 1], a closed door is 1. a is the share of the vacuity that
+    /// counts as traversable, 1 - risk_aversion if none is given.
+    double risk(const FunctionalAttributes& f, double u, bool door_closed = false, double a = -1.0) const;
 
     /**
      * @brief Evidential navigation cost. Returns the raw weighted

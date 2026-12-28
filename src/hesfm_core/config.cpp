@@ -136,6 +136,8 @@ bool HESFMConfig::saveToYAML(const std::string& filepath) const {
     file << "  evidence: " << map.evidence << "\n";
     file << "  fusion: " << map.fusion << "\n";
     file << "  dirichlet_prior: " << map.dirichlet_prior << "\n";
+    file << "  view_correlation: " << map.view_correlation << "\n";
+    file << "  base_rate: " << map.base_rate << "\n";
     file << "  reach_min: " << map.reach_min << "\n";
     file << "  reach_max: " << map.reach_max << "\n";
     file << "  reach_slope: " << map.reach_slope << "\n";
@@ -358,6 +360,8 @@ bool HESFMConfig::loadFromYAML(const std::string& filepath) {
         map.evidence        = getS(m, "evidence",        map.evidence);
         map.fusion          = getS(m, "fusion",          map.fusion);
         map.dirichlet_prior = getD(m, "dirichlet_prior", map.dirichlet_prior);
+        map.view_correlation = getD(m, "view_correlation", map.view_correlation);
+        map.base_rate       = getS(m, "base_rate",       map.base_rate);
         map.reach_min       = getD(m, "reach_min",       map.reach_min);
         map.reach_max       = getD(m, "reach_max",       map.reach_max);
         map.reach_slope     = getD(m, "reach_slope",     map.reach_slope);

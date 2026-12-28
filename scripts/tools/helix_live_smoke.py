@@ -23,7 +23,7 @@ What it does
 
 Checks (the exit code is 0 only when all pass)
   semantic_cloud   /semantic_cloud arrives, in cloud_frame (hesfm.launch remaps)
-  num_obs_field    /evidential_map has FLOAT32 num_obs at offset 32, point_step 36
+  num_obs_field    /evidential_map has FLOAT32 num_obs at offset 32, point_step 48
   num_obs_counts   every num_obs is a whole number in [0, 65535]; max > 1
   num_obs_planner  the planner logs "evidential_map carries num_obs" with
                    counted cells > 0
@@ -32,7 +32,7 @@ Checks (the exit code is 0 only when all pass)
   goals            /helix/goals carries >= 1 goal
   costmap          costmap_node logs the evidential layout and /costmap arrives
   map_saver        the parser of scripts/map_saver_node.py reads the
-                   36-byte cloud and agrees with a by-name parse
+                   48-byte cloud and agrees with a by-name parse
   nodes_alive      every node of the launch answers rosnode ping at the end
   no_crash         the launch output has no "has died", FATAL, "terminate
                    called", Traceback or "Segmentation fault"
@@ -385,7 +385,7 @@ def main():
                 np.savez_compressed(os.path.join(out_dir, 'evidential_map.npz'),
                                     **{name: points[name] for name in points.dtype.names})
         checks['num_obs_field'] = (field is not None and field.datatype == 7 and
-                                   field.offset == 32 and ev.point_step == 36)
+                                   field.offset == 32 and ev.point_step == 48)
         checks['num_obs_counts'] = bool(
             num_obs is not None and num_obs.size > 0 and
             np.all(num_obs == np.round(num_obs)) and num_obs.min() >= 0 and
@@ -398,7 +398,7 @@ def main():
         details['goals'] = {'max_per_message': collector.max_goals,
                             'types': sorted(collector.goal_types)}
 
-        # The map saver's own parser on the 36-byte cloud.
+        # The map saver's own parser on the 48-byte cloud.
         checks['map_saver'] = False
         if ev is not None and num_obs is not None:
             spec = importlib.util.spec_from_file_location(

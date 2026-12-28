@@ -691,12 +691,14 @@ private:
      * @brief Publish the evidential map consumed by the HELIX planner.
      *
      * Layout: x(f32) y(f32) z(f32) label(u32) confidence(f32) vacuity(f32)
-     * conflict(f32) nav_cost(f32) num_obs(f32) — 36 bytes/point. Points are
+     * conflict(f32) nav_cost(f32) num_obs(f32) conflict_point(f32)
+     * conflict_space(f32) conflict_time(f32) — 48 bytes/point. Points are
      * the voxel centers of all observed cells (free + occupied); label 255 =
      * unknown class, nav_cost -1.0 = unknown cost (otherwise 0..100), num_obs =
      * number of frames that updated the cell (an integer in 0..65535, see
-     * hesfm/helix_frame_counter.h; the planner's repeat discount). Consumers
-     * must find the fields by name.
+     * hesfm/helix_frame_counter.h; the planner's repeat discount). The last
+     * three are the conflict by source (hesfm::ConflictSources) and sum to
+     * conflict. Consumers must find the fields by name.
      *
      * @param num_obs frame count of each cell of @p cells, taken under the
      *        same lock; a snapshot without counts (a subscriber that appeared
@@ -712,8 +714,9 @@ private:
             float x, y, z;
             uint32_t label;
             float confidence, vacuity, conflict, nav_cost, num_obs;
+            hesfm::ConflictSources sources;
         };
-        static_assert(sizeof(EvPoint) == 36, "");
+        static_assert(sizeof(EvPoint) == 48, "");
 
         sensor_msgs::PointCloud2 msg;
         msg.header.stamp    = ros::Time::now();
@@ -722,7 +725,7 @@ private:
         msg.is_bigendian = false;
         msg.is_dense     = true;
         msg.point_step   = sizeof(EvPoint);
-        msg.fields.resize(9);
+        msg.fields.resize(12);
         {
             auto mk = [](const char* n, uint32_t off, uint8_t dt) {
                 sensor_msgs::PointField f; f.name=n; f.offset=off; f.datatype=dt; f.count=1; return f;
@@ -736,6 +739,9 @@ private:
             msg.fields[6] = mk("conflict",   24, sensor_msgs::PointField::FLOAT32);
             msg.fields[7] = mk("nav_cost",   28, sensor_msgs::PointField::FLOAT32);
             msg.fields[8] = mk("num_obs",    32, sensor_msgs::PointField::FLOAT32);
+            msg.fields[9]  = mk("conflict_point", 36, sensor_msgs::PointField::FLOAT32);
+            msg.fields[10] = mk("conflict_space", 40, sensor_msgs::PointField::FLOAT32);
+            msg.fields[11] = mk("conflict_time",  44, sensor_msgs::PointField::FLOAT32);
         }
 
         msg.data.resize(cells.size() * sizeof(EvPoint));
@@ -751,6 +757,7 @@ private:
             out[i].confidence = cell.confidence;
             out[i].vacuity    = cell.vacuity;
             out[i].conflict   = cell.conflict;
+            out[i].sources    = cell.sources;
             out[i].nav_cost   = cell.nav_cost < 0 ? -1.0f
                                                   : static_cast<float>(cell.nav_cost);
             out[i].num_obs    = static_cast<float>(num_obs[i]);

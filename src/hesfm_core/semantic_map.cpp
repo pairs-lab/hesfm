@@ -73,6 +73,18 @@ const MapConfig& checked(const MapConfig& config) {
     if (f == "evidence" && e != "points") {
         throw std::invalid_argument("map.fusion evidence needs map.evidence points, a primitive has no evidence strength");
     }
+    if (config.base_rate != "uniform" && config.base_rate != "class" && config.base_rate != "shape") {
+        throw std::invalid_argument("map.base_rate must be uniform, class or shape, not '" + config.base_rate + "'");
+    }
+    if (config.base_rate != "uniform" && f == "log_odds") {
+        throw std::invalid_argument("map.base_rate " + config.base_rate + " needs a cell with a vacuity, not map.fusion log_odds");
+    }
+    if (!(config.view_correlation >= 0.0 && config.view_correlation <= 1.0)) {
+        throw std::invalid_argument("map.view_correlation must lie in [0, 1]");
+    }
+    if (config.reach_min >= 0.0 && !(config.reach_max > 0.0)) {
+        throw std::invalid_argument("map.reach_max must be above 0");
+    }
     return config;
 }
 
@@ -91,7 +103,9 @@ SemanticMap::SemanticMap()
     : config_(), traversable_classes_(DEFAULT_TRAVERSABLE_CLASSES) {}
 
 SemanticMap::SemanticMap(const MapConfig& config)
-    : config_(checked(config)), traversable_classes_(DEFAULT_TRAVERSABLE_CLASSES) {}
+    : config_(checked(config)), traversable_classes_(DEFAULT_TRAVERSABLE_CLASSES) {
+    recountLabels();
+}
 
 // =============================================================================
 // Map Updates
@@ -258,6 +272,12 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
                         cell.vacuity_acc  *= config_.evidential_ema_decay;
                         cell.conflict_acc *= config_.evidential_ema_decay;
                         cell.weight_acc   *= config_.evidential_ema_decay;
+                        cell.point_conflict *= config_.evidential_ema_decay;
+                        cell.frame_conflict *= config_.evidential_ema_decay;
+                        if (config_.evidence != "both") {  // else the points of this frame did it already
+                            cell.views = config_.evidential_ema_decay * cell.views + 1.0;
+                            cell.measured = true;
+                        }
                         if (sums_belief) cell.belief *= config_.evidential_ema_decay;
                     }
 
@@ -291,6 +311,7 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
         if (it == cells_.end()) continue;
         finalizeCell(it->second, doorway_active, /*update_dynamic=*/true);
     }
+    if (learnsBaseRate()) renewBaseRates();
 
     // Accumulate dirty hashes for incremental publish
     dirty_hashes_.insert(modified_hashes.begin(), modified_hashes.end());
@@ -307,7 +328,7 @@ void SemanticMap::enforceMaxCells() {
         std::vector<double> confidences;
         confidences.reserve(cells_.size());
         for (const auto& [h, c] : cells_) {
-            confidences.push_back(c.state.getConfidence());
+            confidences.push_back(confidenceOf(c));
         }
         size_t excess = cells_.size() - config_.max_cells;
         std::nth_element(confidences.begin(),
@@ -318,13 +339,14 @@ void SemanticMap::enforceMaxCells() {
         auto it = cells_.begin();
         size_t removed = 0;
         while (it != cells_.end() && removed < excess) {
-            if (it->second.state.getConfidence() < cutoff) {
+            if (confidenceOf(it->second) < cutoff) {
                 it = cells_.erase(it);
                 ++removed;
             } else {
                 ++it;
             }
         }
+        recountLabels();
     }
 }
 
@@ -350,12 +372,7 @@ bool SemanticMap::doorwayReasoningActive() const {
     return functional_cfg_.plane_fit_radius > 0.0 && config_.resolution > 0.0;
 }
 
-void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
-                                        std::vector<Vector3d>& patch,
-                                        std::vector<Vector3d>& wall) {
-    patch.clear();
-    wall.clear();
-
+void SemanticMap::preparePlaneOffsets() {
     const double res = config_.resolution;
     const double radius = functional_cfg_.plane_fit_radius;
     if (res <= 0.0 || radius <= 0.0) return;
@@ -379,6 +396,13 @@ void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
             }
         }
     }
+}
+
+void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
+                                        std::vector<Vector3d>& patch,
+                                        std::vector<Vector3d>& wall) const {
+    patch.clear();
+    wall.clear();
     if (plane_offsets_.empty()) return;
 
     patch.reserve(plane_offsets_.size());
@@ -395,7 +419,7 @@ void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
         // resolution, so confirm the cell really is the neighbour asked for.
         // A collided cell lies somewhere else entirely and would corrupt the fit.
         if (nb.ix != nx || nb.iy != ny || nb.iz != nz) continue;
-        if (!nb.state.isObserved()) continue;
+        if (!nb.measured) continue;  // the kernel fills a thick layer around a surface
         if (need_wall &&
             functional_cfg_.obstacle_classes.count(nb.state.getPredictedClass()) > 0) {
             wall.push_back(nb.position);
@@ -403,6 +427,103 @@ void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
             patch.push_back(nb.position);
         }
     }
+}
+
+double SemanticMap::independentViews(const MapCell& cell) const {
+    const double rho = config_.view_correlation, n = cell.views;
+    return rho >= 1.0 || n <= 1.0 || !averages(config_) ? 1.0 : n / (1.0 + (n - 1.0) * rho);
+}
+
+int SemanticMap::shapeOf(const MapCell& cell, Vector3d& normal) {
+    const std::array<double, 10>& q = cell.scatter;
+    if (q[0] <= 0.0) return kShapes - 1;
+    const double n = q[0];
+    const Vector3d mean(q[1] / n, q[2] / n, q[3] / n);
+    Matrix3d cov;
+    cov << q[4], q[5], q[6], q[5], q[7], q[8], q[6], q[8], q[9];
+    cov = cov / n - mean * mean.transpose();
+    Eigen::SelfAdjointEigenSolver<Matrix3d> es;
+    es.computeDirect(cov);
+    const Vector3d s = es.eigenvalues().cwiseMax(0.0).cwiseSqrt();  // spread of the points, ascending
+    if (s(2) < 1e-4) return kShapes - 1;                           // a single place has no shape
+    const double line = s(2) - s(1), plane = s(1) - s(0), volume = s(0);
+    const int spread = line >= plane && line >= volume ? 0 : plane >= volume ? 1 : 2;
+    double slope;
+    if (spread == 0) {
+        slope = std::asin(std::min(1.0, std::abs(es.eigenvectors()(2, 2))));  // of the line, which has no single normal
+    } else {
+        normal = es.eigenvectors().col(0);
+        if (normal.z() < 0.0) normal = -normal;
+        slope = std::acos(std::min(1.0, normal.z()));                         // of the plane
+    }
+    return 3 * std::min(5, static_cast<int>(180.0 / M_PI * slope / 15.0)) + spread;
+}
+
+int SemanticMap::placeOf(const MapCell& cell, int shape) const {
+    const int label = cell.state.getPredictedClass();
+    return cell.weight_acc > EPSILON && label >= 0 && label < config_.num_classes ? shape * config_.num_classes + label : -1;
+}
+
+void SemanticMap::recountLabels() {
+    if (!learnsBaseRate()) return;
+    label_cells_.assign(static_cast<size_t>(kShapes * config_.num_classes), 0);
+    for (auto& entry : cells_) {
+        MapCell& cell = entry.second;
+        Vector3d normal;
+        cell.place = placeOf(cell, keepsShapes() ? shapeOf(cell, normal) : kShapes - 1);
+        cell.counted = showsLabel(cell) ? cell.place : -1;
+        if (cell.counted >= 0) ++label_cells_[static_cast<size_t>(cell.counted)];
+    }
+    renewBaseRates();
+}
+
+void SemanticMap::renewBaseRates() {
+    // The share of a class among the cells of one shape, drawn towards its share of the whole map with the
+    // weight of K cells. The map starts with one cell of every class.
+    const size_t K = static_cast<size_t>(config_.num_classes);
+    if (label_cells_.size() != kShapes * K) return;
+    std::vector<double> share(K, 1.0);
+    double cells = static_cast<double>(K);
+    for (size_t i = 0; i < label_cells_.size(); ++i) {
+        share[i % K] += static_cast<double>(label_cells_[i]);
+        cells += static_cast<double>(label_cells_[i]);
+    }
+    base_rate_.assign(kShapes * K, 0.0);
+    base_free_.assign(kShapes, 0.0);
+    for (size_t s = 0; s < static_cast<size_t>(kShapes); ++s) {
+        double of_shape = 0.0;
+        for (size_t c = 0; c < K; ++c) of_shape += static_cast<double>(label_cells_[s * K + c]);
+        for (size_t c = 0; c < K; ++c) {
+            base_rate_[s * K + c] = (static_cast<double>(label_cells_[s * K + c]) + K * share[c] / cells) / (of_shape + K);
+        }
+        for (int c : functional_cfg_.traversable_classes) {
+            if (c >= 0 && c < config_.num_classes) base_free_[s] += base_rate_[s * K + static_cast<size_t>(c)];
+        }
+    }
+}
+
+double SemanticMap::confidenceOf(const MapCell& cell) const {
+    if (!learnsBaseRate() || cell.place < 0) return cell.state.getConfidence();
+    const double belief = std::clamp(1.0 - cell.vacuity - cell.conflict, 0.0, 1.0);
+    return belief + cell.vacuity * base_rate_[static_cast<size_t>(cell.place)];
+}
+
+double SemanticMap::riskOf(const MapCell& cell) const {
+    if (!functional_cfg_.enable) return cell.nav_cost < 0 ? 1.0 : cell.nav_cost / 100.0;  // the cost of the class
+    const double a = learnsBaseRate() && cell.place >= 0
+        ? base_free_[static_cast<size_t>(cell.place / config_.num_classes)] : -1.0;
+    return functional_layer_.risk(cell.functional, cell.vacuity, cell.door_state == DoorState::CLOSED, a);
+}
+
+int8_t SemanticMap::costOf(const MapCell& cell) const {
+    if (!learnsBaseRate() || cell.place < 0 || !functional_cfg_.enable) return cell.nav_cost;
+    return static_cast<int8_t>(std::lround(100.0 * riskOf(cell)));
+}
+
+MapCell SemanticMap::copyOf(const MapCell& cell) const {
+    MapCell copy = cell;
+    copy.nav_cost = costOf(cell);
+    return copy;
 }
 
 double SemanticMap::ignoranceOf(const MapCell& cell) const {
@@ -414,26 +535,30 @@ void SemanticMap::ensureBelief(MapCell& cell) const {
     if (cell.belief.size() == K) return;
     cell.belief = VectorXd::Zero(K);
     if (cell.weight_acc <= EPSILON || cell.state.log_odds.size() != K) return;
-    // A cell restored from a file carries log p and its accumulators, and p^c = (belief^c + ignorance / K) / S
-    const double ignorance = ignoranceOf(cell);
-    const double S = config_.fusion == "opinion"  ? cell.weight_acc
-                   : config_.fusion == "evidence" ? ignorance / cell.vacuity
-                                                  : cell.weight_acc + ignorance;
+    // A cell restored from a file carries log p and its accumulators, and p^c = (g belief^c + ignorance / K) / S
+    // with the number g of independent views
+    const double ignorance = ignoranceOf(cell), g = independentViews(cell);
+    const double S = config_.fusion == "opinion"  ? g * (cell.weight_acc - ignorance) + ignorance
+                   : cell.vacuity > 0.0           ? ignorance / cell.vacuity
+                                                  : cell.weight_acc;  // without any doubt the strength is lost
     const VectorXd p = cell.state.log_odds.array().exp().matrix();
-    cell.belief = (S * p.array() / p.sum() - ignorance / K).cwiseMax(0.0).matrix();
+    cell.belief = ((S * p.array() / p.sum() - ignorance / K) / g).cwiseMax(0.0).matrix();
 }
 
 void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
                                   const Vector3d& sensor_origin, bool quintic) {
     if (points.empty()) return;
     const int K = config_.num_classes;
-    const int stride = K + 2;  // class evidence, vacuity, number of points
+    const int stride = K + 3;  // class evidence, vacuity, number of points, conflict inside the points
+    const bool shapes = keepsShapes();
+    const int wide = stride + 1 + (shapes ? 10 : 0);  // and in a target cell the number of sources inside it and
+                                                      // the scatter of the points around it
     const bool counts = config_.fusion == "counts";
     const bool by_evidence = config_.fusion == "evidence";
     const bool spreads = config_.reach_min >= 0.0;
     const double res = config_.resolution;
-    const double reach_min = config_.reach_min > 0.0 ? config_.reach_min : 1.5 * res;
-    const double reach_max = std::max(reach_min, config_.reach_max);
+    const double reach_max = config_.reach_max;
+    const double reach_min = std::min(reach_max, std::max(config_.reach_min, 1.5 * res));
 
     // 1. The points of one cell leave together, from their mean position.
     struct Source {
@@ -471,8 +596,15 @@ void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
         }
         const double votes = by_evidence ? K / std::max(u, 1e-6) : 1.0;
         if (full && !config_.one_hot) {
-            for (int c = 0; c < K; ++c) m[c] += votes * ((std::max(0.0, pt.evidence[c]) + (counts ? 1.0 : 0.0)) / S);
-        } else {
+            double all = 0.0, most = 0.0;
+            for (int c = 0; c < K; ++c) {
+                const double b = votes * ((std::max(0.0, pt.evidence[c]) + (counts ? 1.0 : 0.0)) / S);
+                m[c] += b;
+                all += b;
+                most = std::max(most, b);
+            }
+            m[K + 2] += all - most;
+        } else if (!full || S > K) {  // without any evidence there is no label to vote for
             m[pt.semantic_class] += votes * (counts ? 1.0 : 1.0 - u);
         }
         m[K] += votes * u;
@@ -501,20 +633,29 @@ void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
     for (int s = 0; s < kSlabs; ++s) {
         Slab& slab = slabs[static_cast<size_t>(s)];
         const double* m = nullptr;
-        auto add = [&](int ix, int iy, int iz, double k) {
+        auto add = [&](int ix, int iy, int iz, double k, double dx, double dy, double dz, bool own) {
             const size_t id = static_cast<size_t>(slab.index.insert(hashFromIndex(ix, iy, iz)));
             if (id == slab.cell.size()) {
                 slab.cell.push_back({ix, iy, iz});
-                slab.sum.resize(slab.sum.size() + static_cast<size_t>(stride), 0.0);
+                slab.sum.resize(slab.sum.size() + static_cast<size_t>(wide), 0.0);
             }
-            double* out = &slab.sum[id * static_cast<size_t>(stride)];
+            double* out = &slab.sum[id * static_cast<size_t>(wide)];
             for (int c = 0; c < stride; ++c) out[c] += k * m[c];
+            out[stride] += own;
+            if (!shapes) return;
+            const double n = k * m[K + 1], x = n * dx, y = n * dy, z = n * dz;
+            double* q = out + stride + 1;
+            q[0] += n; q[1] += x; q[2] += y; q[3] += z;
+            q[4] += x * dx; q[5] += x * dy; q[6] += x * dz; q[7] += y * dy; q[8] += y * dz; q[9] += z * dz;
         };
         for (size_t i = 0; i < sources.size(); ++i) {
             const Source& q = sources[i];
             m = &told[i * static_cast<size_t>(stride)];
             if (!spreads) {
-                if (q.ix % kSlabs == s) add(q.ix, q.iy, q.iz, 1.0);
+                if (q.ix % kSlabs == s) {
+                    const Vector3d d = config_.indexToPosition(q.ix, q.iy, q.iz) - q.position;
+                    add(q.ix, q.iy, q.iz, 1.0, d.x(), d.y(), d.z(), true);
+                }
                 continue;
             }
             const double inv = 1.0 / q.reach;
@@ -537,38 +678,54 @@ void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
                         const double k = q.weight * (quintic
                             ? t * t * t * t * (4.0 * r + 1.0)
                             : (2.0 + std::cos(2.0 * M_PI * r)) * t / 3.0 + std::sin(2.0 * M_PI * r) / (2.0 * M_PI));
-                        if (k >= EPSILON) add(ix, iy, iz, k);
+                        if (k >= EPSILON) add(ix, iy, iz, k, dx, dy, dz, ix == q.ix && iy == q.iy && iz == q.iz);
                     }
                 }
             }
         }
     }
 
-    // 4. One observation per cell and frame.
+    // 4. One observation per cell and frame. All cells are looked up at once, the new ones join in order.
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    std::vector<std::pair<MapCell*, const double*>> touched;
-    for (const Slab& slab : slabs) {
-        for (size_t id = 0; id < slab.cell.size(); ++id) {
-            const auto& c = slab.cell[id];
+    std::array<size_t, kSlabs + 1> start{};
+    for (size_t s = 0; s < kSlabs; ++s) start[s + 1] = start[s] + slabs[s].cell.size();
+    std::vector<std::pair<MapCell*, const double*>> touched(start[kSlabs]);
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (size_t s = 0; s < kSlabs; ++s) {
+        for (size_t id = 0; id < slabs[s].cell.size(); ++id) {
+            const auto& c = slabs[s].cell[id];
+            const auto it = cells_.find(hashFromIndex(c[0], c[1], c[2]));
+            touched[start[s] + id] = {it == cells_.end() ? nullptr : &it->second,
+                                      &slabs[s].sum[id * static_cast<size_t>(wide)]};
+        }
+    }
+    for (size_t s = 0; s < kSlabs; ++s) {
+        for (size_t id = 0; id < slabs[s].cell.size(); ++id) {
+            MapCell*& cell = touched[start[s] + id].first;
+            if (cell && cell->dirty) continue;
+            const auto& c = slabs[s].cell[id];
             const size_t hash = hashFromIndex(c[0], c[1], c[2]);
-            auto [it, inserted] = cells_.try_emplace(hash, K);
-            if (inserted) {
-                it->second.ix = c[0]; it->second.iy = c[1]; it->second.iz = c[2];
-                it->second.position = config_.indexToPosition(c[0], c[1], c[2]);
+            if (!cell) {
+                cell = &cells_.try_emplace(hash, K).first->second;
+                cell->ix = c[0]; cell->iy = c[1]; cell->iz = c[2];
+                cell->position = config_.indexToPosition(c[0], c[1], c[2]);
             }
-            touched.emplace_back(&it->second, &slab.sum[id * static_cast<size_t>(stride)]);
+            cell->dirty = true;
             dirty_hashes_.insert(hash);
         }
     }
-    const bool doorway_active = doorwayReasoningActive();  // its neighbour scratch is shared
     const double keep = config_.evidential_ema_decay;
     const double lo_min = config_.log_odds_min, lo_max = config_.log_odds_max;
     const bool log_odds = config_.fusion == "log_odds";
-    #pragma omp parallel for schedule(static) if (!doorway_active)
-    for (size_t i = 0; i < touched.size(); ++i) {
+    const auto fuse = [&](size_t i) {
         MapCell& cell = *touched[i].first;
         const Eigen::Map<const VectorXd> sum(touched[i].second, K);
         const double vacuity = touched[i].second[K], n = touched[i].second[K + 1];
+        double all = 0.0, most = 0.0;  // Eigen would add in an order that follows the address of the sums
+        for (int c = 0; c < K; ++c) {
+            all += sum(c);
+            most = std::max(most, sum(c));
+        }
         if (log_odds) {
             // The projected probabilities of this frame's opinion, as one clamped log-odds step.
             for (int c = 0; c < K; ++c) {
@@ -578,27 +735,55 @@ void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
         } else {
             ensureBelief(cell);
             cell.belief = keep * cell.belief + sum;
+            cell.point_conflict = keep * cell.point_conflict + touched[i].second[K + 2];
+            cell.frame_conflict = keep * cell.frame_conflict + all - most;
         }
         cell.vacuity_acc = keep * cell.vacuity_acc + vacuity;
         cell.weight_acc = keep * cell.weight_acc + n;
+        cell.views = keep * cell.views + 1.0;
+        for (size_t j = 0; shapes && j < cell.scatter.size(); ++j) {
+            cell.scatter[j] = keep * cell.scatter[j] + touched[i].second[static_cast<size_t>(stride) + 1 + j];
+        }
+        if (touched[i].second[stride] > 0.0) cell.measured = true;
         cell.state.observation_count++;
         cell.state.last_update_time = stamp;
-        finalizeCell(cell, doorway_active, /*update_dynamic=*/true);
+        settleState(cell, /*update_dynamic=*/true);
+    };
+    if (doorwayReasoningActive()) {
+        // A plane is fitted to the neighbours and their labels, so all labels of the frame come first.
+        preparePlaneOffsets();
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < touched.size(); ++i) fuse(i);
+        #pragma omp parallel for schedule(dynamic, 256)
+        for (size_t i = 0; i < touched.size(); ++i) settleCost(*touched[i].first, /*doorway_active=*/true);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < touched.size(); ++i) {
+            fuse(i);
+            settleCost(*touched[i].first, /*doorway_active=*/false);
+        }
     }
+    if (learnsBaseRate()) renewBaseRates();
     total_observations_ += sources.size();
     enforceMaxCells();
 }
 
-void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
-                               bool update_dynamic) {
+void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active, bool update_dynamic) {
+    settleState(cell, update_dynamic);
+    if (doorway_active) preparePlaneOffsets();
+    settleCost(cell, doorway_active);
+}
+
+void SemanticMap::settleState(MapCell& cell, bool update_dynamic) {
     const int K = config_.num_classes;
     const bool opinion = config_.fusion != "log_odds" && cell.belief.size() == K && cell.weight_acc > EPSILON;
-    const double ignorance = opinion ? ignoranceOf(cell) : 0.0;
-    const double S = opinion ? cell.belief.sum() + ignorance : 0.0;
+    const double ignorance = opinion ? ignoranceOf(cell) : 0.0, g = independentViews(cell);
+    const double S = opinion ? g * cell.belief.sum() + ignorance : 0.0;
     if (opinion) {
-        // The cell holds the opinion b = belief / S, u = ignorance / S, with sum of b + u = 1. Its projected
-        // probability p^c = b^c + u / K is stored as a log, so that p = softmax(log_odds).
-        cell.state.log_odds = ((cell.belief.array() + ignorance / K) / S).cwiseMax(1e-12).log().matrix();
+        // The cell holds the opinion b = g belief / S, u = ignorance / S, with sum of b + u = 1 and the number g
+        // of independent views. Its projected probability p^c = b^c + u / K is stored as a log, so that
+        // p = softmax(log_odds). Every class has the same factor, so g never changes the label.
+        cell.state.log_odds = ((g * cell.belief.array() + ignorance / K) / S).cwiseMax(1e-12).log().matrix();
     }
     const int pred_class = cell.state.getPredictedClass();
 
@@ -611,13 +796,42 @@ void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
     if (opinion) {
         // The conflict is the belief in the other classes: max b + conflict + u = 1
         cell.vacuity = std::clamp(ignorance / S, 0.0, 1.0);
-        cell.conflict = std::clamp((cell.belief.sum() - cell.belief.maxCoeff()) / S, 0.0, 1.0);
+        cell.conflict = std::clamp(g * (cell.belief.sum() - cell.belief.maxCoeff()) / S, 0.0, 1.0);
+        const double in_points = g * cell.point_conflict / S, in_frames = g * cell.frame_conflict / S;
+        cell.sources.point = static_cast<float>(in_points);
+        cell.sources.space = static_cast<float>(std::max(0.0, in_frames - in_points));
+        cell.sources.time = static_cast<float>(std::max(0.0, cell.conflict - in_frames));
     } else if (cell.weight_acc > EPSILON) {
         // Kernel-weighted means of the primitives' vacuity and conflict
         cell.vacuity = std::clamp(cell.vacuity_acc / cell.weight_acc, 0.0, 1.0);
         cell.conflict = std::clamp(cell.conflict_acc / cell.weight_acc, 0.0, 1.0);
+        cell.sources = {0.0f, 0.0f, static_cast<float>(cell.conflict)};
     }
 
+    if (learnsBaseRate()) {
+        const int shape = keepsShapes() ? shapeOf(cell, cell.surface_normal) : kShapes - 1;
+        cell.surface_normal_valid = cell.surface_normal_valid || hasNormal(shape);
+        cell.place = placeOf(cell, shape);
+        const int now = showsLabel(cell) ? cell.place : -1;
+        if (now != cell.counted) {
+            if (cell.counted >= 0) {
+                #pragma omp atomic
+                label_cells_[static_cast<size_t>(cell.counted)] -= 1;
+            }
+            if (now >= 0) {
+                #pragma omp atomic
+                label_cells_[static_cast<size_t>(now)] += 1;
+            }
+            cell.counted = now;
+        }
+    }
+}
+
+void SemanticMap::settleCost(MapCell& cell, bool doorway_active) {
+    const bool opinion = config_.fusion != "log_odds" && cell.belief.size() == config_.num_classes
+                         && cell.weight_acc > EPSILON;
+    const int pred_class = cell.state.getPredictedClass();
+    cell.door_state = DoorState::UNKNOWN;  // of the present label, an earlier door may be a wall by now
     if (functional_cfg_.enable) {
         // Evidential functional layer + costmap (the traversability,
         // obstacle_risk, support_surface, costmap) — derives the cost
@@ -626,8 +840,12 @@ void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
         thread_local std::vector<double> p;  // reused from cell to cell
         p.resize(static_cast<size_t>(cell.state.log_odds.size()));
         Eigen::Map<VectorXd> probs(p.data(), cell.state.log_odds.size());
-        if (opinion) probs = cell.belief / S;
-        else probs = cell.state.getProbabilities();
+        if (opinion) {
+            const double g = independentViews(cell);
+            probs = g * cell.belief / (g * cell.belief.sum() + ignoranceOf(cell));
+        } else {
+            probs = cell.state.getProbabilities();
+        }
 
         // Local geometry for the support-surface test and the door-state test. Without it
         // (outdoors, flag off, or no plane fit possible) n_z stays at the
@@ -641,8 +859,10 @@ void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
                 functional_cfg_.door_classes.count(pred_class) > 0;
             const bool is_support =
                 functional_cfg_.support_classes.count(pred_class) > 0;
+            const bool has_normal = keepsShapes() && cell.place >= 0 && hasNormal(cell.place / config_.num_classes);
+            if (has_normal && is_support) n_z = cell.surface_normal.z();
 
-            if (is_door || is_support) {
+            if ((is_door && cell.measured) || (is_support && !has_normal)) {
                 // A plane needs three points however low the config goes.
                 const int min_cells =
                     std::max(3, functional_cfg_.plane_fit_min_cells);
@@ -674,8 +894,7 @@ void SemanticMap::finalizeCell(MapCell& cell, bool doorway_active,
 
         if (opinion) {
             cell.functional = functional_layer_.computeFromBelief(p, cell.vacuity, n_z);
-            cell.nav_cost = static_cast<int8_t>(std::lround(
-                100.0 * functional_layer_.risk(cell.functional, cell.vacuity, door_closed)));
+            cell.nav_cost = static_cast<int8_t>(std::lround(100.0 * riskOf(cell)));
         } else {
             cell.functional = functional_layer_.compute(p, cell.vacuity,
                                                         cell.conflict, n_z);
@@ -707,6 +926,7 @@ size_t SemanticMap::refreshFunctionalState() {
         finalizeCell(entry.second, doorway_active, /*update_dynamic=*/false);
         ++n;
     }
+    if (learnsBaseRate()) renewBaseRates();
     return n;
 }
 
@@ -719,16 +939,25 @@ void SemanticMap::updateCell(const Vector3d& position,
     std::unique_lock<std::shared_mutex> lock(mutex_);
     
     MapCell& cell = getOrCreateCell(position);
+    cell.views += 1.0;
+    cell.measured = true;
 
     if (config_.fusion != "log_odds") {
         // A plain distribution carries no vacuity: all of it is belief
         ensureBelief(cell);
+        double all = 0.0, most = 0.0;
         for (int c = 0; c < config_.num_classes && c < static_cast<int>(class_probs.size()); ++c) {
-            cell.belief(c) += weight * class_probs[static_cast<size_t>(c)];
+            const double b = weight * class_probs[static_cast<size_t>(c)];
+            cell.belief(c) += b;
+            all += b;
+            most = std::max(most, b);
         }
+        cell.point_conflict += all - most;
+        cell.frame_conflict += all - most;
         cell.weight_acc += weight;
         cell.state.observation_count++;
         finalizeCell(cell, doorwayReasoningActive(), /*update_dynamic=*/false);
+        if (learnsBaseRate()) renewBaseRates();
         return;
     }
     
@@ -753,6 +982,8 @@ void SemanticMap::applyTemporalDecay(double decay_rate, double current_time, dou
             ensureBelief(cell);
             const double lost = decay_rate * cell.belief.sum();
             cell.belief *= 1.0 - decay_rate;
+            cell.point_conflict *= 1.0 - decay_rate;
+            cell.frame_conflict *= 1.0 - decay_rate;
             if (averages(config_)) cell.vacuity_acc += lost;
             else cell.weight_acc -= lost;
             cell.dynamic_status.decayTransitions(current_time);
@@ -782,6 +1013,7 @@ void SemanticMap::applyTemporalDecay(double decay_rate, double current_time, dou
             cell.weight_acc   *= (1.0 - decay_rate);
         }
     }
+    if (learnsBaseRate()) renewBaseRates();
 }
 
 // =============================================================================
@@ -818,9 +1050,19 @@ VectorXd SemanticMap::getProbabilities(const Vector3d& position) const {
 }
 
 double SemanticMap::getConfidence(const Vector3d& position) const {
-    auto state = query(position);
-    if (!state) return 0.0;
-    return state->getConfidence();
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto it = cells_.find(positionToHash(position));
+    return it == cells_.end() ? 0.0 : confidenceOf(it->second);
+}
+
+double SemanticMap::getConfidence(const MapCell& cell) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return confidenceOf(cell);
+}
+
+double SemanticMap::getRisk(const MapCell& cell) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return riskOf(cell);
 }
 
 double SemanticMap::getUncertainty(const Vector3d& position) const {
@@ -843,7 +1085,7 @@ bool SemanticMap::isObstacle(const Vector3d& position) const {
     // cost (which is normalised and rarely reaches exactly 100). This matches
     // the legacy condition under which nav_cost was set to 100.
     int pred_class = cell->state.getPredictedClass();
-    return cell->state.getConfidence() > 0.5 &&
+    return getConfidence(*cell) > 0.5 &&
            traversable_classes_.count(pred_class) == 0;
 }
 
@@ -857,7 +1099,7 @@ std::optional<MapCell> SemanticMap::getCell(const Vector3d& position) const {
         return std::nullopt;
     }
     
-    return it->second;
+    return copyOf(it->second);
 }
 
 std::vector<MapCell> SemanticMap::getOccupiedCells() const {
@@ -868,32 +1110,31 @@ std::vector<MapCell> SemanticMap::getOccupiedCells() const {
     
     for (const auto& [hash, cell] : cells_) {
         if (cell.state.observation_count > 0) {
-            result.push_back(cell);
+            result.push_back(copyOf(cell));
         }
     }
     
     return result;
 }
 
-namespace {
-
-SemanticMap::CellView viewOf(const MapCell& cell) {
-    SemanticMap::CellView v;
+SemanticMap::CellView SemanticMap::viewOf(const MapCell& cell) const {
+    CellView v;
     v.x = static_cast<float>(cell.position.x());
     v.y = static_cast<float>(cell.position.y());
     v.z = static_cast<float>(cell.position.z());
     v.pred_class = static_cast<int8_t>(cell.state.getPredictedClass());
-    v.confidence = static_cast<float>(cell.state.getConfidence());
+    v.confidence = static_cast<float>(confidenceOf(cell));
     v.vacuity    = static_cast<float>(cell.vacuity);
     v.conflict   = static_cast<float>(cell.conflict);
+    v.sources    = cell.sources;
     v.trav       = static_cast<float>(cell.functional.traversable);
     v.obs        = static_cast<float>(cell.functional.obstacle);
-    v.nav_cost   = cell.nav_cost;
+    v.nav_cost   = costOf(cell);
+    v.shape      = static_cast<int8_t>(keepsShapes() && cell.place >= 0 ? cell.place / config_.num_classes : -1);
+    v.measured   = cell.measured;
     v.weight     = static_cast<float>(cell.weight_acc);
     return v;
 }
-
-}  // namespace
 
 std::vector<SemanticMap::CellView> SemanticMap::getCellViews() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -913,9 +1154,9 @@ std::vector<SemanticMap::CellView> SemanticMap::popDirtyViews() {
     result.reserve(dirty_hashes_.size());
     for (size_t hash : dirty_hashes_) {
         const auto it = cells_.find(hash);
-        if (it != cells_.end() && it->second.weight_acc >= config_.occupied_weight) {
-            result.push_back(viewOf(it->second));
-        }
+        if (it == cells_.end()) continue;
+        it->second.dirty = false;
+        if (it->second.weight_acc >= config_.occupied_weight) result.push_back(viewOf(it->second));
     }
     dirty_hashes_.clear();
     return result;
@@ -934,7 +1175,7 @@ std::vector<MapCell> SemanticMap::getCellsInBBox(
         if (pos.x() >= min_pt.x() && pos.x() <= max_pt.x() &&
             pos.y() >= min_pt.y() && pos.y() <= max_pt.y() &&
             pos.z() >= min_pt.z() && pos.z() <= max_pt.z()) {
-            result.push_back(cell);
+            result.push_back(copyOf(cell));
         }
     }
     
@@ -949,8 +1190,8 @@ std::vector<MapCell> SemanticMap::getCellsByClass(int semantic_class,
     
     for (const auto& [hash, cell] : cells_) {
         if (cell.state.getPredictedClass() == semantic_class &&
-            cell.state.getConfidence() >= min_confidence) {
-            result.push_back(cell);
+            confidenceOf(cell) >= min_confidence) {
+            result.push_back(copyOf(cell));
         }
     }
     
@@ -993,7 +1234,7 @@ std::vector<int8_t> SemanticMap::generateCostmap(
             // Evidential costmap: project the per-cell continuous
             // cost set during update(), taking the most conservative (highest)
             // cost over the height column.
-            int8_t c = cell.nav_cost;
+            int8_t c = costOf(cell);
             if (c < 0) continue;  // not yet costed → leave unknown
             if (costmap[idx] == -1 || c > costmap[idx]) costmap[idx] = c;
             continue;
@@ -1001,7 +1242,7 @@ std::vector<int8_t> SemanticMap::generateCostmap(
 
         // Legacy binary class-based cost.
         int pred_class = cell.state.getPredictedClass();
-        double confidence = cell.state.getConfidence();
+        double confidence = confidenceOf(cell);
 
         if (confidence < 0.3) {
             // Low confidence - keep as unknown unless already set
@@ -1066,6 +1307,7 @@ void SemanticMap::reset() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     cells_.clear();
     total_observations_ = 0;
+    recountLabels();
 }
 
 void SemanticMap::resetRegion(const Vector3d& min_pt, const Vector3d& max_pt) {
@@ -1082,6 +1324,7 @@ void SemanticMap::resetRegion(const Vector3d& min_pt, const Vector3d& max_pt) {
             ++it;
         }
     }
+    recountLabels();
 }
 
 size_t SemanticMap::pruneByConfidence(double min_confidence) {
@@ -1090,13 +1333,14 @@ size_t SemanticMap::pruneByConfidence(double min_confidence) {
     size_t count = 0;
     auto it = cells_.begin();
     while (it != cells_.end()) {
-        if (it->second.state.getConfidence() < min_confidence) {
+        if (confidenceOf(it->second) < min_confidence) {
             it = cells_.erase(it);
             count++;
         } else {
             ++it;
         }
     }
+    recountLabels();
     
     return count;
 }
@@ -1114,6 +1358,7 @@ size_t SemanticMap::pruneByObservationCount(int min_observations) {
             ++it;
         }
     }
+    recountLabels();
     
     return count;
 }
@@ -1209,7 +1454,7 @@ std::vector<std::string> parseMapList(const std::string& line) {
 /// tell the user which fields a legacy file could not supply.
 const char* const kV2CellKeys[] = {
     "log_odds", "last_update", "is_dynamic", "reachability", "aff_values",
-    "vacuity", "conflict", "ema", "nav_cost", "fa", "normal", "normal_valid",
+    "vacuity", "conflict", "ema", "sources", "views", "scatter", "measured", "nav_cost", "fa", "normal", "normal_valid",
     "door_state", "dyn", "reach", "aff_bits"
 };
 
@@ -1246,6 +1491,12 @@ bool SemanticMap::save(const std::string& filepath, const std::string& format) c
     file << "#   log_odds     h_c for every class, full precision\n";
     file << "#   last_update  SemanticState::last_update_time\n";
     file << "#   ema          [vacuity_acc, conflict_acc, weight_acc]\n";
+    file << "#   sources      [conflict inside points, conflict inside frames], sums like ema, then their share of\n";
+    file << "#                conflict [point, space, time]\n";
+    file << "#   views        frames that told the cell something\n";
+    file << "#   scatter      sums over the points around the cell, of 1 and of the offset d from point to centre\n";
+    file << "#                [n, x, y, z, xx, xy, xz, yy, yz, zz], only with base_rate shape\n";
+    file << "#   measured     1 if a point lies inside the cell, for a map of primitives if a primitive reached it\n";
     file << "#   fa           FunctionalAttributes [traversable, obstacle, support, doorway, confidence]\n";
     file << "#   normal       fitted surface normal; normal_valid gates it\n";
     file << "#   door_state   0=open 1=closed 2=unknown (DoorState)\n";
@@ -1253,8 +1504,8 @@ bool SemanticMap::save(const std::string& filepath, const std::string& format) c
     file << "#                last_transition_time, occupancy_confidence, observation_frames, occupied_frames]\n";
     file << "#   reach        ReachabilityInfo [is_reachable, probability, distance,\n";
     file << "#                last_evaluated, reachable_count, evaluation_count]\n";
-    file << "#   class / confidence are DERIVED from log_odds and are read back only\n";
-    file << "#   from a version-1 file.\n";
+    file << "#   class / confidence are DERIVED, the class from log_odds and the confidence also from the base\n";
+    file << "#   rates of the whole map. They are read back only from a version-1 file.\n";
     file << "version: " << kMapFormatVersion << "\n";
     file << "resolution: " << fmtMapDouble(config_.resolution) << "\n";
     file << "origin: [" << fmtMapDouble(config_.origin_x) << ", "
@@ -1269,6 +1520,8 @@ bool SemanticMap::save(const std::string& filepath, const std::string& format) c
     file << "prior_prob: " << fmtMapDouble(config_.prior_prob) << "\n";
     file << "fusion: " << config_.fusion << "\n";
     file << "dirichlet_prior: " << fmtMapDouble(config_.dirichlet_prior) << "\n";
+    file << "view_correlation: " << fmtMapDouble(config_.view_correlation) << "\n";
+    file << "base_rate: " << config_.base_rate << "\n";
     file << "evidential_ema_decay: " << fmtMapDouble(config_.evidential_ema_decay) << "\n";
     file << "total_observations: " << total_observations_ << "\n";
     file << "map_last_update_time: " << fmtMapDouble(last_update_time_) << "\n";
@@ -1284,7 +1537,7 @@ bool SemanticMap::save(const std::string& filepath, const std::string& format) c
              << fmtMapDouble(cell.position.z()) << "]\n";
         // Derived, for readability and for version-1 readers.
         file << "    class: " << st.getPredictedClass() << "\n";
-        file << "    confidence: " << fmtMapDouble(st.getConfidence()) << "\n";
+        file << "    confidence: " << fmtMapDouble(confidenceOf(cell)) << "\n";
         file << "    observations: " << st.observation_count << "\n";
 
         file << "    log_odds: [";
@@ -1310,7 +1563,17 @@ bool SemanticMap::save(const std::string& filepath, const std::string& format) c
         file << "    ema: [" << fmtMapDouble(cell.vacuity_acc) << ", "
              << fmtMapDouble(cell.conflict_acc) << ", "
              << fmtMapDouble(cell.weight_acc) << "]\n";
-        file << "    nav_cost: " << static_cast<int>(cell.nav_cost) << "\n";
+        file << "    sources: [" << fmtMapDouble(cell.point_conflict) << ", " << fmtMapDouble(cell.frame_conflict) << ", "
+             << fmtMapDouble(cell.sources.point) << ", " << fmtMapDouble(cell.sources.space) << ", "
+             << fmtMapDouble(cell.sources.time) << "]\n";
+        file << "    views: " << fmtMapDouble(cell.views) << "\n";
+        if (keepsShapes()) {
+            file << "    scatter: [";
+            for (size_t i = 0; i < cell.scatter.size(); ++i) file << (i ? ", " : "") << fmtMapDouble(cell.scatter[i]);
+            file << "]\n";
+        }
+        file << "    measured: " << (cell.measured ? 1 : 0) << "\n";
+        file << "    nav_cost: " << static_cast<int>(costOf(cell)) << "\n";
         file << "    fa: [" << fmtMapDouble(cell.functional.traversable) << ", "
              << fmtMapDouble(cell.functional.obstacle) << ", "
              << fmtMapDouble(cell.functional.support) << ", "
@@ -1356,6 +1619,9 @@ bool SemanticMap::load(const std::string& filepath) {
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
 
+    // The base rates follow the cells, whatever way the function is left.
+    struct Recount { SemanticMap* map; ~Recount() { map->recountLabels(); } } recount{this};
+
     // Nothing below this point mutates the map until the file parses far
     // enough to know its version and geometry, but the cells themselves are
     // replaced in place — same contract as before.
@@ -1370,6 +1636,7 @@ bool SemanticMap::load(const std::string& filepath) {
     std::set<std::string> unknown_keys;
     std::set<std::string> seen_cell_keys;
     bool have_total_observations = false;
+    bool have_correlation = false;    // an older file holds opinions of one view each
     size_t declared_total_observations = 0;
 
     // Scratch cell, flushed when the next "- pos:" or EOF arrives.
@@ -1416,11 +1683,17 @@ bool SemanticMap::load(const std::string& filepath) {
         pending.iy = iy;
         pending.iz = iz;
         pending.position = indexToPosition(ix, iy, iz);
+        if (!have_correlation) {
+            if (averages(config_)) ensureBelief(pending);  // while the cell still counts as one view
+            const double n = pending.state.observation_count, keep = config_.evidential_ema_decay;
+            pending.views = keep < 1.0 ? (1.0 - std::pow(keep, n)) / (1.0 - keep) : n;
+        }
         cells_.insert_or_assign(hash, pending);
     };
 
     auto resetPending = [&]() {
         pending = MapCell(config_.num_classes);
+        pending.measured = true;  // unless the file says otherwise
         pending_class = 0;
         have_cell = false;
     };
@@ -1478,7 +1751,17 @@ bool SemanticMap::load(const std::string& filepath) {
                 } else if (line.rfind("fusion:", 0) == 0) {
                     MapConfig stored = config_;
                     stored.fusion = mapValueOf(line);
-                    config_.fusion = checked(stored).fusion;
+                    if (stored.fusion == "log_odds") stored.base_rate = "uniform";
+                    config_ = checked(stored);
+                } else if (line.rfind("view_correlation:", 0) == 0) {
+                    MapConfig stored = config_;
+                    stored.view_correlation = parseMapDouble(mapValueOf(line));
+                    config_ = checked(stored);
+                    have_correlation = true;
+                } else if (line.rfind("base_rate:", 0) == 0) {
+                    MapConfig stored = config_;
+                    stored.base_rate = mapValueOf(line);
+                    config_ = checked(stored);
                 } else if (line.rfind("dirichlet_prior:", 0) == 0) {
                     config_.dirichlet_prior = parseMapDouble(mapValueOf(line));
                 } else if (line.rfind("evidential_ema_decay:", 0) == 0) {
@@ -1555,6 +1838,27 @@ bool SemanticMap::load(const std::string& filepath) {
                     pending.conflict_acc = parseMapDouble(v[1]);
                     pending.weight_acc   = parseMapDouble(v[2]);
                 }
+            } else if (line.rfind("sources:", 0) == 0) {
+                seen_cell_keys.insert("sources");
+                const auto v = parseMapList(line);
+                if (v.size() == 5) {
+                    pending.point_conflict = parseMapDouble(v[0]);
+                    pending.frame_conflict = parseMapDouble(v[1]);
+                    pending.sources = {static_cast<float>(parseMapDouble(v[2])), static_cast<float>(parseMapDouble(v[3])),
+                                       static_cast<float>(parseMapDouble(v[4]))};
+                }
+            } else if (line.rfind("views:", 0) == 0) {
+                seen_cell_keys.insert("views");
+                pending.views = parseMapDouble(mapValueOf(line));
+            } else if (line.rfind("scatter:", 0) == 0) {
+                seen_cell_keys.insert("scatter");
+                const auto v = parseMapList(line);
+                for (size_t i = 0; v.size() == pending.scatter.size() && i < v.size(); ++i) {
+                    pending.scatter[i] = parseMapDouble(v[i]);
+                }
+            } else if (line.rfind("measured:", 0) == 0) {
+                seen_cell_keys.insert("measured");
+                pending.measured = std::stoi(mapValueOf(line)) != 0;
             } else if (line.rfind("nav_cost:", 0) == 0) {
                 seen_cell_keys.insert("nav_cost");
                 pending.nav_cost = static_cast<int8_t>(std::stoi(mapValueOf(line)));
@@ -1630,6 +1934,12 @@ bool SemanticMap::load(const std::string& filepath) {
     loaded_format_version_ = version;
     total_observations_ = have_total_observations ? declared_total_observations
                                                   : cells_.size();
+    if (!have_correlation && version >= kMapFormatVersion && averages(config_) && config_.view_correlation < 1.0) {
+        // The file holds opinions of one view each, so the number of views has to enter the cells once.
+        recountLabels();
+        const bool doorway_active = doorwayReasoningActive();
+        for (auto& entry : cells_) finalizeCell(entry.second, doorway_active, /*update_dynamic=*/false);
+    }
 
     if (version < kMapFormatVersion) {
         std::ostringstream absent;
@@ -1678,7 +1988,7 @@ std::vector<std::tuple<Vector3d, int, double>> SemanticMap::toPointCloud() const
         points.emplace_back(
             cell.position,
             cell.state.getPredictedClass(),
-            cell.state.getConfidence()
+            confidenceOf(cell)
         );
     }
     
@@ -1707,7 +2017,7 @@ double SemanticMap::getMeanConfidence() const {
     
     double sum = 0.0;
     for (const auto& [hash, cell] : cells_) {
-        sum += cell.state.getConfidence();
+        sum += confidenceOf(cell);
     }
     
     return sum / static_cast<double>(cells_.size());
@@ -1746,6 +2056,7 @@ size_t SemanticMap::getMemoryUsage() const {
 void SemanticMap::setConfig(const MapConfig& config) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     config_ = checked(config);
+    recountLabels();
 }
 
 // =============================================================================

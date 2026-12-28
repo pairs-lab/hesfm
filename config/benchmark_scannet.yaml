@@ -14,9 +14,11 @@ map:
   # HESFM: every point spreads its evidence through the range-following kernel, and a cell keeps the
   # mean of the opinions it was told.
   evidence: points              # points | primitives | both
-  fusion: opinion               # opinion | counts | log_odds
+  fusion: opinion               # opinion | evidence | counts | log_odds (needs base_rate uniform)
+  view_correlation: 0.4         # n views count as n / (1 + 0.4 (n - 1)) independent ones
+  base_rate: shape              # what is unknown: uniform | class (its share in the map) | shape (share for this surface shape)
   reach_slope: 0.04             # metres of reach per metre of range
-  reach_min: 0.0                # [m] 0 = 1.5 cells, negative = no kernel
+  reach_min: 0.3                # [m] at least 1.5 cells, negative = no kernel
   reach_max: 1.0                # [m]
   reach_dilution: 2.0           # a point that reaches n times further weighs n^-2
   evidential_ema_decay: 1.0     # 1 = never forget
@@ -28,7 +30,6 @@ functional:
   obstacle_classes: [0, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 16, 21, 23, 24, 28, 29, 30, 31, 32, 33, 34, 35]
   support_classes: [2, 3, 5, 6, 9, 11, 13, 14, 16, 31]
   door_classes: [7]
-  risk_aversion: 0.5            # share of the vacuity that counts as risk
 
 # Gaussian primitives, only used by map.evidence=primitives (the ablation) and by corridors
 primitives:

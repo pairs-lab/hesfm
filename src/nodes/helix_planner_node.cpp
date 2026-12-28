@@ -331,7 +331,7 @@ private:
      * An optional FLOAT32 field "num_obs" (found by name only: the number of
      * frames that updated the cell) fills HelixCell::num_obs; without it the
      * count stays 0 and the planner applies no repeat discount. The HESFM
-     * mapper publishes num_obs at offset 32 (point_step 36). Whether the
+     * mapper publishes num_obs at offset 32 (point_step 48). Whether the
      * field is there is logged on the first cloud and whenever that changes.
      */
     void mapCallback(const sensor_msgs::PointCloud2::ConstPtr& msg) {

@@ -14,8 +14,9 @@
     /semantic_cloud    semantic_cloud_node -> mapper, object layer, and the
                        planner's free-space layer (occupancy_cloud)
     /evidential_map    mapper -> planner, costmap_node: x y z label confidence
-                       vacuity conflict nav_cost num_obs (num_obs = frames
-                       that updated the cell, the planner's repeat discount)
+                       vacuity conflict nav_cost num_obs and the three parts
+                       of the conflict (num_obs = frames that updated the cell,
+                       the planner's repeat discount)
     /object_landmarks  object layer -> planner (P1 loop-closure, P2 goals)
     /helix/goals, /helix/top_goal, /helix/goal_poses, /helix/goal_markers
   Nothing here publishes /robot_pose: the planner takes the robot pose from
@@ -133,6 +134,8 @@
   <!-- HELIX was evaluated on the log-odds map of Gaussian primitives (config/helix_sim_mapper.yaml). -->
   <param name="hesfm_mapper_node/map/evidence" value="primitives"/>
   <param name="hesfm_mapper_node/map/fusion" value="log_odds"/>
+  <param name="hesfm_mapper_node/map/base_rate" value="uniform"/>
+  <param name="hesfm_mapper_node/map/view_correlation" value="1.0"/>
   <param name="hesfm_mapper_node/map/evidential_ema_decay" value="0.9"/>
 
   <!-- Frame of the semantic cloud. semantic_cloud_node reads the nested key

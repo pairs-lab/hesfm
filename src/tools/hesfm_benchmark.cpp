@@ -24,7 +24,9 @@
  *       float64  timestamp
  *       float32  origin[3]          sensor origin, WORLD frame
  *       float32  xyz[N][3]          points, WORLD frame
- *       float32  alpha[N][C]        Dirichlet concentration (alpha >= 1)
+ *       float32  alpha[N][C]        Dirichlet concentration (alpha >= 1). All 1 = no
+ *                                   network output, the point adds to the weight of
+ *                                   a cell but never to its label
  *       uint8    gt[N]              ground-truth class id, 255 = ignore
  *       uint8    rgb[N][3]
  *
@@ -514,8 +516,8 @@ void printUsage() {
         "  --margin M                map-bounds margin around the bounding box, metres (default 2.0)\n"
         "  --set section.key=value   config override applied after loadFromYAML (repeatable)\n"
         "  --dump-map <dir>          write cell CSVs (x,y,z,label,conf,vacuity,conflict,\n"
-        "                            f_trav,f_obs,nav_cost,weight)\n"
-        "                            (measures the DST product collapse from the mapper's own values)\n"
+        "                            f_trav,f_obs,nav_cost,weight, the conflict by source\n"
+        "                            point,space,time, the surface shape and measured or filled)\n"
         "  --dump-primitives <csv> --dump-primitives-frame N\n"
         "                            write the primitives and points of source frame N (figures)\n"
         "  --print-frame <file.hbf>  debug: print the header, per-point sample and checksums of one frame, then exit\n"
@@ -537,8 +539,8 @@ void printUsage() {
         "  length_scale_mode,max_support_radius,min_support_radius,support_core_sigma,\n"
         "  traversable_classes},\n"
         "  map.{resolution,max_cells,evidential_ema_decay,log_odds_min,log_odds_max,\n"
-        "  evidence,fusion,dirichlet_prior,reach_min,reach_max,reach_slope,reach_dilution,one_hot,\n"
-        "  occupied_weight},\n"
+        "  evidence,fusion,dirichlet_prior,view_correlation,base_rate,\n"
+        "  reach_min,reach_max,reach_slope,reach_dilution,one_hot,occupied_weight},\n"
         "  functional.{enable,environment,traversable_classes,obstacle_classes,lambda_u,lambda_delta,\n"
         "  risk_aversion},\n"
         "  sensor.{min_range,max_range}\n";
@@ -794,6 +796,11 @@ bool applyOverride(hesfm::HESFMConfig& cfg, const std::string& key,
             m.fusion = val; return true;
         }
         if (k == "dirichlet_prior") return D(m.dirichlet_prior);
+        if (k == "view_correlation") return D(m.view_correlation);
+        if (k == "base_rate") {
+            if (val != "uniform" && val != "class" && val != "shape") { err = "map.base_rate must be uniform|class|shape"; return false; }
+            m.base_rate = val; return true;
+        }
         if (k == "reach_min") return D(m.reach_min);
         if (k == "reach_max") return D(m.reach_max);
         if (k == "reach_slope") return D(m.reach_slope);
@@ -917,6 +924,7 @@ struct EvalAccumulator {
     std::array<long long, kEceBins> ece_n{};
     // Which labels are wrong (positive = wrong label), and which queries are hazards.
     ScoreHist vacuity, conflict, total, maxprob, hazard;
+    ScoreHist from_points, from_space, from_time;  // the conflict by source
     double vac_correct_sum = 0, vac_wrong_sum = 0;
     double conf_correct_sum = 0, conf_wrong_sum = 0;
     double brier_1mu_sum = 0, brier_maxprob_sum = 0;
@@ -927,23 +935,28 @@ struct EvalAccumulator {
           confusion(static_cast<size_t>(num_classes * num_classes), 0),
           unobserved_gt(static_cast<size_t>(num_classes), 0) {}
 
-    void addObserved(int gt, int pred, double confidence, double u, double delta, double risk) {
+    void addObserved(int gt, int pred, double confidence, double u, double delta,
+                     const hesfm::ConflictSources& sources, double risk) {
         const bool correct = (gt == pred);
         confusion[static_cast<size_t>(gt) * C + pred]++;
         // ECE on the map cell's confidence of its predicted class
-        // (SemanticState::getConfidence() = max of softmax(log_odds)).
+        // (SemanticMap::getConfidence() = belief in the label + base rate x vacuity).
         double cf = std::min(std::max(confidence, 0.0), 1.0);
         int eb = std::min(static_cast<int>(cf * kEceBins), kEceBins - 1);
         ece_conf_sum[eb] += cf;
         ece_correct[eb] += correct ? 1 : 0;
         ece_n[eb]++;
-        // Brier scores (E2-BKI: Conf = 1 - u; manuscript: max class probability).
+        // Brier scores (E2-BKI: Conf = 1 - u; ours: probability of the label).
         const double y = correct ? 1.0 : 0.0;
         const double vac = std::min(std::max(u, 0.0), 1.0);
         brier_1mu_sum += (y - (1.0 - vac)) * (y - (1.0 - vac));
         brier_maxprob_sum += (y - cf) * (y - cf);
         vacuity.add(u, !correct);
         conflict.add(delta, !correct);
+        // Most parts are far below 0.1. Their roots use the bins better and keep the order.
+        from_points.add(std::sqrt(static_cast<double>(sources.point)), !correct);
+        from_space.add(std::sqrt(static_cast<double>(sources.space)), !correct);
+        from_time.add(std::sqrt(static_cast<double>(sources.time)), !correct);
         total.add(u + delta, !correct);   // 1 - belief in the label
         maxprob.add(1.0 - cf, !correct);  // 1 - probability of the label, the disagreement of the votes
         hazard.add(risk, traversable.count(gt) == 0);
@@ -970,6 +983,7 @@ struct EvalAccumulator {
         }
         vacuity.merge(o.vacuity); conflict.merge(o.conflict); total.merge(o.total);
         maxprob.merge(o.maxprob); hazard.merge(o.hazard);
+        from_points.merge(o.from_points); from_space.merge(o.from_space); from_time.merge(o.from_time);
         vac_correct_sum += o.vac_correct_sum; vac_wrong_sum += o.vac_wrong_sum;
         conf_correct_sum += o.conf_correct_sum; conf_wrong_sum += o.conf_wrong_sum;
         brier_1mu_sum += o.brier_1mu_sum; brier_maxprob_sum += o.brier_maxprob_sum;
@@ -1002,7 +1016,7 @@ struct Metrics {
     double acc = kNaN;
     double ece = kNaN;           // observed queries only (unobserved cells carry no confidence)
     double brier_1mu = kNaN;     // observed only, Conf = 1 - vacuity (E2-BKI BS)
-    double brier_maxprob = kNaN; // observed only, Conf = max class probability
+    double brier_maxprob = kNaN; // observed only, Conf = probability of the label
     double auprc_vacuity = kNaN; // observed only, ScoreHist::anchoredArea()
     double auprc_conflict = kNaN;
     // Finding wrong labels from the uncertainty of the cell, observed queries only
@@ -1264,7 +1278,8 @@ struct ProcessState {
 /// through the pipeline's component accessors so that the top drop_top_pct
 /// most uncertain primitives of THIS frame can be removed before the map
 /// update (E2-BKI's dynamic percentile gate); dropping a primitive is
-/// equivalent to kappa_unc = 0 for it.
+/// equivalent to kappa_unc = 0 for it. A point without a network output is not
+/// uncertain in this sense, it stays and only tells that its place is occupied.
 int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoint>& pts,
                  const hesfm::Vector3d& origin, double drop_top_pct, bool class_partitioned,
                  ProcessState& st) {
@@ -1274,12 +1289,15 @@ int processFrame(hesfm::HESFMPipeline& pipeline, std::vector<hesfm::SemanticPoin
         if (cfg.map.evidence == "points" && drop_top_pct > 0.0 && !pts.empty()) {
             std::vector<double> u;
             u.reserve(pts.size());
-            for (const auto& p : pts) u.push_back(p.uncertainty_semantic);
-            const size_t k = static_cast<size_t>(std::floor((1.0 - drop_top_pct) * static_cast<double>(u.size() - 1)));
-            std::nth_element(u.begin(), u.begin() + static_cast<long>(k), u.end());
-            const double limit = u[k];
+            for (const auto& p : pts) if (p.uncertainty_semantic < 1.0) u.push_back(p.uncertainty_semantic);
+            double limit = 1.0;
+            if (!u.empty()) {
+                const size_t k = static_cast<size_t>(std::floor((1.0 - drop_top_pct) * static_cast<double>(u.size() - 1)));
+                std::nth_element(u.begin(), u.begin() + static_cast<long>(k), u.end());
+                limit = u[k];
+            }
             pts.erase(std::remove_if(pts.begin(), pts.end(), [&](const hesfm::SemanticPoint& p) {
-                return p.uncertainty_semantic > limit; }), pts.end());
+                return p.uncertainty_semantic > limit && p.uncertainty_semantic < 1.0; }), pts.end());
         }
         pipeline.getMap().integratePoints(pts, origin, cfg.kernel.use_paper_sparse_kernel);
         if (cfg.map.evidence == "points") { ++st.count; return 0; }
@@ -1425,10 +1443,8 @@ static inline int predictedClassAdjusted(const hesfm::SemanticState& st) {
 void evalAt(const hesfm::SemanticMap& map, const hesfm::Vector3d& pos, int gt, EvalAccumulator& acc) {
     auto cell = map.getCell(pos);
     if (!cell || !cell->state.isObserved()) { acc.addUnobserved(gt); return; }
-    const double risk = map.getFunctionalLayer().risk(cell->functional, cell->vacuity,
-                                                      cell->door_state == hesfm::DoorState::CLOSED);
-    acc.addObserved(gt, predictedClassAdjusted(cell->state), cell->state.getConfidence(),
-                    cell->vacuity, cell->conflict, risk);
+    acc.addObserved(gt, predictedClassAdjusted(cell->state), map.getConfidence(*cell),
+                    cell->vacuity, cell->conflict, cell->sources, map.getRisk(*cell));
 }
 
 /// Raw-point queries: every labelled point of the query frames in [f0, f1).
@@ -1457,11 +1473,13 @@ void evalVoxels(const hesfm::SemanticMap& map, const QueryVoxels& qv, bool consi
 bool dumpMap(const hesfm::SemanticMap& map, const std::string& path) {
     std::ofstream dump(path);
     if (!dump) return false;
-    dump << "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost,weight\n";
+    dump << "x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost,weight,point,space,time,shape,measured\n";
     for (const auto& v : map.getCellViews()) {
         dump << v.x << ',' << v.y << ',' << v.z << ',' << static_cast<int>(v.pred_class) << ','
              << v.confidence << ',' << v.vacuity << ',' << v.conflict << ','
-             << v.trav << ',' << v.obs << ',' << static_cast<int>(v.nav_cost) << ',' << v.weight << '\n';
+             << v.trav << ',' << v.obs << ',' << static_cast<int>(v.nav_cost) << ',' << v.weight << ','
+             << v.sources.point << ',' << v.sources.space << ',' << v.sources.time << ','
+             << static_cast<int>(v.shape) << ',' << v.measured << '\n';
     }
     return true;
 }
@@ -1543,7 +1561,7 @@ std::string binJson(const BinStats& bs, bool ignore_unobserved) {
 // main
 // =============================================================================
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     Options opt;
     if (!parseArgs(argc, argv, opt)) { printUsage(); return 2; }
 
@@ -1939,10 +1957,11 @@ int main(int argc, char** argv) {
                           " cap %.3gm@%.3gsigma",
                           cfg.kernel.max_support_radius, cfg.kernel.support_core_sigma);
         }
-        std::printf("[hesfm_benchmark] evidence=%s fusion=%s ", cfg.map.evidence.c_str(), cfg.map.fusion.c_str());
+        std::printf("[hesfm_benchmark] evidence=%s fusion=%s view_correlation=%.2g base_rate=%s ", cfg.map.evidence.c_str(),
+                    cfg.map.fusion.c_str(), cfg.map.view_correlation, cfg.map.base_rate.c_str());
         if (cfg.map.reach_min < 0.0) std::printf("no kernel\n");
         else std::printf("reach=[%.2g, %.2g] m, slope %.2g, dilution %.2g\n",
-                         cfg.map.reach_min > 0.0 ? cfg.map.reach_min : 1.5 * cfg.map.resolution,
+                         std::min(cfg.map.reach_max, std::max(cfg.map.reach_min, 1.5 * cfg.map.resolution)),
                          cfg.map.reach_max, cfg.map.reach_slope, cfg.map.reach_dilution);
         std::printf("[hesfm_benchmark] frames=%d input=%d query=%d bins=%zu bin_size=%d mode=%s stride=%d "
                     "gate=%.2f query_voxel=%.3g clustering=%s C=%d res=%.3f fusion=%s fa_gating=%s conflict_thr=%.3g "
@@ -2219,10 +2238,10 @@ int main(int argc, char** argv) {
       << ", \"final_eval_ms\": " << jsonNum(final_eval_ms) << "},\n";
     j << "  \"conventions\": {\"world_frame\": \"first pose of the sequence (no re-centring)\", "
       << "\"map_bounds\": \"bbox of the inserted+queried frames (points, origins) plus margin\", "
-      << "\"confidence\": \"SemanticState::getConfidence() = max softmax(log_odds)\", "
+      << "\"confidence\": \"SemanticMap::getConfidence() = belief in the label + base rate x vacuity\", "
       << "\"ece\": \"15 equal-width bins, observed queries only\", "
       << "\"brier_1mu\": \"mean (1_correct - (1 - cell vacuity))^2, observed only\", "
-      << "\"brier_maxprob\": \"mean (1_correct - max prob)^2, observed only\", "
+      << "\"brier_maxprob\": \"mean (1_correct - confidence)^2, observed only\", "
       << "\"auprc\": \"positives = misclassified observed queries; score histogram 1/4096; trapezoid with (0,1) start, "
          "so a constant score gets (1 + error rate) / 2; prefer ap\", "
       << "\"ap\": \"average precision, sum of recall step x precision; a constant score gets the positive rate; "
@@ -2261,6 +2280,7 @@ int main(int argc, char** argv) {
       << ", \"evidential_ema_decay\": " << jsonNum(cfg.map.evidential_ema_decay)
       << ", \"evidence\": " << jsonStr(cfg.map.evidence) << ", \"fusion\": " << jsonStr(cfg.map.fusion)
       << ", \"dirichlet_prior\": " << jsonNum(cfg.map.dirichlet_prior)
+      << ", \"view_correlation\": " << jsonNum(cfg.map.view_correlation) << ", \"base_rate\": " << jsonStr(cfg.map.base_rate)
       << ", \"reach_min\": " << jsonNum(cfg.map.reach_min) << ", \"reach_max\": " << jsonNum(cfg.map.reach_max)
       << ", \"reach_slope\": " << jsonNum(cfg.map.reach_slope)
       << ", \"reach_dilution\": " << jsonNum(cfg.map.reach_dilution)
@@ -2290,6 +2310,9 @@ int main(int argc, char** argv) {
       << ", \"correct\": " << jsonList(std::vector<long long>(agg.ece_correct.begin(), agg.ece_correct.end()), jsonInt)
       << "},\n     \"score_histograms\": {\"vacuity\": " << agg.vacuity.json()
       << ",\n       \"conflict\": " << agg.conflict.json()
+      << ",\n       \"conflict_point\": " << agg.from_points.json()
+      << ",\n       \"conflict_space\": " << agg.from_space.json()
+      << ",\n       \"conflict_time\": " << agg.from_time.json()
       << ",\n       \"total\": " << agg.total.json()
       << ",\n       \"maxprob\": " << agg.maxprob.json()
       << ",\n       \"hazard\": " << agg.hazard.json() << "}}\n";
@@ -2301,4 +2324,13 @@ int main(int argc, char** argv) {
     if (!opt.quiet) std::printf("results -> %s\n", opt.out_path.c_str());
 
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {  // for example two settings that exclude each other
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
 }

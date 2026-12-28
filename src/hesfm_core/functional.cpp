@@ -100,9 +100,10 @@ FunctionalAttributes FunctionalLayer::computeFromBelief(const std::vector<double
     return f;
 }
 
-double FunctionalLayer::risk(const FunctionalAttributes& f, double u, bool door_closed) const {
+double FunctionalLayer::risk(const FunctionalAttributes& f, double u, bool door_closed, double a) const {
     if (door_closed && config_.environment == Environment::INDOOR) return 1.0;
-    return std::clamp(1.0 - f.traversable - (1.0 - config_.risk_aversion) * u, 0.0, 1.0);
+    if (a < 0.0) a = 1.0 - config_.risk_aversion;
+    return std::clamp(1.0 - f.traversable - a * u, 0.0, 1.0);
 }
 
 double FunctionalLayer::evidentialCost(const FunctionalAttributes& f,

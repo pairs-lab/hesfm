@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -248,6 +250,14 @@ void expectCellEqual(const MapCell& a, const MapCell& b, const std::string& wher
     EXPECT_TRUE(sameDouble(a.vacuity_acc, b.vacuity_acc));
     EXPECT_TRUE(sameDouble(a.conflict_acc, b.conflict_acc));
     EXPECT_TRUE(sameDouble(a.weight_acc, b.weight_acc));
+    EXPECT_TRUE(sameDouble(a.views, b.views));
+    EXPECT_TRUE(sameDouble(a.point_conflict, b.point_conflict));
+    EXPECT_TRUE(sameDouble(a.frame_conflict, b.frame_conflict));
+    EXPECT_EQ(a.sources.point, b.sources.point);
+    EXPECT_EQ(a.sources.space, b.sources.space);
+    EXPECT_EQ(a.sources.time, b.sources.time);
+    EXPECT_EQ(a.measured, b.measured);
+    EXPECT_EQ(a.scatter, b.scatter);
     EXPECT_EQ(a.nav_cost, b.nav_cost);
 
     // FunctionalAttributes
@@ -408,6 +418,43 @@ TEST(MapIO, EveryFieldRoundTrips) {
         << ", bound " << reorder_tol;
     EXPECT_NEAR(dst.getMeanUncertainty(), src.getMeanUncertainty(), reorder_tol);
     EXPECT_EQ(dst.getClassDistribution(), src.getClassDistribution());
+}
+
+TEST(MapIO, EveryFieldOfAMapOfOpinionsRoundTrips) {
+    MapConfig cfg = makeConfig();
+    cfg.evidence = "points";
+    cfg.fusion = "opinion";
+    cfg.view_correlation = 0.4;
+    cfg.base_rate = "shape";
+    SemanticMap src(cfg), dst(cfg);
+    for (SemanticMap* m : {&src, &dst}) m->setFunctionalConfig(makeFunctionalConfig());
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<double> xy(-1.5, 1.5), ev(0.0, 6.0);
+    for (int f = 0; f < 3; ++f) {
+        std::vector<SemanticPoint> points(300);
+        for (SemanticPoint& p : points) {
+            p.position = Vector3d(xy(rng), xy(rng), 0.1 * xy(rng));
+            for (int c = 0; c < cfg.num_classes; ++c) p.evidence.push_back(ev(rng));
+            p.semantic_class = static_cast<int>(std::max_element(p.evidence.begin(), p.evidence.end()) - p.evidence.begin());
+            p.timestamp = 10.0 + f;
+        }
+        src.integratePoints(points, Vector3d(0, 0, 0.9));
+    }
+    const std::string path = tmpPath("opinions.yaml");
+    ASSERT_TRUE(src.save(path));
+    ASSERT_TRUE(dst.load(path));
+    const auto a = byIndex(src), b = byIndex(dst);
+    ASSERT_EQ(a.size(), b.size());
+    int split = 0, measured = 0, shaped = 0;
+    for (const auto& entry : a) {
+        const auto it = b.find(entry.first);
+        ASSERT_TRUE(it != b.end());
+        expectCellEqual(entry.second, it->second, "cell of a map of opinions");
+        split += entry.second.sources.space > 0.01f;
+        measured += entry.second.measured;
+        shaped += entry.second.scatter[0] > 0.0;
+    }
+    EXPECT_GT(std::min({split, measured, shaped}), 0);
 }
 
 TEST(MapIO, SaveLoadIsIdempotent) {
@@ -603,6 +650,25 @@ TEST(MapIO, LegacyFileStillLoads) {
                               "reach", "dyn", "aff_bits"}) {
         EXPECT_NE(warning.find(field), std::string::npos)
             << "warning does not name '" << field << "': " << warning;
+    }
+}
+
+TEST(MapIO, ALegacyFileHoldsNothingForTheBaseRate) {
+    const std::string path = tmpPath("legacy_rate.yaml");
+    writeLegacyFile(path);
+    MapConfig cfg = makeConfig();
+    cfg.evidence = "points";
+    cfg.fusion = "opinion";
+    SemanticMap uniform(cfg);
+    ASSERT_TRUE(uniform.load(path));
+    for (const char* rate : {"class", "shape"}) {
+        cfg.base_rate = rate;
+        SemanticMap m(cfg);
+        ASSERT_TRUE(m.load(path));
+        for (const Vector3d& at : {Vector3d(0.1, 0.1, 0.1), Vector3d(0.5, 0.3, -0.1)}) {
+            EXPECT_EQ(m.getCell(at)->nav_cost, -1) << rate;
+            EXPECT_EQ(m.getConfidence(at), uniform.getConfidence(at)) << rate;
+        }
     }
 }
 
