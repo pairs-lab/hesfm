@@ -2286,7 +2286,9 @@ TEST_F(CorridorFlight, AGlanceTurnsAndShowsLess) {
 
 TEST_F(CorridorFlight, ALoopOnTheWayRepairsLater) {
     // It delays nothing, but the old place is at the end of the way.
-    HelixUsablePlanner planner = start(base);
+    HelixUsablePlannerConfig config = base;
+    config.offer_effect = false;
+    HelixUsablePlanner planner = start(config);
     HelixMotionGoal behind = ahead;
     behind.pose = HelixPlanarPose(1.0, 0.0, M_PI);
     planner.rank(backend, map, poses.back(), z, {behind}, views, nullptr, 200.0);
@@ -2308,6 +2310,7 @@ TEST_F(CorridorFlight, AnOldPlaceCostsMoreThanAYoungOne) {
     HelixUsablePlannerConfig config = base;
     config.judged = 100000;
     config.glance = false;
+    config.offer_effect = false;
     const HelixToleranceTable table(config.tolerance);
     const int last = static_cast<int>(poses.size()) - 1;
     const auto priceOf = [&](const HelixUsablePlanner& planner, const std::vector<HelixMotionGoal>& ranked, double age) {
@@ -2391,6 +2394,39 @@ TEST_F(CorridorFlight, AnOldPlaceCostsMoreThanAYoungOne) {
         }
         EXPECT_EQ(later.front().price.front() == later.front().price.back(), !c.rise);
     }
+}
+
+TEST_F(CorridorFlight, ALaterLoopThatDoesMoreCostsMore) {
+    // The cheapest look sees a small piece of wall 8 s back. The end wall at the
+    // start brings back more, for more time. A later loop that does the same
+    // costs that much more than the offers, whatever they are.
+    addWall(poses[12], Eigen::Vector2d(16.0, -0.8), Eigen::Vector2d(16.0, -0.2), seen[12]);
+    HelixLocalizer flown_past(rules);
+    fly(flown_past);
+    std::vector<HelixLoopSchedule::Offer> later[2];
+    HelixUsablePlannerStats st[2];
+    std::vector<HelixMotionGoal> ranked;
+    for (const bool effect : {false, true}) {
+        HelixUsablePlannerConfig config = base;
+        config.judged = 100000;
+        config.glance = false;
+        config.offer_effect = effect;
+        HelixUsablePlanner planner = start(config);
+        ranked = planner.rank(flown_past, map, poses.back(), z, {ahead}, views, &st[effect ? 1 : 0], 80.0);
+        later[effect ? 1 : 0] = planner.schedule().input().offers;
+    }
+    EXPECT_EQ(st[0].loop_more, 0.0);
+    EXPECT_GT(st[1].loop_more, 1.0);
+    ASSERT_EQ(later[0].size(), later[1].size());
+    for (std::size_t k = 0; k < later[0].size(); ++k) {
+        for (std::size_t i = 0; i < later[0][k].price.size(); ++i) {
+            EXPECT_NEAR(later[1][k].price[i], later[0][k].price[i] + st[1].loop_more, 1e-9);
+        }
+    }
+    // It is one of the looks at hand, at its own price.
+    EXPECT_TRUE(std::any_of(ranked.begin(), ranked.end(), [&](const HelixMotionGoal& g) {
+        return g.loops > 0 && std::fabs(std::max(g.delay, 0.0) / g.success - st[1].loop_offer) < 1e-6;
+    }));
 }
 
 TEST_F(CorridorFlight, FarPlacesAreThinnedAndNotForgotten) {

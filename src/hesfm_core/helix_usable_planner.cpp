@@ -954,7 +954,21 @@ HelixUsablePlanner::LaterLoop HelixUsablePlanner::laterLike(const HelixMotionGoa
     loop.then = carry(goal, goal.head_loops);
     loop.yaw = (goal.next >= 0 ? goal.pose_next : goal.pose).yaw;
     loop.since = goal.time + goal.time_next - std::min(goal.repaired, goal.time);
+    compare(goal, loop);
     return loop;
+}
+
+void HelixUsablePlanner::compare(const HelixMotionGoal& goal, LaterLoop& loop) const {
+    if (!config_.offer_effect || prices_.steps.empty()) {
+        return;
+    }
+    Prices::Step offer = prices_.at(sinceKnown(sureOf(goal.pose, goal.head_loops)));
+    if (!std::isfinite(offer.price)) {
+        offer = prices_.steps.front();  // the oldest place that can be had
+    }
+    const double delay = std::max(goal.delay, 0.0);
+    loop.more = std::max(delay / std::max(goal.success, 1e-3) - offer.price, 0.0);
+    loop.late = config_.same_clock ? goal.repaired - delay - offer.late : 0.0;
 }
 
 HelixLoopSchedule HelixUsablePlanner::scheduleFrom(const LaterLoop& loop) const {
@@ -967,6 +981,12 @@ HelixLoopSchedule HelixUsablePlanner::scheduleFrom(const LaterLoop& loop) const 
     in.fresh = ahead_.sure(loop.yaw, loop.then, table_);
     in.kept = between_.kept(loop.yaw, loop.then, loop.head, table_);
     in.offers = later_offers_;
+    for (HelixLoopSchedule::Offer& offer : in.offers) {
+        for (std::size_t i = 0; i < offer.price.size(); ++i) {
+            offer.price[i] += loop.more;
+            offer.late[i] += loop.late;
+        }
+    }
     in.stay = config_.offer_stay;
     HelixLoopSchedule schedule;
     schedule.set(in);
@@ -1174,7 +1194,7 @@ bool HelixUsablePlanner::plan(const std::vector<HelixMotionGoal>& revisits, Heli
     }
     double price = 0.0, chance = 0.0;
     const std::size_t age = static_cast<std::size_t>(std::lround(now_.since / later_step_));
-    for (const HelixLoopSchedule::Offer& o : later_offers_) {
+    for (const HelixLoopSchedule::Offer& o : schedule_.input().offers) {
         if (const double p = o.price[std::min(age, o.price.size() - 1)]; std::isfinite(p)) {
             price += o.chance * p;
             chance += o.chance;
@@ -1182,7 +1202,8 @@ bool HelixUsablePlanner::plan(const std::vector<HelixMotionGoal>& revisits, Heli
     }
     const double offered = prices_.at(now_.since).price;
     stats.loop_since = now_.since;
-    stats.loop_offer = std::isfinite(offered) ? offered : 0.0;
+    stats.loop_offer = std::isfinite(offered) ? offered + later_.more : 0.0;
+    stats.loop_more = later_.more;
     stats.loop_time = price / std::max(chance, 1e-9);
     const std::vector<std::pair<double, double>> limits = schedule_.limits(now_, time_left_);
     stats.loop_limit = limits.empty() ? 0.0 : limits.front().second;
@@ -1221,6 +1242,9 @@ void HelixUsablePlanner::judge(HelixMotionGoal& goal) const {
             back.then = there;
             back.yaw = end.yaw;
             back.since = both - known;
+            if (from > 0.0) {
+                compare(goal, back);
+            }
             least = std::min(least, after(back, scheduleFrom(back), back.since));
         }
         return (units - usable_now_) * from + (units - usable_then) * (both - from) + least;
@@ -1888,8 +1912,8 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         }
         o << (values.empty() ? "[]" : "]");
     };
-    // what it costs now to see an old place (age, price, late), the
-    // time since the robot knew its place, and the later prices, one list for each offer
+    // what it costs now to see an old place (age, price, late), the time since
+    // the robot knew its place, and what the later loops cost, one list for each offer
     o << ", \"step\": " << in.step << ", \"since\": " << now_.since << ", \"prices\": [";
     for (std::size_t i = 0; i < prices_.steps.size(); ++i) {
         const Prices::Step& p = prices_.steps[i];
@@ -1902,7 +1926,7 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         list(in.offers[k].price);
     }
     o << "]";
-    o << ", \"offer_now\": " << offer_now_ << ", \"offer_stay\": " << in.stay;
+    o << ", \"more\": " << later_.more << ", \"offer_now\": " << offer_now_ << ", \"offer_stay\": " << in.stay;
     o << ", \"fade\": ";
     list(fade_);
     o << ", \"sure\": ";

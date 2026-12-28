@@ -186,7 +186,7 @@ std::vector<std::pair<double, double>> HelixLoopSchedule::limits(const State& st
     }
     const std::size_t first = input.offers.size();
     for (int k = 0; k < kPrices; ++k) {
-        const double price = 0.125 * k * k;
+        const double price = 0.2 * k * k;
         input.offers.push_back({{price}, 0.0, {late < 0.0 ? late * price / std::max(mean, 1e-9) : late / std::max(chances, 1e-9)}});
     }
     HelixLoopSchedule program;

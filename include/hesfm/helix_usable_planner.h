@@ -159,7 +159,9 @@ struct HelixUsablePlannerConfig {
     bool twice = true;               ///< it may look back several times in a row; false: once between two goals of the explorer, as the other rules
     bool offers = true;              ///< later loops cost what they did so far; false: what they would cost from here
     bool offer_rise = true;          ///< they cost more when the last one is longer ago; false: always as much as now
-    double offer_stay = 12.0;        ///< [s] for which the offer at hand stays on average, before a new one is drawn;
+    bool offer_effect = true;        ///< a later loop that does more than the cheapest one costs more, by as much as
+                                     ///< now; false: it costs the same
+    double offer_stay = 40.0;        ///< [s] for which the offer at hand stays on average, before a new one is drawn;
                                      ///< 0: every decision has a new one
     bool same_clock = true;          ///< a loop is closed when a frame sees the place, now as later; false: a later one
                                      ///< when its delay is over, the one at hand at the goal
@@ -239,8 +241,9 @@ struct HelixUsablePlannerStats {
     double gain_rate = 0.0;       ///< best gain per second of the explorer's goals
     double trace_drop = 0.0;      ///< largest of the revisit goals
     double loop_since = 0.0;      ///< [s] since the robot knew its place as well as after a loop
-    double loop_offer = 0.0;      ///< [s] what it costs now to see a place from before that time, 0 when there is none
-    double loop_time = 0.0;       ///< [s] the same, mean of the mission so far
+    double loop_offer = 0.0;      ///< [s] what the planned loop costs now from a place before that time, 0 when there is none
+    double loop_more = 0.0;       ///< [s] of this for doing more than the cheapest one
+    double loop_time = 0.0;       ///< [s] the offer, mean of the mission so far
     double loop_limit = 0.0;      ///< [s] the most that it may cost now
     double loop_share = 0.0;      ///< usable share of the surface after it
     double loop_due = 0.0;        ///< [s] until the next loop, expected
@@ -406,8 +409,13 @@ private:
         Eigen::Matrix3d then = Eigen::Matrix3d::Zero();  ///< and where the exploration goes on
         double yaw = 0.0;       ///< heading there
         double since = 0.0;     ///< [s] that the loop is ago there
+        // The offers are the cheapest motions that locate the robot.
+        double more = 0.0;      ///< [s] by which this one costs more
+        double late = 0.0;      ///< [s] by which it closes later than that one after its delay
     };
     LaterLoop laterLike(const HelixMotionGoal& goal) const;
+    /// Fill what a loop like that of this motion costs more than the offer that is there now.
+    void compare(const HelixMotionGoal& goal, LaterLoop& loop) const;
     /// What it costs at a decision to see an old place again.
     struct Prices {
         struct Step {

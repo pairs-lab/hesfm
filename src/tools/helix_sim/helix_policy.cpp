@@ -639,6 +639,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "look_share") config.look_share = number;
         else if (key == "offer_stay") config.offer_stay = number;
         else if (key == "offer_rise") config.offer_rise = number != 0.0;
+        else if (key == "offer_effect") config.offer_effect = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -1035,6 +1036,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
           << ", \"loop_since\": " << fixed(s.loop_since, 1)
           << ", \"loop_offer\": " << fixed(s.loop_offer, 2)
+          << ", \"loop_more\": " << fixed(s.loop_more, 2)
           << ", \"loop_limit\": " << fixed(s.loop_limit, 2)
           << ", \"loop_time\": " << fixed(s.loop_time, 2)
           << ", \"loop_share\": " << fixed(s.loop_share, 4)
@@ -1158,6 +1160,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"offers\": " << (r.offers ? "true" : "false")
           << ", \"offer_rise\": " << (r.offer_rise ? "true" : "false")
+          << ", \"offer_effect\": " << (r.offer_effect ? "true" : "false")
           << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
