@@ -645,6 +645,10 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "wears_off") config.wears_off = number != 0.0;
         else if (key == "wear_start") config.wear_start = number;
+        else if (key == "loops_wear") config.loops_wear = number != 0.0;
+        else if (key == "bring_back") config.bring_back = number != 0.0;
+        else if (key == "usable_only") config.usable_only = number != 0.0;
+        else if (key == "balance") config.balance = static_cast<int>(number);
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -1068,6 +1072,7 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"value_next\": " << fixed(g.value_next, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"surface\": " << fixed(g.surface, 1)
+              << ", \"owed\": " << fixed(g.owed, 1) << ", \"missed\": " << fixed(g.missed, 1)
               << ", \"delay\": " << fixed(g.delay, 3) << ", \"loss\": " << fixed(g.loss, 2)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
               << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
@@ -1172,6 +1177,10 @@ std::string HelixPolicy::describeJson() const {
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"wears_off\": " << (r.wears_off ? "true" : "false")
           << ", \"wear_start\": " << fixed(r.wear_start, 1)
+          << ", \"loops_wear\": " << (r.loops_wear ? "true" : "false")
+          << ", \"bring_back\": " << (r.bring_back ? "true" : "false")
+          << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
+          << ", \"balance\": " << r.balance
           << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")

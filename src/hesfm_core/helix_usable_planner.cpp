@@ -515,7 +515,7 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
     const bool one = quick || !config_.may_fail;
     const bool every = n <= 5;
     const std::size_t sets = one ? 1 : every ? std::size_t{1} << n : draws_.front().size();
-    double some = 0.0, back = 0.0, paid = 0.0, clock = 0.0, trace = 0.0, log_det = 0.0;
+    double some = 0.0, back = 0.0, paid = 0.0, clock = 0.0, trace = 0.0, log_det = 0.0, owed = 0.0, recent = 0.0;
     Eigen::Matrix3d head = Eigen::Matrix3d::Zero();
     for (std::size_t s = 0; s < sets; ++s) {
         double weight = one || every ? 1.0 : 1.0 / static_cast<double>(sets);
@@ -538,6 +538,8 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
         const double gain = out.usable - usable_now_;
         some += weight;
         back += weight * gain;
+        owed += weight * out.owed;
+        recent += weight * out.recent;
         head += weight * out.head;
         trace += weight * out.trace;
         log_det += weight * out.log_det;
@@ -550,6 +552,7 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
     goal.usable_loops = usable_now_ + back / some;
     goal.value_old = goal.success * (goal.usable_loops - usable_now_);
     goal.repaired = quick ? goal.time : clock / std::max(paid, 1e-12);
+    goal.owed = owed / some;
     const bool by_graph = config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO;
     goal.trace_drop = by_graph ? trace_now_ - trace / some : 0.0;
     goal.log_det_drop = by_graph ? log_det_now_ - log_det / some : 0.0;
@@ -559,8 +562,54 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
     goal.head_loops = helixMeasured(goal.head, moved(goal.by_odometry, from, goal.pose, goal.last_step),
                                     moved(head / some, from, goal.pose, goal.last_step));
     const double sure = sureOf(goal.pose, goal.head);
-    goal.sure = sure + goal.success * (sureOf(goal.pose, goal.head_loops) - sure);
+    const double sure_loops = sureOf(goal.pose, goal.head_loops);
+    goal.sure = sure + goal.success * (sure_loops - sure);
     goal.value_new = newSurface(goal) * goal.sure;
+    goal.missed = std::max(sure_loops * recent_ - recent / some, 0.0);
+}
+
+void HelixUsablePlanner::keepAccounts(const std::vector<Eigen::Matrix3d>& marginals) {
+    // What a loop has brought back is no longer owed.
+    const std::size_t from = waited_.size();
+    const double passed = (surface_.size() - waited_until_) * config_.frame_period;
+    waited_until_ = surface_.size();
+    waited_.resize(marginals.size(), 0.0);
+    held_.resize(marginals.size(), 0.0);
+    share_before_.resize(marginals.size(), 0.0);
+    lasts_ = wearRate() * time_left_ > 1e-9 ? -std::expm1(-wearRate() * time_left_) / wearRate() : time_left_;
+    recent_ = 0.0;
+    std::vector<double> slope, zero, recent;
+    for (std::size_t k = 0; k < marginals.size(); ++k) {
+        const int i = static_cast<int>(k);
+        const double p = table_(helixPointCovariance(surface_.pose(i), marginals[k], surface_.centre(i)));
+        const double time = k < from ? passed : (surface_.size() - 1 - i) * config_.frame_period;
+        waited_[k] += time;
+        held_[k] = std::max(held_[k] + time * (k < from ? share_before_[k] : p), p * waited_[k]);
+        share_before_[k] = p;
+        // It never pays more than what the loop can still change.
+        const double w = std::max(surface_.weight(i), 0.0);
+        const double counted = waited_[k] > lasts_ && (config_.balance & 4) == 0 ? lasts_ / waited_[k] : 1.0;
+        slope.push_back(w * counted * waited_[k]);
+        zero.push_back(w * counted * held_[k]);
+        recent.push_back(i >= repaired_to_ ? w : 0.0);
+        recent_ += recent.back();
+    }
+    forecast_.owe(slope, zero, recent);
+}
+
+void HelixUsablePlanner::weigh(HelixMotionGoal& goal, double anyway) const {
+    const double share = config_.usable_only ? std::min(usable_now_ / std::max(static_cast<double>(surface_.units()), 1.0), 1.0) : 1.0;
+    const double price = share * schedule_.delayLoss(goal.delay, time_left_), scale = std::max(time_left_, 1e-6);
+    const double paid = (goal.loops > 0 ? config_.loop_weight * goal.success * (goal.owed + lasts_ * goal.missed) : 0.0) -
+                        ((config_.balance & 8) != 0 ? anyway : 0.0);
+    goal.score = (paid - price) / scale;
+    if ((config_.balance & 3) > 1) {
+        // From now on: the old surface that comes back, and as much new surface as since the last look with the better pose.
+        const double worth = goal.loops > 0 ? goal.success * (goal.usable_loops - usable_now_ +
+                                              recent_ * (sureOf(goal.pose, goal.head_loops) - sureOf(goal.pose, goal.head))) : 0.0;
+        const bool look = goal.source < 0 || goal.glance_time >= 0.0;
+        goal.score = (config_.loop_weight * lasts_ * worth - price) / scale - (look && paid < price ? kBehind : 0.0);
+    }
 }
 
 void HelixUsablePlanner::predictLoops(const HelixLocalizer& backend, const HelixPlanarPose& pose,
@@ -678,6 +727,9 @@ void HelixUsablePlanner::lookAhead(const HelixLocalizer& backend, double time_le
     time_left_ = time_left > 0.0 ? time_left : (n - 1) * config_.frame_period;
     const int entries = std::min(std::max(static_cast<int>(std::ceil(time_left_ / 4.0)), 1), 100);
     later_step_ = std::max(time_left_ / entries, 1e-3);
+    if (config_.balance > 0 && config_.rule == HelixGoalRule::USABLE) {
+        return;
+    }
 
     // Until the next loop the robot drifts. Every loop is an offer of the
     // schedule, also one on the way of the explorer, which costs nothing. Once
@@ -1059,6 +1111,9 @@ HelixLoopSchedule HelixUsablePlanner::scheduleFrom(const LaterLoop& loop) const 
     }
     in.stay = config_.offer_stay;
     in.wear = wearRate();
+    in.loops_wear = config_.loops_wear;
+    in.usable = config_.usable_only ? std::min(usable_now_ / std::max(static_cast<double>(surface_.units()), 1.0), 1.0) : 1.0;
+    in.gone = config_.bring_back ? std::max(static_cast<double>(surface_.units()) - usable_now_ - loop.gain, 0.0) : 0.0;
     HelixLoopSchedule schedule;
     schedule.set(in);
     return schedule;
@@ -1577,7 +1632,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const bool ours = config_.rule == HelixGoalRule::USABLE;
     const bool by_graph = config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO;
     const bool judged = !by_graph && config_.rule != HelixGoalRule::PASSIVE && accurate;
-    const bool schedule = judged && config_.schedule;
+    const bool balance = judged && ours && config_.balance > 0;
+    const bool schedule = judged && config_.schedule && !balance;
     if (accurate) {
         std::vector<Eigen::Vector2d> centres;
         for (int k = 0; k < surface_.size(); ++k) {
@@ -1587,6 +1643,13 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     if (judged) {
         lookAhead(backend, config_.know_time ? time_left : 0.0);
+    }
+    if (balance) {
+        std::vector<Eigen::Matrix3d> marginals;
+        for (int k = 0; k < accuracy_.size(); ++k) {
+            marginals.push_back(accuracy_.marginal(k));
+        }
+        keepAccounts(marginals);
     }
     st.due = accurate && due();
     const long num_goals = static_cast<long>(goals.size());
@@ -1752,6 +1815,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const auto worthOf = [&](const HelixMotionGoal& g) {
         return config_.rule == HelixGoalRule::TRACE    ? g.success * g.trace_drop
                : config_.rule == HelixGoalRule::PARETO ? g.success * g.log_det_drop
+               : balance                               ? g.success * (g.owed + lasts_ * g.missed)
                                                        : g.value_old;
     };
     /// Keep the motions for which `good` holds after `work` on them, side by side.
@@ -1862,7 +1926,23 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     // Without a loop to be had the explorer's order holds.
     const bool planned = schedule && plan(kept, st);
-    if (ours) {
+    if (balance) {
+        HelixLoopSchedule::Input in;
+        in.time_left = time_left_;
+        in.rate = steadyRate();
+        in.decline = config_.decline;
+        in.step = time_left_;
+        schedule_.set(in);  // for the cost of a delay
+        double anyway = 0.0;
+        for (std::size_t i = 0; i < goals.size(); ++i) {
+            weigh(goals[i], 0.0);
+            anyway = i == own && goals[i].loops > 0 ? goals[i].success * (goals[i].owed + lasts_ * goals[i].missed) : anyway;
+            goals[i].score -= mayFly(i) ? 0.0 : kBehind;
+        }
+        for (HelixMotionGoal& g : kept) {
+            weigh(g, anyway);
+        }
+    } else if (ours) {
         for (std::size_t i = 0; i < goals.size(); ++i) {
             if (planned && mayFly(i)) {
                 judge(goals[i]);

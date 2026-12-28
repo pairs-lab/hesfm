@@ -44,6 +44,11 @@ public:
     void set(const HelixAccuracyModel& model, const std::vector<double>& weights,
              const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table, bool poses);
 
+    /// What every keyframe is owed when its surface becomes usable with
+    /// probability p, max(slope p - zero, 0), and the surface of the recent
+    /// ones. One entry per keyframe, after set().
+    void owe(const std::vector<double>& slope, const std::vector<double>& zero, const std::vector<double>& recent);
+
     /// Surface expected within the tolerance without any loop.
     double usable() const { return usable_; }
 
@@ -64,6 +69,8 @@ public:
 
     struct Outcome {
         double usable = 0.0;       ///< surface expected within the tolerance
+        double owed = 0.0;         ///< see owe(), sum over all keyframes
+        double recent = 0.0;       ///< surface of the recent keyframes expected within the tolerance
         /// When it comes back: the mean time of the loops, each one with what it adds to those before it.
         double when = 0.0;
         double trace = 0.0;        ///< of the covariances of all keyframes, with poses only
@@ -81,7 +88,10 @@ private:
     double usable_ = 0.0;
     /// Only the keyframes with surface, one per row.
     Eigen::MatrixXd x_, y_;       ///< R S, for every column of S
+    std::vector<int> with_;       ///< these keyframes
     Eigen::ArrayXd weight_;
+    Eigen::ArrayXd slope_, zero_, recent_;
+    double recent_now_ = 0.0;
     Eigen::ArrayXd xx_, xy_, yy_; ///< R S R^T
 };
 

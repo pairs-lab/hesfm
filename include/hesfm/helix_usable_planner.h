@@ -180,6 +180,14 @@ struct HelixUsablePlannerConfig {
     bool wears_off = true;           ///< later loops undo what a look back did to the map, at the rate of the mission so
                                      ///< far; false: what it leaves out of tolerance is lost for good
     double wear_start = 100.0;       ///< [s] for which the start value of this rate counts, three times per mission
+    bool loops_wear = true;          ///< this waits for the next loop, which does it for all the time since the last
+                                     ///< one; false: it goes on by the clock, even when no loop comes
+    bool bring_back = true;          ///< later loops are planned for what the ones so far left lost as well
+    int balance = 0;                 ///< 0: plan ahead; 1: no plan, look back when the surface x time lost since the last
+                                     ///< look has reached the price of the next one; 2: and of these take the look that is
+                                     ///< worth most from now on
+    bool usable_only = true;         ///< a delay costs the surface still to come that will be usable, as much of it as of
+                                     ///< the map so far; false: all of it
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     /// A second of a flight to an old place delays the exploration by this much
     /// [s] (all rules). The rule has none (1), for checks.
@@ -223,6 +231,8 @@ struct HelixMotionGoal {
                              ///< known for the first motion of the list, negative: not counted
     double delay = 0.0;      ///< [s] by which it delays the exploration
     double loss = 0.0;       ///< surface expected to be lost, mean over the time left [units]
+    double owed = 0.0;       ///< the old surface that its loops bring back x the time that this is out of tolerance [units s]
+    double missed = 0.0;     ///< surface since the last look back that they do not bring back, but an earlier look would [units]
     double score = 0.0;    ///< of the rule
     double sure = 1.0;     ///< probability that new surface seen at the end is usable
     int loops = 0;         ///< predicted loop closures
@@ -482,6 +492,10 @@ private:
                                      double usable_then, double later, double since, const LaterLoop& loop) const;
     /// Fit schedule_ to the revisits. False when none of them has a loop.
     bool plan(const std::vector<HelixMotionGoal>& revisits, HelixUsablePlannerStats& stats);
+    /// How long the surface of every keyframe is out of tolerance, by the present belief.
+    void keepAccounts(const std::vector<Eigen::Matrix3d>& marginals);
+    /// Score of a motion for `balance`: what its loops pay off, minus what its delay costs.
+    void weigh(HelixMotionGoal& goal, double anyway) const;
     /// Expected loss and score of a motion (with its follower) under schedule_.
     void judge(HelixMotionGoal& goal) const;
     /// The rule may look back now.
@@ -535,6 +549,10 @@ private:
     double effect_left_ = 0.0;            ///< what is left of them now, by the present belief [units]
     double effect_time_ = 0.0;            ///< and its sum over the time so far [units s]
     int effect_until_ = 0;                ///< keyframes there were when it was summed
+    std::vector<double> waited_;          ///< [s] since every keyframe was taken
+    std::vector<double> held_;            ///< of these, for how many its surface was usable, or has become so since
+    std::vector<double> share_before_;    ///< probability that it is, at the last rank()
+    int waited_until_ = 0;                ///< keyframes there were then
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
     double usable_before_ = 0.0;          ///< and how much of it was expected to be usable
 
@@ -549,6 +567,8 @@ private:
     double best_behind_ = 0.0;     ///< behind() of its best goal [s], 0 unless rate_ is another one
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
+    double lasts_ = 0.0;           ///< [s] for which it matters what a loop brings back now
+    double recent_ = 0.0;          ///< surface since the last look back [units]
     std::vector<double> known_;    ///< sureOf() every keyframe
     Prices prices_;                ///< of this decision
     HelixAccuracyModel walk_;      ///< without any loop

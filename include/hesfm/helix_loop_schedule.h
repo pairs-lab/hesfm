@@ -72,6 +72,9 @@ public:
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
         std::vector<double> kept;   ///< k(x) for x = step, 2 step, ...
         double wear = 0.0;          ///< [1/s] rate at which it wears off what a loop left lost and what not; 0: never
+        bool loops_wear = false;    ///< later loops do this, each one for the time since the one before; false: time does
+        double gone = 0.0;          ///< surface that the loops so far left lost [units], later ones bring it back as well
+        double usable = 1.0;        ///< share of the surface that is usable long after its first loop
     };
 
     /// Where the schedule starts from.
@@ -93,6 +96,7 @@ public:
     struct Best {
         double loss = 0.0;   ///< expected [units s]
         double when = 0.0;   ///< [s] until the next loop, expected; the time left when there is none
+        double lasts = 0.0;  ///< [s] for which it makes a difference what is lost now, expected, when only loops wear it off
     };
 
     void set(const Input& input);
@@ -119,6 +123,7 @@ private:
         double total = 0.0;  ///< loss so far
         double lost = 0.0;   ///< surface out of tolerance
         double stays = 0.0;  ///< still so after a loop now
+        double seen = 0.0;   ///< surface since the last loop
         double since = 0.0;  ///< [s] since the robot knew its place
     };
     void walk(const State& state, double left, std::vector<Decision>& out) const;
@@ -131,14 +136,16 @@ private:
     /// what the robot expects now when it goes on.
     void goOn(std::vector<Best>& value) const;
     /// What is expected at the first decision of `path`, per offer that it has.
-    void solve(const std::vector<Decision>& path, double behind, std::vector<Best>& value) const;
+    /// The loops also bring back what is `gone`, which is no part of the loss.
+    void solve(const std::vector<Decision>& path, double behind, double gone, std::vector<Best>& value) const;
 
     double entry(const std::vector<double>& table, double x) const;  ///< table[x], interpolated
-    /// [s] in the `time` after a loop for which surface that it left lost is worse off than the rest, on average.
-    double lasts(double time) const;
+    /// [s] in the `time` after a loop with this offer for which surface that it left lost is worse off than the rest, on average.
+    double lasts(std::size_t offer, double time) const;
     double paceAt(double left) const;  ///< rate of the exploration then, as a share of the one now
     Input input_;
     std::vector<std::vector<double>> loss_;  ///< [offer][i]: least loss with i steps left, just after this loop
+    std::vector<std::vector<double>> lasts_;  ///< and Best::lasts of this rule
 };
 
 }  // namespace hesfm

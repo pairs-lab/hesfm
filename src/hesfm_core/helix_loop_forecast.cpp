@@ -91,6 +91,24 @@ void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<d
     Eigen::ArrayXd share(rows);
     table.within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
     usable_ = (weight_ * share).sum();
+    with_ = std::move(with);
+    slope_.resize(0);
+}
+
+void HelixLoopForecast::owe(const std::vector<double>& slope, const std::vector<double>& zero, const std::vector<double>& recent) {
+    const long rows = static_cast<long>(with_.size());
+    slope_.resize(rows);
+    zero_.resize(rows);
+    recent_.resize(rows);
+    for (long r = 0; r < rows; ++r) {
+        const std::size_t k = static_cast<std::size_t>(with_[static_cast<std::size_t>(r)]);
+        slope_(r) = slope[k];
+        zero_(r) = zero[k];
+        recent_(r) = recent[k];
+    }
+    Eigen::ArrayXd share(rows);
+    table_->within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
+    recent_now_ = (recent_ * share).sum();
 }
 
 void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
@@ -221,7 +239,9 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
     }
     const long count = static_cast<long>(out.closed.size());
     out.usable = usable_;
-    out.when = 0.0;
+    out.when = out.owed = 0.0;
+    const bool owe = slope_.size() > 0;
+    out.recent = owe && count == 0 ? recent_now_ : 0.0;
 
     // ---- the surface of every keyframe ----
     std::vector<double> after(static_cast<std::size_t>(count), 0.0);
@@ -245,6 +265,19 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
                 total += w[i] * share[i];
             }
             return total;
+        };
+        const auto pay = [&] {
+            const double* s = slope_.data() + first;
+            const double* z = zero_.data() + first;
+            const double* r = recent_.data() + first;
+            double owed = 0.0, recent = 0.0;
+#pragma omp simd reduction(+ : owed, recent)
+            for (int i = 0; i < n; ++i) {
+                owed += std::max(s[i] * share[i] - z[i], 0.0);
+                recent += r[i] * share[i];
+            }
+            out.owed += owed;
+            out.recent += recent;
         };
         if (!when) {
             // All loops at once: x^T M x with the symmetric M = V V^T.
@@ -276,6 +309,9 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
                 }
             }
             after.back() += sum();
+            if (owe) {
+                pay();
+            }
             continue;
         }
         for (long a = 0; a < count; ++a) {
@@ -301,6 +337,9 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
                 yy[i] -= y[0][i] * y[0][i] + y[1][i] * y[1][i] + y[2][i] * y[2][i];
             }
             after[static_cast<std::size_t>(a)] += sum();
+        }
+        if (owe) {
+            pay();
         }
     }
     if (count > 0) {
