@@ -19,22 +19,18 @@
  *     D x surface still to come x usable share of the map.
  * It is never negative. The explorer also counts the new surface that a look back
  * shows, but a look that seems to save time on this count does not do so in flight.
- * What the look brings back would have stayed lost, out of tolerance, until a later
- * loop brings it back anyway. So the look is worth
- *     surface it brings back x time for which this would have stayed lost.
- * Nobody knows this time, but it can be counted. By Little's law lost surface has stayed lost for
- *     (lost surface, summed over the time so far) / (surface that came back so far)
- * seconds on average. The planner flies the motion with the largest worth minus
- * price, where the explorer's own goal has the loops on its way. This finds the pace
- * of the looks without a threshold. Looks that come too rarely leave much surface
- * lost for long, which makes the next one worth more, and looks that come too often
- * are worth little. When a look brings all lost surface back, the intervals settle
- * where the loss between two looks equals the price of one. This loses at most twice
- * the least possible, and the least when surface is lost at a steady rate.
+ * The look is worth
+ *     surface it brings back within the tolerance x time left after it.
+ * Both are usable surface, summed over the time that is left, which is what a mission
+ * is judged by. The planner flies the motion with the largest worth minus price, where
+ * the explorer's own goal has the loops on its way. So the robot looks back as soon as
+ * this brings back more usable surface than the delay costs, and no threshold is needed.
+ * A later look would bring back more at once. But a loop ties the two ends of a stretch
+ * and leaves errors in its middle, so what waits too long does not come back at all.
  * The delay is the time that the new surface of a motion does not pay for at the
  * best rate of the explorer's goals. Nothing is weighted: the surface per unit of
- * the explorer's gain, the growth of the map, the noise of a step and the time for
- * which lost surface stays lost are measured during the mission.
+ * the explorer's gain, the growth of the map and the noise of a step are measured
+ * during the mission.
  *
  * The other rules of HelixGoalRule are baselines. They see the same revisits
  * with the same goals after them, the same predicted loops with the same
@@ -164,10 +160,6 @@ struct HelixUsablePlannerConfig {
                                      ///< the rate of the best goal of the moment
     bool explore_rate = true;        ///< the motions of the explorer alone say how fast that is, because the price of a
                                      ///< look back holds the surface that it shows; false: looks slow it down
-    bool comes_back = true;          ///< lost surface comes back without this look too, as fast as it did so far;
-                                     ///< false: it would stay lost until the end
-    double first_return = 1.0 / 3.0; ///< before any did, the surface lost now counts as one that came back once, after
-                                     ///< this share of the mission
     bool usable_only = true;         ///< a delay costs the surface still to come that will be usable, as much of it as of
                                      ///< the map so far; false: all of it
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
@@ -208,7 +200,7 @@ struct HelixMotionGoal {
     double value_next = 0.0; ///< its expected usable new surface [units]
     double surface = 0.0;    ///< new surface it shows, with its follower [units]
     double delay = 0.0;      ///< [s] by which it delays the exploration
-    double worth = 0.0;      ///< the surface that its loops bring back x the time for which this would stay lost [units s]
+    double worth = 0.0;      ///< the surface that its loops bring back x the time left after them [units s]
     double price = 0.0;      ///< what its delay costs [units s]
     double score = 0.0;    ///< of the rule
     double sure = 1.0;     ///< probability that new surface seen at the end is usable
@@ -238,8 +230,6 @@ struct HelixUsablePlannerStats {
     double kappa = 0.0;           ///< [units of surface per unit of gain]
     double gain_rate = 0.0;       ///< best gain per second of the explorer's goals
     double trace_drop = 0.0;      ///< largest of the revisit goals
-    double lost = 0.0;            ///< surface that is out of tolerance now [units]
-    double returns = 0.0;         ///< rate at which lost surface comes back [1/s]
     double look_worth = 0.0;      ///< worth of the look back that is worth most beyond its price [units s]
     double look_price = 0.0;      ///< and this price [units s]
     double success = 1.0;         ///< motions that closed a loop so far / promised (sum of their success)
@@ -358,11 +348,9 @@ private:
     double delayOf(double time, double surface) const { return behind(time, surface) - best_behind_; }
     /// New surface per second from which the exploration still to come starts.
     double steadyRate() const;
-    /// Note which surface is out of tolerance now, and how much came back since the last time.
-    /// Returns the change of the usable surface that there was then [units].
-    double noteLost(const std::vector<Eigen::Matrix3d>& marginals);
-    /// Rate at which lost surface came back so far [1/s].
-    double returnRate() const;
+    /// Note the surface of every keyframe and how likely it is usable now. Returns how much
+    /// more of the surface at the last call is usable [units].
+    double noteSurface(const std::vector<Eigen::Matrix3d>& marginals);
     /// Explorer goals that can follow a revisit, with the paths from them.
     struct Follower {
         int index = 0;
@@ -400,8 +388,6 @@ private:
 
     /// Covariance of a step of this length [m] to a new frame, matched with the one before it.
     Eigen::Matrix3d stepCovariance(const HelixLocalizerConfig& rules, double length, double turn) const;
-    /// Surface that is lost `time` seconds before the end would stay so for so long, on average [s].
-    double lasts(double time) const;
     /// New surface that will still be seen until the end of the mission [units].
     double stillToCome() const;
     /// Worth, price and score of a motion.
@@ -446,10 +432,6 @@ private:
     std::vector<char> looked_;
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
     std::vector<double> share_before_;    ///< and the probability that it was usable
-    double lost_ = 0.0;                   ///< surface out of tolerance at the last rank() [units]
-    double lost_time_ = 0.0;              ///< and its sum over the time so far [units s]
-    int lost_until_ = 0;                  ///< keyframes there were then
-    double returned_ = 0.0;               ///< surface that came back so far [units]
 
     // ---- of the current rank() ----
     HelixPlanarPose robot_;
@@ -461,7 +443,6 @@ private:
     double rate_ = 0.0;            ///< best new surface per second of the explorer [units/s]
     double best_behind_ = 0.0;     ///< behind() of its best goal [s], 0 unless rate_ is another one
     double time_left_ = 0.0;
-    double returns_ = 0.0;         ///< returnRate()
     std::vector<Eigen::Matrix3d> explained_;  ///< marginals after the first motion
 };
 

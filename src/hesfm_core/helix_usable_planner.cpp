@@ -555,15 +555,11 @@ double HelixUsablePlanner::stillToCome() const {
     return steadyRate() * time_left_ * (1.0 - 0.5 * config_.decline);
 }
 
-double HelixUsablePlanner::lasts(double time) const {
-    return time <= 0.0 ? 0.0 : returns_ * time > 1e-9 ? -std::expm1(-returns_ * time) / returns_ : time;
-}
-
 void HelixUsablePlanner::weigh(HelixMotionGoal& goal) const {
     const double units = std::max(static_cast<double>(surface_.units()), 1.0);
     const double share = config_.usable_only ? std::min(usable_now_ / units, 1.0) : 1.0;
     goal.price = std::min(goal.delay, time_left_) * share * stillToCome();
-    goal.worth = lasts(time_left_ - (goal.glance_time >= 0.0 ? goal.glance_time : goal.time)) * goal.value_old;
+    goal.worth = std::max(time_left_ - (goal.glance_time >= 0.0 ? goal.glance_time : goal.time), 0.0) * goal.value_old;
     goal.score = (goal.worth - goal.price) / time_left_;
 }
 
@@ -691,33 +687,18 @@ double HelixUsablePlanner::steadyRate() const {
     return config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : rate_;
 }
 
-double HelixUsablePlanner::noteLost(const std::vector<Eigen::Matrix3d>& marginals) {
-    lost_time_ += lost_ * (surface_.size() - lost_until_) * config_.frame_period;
-    lost_until_ = surface_.size();
-    lost_ = 0.0;
+double HelixUsablePlanner::noteSurface(const std::vector<Eigen::Matrix3d>& marginals) {
     double change = 0.0;
     surface_before_.resize(marginals.size(), 0.0);
     share_before_.resize(marginals.size(), 0.0);
     for (std::size_t k = 0; k < marginals.size(); ++k) {
         const int i = static_cast<int>(k);
         const double share = table_(helixPointCovariance(surface_.pose(i), marginals[k], surface_.centre(i)));
-        const double more = surface_before_[k] * (share - share_before_[k]);
-        change += more;
-        returned_ += std::max(more, 0.0);
+        change += surface_before_[k] * (share - share_before_[k]);
         surface_before_[k] = std::max(surface_.weight(i), 0.0);
         share_before_[k] = share;
-        lost_ += surface_before_[k] * (1.0 - share);
     }
     return change;
-}
-
-double HelixUsablePlanner::returnRate() const {
-    if (!config_.comes_back) {
-        return 0.0;
-    }
-    const double once = std::max(lost_, 1e-9);
-    const double mission = surface_.size() * config_.frame_period + time_left_;
-    return (returned_ + once) / (lost_time_ + once * config_.first_return * mission);
 }
 
 double HelixUsablePlanner::behind(double time, double surface) const {
@@ -1030,7 +1011,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             log_det_now_ += helixLogDeterminant(marginals.back()) / accuracy_.size();
         }
         usable_now_ = usable(marginals);
-        st.came_old = noteLost(marginals);
+        st.came_old = noteSurface(marginals);
         head_deviation_ = planarDeviation(marginals.back());
         surfels_ = surface_.meanVerticalSurfels();
         surface_.prepareViews();
@@ -1096,9 +1077,6 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         }
         forecast_.set(accuracy_, surface_before_, centres, table_, by_graph);
         time_left_ = config_.know_time && time_left > 0.0 ? time_left : std::max(accuracy_.size() - 1, 1) * config_.frame_period;
-        returns_ = returnRate();
-        st.lost = lost_;
-        st.returns = returns_;
     }
     st.due = accurate && due();
     const long num_goals = static_cast<long>(goals.size());
@@ -1468,7 +1446,7 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         }
     }
     list(promised);
-    o << ", \"growth\": " << steadyRate() << ", \"to_come\": " << stillToCome() << ", \"lasts\": " << lasts(time_left_);
+    o << ", \"growth\": " << steadyRate() << ", \"to_come\": " << stillToCome();
     o << "}";
     return o.str();
 }
