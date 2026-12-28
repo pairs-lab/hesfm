@@ -507,7 +507,7 @@ MapperAdapter::MapperAdapter(const MapperSettings& settings, const MapBounds& bo
 const hesfm::SemanticMap& MapperAdapter::map() const { return pipeline_->getMap(); }
 
 std::size_t MapperAdapter::numCells() const {
-    return settings_.light_map ? light_.size() : pipeline_->getMap().getNumCells();
+    return settings_.light_map ? light_keys_.size() : pipeline_->getMap().getNumCells();
 }
 
 void MapperAdapter::buildPoints(const MapperFrame& fr, const std::set<int>& trav_set,
@@ -583,7 +583,7 @@ void MapperAdapter::insertSurface(const Eigen::Vector3d& sensor, const std::vect
         }
         const int8_t cls = static_cast<int8_t>(labels[i]);
         const MapSnapshot::Key key = hesfm::helixVoxelKeyOf(points[i].cast<double>(), resolution);
-        LightCell& cell = light_[key];
+        LightCell& cell = light_.at(key);
         if (cell.votes == 0) {
             cell.cls = cls;
             cell.votes = 1;
@@ -592,6 +592,9 @@ void MapperAdapter::insertSurface(const Eigen::Vector3d& sensor, const std::vect
         }
         if (cell.last_frame == num_frames_) {
             continue;
+        }
+        if (cell.last_frame == 0) {
+            light_keys_.push_back(key);
         }
         cell.last_frame = num_frames_;
         if (cell.frames < std::numeric_limits<uint16_t>::max()) {
@@ -609,6 +612,7 @@ void MapperAdapter::insertSurface(const Eigen::Vector3d& sensor, const std::vect
 
 void MapperAdapter::clearSurface() {
     light_.clear();
+    light_keys_.clear();
     changed_cells_.clear();
     changed_keys_.clear();
     num_frames_ = 0;
@@ -629,17 +633,14 @@ void MapperAdapter::snapshotLight(MapSnapshot& out) {
         out.view.clear();
         out.entropy.clear();
         out.class_top3.clear();
-        keys.reserve(light_.size());
-        for (const auto& kv : light_) {
-            keys.push_back(kv.first);
-        }
+        keys = light_keys_;
     }
     changed_keys_.clear();
     std::sort(keys.begin(), keys.end(), [](const MapSnapshot::Key& a, const MapSnapshot::Key& b) {
         return packKey(a) < packKey(b);
     });
     for (const MapSnapshot::Key& key : keys) {
-        const LightCell& c = light_.at(key);
+        const LightCell& c = *light_.find(key);
         hesfm::HelixCell cell;
         cell.pred_class = c.cls;
         cell.confidence = static_cast<float>(1.0 - settings_.light_vacuity);

@@ -122,7 +122,7 @@ std::vector<Goal> EstimatedMap::plan(const PolicyInput& input) {
     if (moved) {
         ++builds_;
         mapper_.clearSurface();
-        occupancy_ = hesfm::HelixOccupancy(occupancy_.config());
+        occupancy_.clear();
         for (std::size_t k = 0; k < frames_.size(); ++k) {
             fuse(frames_[k], now[k]);
         }

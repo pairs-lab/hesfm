@@ -160,6 +160,10 @@ public:
     using CellMap = std::unordered_map<Key, HelixCell, KeyHash>;
 
     explicit HelixMapView(double resolution = 0.1);
+    HelixMapView(const HelixMapView& other);
+    HelixMapView& operator=(const HelixMapView& other);
+    HelixMapView(HelixMapView&&) = default;
+    HelixMapView& operator=(HelixMapView&&) = default;
 
     void clear();
 
@@ -210,6 +214,7 @@ public:
 private:
     double resolution_;
     CellMap cells_;
+    HelixVoxelBlocks<const HelixCell*, 3> index_{nullptr};  ///< of cells_, which keeps its cells in place
     double total_vacuity_ = 0.0;
     std::unordered_map<int, size_t> class_counts_;
 };

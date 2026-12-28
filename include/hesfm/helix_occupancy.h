@@ -26,6 +26,8 @@
 #ifndef HESFM_HELIX_OCCUPANCY_H
 #define HESFM_HELIX_OCCUPANCY_H
 
+#include "hesfm/helix_voxel_blocks.h"
+
 #include <Eigen/Core>
 
 #include <cmath>
@@ -39,32 +41,8 @@
 namespace hesfm {
 
 // =============================================================================
-// Voxel keys
+// Voxel keys, see helix_voxel_blocks.h
 // =============================================================================
-
-/// Integer voxel index triple. Ordered lexicographically by (x, y, z).
-struct HelixVoxelKey {
-    int x = 0, y = 0, z = 0;
-
-    bool operator==(const HelixVoxelKey& o) const {
-        return x == o.x && y == o.y && z == o.z;
-    }
-    bool operator!=(const HelixVoxelKey& o) const { return !(*this == o); }
-    bool operator<(const HelixVoxelKey& o) const {
-        if (x != o.x) return x < o.x;
-        if (y != o.y) return y < o.y;
-        return z < o.z;
-    }
-};
-
-struct HelixVoxelKeyHash {
-    size_t operator()(const HelixVoxelKey& k) const {
-        size_t h = std::hash<int>()(k.x);
-        h ^= std::hash<int>()(k.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<int>()(k.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        return h;
-    }
-};
 
 /// Key of the voxel containing @p position on a grid with origin 0.
 inline HelixVoxelKey helixVoxelKeyOf(const Eigen::Vector3d& position,
@@ -218,7 +196,7 @@ public:
     void clear();
 
     /// Number of known (FREE or OCCUPIED) voxels.
-    size_t size() const { return voxels_.size(); }
+    size_t size() const { return known_; }
 
     // ── integration ─────────────────────────────────────────────────────────
 
@@ -275,6 +253,11 @@ public:
     bool isOccupied(const Eigen::Vector3d& p) const { return isOccupied(keyOf(p)); }
     bool isUnknown(const Eigen::Vector3d& p) const { return isUnknown(keyOf(p)); }
 
+    /// Log-odds of a known voxel, nullptr for an UNKNOWN one.
+    const float* find(const Key& key) const {
+        const float* value = voxels_.find(key);
+        return value == nullptr || std::isnan(*value) ? nullptr : value;
+    }
     /// Log-odds of a voxel; 0 for an UNKNOWN voxel (use state() to tell).
     float logOdds(const Key& key) const;
 
@@ -306,15 +289,66 @@ public:
                       const Eigen::Vector3d& direction,
                       double max_range) const;
 
-    /// All known voxels and their log-odds. Iteration order is unspecified:
-    /// sort the keys before letting it reach any output.
-    const VoxelMap& voxels() const { return voxels_; }
+    /// visit(key, log-odds) for every known voxel, in no particular order.
+    template <typename Visitor>
+    void forEachVoxel(Visitor&& visit) const {
+        for (std::size_t b = 0; b < voxels_.corners().size(); ++b) {
+            const Key& corner = voxels_.corners()[b];
+            const float* value = voxels_.cube(b);
+            Key key;
+            for (key.x = corner.x; key.x < corner.x + Blocks::kEdge; ++key.x) {
+                for (key.y = corner.y; key.y < corner.y + Blocks::kEdge; ++key.y) {
+                    for (key.z = corner.z; key.z < corner.z + Blocks::kEdge; ++key.z, ++value) {
+                        if (!std::isnan(*value)) {
+                            visit(key, *value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy of all known voxels and their log-odds, for tests and tools,
+    /// valid until the grid changes. Iteration order is unspecified: sort the
+    /// keys before letting it reach any output. One thread at a time.
+    const VoxelMap& voxels() const;
 
 private:
+    using Blocks = HelixVoxelBlocks<float>;
+
     void applyUpdate(const Key& key, float delta);
+    /// The same for the layers whose centre lies in [z_min, z_max].
+    template <typename Visitor>
+    void forEachInBand(double z_min, double z_max, Visitor&& visit) const {
+        for (std::size_t b = 0; b < voxels_.corners().size(); ++b) {
+            const Key& corner = voxels_.corners()[b];
+            bool in[Blocks::kEdge];
+            bool any = false;
+            for (int k = 0; k < Blocks::kEdge; ++k) {
+                const double z = (corner.z + k + 0.5) * config_.resolution;
+                in[k] = !(z < z_min || z > z_max);
+                any = any || in[k];
+            }
+            const float* value = voxels_.cube(b);
+            Key key;
+            for (key.x = corner.x; any && key.x < corner.x + Blocks::kEdge; ++key.x) {
+                for (key.y = corner.y; key.y < corner.y + Blocks::kEdge; ++key.y, value += Blocks::kEdge) {
+                    for (int k = 0; k < Blocks::kEdge; ++k) {
+                        if (in[k] && !std::isnan(value[k])) {
+                            key.z = corner.z + k;
+                            visit(key, value[k]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     HelixOccupancyConfig config_;
-    VoxelMap voxels_;
+    Blocks voxels_{std::numeric_limits<float>::quiet_NaN()};  ///< NaN: unknown
+    size_t known_ = 0;
+    mutable VoxelMap copy_;             ///< for voxels()
+    mutable bool copied_ = false;       ///< and nothing has changed since then
     std::vector<uint8_t> scan_buffer_;  ///< reused dense de-duplication buffer
 };
 

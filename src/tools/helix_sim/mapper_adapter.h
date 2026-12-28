@@ -305,7 +305,8 @@ private:
         int last_frame = 0;
         uint32_t view_mask = 0;
     };
-    std::unordered_map<MapSnapshot::Key, LightCell, MapSnapshot::KeyHash> light_;
+    hesfm::HelixVoxelBlocks<LightCell, 3> light_;
+    std::vector<MapSnapshot::Key> light_keys_;  ///< its cells
     void insertLight(const MapperFrame& frame);
     void snapshotLight(MapSnapshot& out);
 

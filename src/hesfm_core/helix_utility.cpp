@@ -103,14 +103,34 @@ std::vector<Eigen::Vector3d> sortedCentres(std::vector<HelixVoxelKey>& keys,
 HelixMapView::HelixMapView(double resolution)
     : resolution_(std::max(resolution, 1e-6)) {}
 
+HelixMapView::HelixMapView(const HelixMapView& other)
+    : resolution_(other.resolution_),
+      cells_(other.cells_),
+      total_vacuity_(other.total_vacuity_),
+      class_counts_(other.class_counts_) {
+    for (const auto& entry : cells_) {
+        index_.at(entry.first) = &entry.second;
+    }
+}
+
+HelixMapView& HelixMapView::operator=(const HelixMapView& other) {
+    HelixMapView copy(other);
+    *this = std::move(copy);
+    return *this;
+}
+
 void HelixMapView::clear() {
     cells_.clear();
+    index_.clear();
     total_vacuity_ = 0.0;
     class_counts_.clear();
 }
 
 void HelixMapView::upsert(const Eigen::Vector3d& position, const HelixCell& cell) {
-    cells_[keyOf(position)] = cell;
+    const Key key = keyOf(position);
+    HelixCell& stored = cells_[key];
+    stored = cell;
+    index_.at(key) = &stored;
 }
 
 void HelixMapView::finalize() {
@@ -148,8 +168,8 @@ const HelixCell* HelixMapView::at(const Eigen::Vector3d& position) const {
 }
 
 const HelixCell* HelixMapView::at(const Key& key) const {
-    auto it = cells_.find(key);
-    return (it != cells_.end()) ? &it->second : nullptr;
+    const HelixCell* const* cell = index_.find(key);
+    return cell != nullptr ? *cell : nullptr;
 }
 
 bool HelixMapView::isUnknown(const Eigen::Vector3d& position) const {
@@ -286,17 +306,17 @@ bool HelixFreeMask::build(const HelixMapView& map, const HelixOccupancy& occupan
     int lo[3], hi[3];
     std::fill(lo, lo + 3, std::numeric_limits<int>::max());
     std::fill(hi, hi + 3, std::numeric_limits<int>::min());
-    for (const auto& entry : occupancy.voxels()) {
-        if (entry.second > threshold) {
-            continue;  // OCCUPIED
+    occupancy.forEachVoxel([&](const HelixVoxelKey& key, float value) {
+        if (value > threshold) {
+            return;  // OCCUPIED
         }
-        const int k[3] = {entry.first.x, entry.first.y, entry.first.z};
+        const int k[3] = {key.x, key.y, key.z};
         for (int a = 0; a < 3; ++a) {
             lo[a] = std::min(lo[a], k[a]);
             hi[a] = std::max(hi[a], k[a]);
         }
-        free_keys.push_back(entry.first);
-    }
+        free_keys.push_back(key);
+    });
     if (free_keys.empty()) {
         return false;
     }

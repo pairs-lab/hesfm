@@ -2210,11 +2210,11 @@ int runRun(Args& args) {
         const hesfm::HelixOccupancy& occupancy = layers.occupancy();
         const bool have_footprint =
             grid.footprint.size() == static_cast<std::size_t>(grid.numCells());
-        for (const auto& voxel : occupancy.voxels()) {
-            if (occupancy.state(voxel.first) != hesfm::HelixOccState::FREE) {
-                continue;
+        occupancy.forEachVoxel([&](const hesfm::HelixVoxelKey& key, float) {
+            if (occupancy.state(key) != hesfm::HelixOccState::FREE) {
+                return;
             }
-            const Eigen::Vector3d centre = occupancy.centerOf(voxel.first);
+            const Eigen::Vector3d centre = occupancy.centerOf(key);
             int i = 0;
             int j = 0;
             const bool outside = have_footprint && (!grid.cellOf(centre.x(), centre.y(), i, j) ||
@@ -2225,7 +2225,7 @@ int runRun(Args& args) {
             free_all.outside += outside ? 1U : 0U;
             free_band.free += in_band ? 1U : 0U;
             free_band.outside += (in_band && outside) ? 1U : 0U;
-        }
+        });
     }
 
     Provenance provenance;
