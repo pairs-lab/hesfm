@@ -832,7 +832,6 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
     closings_.clear();
     step_ = step;
     later_.assign(static_cast<std::size_t>(std::max(entries, 0)), Later());
-    away_.assign(later_.size() + 1, 0.0);
     const int last = static_cast<int>(mission.poses.size()) - 1;
     if (last < 1 || entries < 1) {
         return;
@@ -949,7 +948,6 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
             view.surface = surface;
             sample.views.push_back(view);
             const Stop end = stopAt(at);
-            away_[static_cast<std::size_t>(i) + 1] += end.at.norm() / static_cast<double>(samples);
             if (next < closings_.size() && closings_[next].entry == i) {
                 sample.ends.push_back(end);
                 ++next;

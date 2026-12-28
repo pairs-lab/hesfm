@@ -45,6 +45,7 @@ void HelixLoopSchedule::set(const Input& input) {
     State fresh;
     fresh.sure = input_.fresh;
     fresh.kept = input_.kept;
+    fresh.since = input_.since;
     const std::size_t n = static_cast<std::size_t>(
         std::max(std::ceil(input_.time_left / input_.step - 1e-9), 1.0));
     // Entry by entry; infinity keeps an entry from using the ones after it.
@@ -74,6 +75,7 @@ void HelixLoopSchedule::walk(const State& state, double left, std::vector<Decisi
         const double x = (start - at.left) / input_.step;
         const double kept = state.kept.empty() ? 1.0 : entry(state.kept, x - 1.0);
         at.stays = (state.stays.empty() ? 0.0 : entry(state.stays, x)) + seen * (1.0 - kept);
+        at.since = state.since + start - at.left;
         out.push_back(at);
         if (at.left <= 1e-9) {
             return;
@@ -91,10 +93,12 @@ void HelixLoopSchedule::walk(const State& state, double left, std::vector<Decisi
 
 double HelixLoopSchedule::withLoop(const Decision& at, std::size_t offer, double behind) const {
     const Offer& o = input_.offers[offer];
-    const double loop = std::min(o.price, at.left);
+    const double price = entry(o.price, at.since / input_.step);
+    const double loop = std::min(price, at.left);
     const double then = at.left - loop;
+    const double closed = std::min(std::max(price + entry(o.late, at.since / input_.step), 0.0), at.left);
     double loss = at.total + at.lost * loop + delayLoss(loop, at.left, behind) + at.stays * then +
-                  std::max(at.lost - at.stays, 0.0) * std::min(o.late, then);
+                  std::max(at.lost - at.stays, 0.0) * (closed - loop);
     if (then > 1e-9) {
         // The table is for an exploration that is not late, with a lower rate.
         // Compared at two thirds of the time: the mean, weighted with the time left.
@@ -168,17 +172,22 @@ std::vector<std::pair<double, double>> HelixLoopSchedule::limits(const State& st
     // The price at which taking the loop and going on are worth the same. What
     // going on is worth depends on this price too, since it may stay. So the
     // program gets many more offers, which are never drawn.
+    // They close their loop after the delay as the others do, or after the same
+    // share of it.
     constexpr int kPrices = 25;
     Input input = input_;
-    double chances = 0.0, late = 0.0;
+    double chances = 0.0, late = 0.0, mean = 0.0;
     for (const Offer& offer : input_.offers) {
-        late += offer.chance * offer.late;
-        chances += offer.chance;
+        if (const double price = entry(offer.price, state.since / input_.step); std::isfinite(price)) {
+            late += offer.chance * entry(offer.late, state.since / input_.step);
+            mean += offer.chance * price;
+            chances += offer.chance;
+        }
     }
-    late /= std::max(chances, 1e-9);
     const std::size_t first = input.offers.size();
     for (int k = 0; k < kPrices; ++k) {
-        input.offers.push_back({0.125 * k * k, 0.0, late});
+        const double price = 0.125 * k * k;
+        input.offers.push_back({{price}, 0.0, {late < 0.0 ? late * price / std::max(mean, 1e-9) : late / std::max(chances, 1e-9)}});
     }
     HelixLoopSchedule program;
     program.set(input);
@@ -195,13 +204,13 @@ std::vector<std::pair<double, double>> HelixLoopSchedule::limits(const State& st
         for (std::size_t k = 0; k < input.offers.size(); ++k) {
             const double gain = value[k].loss - program.withLoop(path[i], k, state.behind);
             if (k >= first && limit < 0.0 && !(gain > 0.0)) {
-                const double low = k > first ? input.offers[k - 1].price : 0.0;
-                limit = k > first ? low + (input.offers[k].price - low) * before / (before - gain) : 0.0;
+                const double low = k > first ? input.offers[k - 1].price.front() : 0.0;
+                limit = k > first ? low + (input.offers[k].price.front() - low) * before / (before - gain) : 0.0;
             }
             before = gain;
             value[k].loss -= std::max(gain, 0.0);
         }
-        out[i] = {path.front().left - path[i].left, std::min(limit < 0.0 ? input.offers.back().price : limit, path[i].left)};
+        out[i] = {path.front().left - path[i].left, std::min(limit < 0.0 ? input.offers.back().price.front() : limit, path[i].left)};
     }
     return out;
 }

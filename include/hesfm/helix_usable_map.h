@@ -338,8 +338,6 @@ public:
 
     /// `time` seconds after now, linear between the entries.
     Later later(double time) const;
-    /// Mean distance [m] from here after 0, 1, 2, ... entries.
-    const std::vector<double>& away() const { return away_; }
 
     /// Usable shares of the surface that is seen after a pose with heading
     /// `yaw` and covariance `now` (map axes).
@@ -381,7 +379,6 @@ private:
     };
     std::vector<Sample> samples_;
     std::vector<Later> later_;
-    std::vector<double> away_;
     std::vector<Closing> closings_;
     double step_ = 1.0;
 };

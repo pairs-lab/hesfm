@@ -13,12 +13,13 @@
  * in seconds, and with it all the surface that is still to come. And it is
  * closed only when the robot sees the old place, some time after it decided to.
  *
- * The price changes along the way. An old place may lie next to the path or
- * far behind the robot. So at every decision the robot gets an offer, a loop
- * closure for the price of this moment, and takes it or explores on and gets
- * another one. Nobody knows the later offers, but the mission so far has seen
- * many. The price at hand stays for a while, and then the next one is drawn
- * from those.
+ * The price changes along the way. While the robot explores it flies away from
+ * what it knows, so a loop closure costs more the longer the last one is ago.
+ * And an old place may lie next to the path or far behind the robot. So at
+ * every decision the robot gets an offer, a loop closure for the price of this
+ * moment, and takes it or explores on and gets another one. Nobody knows the
+ * later offers, but the mission so far has seen many. The offer at hand stays
+ * for a while, and then the next one is drawn from those.
  *
  * Against a flight that never stops exploring and loses nothing, the loss of a
  * mission in usable surface x time is
@@ -27,13 +28,15 @@
  * and the rule with the least expected loss follows from a dynamic program
  * over the time left. It is a price limit that rises while the robot explores:
  * soon after a loop only a free one is taken, later one that costs more. When
- * all offers are the same, a loop brings back everything and a constant share
- * q of the new surface is lost before it, the next loop is due about
- *     sqrt(2 price time_left / q)
+ * all offers cost p + c t at t seconds after the last loop, a loop brings back
+ * everything and a constant share q of the new surface is lost before it, the
+ * next loop is due about
+ *     sqrt(2 p time_left / ((1 + c) ((1 + 2 c) q - c)))
  * seconds after the last one, a square-root law as for checkpoints of a long
- * computation. With much time left this interval would be longer than the
- * time after which a loop cannot repair the map any more, and that time sets
- * the pace.
+ * computation. A price that grows slowly (c far below q) changes little, because
+ * nobody saves this part by waiting. With much time left this interval would
+ * be longer than the time after which a loop cannot repair the map any more,
+ * and that time sets the pace.
  */
 
 #ifndef HESFM_HELIX_LOOP_SCHEDULE_H
@@ -46,11 +49,12 @@ namespace hesfm {
 
 class HelixLoopSchedule {
 public:
-    /// What a loop closure costs at a decision.
+    /// What a loop closure costs at a decision, against the time since the robot
+    /// knew its place. Both tables have the entries 0, step, 2 step, ...
     struct Offer {
-        double price = 0.0;   ///< [s] by which it delays the exploration
-        double chance = 1.0;  ///< that a later decision has this offer
-        double late = 0.0;    ///< [s] from the end of this delay until the loop is closed
+        std::vector<double> price{0.0};  ///< [s] by which it delays the exploration, infinity: there is none
+        double chance = 1.0;             ///< that a later decision has this offer
+        std::vector<double> late{0.0};   ///< [s] from the end of this delay until the loop is closed, negative: before it
     };
 
     struct Input {
@@ -60,6 +64,7 @@ public:
 
         // ---- the later loops, all alike but for their price ----
         double step = 1.0;        ///< [s] between two decisions, and between the entries of the tables
+        double since = 0.0;       ///< [s] a loop is ago when the exploration goes on after it
         std::vector<Offer> offers;  ///< chances add up to one, or to less when a decision may have none
         double stay = 0.0;          ///< [s] for which an offer stays on average; 0: every decision has a new one
         std::vector<double> fresh;  ///< a(t) after a loop at t = step/2, 3 step/2, ...
@@ -72,6 +77,7 @@ public:
         double recent = 0.0;        ///< surface seen just now [units]: k(x) holds for it as well
         double behind = 0.0;        ///< [s] by which the exploration is late: its rate is the one of
                                     ///< this much more time left
+        double since = 0.0;         ///< [s] since the robot knew its place as well as after a later loop
         std::vector<double> sure;   ///< as Input::fresh, from now on
         std::vector<double> kept;   ///< as Input::kept, for a loop x seconds from now
         std::vector<double> stays;  ///< older surface still lost after a loop 0, step, 2 step, ... from now
@@ -110,6 +116,7 @@ private:
         double total = 0.0;  ///< loss so far
         double lost = 0.0;   ///< surface out of tolerance
         double stays = 0.0;  ///< still so after a loop now
+        double since = 0.0;  ///< [s] since the robot knew its place
     };
     void walk(const State& state, double left, std::vector<Decision>& out) const;
     /// Loss of the mission when this offer is taken at `at`.

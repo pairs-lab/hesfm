@@ -16,14 +16,15 @@
  *
  * When? Every loop delays the rest of the mission, and a later loop serves
  * more surface at once. But it brings back less of it, because the poses
- * halfway between two loops stay uncertain. And its price changes, because an
- * old place may lie next to the path or far behind the robot. So the planner
- * notes at every decision what a loop would cost, and takes the prices of
- * later loops to be drawn from those. helix_loop_schedule.h gives the least
- * expected loss of usable surface over the time left, for the state after each
- * motion. The loops after the motion either do later what can be done now, or
- * restore the certainty that the motion gave. The motion with the least total
- * loss is flown,
+ * halfway between two loops stay uncertain. And its price changes. To know its
+ * place again after t seconds, the robot has to see one from before that time,
+ * and it flies away from those. So the planner notes at every decision what it
+ * would cost to see a place that is at least t seconds old, for every t, and
+ * takes the prices of later loops to be drawn from those. helix_loop_schedule.h
+ * gives the least expected loss of usable surface over the time left, for the
+ * state after each motion. The loops after the motion either do later what can
+ * be done now, or restore the certainty that the motion gave. The motion with
+ * the least total loss is flown,
  *     score = -(delay x surface still to come + loss) / time left,
  * where the delay is the time that the new surface of the motion does not pay
  * for at the best rate of the explorer's goals. So without drift the explorer's
@@ -139,7 +140,7 @@ struct HelixUsablePlannerConfig {
     HelixSurfaceGridConfig surface;
 
     // ---- search ----
-    int max_views = 2000;            ///< revisit goals evaluated, those that are reached first
+    int max_views = 2000;            ///< revisit goals evaluated; when there are more, far ones only at twice the spacing
     int judged = 64;                 ///< motions that look back which are judged, the ones that hardly any other beats
     double revisit_spacing = 1.0;    ///< [m] between positions of revisit goals
     int followers = 6;               ///< explorer goals that may follow a revisit
@@ -156,11 +157,10 @@ struct HelixUsablePlannerConfig {
     bool glance_all = false;         ///< the same for the other rules, which were published without it
     bool may_fail = true;            ///< false: every promised loop counts as sure
     bool twice = true;               ///< it may look back several times in a row; false: once between two goals of the explorer, as the other rules
-    bool offers = true;              ///< later loops cost what they did so far; false: what the one at hand costs
-    double offer_stay = 0.0;         ///< [s] for which the price at hand stays on average, before a new one is drawn;
+    bool offers = true;              ///< later loops cost what they did so far; false: what they would cost from here
+    bool offer_rise = true;          ///< they cost more when the last one is longer ago; false: always as much as now
+    double offer_stay = 12.0;        ///< [s] for which the offer at hand stays on average, before a new one is drawn;
                                      ///< 0: every decision has a new one
-    double offer_prior = 0.0;        ///< total weight of typical offers that a mission starts with
-    double offer_typical = 13.0;     ///< [s] their mean price
     bool same_clock = true;          ///< a loop is closed when a frame sees the place, now as later; false: a later one
                                      ///< when its delay is over, the one at hand at the goal
     bool restore = true;             ///< later loops can restore what this motion gives
@@ -238,7 +238,8 @@ struct HelixUsablePlannerStats {
     double kappa = 0.0;           ///< [units of surface per unit of gain]
     double gain_rate = 0.0;       ///< best gain per second of the explorer's goals
     double trace_drop = 0.0;      ///< largest of the revisit goals
-    double loop_offer = 0.0;      ///< [s] what a loop costs now, 0 when there is none to be had
+    double loop_since = 0.0;      ///< [s] since the robot knew its place as well as after a loop
+    double loop_offer = 0.0;      ///< [s] what it costs now to see a place from before that time, 0 when there is none
     double loop_time = 0.0;       ///< [s] the same, mean of the mission so far
     double loop_limit = 0.0;      ///< [s] the most that it may cost now
     double loop_share = 0.0;      ///< usable share of the surface after it
@@ -370,6 +371,9 @@ private:
         double surface = 0.0;  ///< new surface it shows [units]
         double alone = 0.0;    ///< gain of its frames, straight from the robot
         HelixFreePaths paths;
+        bool direct = false;   ///< no known-free path leads there, so the robot flies straight
+        double distance(const Eigen::Vector2d& from) const;  ///< [m] of the way to it, infinity: none
+        std::vector<Eigen::Vector2d> way(const Eigen::Vector2d& from) const;
     };
     /// Give a revisit the follower that delays the exploration least, or
     /// (greedy) the one with the best value per second of both.
@@ -399,12 +403,35 @@ private:
     struct LaterLoop {
         double gain = 0.0;      ///< old surface it would bring back now [units]
         Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the robot after it
+        Eigen::Matrix3d then = Eigen::Matrix3d::Zero();  ///< and where the exploration goes on
+        double yaw = 0.0;       ///< heading there
+        double since = 0.0;     ///< [s] that the loop is ago there
     };
-    /// Note what a loop closure costs now, among the motions of both lists.
-    void noteOffer(const std::vector<HelixMotionGoal>& goals, const std::vector<HelixMotionGoal>& others);
-    /// The prices for the schedule.
-    /// `now`: the one of these that is there now.
-    std::vector<HelixLoopSchedule::Offer> laterOffers(int& now) const;
+    LaterLoop laterLike(const HelixMotionGoal& goal) const;
+    /// What it costs at a decision to see an old place again.
+    struct Prices {
+        struct Step {
+            double age = 0.0;    ///< [s] a place that is at least this old
+            double price = 0.0;  ///< [s] of the cheapest motion that sees one
+            double late = 0.0;   ///< [s] as in HelixLoopSchedule::Offer
+            int motion = -1;     ///< which one it is
+        };
+        double time = 0.0;        ///< [s] of the mission
+        std::vector<Step> steps;  ///< the oldest and dearest first
+        Step at(double age) const;  ///< infinity when no motion sees a place of this age
+        /// The same `after` seconds without a loop. Beyond the age `known` it grows on in proportion.
+        Step after(double after, double known) const;
+    };
+    /// Of these motions. A place counts when the look is more likely than not
+    /// to locate the robot within the tolerance.
+    Prices pricesOf(const std::vector<const HelixMotionGoal*>& motions) const;
+    /// Prices of the later loops for the schedule, from those of the mission so far.
+    /// `since` is the time that all of them cost as much as after, without offer_rise.
+    std::vector<HelixLoopSchedule::Offer> laterOffers(double since) const;
+    /// The one of these that is there now, `since` seconds after the robot knew its place.
+    int offerNow(double since) const;
+    /// Seconds since the robot knew its place this well (Pr(new surface is usable)).
+    double sinceKnown(double sure) const;
     /// Covariance of a step of this length [m] to a new frame, matched with the one before it.
     Eigen::Matrix3d stepCovariance(const HelixLocalizerConfig& rules, double length, double turn) const;
     /// Fill ahead_ from the mission so far, for the time that is left.
@@ -418,13 +445,13 @@ private:
     std::vector<Eigen::Vector3d> driftAfter(double time) const;
     /// Old surface that is usable after `loop`, made `later` seconds from now [units].
     double usableAfter(const LaterLoop& loop, double later) const;
-    /// Schedule of a robot that has just closed a loop which left it with the
-    /// covariance `head`: every later loop does so again.
-    HelixLoopSchedule scheduleFrom(double yaw, const Eigen::Matrix3d& head) const;
+    /// Schedule of a robot that goes on after this loop. Every later loop does the same again.
+    HelixLoopSchedule scheduleFrom(const LaterLoop& loop) const;
     /// State of the schedule for a robot at `at` with this covariance and
-    /// `usable_then` units of the old surface usable, `later` seconds from now.
+    /// `usable_then` units of the old surface usable, `later` seconds from now
+    /// and `since` seconds after it knew its place.
     HelixLoopSchedule::State stateAt(const HelixPlanarPose& at, const Eigen::Matrix3d& covariance,
-                                     double usable_then, double later, const LaterLoop& loop) const;
+                                     double usable_then, double later, double since, const LaterLoop& loop) const;
     /// Fit schedule_ to the revisits. False when none of them has a loop.
     bool plan(const std::vector<HelixMotionGoal>& revisits, HelixUsablePlannerStats& stats);
     /// Expected loss and score of a motion (with its follower) under schedule_.
@@ -460,13 +487,8 @@ private:
     int flown_from_ = 0;           ///< keyframes there were when it started
     std::size_t loops_seen_ = 0;   ///< records of the back end settled so far
     int looked_back_ = 0;          ///< keyframes there were after the last revisit
-    /// What a loop closure cost at a decision.
-    struct PastOffer {
-        double price = 0.0;   ///< [s], infinity when there was none to be had
-        double weight = 0.0;  ///< share of the surface that was out of tolerance then
-        double late = 0.0;    ///< [s] as in HelixLoopSchedule::Offer
-    };
-    std::vector<PastOffer> offers_;
+    bool aside_ = false;           ///< the last motion led to an old place, not to a goal of the explorer
+    std::vector<Prices> past_;     ///< at every decision so far that was made at a goal of the explorer
     double promised_ = 0.0;        ///< sum of the success of all motions flown
     int kept_ = 0;                 ///< and those with a promised loop that closed one
     /// Odds that the back end closes no loops here at all, whatever the frames
@@ -490,6 +512,8 @@ private:
     double best_behind_ = 0.0;     ///< behind() of its best goal [s], 0 unless rate_ is another one
     double time_left_ = 0.0;
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
+    std::vector<double> known_;    ///< sureOf() every keyframe
+    Prices prices_;                ///< of this decision
     HelixAccuracyModel own_;       ///< without the loops that this planner flew for
     HelixLookAhead ahead_;
     std::vector<double> fade_;     ///< after 0, later_step_, 2 later_step_, ... [s]
