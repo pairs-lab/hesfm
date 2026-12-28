@@ -89,6 +89,16 @@ class PathEval(unittest.TestCase):
         self.assertGreater((closed[:, 3] > 0).mean(), 0.2)                                  # a closed gate leaves only ways through the hedge
         self.assertEqual(closed[:, 4].max(), 0)
 
+    def test_gate_of_the_width_of_the_robot_leaves_no_space(self):
+        self.assertTrue(all(self.result["space"]))                                          # the gate of 4 m
+        for columns, space in ((1, False), (2, False), (3, True)):                          # free places of the robot in a gate between two rooms
+            danger = np.pad(np.zeros((29, 19)), 1, constant_values=1.0)
+            danger[15] = 1.0
+            danger[15, 10:10 + columns] = 0.0
+            wide = path_eval.roomy(danger)
+            self.assertEqual(bool(path_eval.around(wide, (5, 3)) & path_eval.around(wide, (25, 16))), space)
+            self.assertTrue(path_eval.around(wide, (5, 3)) & path_eval.around(wide, (1, 1)))        # a place at the border of the same room
+
     def test_same_pairs_for_every_map(self):
         pairs = [[r[:2] for r in rows] for rows in self.result["paths"].values()]
         self.assertTrue(all(p == pairs[0] for p in pairs))

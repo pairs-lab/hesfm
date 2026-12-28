@@ -17,6 +17,8 @@ Pairs     starts drawn at random among the places without a hazard, at most 20 m
 Scores    share of the paths that touch a hazard, meters on hazards per 100 m of path, and length relative to the path that the
           same planner finds with the reference as risk. A contact is silent if the map gives the hazard a risk below one half.
           The share of paths with a silent contact shows how often the robot meets a danger that its map did not report.
+Space     Some places are connected only through gaps of the width of the robot. A pair has space if the reference leaves a way on
+          which one more column fits on each side of the robot. The contacts are also counted for the pairs with and without space.
 """
 import argparse
 import json
@@ -69,6 +71,17 @@ def graph(cost, side):
     return coo_matrix((np.concatenate(w), (np.concatenate(a), np.concatenate(b))), shape=(cost.size, cost.size)).tocsr()
 
 
+def roomy(danger):
+    """Regions of the places where one more column fits on each side of the robot."""
+    return ndimage.label(ndimage.distance_transform_edt(danger < 0.5) > 1, np.ones((3, 3)))[0]
+
+
+def around(regions, place, r=6):
+    """The regions within r columns of a place. A start or a goal may lie at a border itself."""
+    i, j = place
+    return set(np.unique(regions[max(i - r, 0):i + r + 1, max(j - r, 0):j + r + 1])) - {0}
+
+
 def follow(back, goal):
     path = [goal]
     while back[path[-1]] >= 0:
@@ -108,6 +121,7 @@ def evaluate(a, name):
     part, _ = ndimage.label(danger < 0.5, np.ones((3, 3)))
     places = np.argwhere(danger < 0.5)
     risk["reference"] = danger
+    ways, space = roomy(danger), []
     rng = np.random.default_rng(a.seed)
     rows = {m: [] for m in risk}                                                           # start, goal, length, meters on hazards, on silent ones
     starts, reach, margin = 0, int(far / side), int(a.margin / side)
@@ -120,6 +134,7 @@ def evaluate(a, name):
         if len(goals) < 50:                                                                # a corner without space to drive
             continue
         goals = places[rng.choice(goals, a.goals, replace=False)]
+        space += [bool(around(ways, s) & around(ways, g)) for g in goals]
         lo = np.maximum(s - reach - margin, 0)
         hi = np.minimum(s + reach + margin + 1, shape)
         box = (slice(lo[0], hi[0]), slice(lo[1], hi[1]))
@@ -133,38 +148,46 @@ def evaluate(a, name):
                 hit, told = hazard[p[1:]] | hazard[p[:-1]], np.where(hazard[p[1:]], layer[box].ravel()[p[1:]], layer[box].ravel()[p[:-1]])
                 rows[m].append([starts, int(g @ [shape[1], 1]), float(step.sum()), float((step * hit).sum()), float((step * (hit & (told < 0.5))).sum())])
         starts += 1
-    return dict(scene=name, columns=[int(v) for v in shape], free_share=float((danger < 0.5).mean()), starts=starts, goals=a.goals, seed=a.seed, paths=rows)
+    return dict(scene=name, columns=[int(v) for v in shape], free_share=float((danger < 0.5).mean()), starts=starts, goals=a.goals, seed=a.seed,
+                space=space, paths=rows)
 
 
 def table(docs):
-    """Mean over the recordings, and the paired difference to the last method."""
+    """Mean over the recordings, and the paired difference to the last method. The contacts of the pairs with and without space
+    are shares of all such pairs, because some recordings have only few of one kind."""
     names = [m for m in docs[0]["paths"] if m != "reference"]
-    print(f"{sum(d['starts'] * d['goals'] for d in docs)} paths on {len(docs)} recordings")
-    print(f"{'':<14}{'paths with contact (%)':>24}{'on hazards (m per 100 m)':>27}{'length (1 = reference)':>25}{'silent contact (%)':>21}")
+    space = np.concatenate([np.array(d["space"], bool) for d in docs])
+    hits = {m: np.concatenate([np.array(d["paths"][m])[:, 3] > 0 for d in docs]) for m in names}
+    print(f"{len(space)} paths on {len(docs)} recordings, {space.sum()} of them with space for one more column on each side of the robot")
+    print(f"{'':<14}{'paths with contact (%)':>24}{'on hazards (m per 100 m)':>27}{'length (1 = reference)':>25}{'silent contact (%)':>21}"
+          f"{'with space (%)':>17}{'without (%)':>14}")
     out = {}
     for m in names:
         per = []
         for d in docs:
             r, ref = np.array(d["paths"][m]), np.array(d["paths"]["reference"])
             per.append([100 * (r[:, 3] > 0).mean(), 100 * r[:, 3].sum() / r[:, 2].sum(), r[:, 2].sum() / ref[:, 2].sum(), 100 * (r[:, 4] > 0).mean()])
-        out[m] = np.mean(per, 0)
-        print(f"{m:<14}{out[m][0]:24.1f}{out[m][1]:27.2f}{out[m][2]:25.3f}{out[m][3]:21.1f}")
+        out[m] = np.r_[np.mean(per, 0), [100 * hits[m][w].mean() if w.any() else np.nan for w in (space, ~space)]]
+        print(f"{m:<14}{out[m][0]:24.1f}{out[m][1]:27.2f}{out[m][2]:25.3f}{out[m][3]:21.1f}{out[m][4]:17.1f}{out[m][5]:14.1f}")
     ours, rng = names[-1], np.random.default_rng(0)
-    print(f"\n{ours} minus the other map, 95 % interval over the starts")
-    result = {m: dict(contact=float(v[0]), meters=float(v[1]), length=float(v[2]), silent=float(v[3])) for m, v in out.items()}
+    print(f"\n{ours} minus the other map, 95 % interval over the starts. Contact, meters on hazards, contact of the pairs with space")
+    result = {m: dict(zip(("contact", "meters", "length", "silent", "contact_space", "contact_narrow"), map(float, v))) for m, v in out.items()}
+    result["pairs"] = dict(all=len(space), space=int(space.sum()))
     for m in names[:-1]:
         boot = []
         for _ in range(2000):
-            per = []
+            per, more, n = [], 0, 0
             for d in docs:
                 pick = rng.integers(0, d["starts"], d["starts"])
                 x, y = (np.array(d["paths"][q]).reshape(d["starts"], d["goals"], -1)[pick] for q in (ours, m))
                 per.append([100 * ((x[..., 3] > 0).mean() - (y[..., 3] > 0).mean()), 100 * (x[..., 3].sum() / x[..., 2].sum() - y[..., 3].sum() / y[..., 2].sum())])
-            boot.append(np.mean(per, 0))
+                w = np.array(d["space"], bool).reshape(d["starts"], d["goals"])[pick]
+                more, n = more + (x[w][:, 3] > 0).sum() - (y[w][:, 3] > 0).sum(), n + w.sum()
+            boot.append([*np.mean(per, 0), 100 * more / max(n, 1)])
         lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
-        d = out[ours] - out[m]
-        print(f"{m:<14}{d[0]:+8.1f} [{lo[0]:+.1f}, {hi[0]:+.1f}]{d[1]:+12.2f} [{lo[1]:+.2f}, {hi[1]:+.2f}]")
-        result[m]["ours_minus"] = dict(contact=[float(v) for v in (d[0], lo[0], hi[0])], meters=[float(v) for v in (d[1], lo[1], hi[1])])
+        d = (out[ours] - out[m])[[0, 1, 4]]
+        print(f"{m:<14}{d[0]:+8.1f} [{lo[0]:+.1f}, {hi[0]:+.1f}]{d[1]:+12.2f} [{lo[1]:+.2f}, {hi[1]:+.2f}]{d[2]:+12.1f} [{lo[2]:+.1f}, {hi[2]:+.1f}]")
+        result[m]["ours_minus"] = {q: [float(v) for v in (d[k], lo[k], hi[k])] for k, q in enumerate(("contact", "meters", "contact_space"))}
     return result
 
 
