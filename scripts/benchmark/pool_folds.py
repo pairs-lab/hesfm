@@ -14,7 +14,7 @@ otherwise   The scores of the summed counts, for scenes that are parts of one te
 
 Each input is a results JSON of hesfm_benchmark. err AP and err AUROC of the table say how well a map finds its
 wrong labels. They belong to the best of its four signals, which are the vacuity, the conflict, their sum and one
-minus the largest probability.
+minus the probability of the label.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ import warnings
 import numpy as np
 
 SIGNALS = ("vacuity", "conflict", "total", "maxprob")          # by which a map can doubt its labels
+SOURCES = ("conflict_point", "conflict_space", "conflict_time")  # the conflict by source
 
 
 def load(path: str):
@@ -194,7 +195,7 @@ def main() -> int:
           f"without an answer {100 * s['unobserved']:.2f} %" + (f", ECE {100 * s['ece']:.1f}" if "ece" in s else ""))
     if "total" in s:
         print(f"finding wrong labels (error rate {100 * s['error_rate']:.1f} %), AP / AUROC: "
-              + ", ".join(f"{n} {100 * s[n]['ap']:.1f} / {100 * s[n]['auroc']:.1f}" for n in SIGNALS if n in s))
+              + ", ".join(f"{n} {100 * s[n]['ap']:.1f} / {100 * s[n]['auroc']:.1f}" for n in (*SIGNALS, *SOURCES) if n in s))
         h = s["hazard"]
         print(f"finding hazards (rate {100 * h['rate']:.1f} %): AP {100 * h['ap']:.1f}, AUROC {100 * h['auroc']:.1f}, "
               f"FPR95 {100 * h['fpr95']:.1f}")

@@ -10,7 +10,7 @@ compares the two maps:
    ``cells_stock_bounds`` of ``helix_sim_dump.json``);
 2. every cell: the stock ``--dump-map`` CSV against the simulator's
    ``--dump-map`` CSV, as sorted rows (position, label, confidence, vacuity,
-   conflict, f_trav, f_obs, nav_cost);
+   conflict, f_trav, f_obs, nav_cost). Further columns of the stock file are left out;
 3. the frames themselves, read with ``frame_format.read_frame`` (the Python
    side of the .hbf contract): point counts, class count, alpha >= 1, labels.
 
@@ -55,17 +55,21 @@ def stock_argv(stock_command: str, stock_binary: str, results: str, dump_dir: st
     return [stock_binary] + argv[1:] + ["--out", results, "--dump-map", dump_dir, "--quiet"]
 
 
-def sorted_rows(path: str) -> List[str]:
-    """Data rows of a map CSV, sorted (the header is checked and dropped)."""
+def read_dump(path: str) -> List[str]:
+    """Lines of a map CSV, the header first."""
     with open(path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
     if not lines or not lines[0].startswith("x,y,z,label"):
         raise ValueError(f"{path}: not a map dump")
-    return sorted(lines[1:])
+    return lines
 
 
 def compare_maps(sim_csv: str, stock_csv: str) -> Dict[str, Any]:
-    a, b = sorted_rows(sim_csv), sorted_rows(stock_csv)
+    a, b = read_dump(sim_csv), read_dump(stock_csv)
+    if not (b[0] + ",").startswith(a[0] + ","):
+        raise ValueError(f"{stock_csv}: other columns than {sim_csv}")
+    n = a[0].count(",") + 1
+    a, b = sorted(a[1:]), sorted(",".join(row.split(",")[:n]) for row in b[1:])
     first = None
     if a != b:
         for i in range(max(len(a), len(b))):

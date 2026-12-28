@@ -22,13 +22,17 @@ B = dict(confusion=[1, 1, 0, 0, 2, 0, 0, 0, 4], unobserved_gt=[2, 0, 0], n_obser
 
 def merge(*flags):
     with tempfile.TemporaryDirectory() as d:
-        for name, metrics in (("a", A), ("b", B)):
+        for name, fold in (("a", A), ("b", B)):
+            metrics = {k: v for k, v in fold.items() if k != "hist"}
+            aggregate = dict(metrics=metrics, **({"score_histograms": fold["hist"]} if "hist" in fold else {}))
             with open(os.path.join(d, name + ".json"), "w") as f:
-                json.dump(dict(class_names=["x", "y", "z"], aggregate=dict(metrics=metrics)), f)
+                json.dump(dict(class_names=["x", "y", "z"], aggregate=aggregate,
+                               config_effective=dict(traversable_classes=[0])), f)
         out = os.path.join(d, "out.json")
-        subprocess.run([sys.executable, TOOL, f"a={d}/a.json", f"b={d}/b.json", "--json", out, *flags], check=True, stdout=subprocess.DEVNULL)
+        run = subprocess.run([sys.executable, TOOL, f"a={d}/a.json", f"b={d}/b.json", "--json", out, *flags], check=True,
+                             stdout=subprocess.PIPE, universal_newlines=True)
         with open(out) as f:
-            return json.load(f)
+            return dict(json.load(f), printed=run.stdout)
 
 
 class PoolFolds(unittest.TestCase):
@@ -48,6 +52,25 @@ class PoolFolds(unittest.TestCase):
         self.assertAlmostEqual(r["acc"], 25 / 30)
         self.assertAlmostEqual(r["scores"]["brier"], (20 * 0.1 + 8 * 0.4) / 28)
         self.assertEqual(r["pooled"], merge("--average")["pooled"])
+
+    def test_sources_of_the_conflict(self):
+        # Four score bins. Of the 8 wrong and 10 right labels of a fold, k wrong ones have the highest score and the others
+        # the lowest, and all right labels are in the bin between. So a right label is beaten by k of 8 wrong ones.
+        names = ("vacuity", "conflict", "total", "maxprob", "conflict_point", "conflict_space", "conflict_time", "hazard")
+        for fold, shift in ((A, 0), (B, 1)):
+            fold["hist"] = {n: dict(positive=[8 - k - shift, 0, 0, k + shift], negative=[0, 10, 0, 0]) for k, n in enumerate(names)}
+        try:
+            r = merge("--average")
+        finally:
+            for fold in (A, B):
+                del fold["hist"]
+        for k, name in enumerate(names):
+            self.assertAlmostEqual(r["scores"][name]["auroc"], (k / 8 + (k + 1) / 8) / 2, msg=name)
+            self.assertAlmostEqual(r["per_fold"]["a"]["scores"][name]["auroc"], k / 8, msg=name)
+        # AP of the points of the first fold: 4 of 8 come before all right labels, the rest at 8 in 18.
+        self.assertAlmostEqual(r["per_fold"]["a"]["scores"]["conflict_point"]["ap"], 4 / 8 + 4 / 8 * 8 / 18)
+        for name in names[:-1]:
+            self.assertIn(f"{name} {100 * r['scores'][name]['ap']:.1f} / {100 * r['scores'][name]['auroc']:.1f}", r["printed"])
 
     def test_ranking(self):
         constant = ranking(np.array([0, 3, 0]), np.array([0, 9, 0]))
