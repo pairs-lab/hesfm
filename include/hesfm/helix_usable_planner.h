@@ -152,7 +152,7 @@ struct HelixUsablePlannerConfig {
     // ---- parts of USABLE, for ablations ----
     bool schedule = true;            ///< false: greedy, usable surface per second of the motion
     bool detour = true;              ///< a revisit is ranked with the goal that follows it (all rules)
-    bool rerank = true;              ///< false: the explorer's own order among its goals
+    bool rerank = false;             ///< choose among the explorer's goals as well; false: its best goal or a look back
     bool revisit = true;             ///< false: never fly to an old place, only look at one on the way (all rules)
     bool path_loops = true;          ///< loops of the frames on the way
     bool side_view = true;           ///< a revisit is credited with the new surface it shows

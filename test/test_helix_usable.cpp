@@ -1422,14 +1422,12 @@ TEST_F(CorridorFlight, ATurnCostsCertainty) {
     config.q_xy = 2e-3;
     config.q_psi = 1e-5;
     config.q_turn = 1e-6;
-    HelixUsablePlanner planner = start(config);
     HelixMotionGoal aside = ahead;
     aside.pose.yaw = 2.0;
-    aside.source = 1;
-    double straight = 0.0, turned = 0.0;
-    for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, {ahead, aside}, {}, nullptr, 100.0)) {
-        (g.source == 0 ? straight : turned) = g.head(2, 2);
-    }
+    const auto headingAt = [&](const HelixMotionGoal& goal) {
+        return start(config).rank(backend, map, poses.back(), z, {goal}, {}, nullptr, 100.0).front().head(2, 2);
+    };
+    const double straight = headingAt(ahead), turned = headingAt(aside);
     EXPECT_GT(straight, 0.0);
     EXPECT_NEAR(turned - straight, 2.0 * config.q_turn, 0.1 * 2.0 * config.q_turn);
 }
@@ -1841,6 +1839,36 @@ TEST_F(CorridorFlight, TheOrderOfTheExplorerMayStay) {
         }
     }
     EXPECT_EQ(order, (std::vector<int>{1, 0, 2}));
+}
+
+TEST_F(CorridorFlight, AGoalThatTheExplorerLeavesIsNoOffer) {
+    // A goal near the start sees the first wall again and shows a little less per
+    // second than the best one. Only a robot that may choose it has a cheap loop there.
+    HelixMotionGoal other = much;
+    other.pose = HelixPlanarPose(2.0, 0.0, M_PI);  // its last frame is there
+    other.source = 1;
+    std::vector<double> offers;
+    for (const bool rerank : {true, false}) {
+        HelixUsablePlannerConfig config = base;
+        config.rerank = rerank;
+        HelixUsablePlanner planner = start(config);
+        const double best = much.gain / planner.motionTime(1.0, 0.0);
+        other.gain = 0.9 * best * planner.motionTime(20.0, M_PI);
+        HelixUsablePlannerStats st;
+        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much, other}, views, &st, 200.0);
+        offers.push_back(st.loop_offer - st.loop_more);  // the cheapest one
+        for (const HelixMotionGoal& g : ranked) {
+            if (g.source == 1) {
+                EXPECT_EQ(g.loops > 0, rerank);  // the other one is not judged
+            }
+        }
+        if (!rerank) {
+            EXPECT_NE(ranked.front().source, 1);
+            EXPECT_EQ(ranked.back().source, 1);
+        }
+    }
+    EXPECT_GT(offers[0], 0.0);
+    EXPECT_GT(offers[1], 1.5 * offers[0]);
 }
 
 TEST_F(CorridorFlight, AGoalThatIsNotTheBestDelays) {
