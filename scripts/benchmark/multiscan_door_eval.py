@@ -15,7 +15,8 @@ What is evaluated, and what is NOT.
   the door-state test (open / closed).  Per articulated door LEAF: fit a plane to the
   leaf's faces, fit a plane to its supporting wall, and run the SHIPPED decision
   of ``DoorwayReasoner::estimateDoorState``
-  (src/hesfm_core/functional.cpp) -- coplanar within tau_theta AND tau_d => CLOSED,
+  (src/hesfm_core/functional.cpp) -- the leaf is parallel to the wall within
+  tau_theta AND its center is within tau_d of the plane of the wall => CLOSED,
   else OPEN.  Ground truth is the part's own ``isClosed`` (the docs' rule
   ``state < 0.1`` is checked against it and any disagreement is reported).
   Vacuity is 0 here: there is no evidential map in this test, so the UNKNOWN
@@ -56,13 +57,6 @@ coplanar with its wall whether open or shut, so the door-state test cannot class
 it by construction, and a bifold folds inside its own frame.  That limit is a
 row in the output, not a footnote.  A rotation annotated at 180 deg is flagged
 for the same reason: a leaf folded flat against the wall is parallel to it.
-
-Result on the 14 downloaded scans (2026-10-03, see the run log): the shipped
-criterion lands at the balanced-accuracy chance level, 52.8 % on 27 scorable
-hinged leaves, because only 4 of 27 leaves pass the 5 cm offset test at all.
-The angle half of the AND separates the classes; the distance half does not,
-since a closed leaf sits a median 0.137 m off the fitted wall surface.  The
-numbers are in the report, not in this file; re-run it to reproduce them.
 
 Thresholds are PARSED out of include/hesfm/config.h (``--config-header``) so
 this script cannot drift from the shipped defaults; ``--set`` overrides one for
@@ -108,7 +102,7 @@ DEFAULT_HEADER = os.path.join(
 # the shipped values at the time of writing and a mismatch is reported.
 DOOR_KEYS = {
     "door_theta_thresh": 0.0873,
-    "door_dist_thresh": 0.05,
+    "door_dist_thresh": 0.30,
     "door_vacuity_thresh": 0.7,
     "door_width_min": 0.7,
     "door_width_max": 1.2,
@@ -185,28 +179,23 @@ def fit_plane(points: np.ndarray, weights: np.ndarray | None = None):
     return normal, d
 
 
-def estimate_door_state(door, wall, vacuity: float, cfg: dict):
+def estimate_door_state(door, center, wall, vacuity: float, cfg: dict):
     """DoorwayReasoner::estimateDoorState.
 
-    Returns ``(state, theta_d, |d_d - d_w|)`` with state in
-    'open' | 'closed' | 'unknown'.  The two residuals are reported even on the
-    UNKNOWN branch, which the C++ returns from early; the DECISION order is the
-    C++'s (vacuity first).
+    Returns ``(state, theta_d, distance of the center of the leaf to the plane of
+    the wall)`` with state in 'open' | 'closed' | 'unknown'.  The two residuals are
+    reported even on the UNKNOWN branch, which the C++ returns from early; the
+    DECISION order is the C++'s (vacuity first).
     """
-    n_d, d_d0 = door
     n_w, d_w = wall
-    dot = float(np.dot(n_d, n_w))
+    dot = float(np.dot(door[0], n_w))
     # theta_d = arccos(|n_d . n_w|) in [0, pi/2]
     theta_d = math.acos(min(1.0, max(0.0, abs(dot))))
-    # (n,d) and (-n,-d) are the same plane: flip the door offset when the
-    # normals oppose, as the C++ does.
-    d_d = -d_d0 if dot < 0.0 else d_d0
-    dist_diff = abs(d_d - d_w)
+    distance = abs(float(np.dot(center, n_w)) + d_w)
     if vacuity > cfg["door_vacuity_thresh"]:
-        return "unknown", theta_d, dist_diff
-    coplanar = (theta_d < cfg["door_theta_thresh"] and
-                dist_diff < cfg["door_dist_thresh"])
-    return ("closed" if coplanar else "open"), theta_d, dist_diff
+        return "unknown", theta_d, distance
+    closed = theta_d < cfg["door_theta_thresh"] and distance < cfg["door_dist_thresh"]
+    return ("closed" if closed else "open"), theta_d, distance
 
 
 def validate_geometric_opening(width: float, height: float, cfg: dict) -> bool:
@@ -571,7 +560,7 @@ def eval_scan(zp: str, cfg: dict, args) -> dict:
                                         args.points)
         fplane = fit_plane(fpts, fwts) if len(fpts) >= 20 else None
         if fplane is not None:
-            _, f_theta, f_dist = estimate_door_state(dplane, fplane, 0.0, cfg)
+            _, f_theta, f_dist = estimate_door_state(dplane, centroid, fplane, 0.0, cfg)
             row["frame_theta_deg"] = round(math.degrees(f_theta), 3)
             row["frame_dist"] = round(f_dist, 4)
             row["frame_coplanar"] = bool(
@@ -607,9 +596,9 @@ def eval_scan(zp: str, cfg: dict, args) -> dict:
                            normal=[round(float(v), 4) for v in wall["normal"]],
                            d=round(float(wall["d"]), 4))
         pred, theta, dist = estimate_door_state(
-            dplane, (wall["normal"], wall["d"]), args.vacuity, cfg)
+            dplane, centroid, (wall["normal"], wall["d"]), args.vacuity, cfg)
         row["theta_deg"] = round(math.degrees(theta), 3)
-        row["dist_diff"] = round(dist, 4)
+        row["wall_dist"] = round(dist, 4)
         row["pred"] = pred
         row["pred_closed"] = (pred == "closed")
         row["correct"] = (None if pred == "unknown"
@@ -728,7 +717,7 @@ def balanced_from(rows, tau_theta: float, tau_d: float):
         ok = 0
         for r in sub:
             pred_closed = (math.radians(r["theta_deg"]) < tau_theta and
-                           r["dist_diff"] < tau_d)
+                           r["wall_dist"] < tau_d)
             ok += int(pred_closed == gt_closed)
         acc[gt_closed] = ok / len(sub)
     have = [v for v in acc.values() if v is not None]
@@ -810,19 +799,19 @@ def print_report(res: dict, cfg: dict, args):
     for name, sub in (("annotated OPEN", [d for d in hinged if not d["gt_closed"]]),
                       ("annotated CLOSED", [d for d in hinged if d["gt_closed"]])):
         qt = quantiles([d["theta_deg"] for d in sub])
-        qd = quantiles([d["dist_diff"] for d in sub])
+        qd = quantiles([d["wall_dist"] for d in sub])
         if not qt:
             print(f"  {name:18s} N=0")
             continue
         print(f"  {name:18s} N={qt['n']:2d}  theta[deg] "
               f"min/p25/med/p75/max = {qt['min']:6.2f}/{qt['p25']:6.2f}/"
               f"{qt['median']:6.2f}/{qt['p75']:6.2f}/{qt['max']:6.2f}")
-        print(f"  {'':18s}        |dd-dw|[m] "
+        print(f"  {'':18s}        to wall[m] "
               f"min/p25/med/p75/max = {qd['min']:6.3f}/{qd['p25']:6.3f}/"
               f"{qd['median']:6.3f}/{qd['p75']:6.3f}/{qd['max']:6.3f}")
     n_pass_theta = sum(1 for d in hinged
                        if math.radians(d["theta_deg"]) < cfg["door_theta_thresh"])
-    n_pass_dist = sum(1 for d in hinged if d["dist_diff"] < cfg["door_dist_thresh"])
+    n_pass_dist = sum(1 for d in hinged if d["wall_dist"] < cfg["door_dist_thresh"])
     print(f"  of {len(hinged)} hinged parts: {n_pass_theta} pass the angle test, "
           f"{n_pass_dist} pass the distance test")
 
@@ -955,7 +944,7 @@ def print_report(res: dict, cfg: dict, args):
         print()
         print("--- per door part " + "-" * 59)
         print(f"{'scan':18s} {'part':>4s} {'label':14s} {'family':13s} "
-              f"{'gt':>6s} {'pred':>7s} {'theta':>7s} {'|dd-dw|':>8s} "
+              f"{'gt':>6s} {'pred':>7s} {'theta':>7s} {'to wall':>8s} "
               f"{'wall':>8s} {'anchor':>13s}")
         for d in all_doors:
             if "pred" not in d:
@@ -963,7 +952,7 @@ def print_report(res: dict, cfg: dict, args):
             print(f"{d['scan']:18s} {d['partId']:4d} {d['part_label']:14s} "
                   f"{d['family']:13s} "
                   f"{('closed' if d['gt_closed'] else 'open'):>6s} "
-                  f"{d['pred']:>7s} {d['theta_deg']:7.2f} {d['dist_diff']:8.3f} "
+                  f"{d['pred']:>7s} {d['theta_deg']:7.2f} {d['wall_dist']:8.3f} "
                   f"{d['wall']['label']:>8s} {d['wall_anchor']:>13s}")
     return reports
 

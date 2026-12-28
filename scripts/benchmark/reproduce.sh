@@ -63,8 +63,9 @@ method_flags() {
   local occupied=
   if [ "${SET:-}" = stone ]; then
     case $1 in
-      no_kernel | s_bki) occupied=1 ;; s_bki_tuned) occupied=1 ;; ebs | ebs_all) occupied=40 ;; ebs_tuned) occupied=1 ;;
-      no_dilution) occupied=5 ;; fixed_reach) occupied=20 ;;
+      no_kernel) occupied=1 ;; s_bki) occupied=1 ;; s_bki_tuned) occupied=1 ;;
+      ebs | ebs_all) occupied=40 ;; ebs_tuned) occupied=1 ;;
+      no_dilution) occupied=5 ;; fixed_reach) occupied=1 ;;
     esac
     occupied=${occupied:+map.occupied_weight=$occupied}
   fi

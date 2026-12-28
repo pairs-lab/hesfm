@@ -502,9 +502,9 @@ struct Plane {
  * @brief Estimated traversal state of a detected door instance.
  */
 enum class DoorState : uint8_t {
-    OPEN    = 0,  ///< Significant angular/distance deviation from supporting wall
-    CLOSED  = 1,  ///< Approximately coplanar with the supporting wall
-    UNKNOWN = 2   ///< Vacuity too high to decide
+    OPEN    = 0,  ///< The leaf is turned against its wall or away from it
+    CLOSED  = 1,  ///< The leaf is parallel to its wall and close to it
+    UNKNOWN = 2   ///< No plane of leaf or wall, or too much vacuity to decide
 };
 
 inline const char* doorStateName(DoorState s) {

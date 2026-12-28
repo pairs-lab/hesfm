@@ -143,7 +143,7 @@ DoorwayReasoner::DoorwayReasoner() : config_() {}
 
 DoorwayReasoner::DoorwayReasoner(const FunctionalConfig& config) : config_(config) {}
 
-bool DoorwayReasoner::fitPlane(const std::vector<Vector3d>& points, Plane& plane) {
+bool DoorwayReasoner::fitPlane(const std::vector<Vector3d>& points, Plane& plane, Vector3d* center) {
     const size_t n = points.size();
     if (n < 3) {
         return false;  // fewer than three points determine no plane
@@ -197,31 +197,22 @@ bool DoorwayReasoner::fitPlane(const std::vector<Vector3d>& points, Plane& plane
 
     plane.normal = normal;
     plane.d = -normal.dot(centroid);
+    if (center) *center = centroid;
     return true;
 }
 
-DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Plane& wall,
-                                             double vacuity) const {
+DoorState DoorwayReasoner::estimateDoorState(const Plane& door, const Vector3d& center,
+                                             const Plane& wall, double vacuity) const {
     // Vacuity guard takes precedence ("unknown" branch).
     if (vacuity > config_.door_vacuity_thresh) {
         return DoorState::UNKNOWN;
     }
 
-    Vector3d n_d = door.normal.normalized();
-    Vector3d n_w = wall.normal.normalized();
-    double dot = n_d.dot(n_w);
-
-    // Angular deviation θ_d = arccos(|n_d·n_w|) ∈ [0, π/2].
-    double theta_d = std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
-
-    // Offset difference with consistent normal orientation: (n,d) and (−n,−d)
-    // describe the same plane, so flip the door offset when normals oppose.
-    double d_d = (dot < 0.0) ? -door.d : door.d;
-    double dist_diff = std::abs(d_d - wall.d);
-
-    bool coplanar = (theta_d < config_.door_theta_thresh) &&
-                    (dist_diff < config_.door_dist_thresh);
-    return coplanar ? DoorState::CLOSED : DoorState::OPEN;
+    // The angle arccos(|n_d·n_w|) in [0, π/2]. Both signs of a normal describe the same plane.
+    const double dot = door.normal.normalized().dot(wall.normal.normalized());
+    const double angle = std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
+    const double distance = std::abs(wall.signedDistance(center)) / wall.normal.norm();
+    return angle < config_.door_theta_thresh && distance < config_.door_dist_thresh ? DoorState::CLOSED : DoorState::OPEN;
 }
 
 bool DoorwayReasoner::detectWallTraversal(const Plane& wall,

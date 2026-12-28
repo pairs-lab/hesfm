@@ -611,18 +611,11 @@ struct FunctionalConfig {
     double w_door_geo  = 0.3;   ///< w_geo on geometric opening
 
     /// Doorway-state thresholds.
-    double door_theta_thresh = 0.0873;  ///< τ_θ coplanarity angle (≈5°, radians)
-    /// τ_d coplanarity distance (meters).  A closed leaf is NOT flush with its
-    /// wall: it hangs inside the reveal, so its fitted plane sits a median
-    /// 0.137 m (p75 0.157, max 0.219) from the wall plane on the 18 closed
-    /// MultiScan leaves, and the reconstructed leaf is itself 0.063 m thick.
-    /// The former default of 0.05 m was therefore below the physical scale of
-    /// the quantity it bounds and only 4 of 27 leaves could pass it, which left
-    /// the door-state test at chance.  Raised above the measured maximum.  Note the
-    /// distance term buys nothing even so: τ_d = ∞ scores the same as the best
-    /// finite cell, so this is a loose sanity bound, not a discriminator.
-    /// Measured by scripts/benchmark/multiscan_door_eval.py.
-    double door_dist_thresh  = 0.25;
+    double door_theta_thresh = 0.0873;  ///< τ_θ angle between leaf and wall (≈5°, radians)
+    /// τ_d distance of the center of the leaf to the plane of the wall (meters). A closed
+    /// leaf is not flush with its wall, it hangs inside the reveal, up to 0.25 m deep on the
+    /// 18 closed MultiScan leaves (scripts/benchmark/multiscan_door_eval.py).
+    double door_dist_thresh  = 0.30;
     double door_vacuity_thresh = 0.7;   ///< U_door above which state is "unknown"
     double door_proximity    = 0.5;     ///< τ_prox door↔crossing match (meters)
 
@@ -632,13 +625,10 @@ struct FunctionalConfig {
     double door_height_min = 1.8;
     double door_height_max = 2.5;
 
-    /// Derive n_z and the door state
-    /// from the live map's own geometry: SemanticMap::update() fits a local
-    /// plane by PCA over the measured neighbours of every support-class or
-    /// door-class cell it touches. Only ever active when environment ==
-    /// INDOOR; with it false the map keeps the legacy behaviour (n_z = 1, door
-    /// state unknown), so the horizontality test and the closed-door cost term
-    /// never fire.
+    /// Derive n_z and the door state from the geometry of the live map. A support surface takes the normal of
+    /// its Gaussian or of a plane through its measured neighbours. A door cell compares the plane of the door
+    /// cells around it with the plane of the wall cells, that is, of the other obstacle classes. Only ever active
+    /// when environment == INDOOR; with it false n_z = 1 and the door state is unknown, so neither test fires.
     bool enable_doorway_reasoning = true;
 
     /// Radius of that local plane fit, in meters.

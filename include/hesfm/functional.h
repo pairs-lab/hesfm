@@ -162,22 +162,25 @@ public:
      * the support-surface test, and estimateDoorState() already handles two planes
      * whose normals point in opposite directions.
      *
+     * @param center  Receives the centroid of the points, if given.
      * @return false — leaving @p plane untouched — for fewer than three points
      *         or for a degenerate set (coincident or collinear to numerical
      *         precision), where no plane is determined. Callers must fall back
      *         rather than trust an arbitrary normal.
      */
-    static bool fitPlane(const std::vector<Vector3d>& points, Plane& plane);
+    static bool fitPlane(const std::vector<Vector3d>& points, Plane& plane, Vector3d* center = nullptr);
 
     /**
      * @brief Estimate the traversal state of a detected door.
      *
-     * A closed door is approximately coplanar with its supporting wall (small
-     * normal angle θ_d and small offset |d_d−d_w|); otherwise it is open. If
-     * the local vacuity exceeds U_door the state is reported as UNKNOWN.
+     * A closed leaf is parallel to its wall and close to it: the angle between the
+     * normals and the distance of the center of the leaf to the plane of the wall are
+     * small. The distance is measured at the leaf, because the offsets d of two planes
+     * that are not exactly parallel differ more the farther the door is from the origin.
+     * If the vacuity exceeds U_door the state is reported as UNKNOWN.
      */
-    DoorState estimateDoorState(const Plane& door, const Plane& wall,
-                                double vacuity) const;
+    DoorState estimateDoorState(const Plane& door, const Vector3d& center,
+                                const Plane& wall, double vacuity) const;
 
     /**
      * @brief Detect a wall-plane traversal between two camera centres.

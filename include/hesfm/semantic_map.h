@@ -533,14 +533,14 @@ private:
      *        functional.plane_fit_radius, as world positions.
      *
      * Pure hash lookups over the neighbourhood sphere — never a scan over the
-     * cells. @p patch receives the cells the local plane is fitted to and
-     * @p wall, when @p need_wall, the obstacle-class cells that form the
-     * supporting wall; with need_wall the two sets are disjoint, so a wall
-     * beside an open door cannot drag the door's own normal towards it.
+     * cells. @p patch receives the cells the local plane is fitted to. For a
+     * @p door these are only the cells with the label of a door, and @p wall
+     * receives the cells of all other obstacle classes, so neither the wall nor
+     * the floor can turn the plane of the leaf.
      *
      * Caller must hold the write lock and have called preparePlaneOffsets().
      */
-    void gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
+    void gatherPlaneNeighbours(const MapCell& cell, bool door,
                                std::vector<Vector3d>& patch,
                                std::vector<Vector3d>& wall) const;
 

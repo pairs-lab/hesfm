@@ -398,7 +398,7 @@ void SemanticMap::preparePlaneOffsets() {
     }
 }
 
-void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
+void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool door,
                                         std::vector<Vector3d>& patch,
                                         std::vector<Vector3d>& wall) const {
     patch.clear();
@@ -406,7 +406,7 @@ void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
     if (plane_offsets_.empty()) return;
 
     patch.reserve(plane_offsets_.size());
-    if (need_wall) wall.reserve(plane_offsets_.size());
+    if (door) wall.reserve(plane_offsets_.size());
 
     for (const auto& off : plane_offsets_) {
         const int nx = cell.ix + off[0];
@@ -420,11 +420,12 @@ void SemanticMap::gatherPlaneNeighbours(const MapCell& cell, bool need_wall,
         // A collided cell lies somewhere else entirely and would corrupt the fit.
         if (nb.ix != nx || nb.iy != ny || nb.iz != nz) continue;
         if (!nb.measured) continue;  // the kernel fills a thick layer around a surface
-        if (need_wall &&
-            functional_cfg_.obstacle_classes.count(nb.state.getPredictedClass()) > 0) {
-            wall.push_back(nb.position);
-        } else {
+        // The leaf is what carries the label of a door, also where a door counts as an obstacle.
+        const int label = nb.state.getPredictedClass();
+        if (!door || functional_cfg_.door_classes.count(label) > 0) {
             patch.push_back(nb.position);
+        } else if (functional_cfg_.obstacle_classes.count(label) > 0) {
+            wall.push_back(nb.position);
         }
     }
 }
@@ -860,18 +861,19 @@ void SemanticMap::settleCost(MapCell& cell, bool doorway_active) {
             const bool is_support =
                 functional_cfg_.support_classes.count(pred_class) > 0;
             const bool has_normal = keepsShapes() && cell.place >= 0 && hasNormal(cell.place / config_.num_classes);
-            if (has_normal && is_support) n_z = cell.surface_normal.z();
+            if (has_normal) n_z = cell.surface_normal.z();
 
             if ((is_door && cell.measured) || (is_support && !has_normal)) {
                 // A plane needs three points however low the config goes.
                 const int min_cells =
                     std::max(3, functional_cfg_.plane_fit_min_cells);
                 std::vector<Vector3d> patch, wall_pts;
-                gatherPlaneNeighbours(cell, /*need_wall=*/is_door, patch, wall_pts);
+                gatherPlaneNeighbours(cell, is_door, patch, wall_pts);
 
                 Plane local;
+                Vector3d center;
                 if (static_cast<int>(patch.size()) >= min_cells &&
-                    DoorwayReasoner::fitPlane(patch, local)) {
+                    DoorwayReasoner::fitPlane(patch, local, &center)) {
                     cell.surface_normal = local.normal;
                     cell.surface_normal_valid = true;
                     // Oriented into +z by fitPlane, so this is the |n_z| the
@@ -884,7 +886,7 @@ void SemanticMap::settleCost(MapCell& cell, bool doorway_active) {
                             // the door-state test. Above U_door this returns UNKNOWN,
                             // which is NOT closed and adds no cost.
                             cell.door_state = doorway_reasoner_.estimateDoorState(
-                                local, wall_plane, cell.vacuity);
+                                local, center, wall_plane, cell.vacuity);
                             door_closed = (cell.door_state == DoorState::CLOSED);
                         }
                     }

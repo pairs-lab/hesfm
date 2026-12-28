@@ -123,25 +123,39 @@ TEST(FunctionalLayer, ConfidenceIsOneMinusUMinusDelta) {
 
 TEST(DoorwayReasoner, DoorStateClassification) {
     DoorwayReasoner dr;
-    Plane wall{Vector3d(1, 0, 0), 1.0};
-    Plane coplanar{Vector3d(1, 0, 0), 1.0};
-    Plane angled{Vector3d(0.7, 0.7, 0).normalized(), 1.0};
-    Plane offset{Vector3d(1, 0, 0), 1.4};
+    const Plane wall{Vector3d(1, 0, 0), 1.0};  // x = -1
+    const auto state = [&](const Vector3d& normal, const Vector3d& center, double u = 0.1) {
+        const Vector3d n = normal.normalized();
+        return dr.estimateDoorState(Plane{n, -n.dot(center)}, center, wall, u);
+    };
+    EXPECT_EQ(state({1, 0, 0}, {-1.0, 2, 1}), DoorState::CLOSED);
+    EXPECT_EQ(state({1, 1, 0}, {-1.0, 2, 1}), DoorState::OPEN);
+    EXPECT_EQ(state({1, 0, 0}, {-1.4, 2, 1}), DoorState::OPEN);
+    EXPECT_EQ(state({1, 0, 0}, {-1.0, 2, 1}, 0.9), DoorState::UNKNOWN);
+    EXPECT_EQ(state({-1, 0, 0}, {-1.0, 2, 1}), DoorState::CLOSED);   // the same plane
+    // A closed leaf hangs inside the wall and not flush with it, up to 0.25 m deep in MultiScan.
+    for (double x : {-0.75, -1.25}) EXPECT_EQ(state({1, 0, 0}, {x, 2, 1}), DoorState::CLOSED);
+}
 
-    EXPECT_EQ(dr.estimateDoorState(coplanar, wall, 0.1), DoorState::CLOSED);
-    EXPECT_EQ(dr.estimateDoorState(angled,   wall, 0.1), DoorState::OPEN);
-    EXPECT_EQ(dr.estimateDoorState(offset,   wall, 0.1), DoorState::OPEN);
-    EXPECT_EQ(dr.estimateDoorState(coplanar, wall, 0.9), DoorState::UNKNOWN);
-    // A flipped normal still describes the same (closed) plane.
-    Plane flipped{Vector3d(-1, 0, 0), -1.0};
-    EXPECT_EQ(dr.estimateDoorState(flipped, wall, 0.1), DoorState::CLOSED);
+TEST(DoorwayReasoner, TheStateOfADoorDoesNotDependOnTheOrigin) {
+    // A leaf in the reveal of its wall, 0.14 m deep and turned by 1.3 degrees as in MultiScan. The offsets of the
+    // two planes differ by 0.59 m where the door is 20 m from the origin.
+    DoorwayReasoner dr;
+    const double turn = 1.3 * M_PI / 180.0;
+    const Vector3d n(std::cos(turn), std::sin(turn), 0.0);
+    for (double y : {0.0, 10.0, 20.0, -20.0}) {
+        const Vector3d center(0.14, y, 1.0);
+        const Plane wall{Vector3d(1, 0, 0), 0.0}, leaf{n, -n.dot(center)};
+        EXPECT_EQ(dr.estimateDoorState(leaf, center, wall, 0.1), DoorState::CLOSED) << y;
+    }
+}
 
-    // tau_d must exceed the wall reveal: a closed leaf hangs inside the wall
-    // rather than flush with it, so a 0.15 m offset is still CLOSED.  This
-    // case fails under the former tau_d = 0.05 m, which no real closed door
-    // could satisfy (see config.h and scripts/benchmark/multiscan_door_eval.py).
-    Plane recessed{Vector3d(1, 0, 0), 1.15};
-    EXPECT_EQ(dr.estimateDoorState(recessed, wall, 0.1), DoorState::CLOSED);
+TEST(DoorwayReasoner, APlaneKnowsTheCenterOfItsPoints) {
+    Plane plane;
+    Vector3d center;
+    ASSERT_TRUE(DoorwayReasoner::fitPlane({{1, 0, 2}, {3, 0, 2}, {1, 4, 2}, {3, 4, 2}}, plane, &center));
+    EXPECT_LT((center - Vector3d(2, 2, 2)).norm(), 1e-12);
+    EXPECT_NEAR(plane.signedDistance(center), 0.0, 1e-12);
 }
 
 TEST(DoorwayReasoner, WallTraversalCrossingPoint) {

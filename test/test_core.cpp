@@ -1306,6 +1306,19 @@ TEST(SemanticMap, ASupportSurfaceIsLevel) {
         }
         EXPECT_GT(filled, 20u) << rate;
 
+        // The front stays no support where the map calls it a wall (0) and doubts that it is a table.
+        std::vector<SemanticPoint> doubtful = table;
+        for (size_t i = 1; i < doubtful.size(); i += 2) doubtful[i] = pointWithEvidence(doubtful[i].position, {30, 0, 27});
+        SemanticMap mixed(cfg);
+        mixed.setFunctionalConfig(fc);
+        mixed.integratePoints(doubtful, Vector3d(-3, 0, 1));
+        const auto panel = mixed.getCell(Vector3d(-1.1, 0.1, -0.9));
+        ASSERT_TRUE(panel) << rate;
+        ASSERT_EQ(panel->state.getPredictedClass(), 0) << rate;
+        if (cfg.base_rate == "shape") {
+            EXPECT_EQ(panel->functional.support, 0.0);  // only this map knows the normal of every cell
+        }
+
         // One scan line over the table does not say how the surface is inclined, so it stays a support.
         for (int i = -20; i <= 20; ++i) line.push_back(pointWithEvidence(Vector3d(0.045 * i, 0.02 * i, 0.1), {0, 0, 60}));
         SemanticMap scan(cfg);
@@ -1359,6 +1372,46 @@ TEST(SemanticMap, ADoorThatBecomesAWallIsNoLongerClosed) {
     EXPECT_EQ(map.getCell(at)->door_state, DoorState::UNKNOWN);
     EXPECT_LT(map.getRisk(*map.getCell(at)), 0.5);
     EXPECT_LT(map.getCell(at)->nav_cost, 50);
+}
+
+TEST(SemanticMap, AClosedDoorIsFoundWhereADoorIsAnObstacle) {
+    // A closed door (2) hangs 0.14 m deep in a wall (0) above a floor (1), 20 m from the origin of the map. The class
+    // door counts as an obstacle here, as in the maps of ScanNet, so its own cells must not become the wall.
+    FunctionalConfig fc;
+    fc.environment = Environment::INDOOR;
+    fc.traversable_classes = {1};
+    fc.obstacle_classes = {0, 2};
+    fc.support_classes = {};
+    fc.door_classes = {2};
+    MapConfig cfg = hesfmConfig();
+    cfg.resolution = 0.05;
+    cfg.origin_y = 0.0;
+    cfg.size_y = 40.0;
+    SemanticMap map(cfg);
+    map.setFunctionalConfig(fc);
+    std::vector<SemanticPoint> points;
+    for (int j = -30; j <= 30; ++j) {
+        for (int k = 0; k <= 50; ++k) {
+            const double y = 0.04 * j, z = 0.04 * k;
+            const bool door = std::abs(y) < 0.45;
+            points.push_back(pointWithEvidence(Vector3d(door ? 0.14 : 0.0, 20.0 + y, z),
+                                               door ? std::vector<double>{0, 0, 60} : std::vector<double>{60, 0, 0}));
+        }
+        for (int i = 0; i <= 20; ++i) points.push_back(pointWithEvidence(Vector3d(0.2 + 0.04 * i, 20.0 + 0.04 * j, 0.0), {0, 60, 0}));
+    }
+    for (int i = 0; i < 2; ++i) map.integratePoints(points, Vector3d(3, 20, 1));
+    size_t near_wall = 0, closed = 0, open = 0;
+    for (const MapCell& c : map.getOccupiedCells()) {
+        // At the foot of the leaf, the first row of floor cells turns the plane.
+        if (!c.measured || c.state.getPredictedClass() != 2 || c.position.z() < 0.3) continue;
+        open += c.door_state == DoorState::OPEN;
+        if (std::abs(c.position.y() - 20.0) < 0.3 || c.position.z() > 1.8) continue;
+        ++near_wall;
+        closed += c.door_state == DoorState::CLOSED && map.getRisk(c) == 1.0;
+    }
+    EXPECT_GT(near_wall, 50u);
+    EXPECT_EQ(closed, near_wall);
+    EXPECT_EQ(open, 0u);
 }
 
 TEST(SemanticMap, ALoneReturnHasNoShape) {

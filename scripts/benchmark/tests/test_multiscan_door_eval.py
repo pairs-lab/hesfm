@@ -31,14 +31,18 @@ SCANS = os.environ.get(
     "MULTISCAN_SCANS", os.path.expanduser("~/hesfm_dataset/MultiScan/scans"))
 
 
-def _state(door, wall, vacuity):
-    return md.estimate_door_state(door, wall, vacuity, CFG)[0]
+def _state(normal, center, vacuity=0.1):
+    """State of a leaf in front of the wall x = -1."""
+    n, c = np.asarray(normal, float), np.asarray(center, float)
+    n = n / np.linalg.norm(n)
+    wall = (np.array([1.0, 0.0, 0.0]), 1.0)
+    return md.estimate_door_state((n, -n @ c), c, wall, vacuity, CFG)[0]
 
 
 def test_config_matches_shipped_header():
     """The thresholds must come from config.h, not from the fallbacks."""
     assert CFG["door_theta_thresh"] == 0.0873, CFG
-    assert CFG["door_dist_thresh"] == 0.25, CFG
+    assert CFG["door_dist_thresh"] == 0.30, CFG
     assert CFG["door_vacuity_thresh"] == 0.7, CFG
     assert (CFG["door_width_min"], CFG["door_width_max"]) == (0.7, 1.2), CFG
     assert (CFG["door_height_min"], CFG["door_height_max"]) == (1.8, 2.5), CFG
@@ -46,16 +50,20 @@ def test_config_matches_shipped_header():
 
 def test_door_state_matches_cpp_unit_test():
     """test/test_functional.cpp :: DoorwayReasoner.DoorStateClassification."""
-    wall = (np.array([1.0, 0.0, 0.0]), 1.0)
-    coplanar = (np.array([1.0, 0.0, 0.0]), 1.0)
-    angled = (np.array([0.7, 0.7, 0.0]) / np.linalg.norm([0.7, 0.7, 0.0]), 1.0)
-    offset = (np.array([1.0, 0.0, 0.0]), 1.4)
-    flipped = (np.array([-1.0, 0.0, 0.0]), -1.0)
-    assert _state(coplanar, wall, 0.1) == "closed"
-    assert _state(angled, wall, 0.1) == "open"
-    assert _state(offset, wall, 0.1) == "open"
-    assert _state(coplanar, wall, 0.9) == "unknown"
-    assert _state(flipped, wall, 0.1) == "closed"
+    assert _state([1, 0, 0], [-1.0, 2, 1]) == "closed"
+    assert _state([1, 1, 0], [-1.0, 2, 1]) == "open"
+    assert _state([1, 0, 0], [-1.4, 2, 1]) == "open"
+    assert _state([1, 0, 0], [-1.0, 2, 1], 0.9) == "unknown"
+    assert _state([-1, 0, 0], [-1.0, 2, 1]) == "closed"
+    for x in (-0.75, -1.25):
+        assert _state([1, 0, 0], [x, 2, 1]) == "closed"
+
+
+def test_door_state_does_not_depend_on_the_origin():
+    """test/test_functional.cpp :: DoorwayReasoner.TheStateOfADoorDoesNotDependOnTheOrigin."""
+    turn = math.radians(1.3)
+    for y in (0.0, 10.0, 20.0, -20.0):
+        assert _state([math.cos(turn), math.sin(turn), 0], [-0.86, y, 1]) == "closed", y
 
 
 def test_geometric_opening_matches_cpp_unit_test():
@@ -124,11 +132,11 @@ def test_door_family_separates_sliding_and_bifold():
 
 
 def test_balanced_accuracy_definition():
-    rows = [dict(gt_closed=False, theta_deg=40.0, dist_diff=1.0),   # open, right
-            dict(gt_closed=False, theta_deg=0.1, dist_diff=0.01),   # open, wrong
-            dict(gt_closed=True, theta_deg=0.1, dist_diff=0.01),    # closed, right
-            dict(gt_closed=True, theta_deg=0.1, dist_diff=0.01),
-            dict(gt_closed=True, theta_deg=0.1, dist_diff=0.01)]
+    rows = [dict(gt_closed=False, theta_deg=40.0, wall_dist=1.0),   # open, right
+            dict(gt_closed=False, theta_deg=0.1, wall_dist=0.01),   # open, wrong
+            dict(gt_closed=True, theta_deg=0.1, wall_dist=0.01),    # closed, right
+            dict(gt_closed=True, theta_deg=0.1, wall_dist=0.01),
+            dict(gt_closed=True, theta_deg=0.1, wall_dist=0.01)]
     bal, acc_open, acc_closed = md.balanced_from(rows, math.radians(5.0), 0.05)
     assert acc_open == 0.5 and acc_closed == 1.0
     assert abs(bal - 0.75) < 1e-12
@@ -136,7 +144,7 @@ def test_balanced_accuracy_definition():
     # reporting the balanced number instead
     rep = md.class_report(
         [dict(gt_closed=r["gt_closed"], pred=("closed" if (
-            math.radians(r["theta_deg"]) < 0.0873 and r["dist_diff"] < 0.05)
+            math.radians(r["theta_deg"]) < 0.0873 and r["wall_dist"] < 0.05)
             else "open"), correct=True) for r in rows], "t")
     assert rep["n"] == 5 and abs(rep["raw_acc"] - 0.8) < 1e-12
     assert abs(rep["balanced_acc"] - 0.75) < 1e-12
