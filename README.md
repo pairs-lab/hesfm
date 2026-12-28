@@ -7,13 +7,13 @@
 *RELLIS-3D, sequence 00001. The map grows while the vehicle drives. Right, from top to bottom, the camera, the vacuity
 and the risk of the same map.*
 
-HESFM builds a 3D semantic map that claims only what its sensor and its network support. One opinion
+HESFM builds a 3D semantic map that claims only what its sensor, its network and its experience support. One opinion
 travels from the pixel to the plan: a belief in every class and a vacuity, the share that the evidence
 leaves open.
 
 | Part | What it does | Code |
 |---|---|---|
-| **Range-following kernel** | A measurement reaches as far as the sensor leaves gaps at its range, and its weight shrinks so that every measurement adds the same evidence. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
+| **Range-following kernel** | A measurement reaches as far as the sensor leaves gaps at its range, and its weight shrinks so that every measurement counts the same. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Opinion map** | A cell keeps the mean of the opinions that reach it. The label is that of counting. The doubt falls with the number of independent views, and it splits into its sources: missing evidence, and conflict inside a point, between points and between views. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Shape prior** | What a cell does not know falls back on the share of each class among the cells of the map with the same surface shape. No label from outside is needed. | [semantic_map.cpp](src/hesfm_core/semantic_map.cpp) |
 | **Functional readout** | Traversability, obstacle risk and navigation cost are beliefs in sets of classes, without a cost table. | [functional.cpp](src/hesfm_core/functional.cpp) |
@@ -26,8 +26,8 @@ The package is written in C++ for ROS Noetic and runs with LiDARs and RGB-D came
 ## Results
 
 All rows of the second block get the same network output, so they compare the mappers alone. S-BKI and
-EBS are rebuilt after their released code, and the tuned S-BKI uses the constant radius that scored best on
-two folds of RELLIS-3D.
+EBS are rebuilt after their released code. Their tuned versions use the constant radius that scored best on
+development data of each dataset, while HESFM keeps one setting everywhere.
 
 **RELLIS-3D**, average over the five folds, IoU per class in percent.
 
@@ -41,32 +41,48 @@ two folds of RELLIS-3D.
 | EBS | <ins>39.8</ins> | 8.2 | 55.0 | 15.6 | 74.4 | <ins>77.6</ins> | <ins>45.1</ins> | <ins>80.9</ins> | <ins>13.2</ins> |
 | E²-BKI | **44.8** | <ins>10.7</ins> | **57.9** | 16.1 | **75.3** | **79.2** | **47.3** | **83.5** | **13.0** |
 | *Identical input* | | | | | | | | | |
-| No kernel | 43.7 | 17.3 | 29.5 | 25.1 | 73.9 | 72.5 | 43.7 | 77.8 | <ins>8.5</ins> |
+| No kernel | 43.7 | 17.3 | 29.5 | 25.1 | 73.9 | 72.5 | 43.7 | 77.8 | 8.5 |
 | S-BKI | 44.1 | 21.8 | 43.8 | **25.9** | 79.5 | 83.4 | 49.7 | 88.0 | 11.5 |
-| S-BKI, tuned | <ins>44.7</ins> | 26.5 | **47.4** | 24.7 | <ins>80.0</ins> | <ins>84.4</ins> | <ins>51.3</ins> | <ins>89.0</ins> | 10.9 |
-| EBS | 43.3 | **31.5** | <ins>47.1</ins> | 20.5 | 79.7 | 84.3 | 51.1 | <ins>89.0</ins> | <ins>8.5</ins> |
-| **HESFM (ours)** | **45.8** | <ins>29.7</ins> | 46.4 | <ins>25.5</ins> | **80.2** | **85.0** | **52.1** | **89.3** | **8.4** |
+| S-BKI, tuned | <ins>44.7</ins> | 26.5 | <ins>47.4</ins> | 24.7 | <ins>80.0</ins> | 84.4 | 51.3 | <ins>89.0</ins> | 10.9 |
+| EBS | 43.3 | **31.5** | 47.1 | 20.5 | 79.7 | 84.3 | 51.1 | <ins>89.0</ins> | 8.5 |
+| EBS, tuned | 44.1 | <ins>30.2</ins> | **47.6** | 23.3 | 79.9 | <ins>84.5</ins> | <ins>51.6</ins> | <ins>89.0</ins> | <ins>8.4</ins> |
+| **HESFM (ours)** | **45.8** | 29.7 | 46.4 | <ins>25.5</ins> | **80.2** | **85.0** | **52.1** | **89.3** | **8.1** |
 
 **RELLIS-3D with the corrected files.** In December 2026 the authors of the dataset published a new calibration and new
-poses. Every map gains about 7 to 8 points, and the order stays the same.
+poses. The mIoU of every map rises by about 7 to 8 points.
 
 | Method | mIoU ↑ | Acc ↑ | Brier ↓ | wrong labels, AUROC ↑ | hazards, FPR95 ↓ | 3D annotation, mIoU ↑ | 3D annotation, Acc ↑ |
 |---|---|---|---|---|---|---|---|
 | No kernel | 50.6 | 82.2 | 7.4 | <ins>86.3</ins> | 13.8 | 39.8 | 78.2 |
-| S-BKI | 57.1 | 90.3 | 9.4 | 79.0 | 9.4 | 44.5 | <ins>85.8</ins> |
-| S-BKI, tuned | <ins>59.1</ins> | <ins>91.0</ins> | 8.9 | 82.8 | <ins>8.8</ins> | 46.9 | **86.7** |
-| EBS | 58.8 | <ins>91.0</ins> | **6.9** | 85.9 | 9.0 | <ins>47.4</ins> | **86.7** |
-| **HESFM (ours)** | **60.3** | **91.3** | <ins>7.1</ins> | **86.9** | **8.2** | **47.6** | **86.7** |
+| S-BKI | 57.1 | 90.3 | 9.4 | 79.0 | 9.4 | 44.5 | 85.8 |
+| S-BKI, tuned | 59.1 | <ins>91.0</ins> | 8.9 | 82.8 | <ins>8.8</ins> | 46.9 | **86.7** |
+| EBS | 58.8 | <ins>91.0</ins> | 6.9 | 85.9 | 9.0 | <ins>47.4</ins> | **86.7** |
+| EBS, tuned | <ins>59.4</ins> | <ins>91.0</ins> | <ins>6.8</ins> | 85.9 | 9.0 | 47.3 | <ins>86.6</ins> |
+| **HESFM (ours)** | **60.3** | **91.3** | **6.5** | **88.0** | **7.8** | **47.6** | **86.7** |
 
-**Other datasets**, identical input and the setting of RELLIS-3D.
+**Other datasets**, identical input. HESFM keeps the setting that it has on RELLIS-3D.
 
 | Method | KITTI-360 mIoU | KITTI-360 Acc | ScanNet mIoU | ScanNet Acc | STONE mIoU | STONE IoU<sub>occ</sub> |
 |---|---|---|---|---|---|---|
-| No kernel | 47.0 | 68.1 | 39.4 | 63.6 | <ins>36.3</ins> | <ins>63.6</ins> |
-| S-BKI | 54.2 | 83.1 | 39.5 | 67.9 | 32.9 | 52.6 |
-| S-BKI, tuned | <ins>56.4</ins> | 85.3 | 41.1 | 69.9 | 31.1 | 50.6 |
-| EBS | <ins>56.4</ins> | <ins>85.6</ins> | **43.8** | **72.0** | 29.4 | 50.4 |
-| **HESFM (ours)** | **56.9** | **86.1** | <ins>42.4</ins> | <ins>70.2</ins> | **37.9** | **69.9** |
+| No kernel | 47.0 | 68.1 | 39.4 | 63.6 | 36.3 | 63.6 |
+| S-BKI | 54.2 | 83.1 | 39.5 | 67.9 | **38.1** | **70.3** |
+| S-BKI, tuned | <ins>56.7</ins> | <ins>85.7</ins> | 42.7 | <ins>72.0</ins> | **38.1** | **70.3** |
+| EBS | 56.4 | 85.6 | <ins>43.8</ins> | <ins>72.0</ins> | 29.8 | 53.6 |
+| EBS, tuned | 56.1 | 85.3 | <ins>43.8</ins> | **72.5** | <ins>38.0</ins> | 69.6 |
+| **HESFM (ours)** | **56.9** | **86.1** | **43.9** | **72.5** | 37.9 | <ins>69.9</ins> |
+
+**Uncertainty and hazards**, identical input. The expected calibration error (ECE) compares the confidence with the share of
+correct labels, the AUROC tells how well the confidence finds wrong labels, and AP and FPR95 how well the risk finds
+places where a robot cannot drive.
+
+| Method | KITTI-360 Brier ↓ | ECE ↓ | AUROC ↑ | AP ↑ | FPR95 ↓ | ScanNet Brier ↓ | ECE ↓ | AUROC ↑ | AP ↑ | FPR95 ↓ |
+|---|---|---|---|---|---|---|---|---|---|---|
+| No kernel | 10.7 | 11.1 | **86.2** | 61.5 | 24.1 | 19.1 | 20.3 | 82.3 | 88.9 | 17.6 |
+| S-BKI | 14.1 | 7.1 | 80.4 | 94.3 | 4.9 | 29.8 | 17.0 | 78.6 | 96.9 | 10.8 |
+| S-BKI, tuned | 13.3 | <ins>4.3</ins> | 82.4 | <ins>98.0</ins> | **3.9** | 27.9 | <ins>7.2</ins> | 81.3 | <ins>99.2</ins> | **5.1** |
+| EBS | 10.4 | 9.0 | 82.9 | 96.3 | 5.2 | 18.3 | 20.5 | 82.8 | 97.7 | 6.9 |
+| EBS, tuned | <ins>10.2</ins> | 8.6 | <ins>83.4</ins> | 97.1 | 4.7 | <ins>18.2</ins> | 21.7 | **83.1** | 99.1 | 6.0 |
+| **HESFM (ours)** | **9.4** | **3.7** | **86.2** | **98.4** | <ins>4.1</ins> | **16.2** | **2.2** | <ins>82.9</ins> | **99.3** | <ins>5.8</ins> |
 
 ## Installation
 
@@ -103,7 +119,7 @@ The scripts look for the datasets in `~/hesfm_dataset`.
 
 | Dataset | Used for | How to get it |
 |---|---|---|
-| RELLIS-3D | off-road mapping and training | images and labels with `scripts/datasets/download_datasets.sh`, LiDAR scans and poses from the [authors](https://github.com/unmannedlab/RELLIS-3D) |
+| RELLIS-3D | off-road mapping and training | images and labels with `scripts/datasets/download_datasets.sh`, LiDAR scans and poses from the [authors](https://github.com/unmannedlab/RELLIS-3D). Unpack the corrected calibration and poses of December 2026 into `Rellis-3D/release_2026` |
 | KITTI-360 | urban mapping and training | registration, [cvlibs.net](https://www.cvlibs.net/datasets/kitti-360/) |
 | ScanNet v2 | indoor mapping | registration, [scan-net.org](http://www.scan-net.org/) |
 | STONE | off-road traversability | from its authors, then `scripts/datasets/stone_extract.py` |
@@ -112,14 +128,23 @@ The scripts look for the datasets in `~/hesfm_dataset`.
 ## Reproduce the results
 
 One command runs the network once per sequence, builds the map of every method and prints the table.
-Finished maps are kept, so an interrupted run continues where it stopped.
+Finished maps are kept, so an interrupted run continues where it stopped. A map is built again when its settings change.
 
 ```bash
 scripts/benchmark/reproduce.sh rellis                          # main table: no_kernel s_bki s_bki_tuned ebs ebs_tuned hesfm
 scripts/benchmark/reproduce.sh kitti360                        # also: scannet, stone, rellis_3d (3D annotation)
-scripts/benchmark/reproduce.sh rellis_2026                     # calibration and poses that the authors published in 2026
+scripts/benchmark/reproduce.sh rellis_2026                     # corrected files of December 2026, also rellis_3d_2026 (3D annotation)
 scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution one_view class_rate uniform_rate counts log_odds   # ablation
 STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, every 50th frame
+```
+
+The path test plans on the risk of finished maps and checks the paths against the annotation.
+
+```bash
+mkdir -p maps/hesfm_00000                                      # one folder per <method>_<sequence>
+rosrun hesfm hesfm_benchmark --frames <network output of 00000> --config config/benchmark_rellis.yaml --accumulate \
+    --dump-map maps/hesfm_00000
+~/.venvs/edl-train/bin/python scripts/benchmark/path_eval.py rellis/00000 --methods hesfm --maps maps
 ```
 
 The settings of each dataset are in `config/benchmark_<dataset>.yaml`, and `method_flags` in the script
@@ -164,7 +189,7 @@ roslaunch hesfm hesfm_evidential.launch model:=none map_num_classes:=<classes> m
 | Topic | Type | Contents |
 |---|---|---|
 | `/hesfm/semantic_image`, `/hesfm/semantic_probs`, `/hesfm/semantic_uncertainty` | `sensor_msgs/Image` | label, class probabilities and vacuity of the network |
-| `lidar_semantic_cloud_node/calibration` | `geometry_msgs/TransformStamped` | camera to LiDAR calibration in use |
+| `lidar_semantic_cloud_node/calibration` | `geometry_msgs/TransformStamped` | calibration in use, takes LiDAR points into the camera frame |
 | `evidential_map` | `sensor_msgs/PointCloud2` | label, confidence, vacuity, conflict with its three sources, and navigation cost of every cell |
 | `semantic_map` | `sensor_msgs/PointCloud2` | labeled map |
 | `costmap` | `nav_msgs/OccupancyGrid` | largest risk over the height of the robot |
@@ -175,8 +200,8 @@ Parameters live in YAML files, and launch arguments only choose what starts.
 |---|---|---|
 | `map.resolution` | 0.05 m | cell size |
 | `map.reach_slope` | 0.04 | reach of a measurement per meter of range |
-| `map.reach_min`, `map.reach_max` | 0.3 m, 1 m | limits of the reach, the lower one is at least 1.5 cells unless the upper one is smaller |
-| `map.fusion` | `opinion` | mean of the opinions. `evidence` averages the evidence instead, which calibrates the probabilities but costs about one point of mIoU. `counts` and `log_odds` are the usual rules, `log_odds` needs `map.base_rate: uniform` |
+| `map.reach_min`, `map.reach_max` | 0.3 m, 1 m | limits of the reach, the lower one is never below 1.5 cells |
+| `map.fusion` | `opinion` | mean of the opinions. `evidence` averages the evidence instead and costs about one point of mIoU. `counts` and `log_odds` are the usual rules, `log_odds` needs `map.base_rate: uniform` |
 | `map.view_correlation` | 0.4 | n views of a cell count as n / (1 + 0.4 (n - 1)) independent ones |
 | `map.base_rate` | `shape` | what the vacuity falls back on. `shape` takes the share of a class among the cells with the same surface shape, `class` the share in the whole map, `uniform` one over the number of classes |
 | `map.occupied_weight` | 0 | cells with fewer effective points are not published |
