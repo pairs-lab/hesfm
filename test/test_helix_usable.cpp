@@ -2618,34 +2618,46 @@ TEST_F(CorridorFlight, FarPlacesAreThinnedAndNotForgotten) {
 
 TEST_F(CorridorFlight, TheMapGoesOnToGrowAsItDid) {
     // Before the first motion the best goal says how fast, then the surface of
-    // the last motions in their time.
-    HelixUsablePlanner planner = start(base);
-    HelixUsablePlannerStats st;
-    planner.rank(backend, map, poses.back(), z, {ahead}, views, &st, 200.0);
-    const double first = st.rate;
-    ahead.gain *= 2.0;
-    planner.rank(backend, map, poses.back(), z, {ahead}, views, &st, 200.0);
-    EXPECT_GT(first, 0.0);
-    EXPECT_NEAR(st.rate, 2.0 * first, 1e-9 * first);
-    double grown = 0.0, time = 0.0, path = 20.0;
-    int flown = 0;
-    for (const int frames : {3, 1, 2}) {
-        planner.noteFlown(ahead);
-        const int before = planner.surface().units();
-        for (int f = 0; f < frames; ++f) {
-            const HelixPlanarPose pose(22.0 + 0.1 * ++flown, 0.0, M_PI / 2.0);
-            HelixSurfelList surfels;
-            addWall(pose, Eigen::Vector2d(26.0 + flown, 0.8), Eigen::Vector2d(27.0 + flown, 0.8), surfels);
-            path += 0.1;
-            planner.addKeyframe(pose, z, path, surfels);
-            backend.addKeyframe(HelixPlanarPose(0.1, 0.0, 0.0), Eigen::Vector3d(2e-4, 2e-4, 1e-6).asDiagonal(), path, surfels, pose);
+    // the last motions of the explorer in their time. A look back does not count.
+    HelixMotionGoal look = ahead;
+    look.source = -1;
+    look.gain = 0.0;
+    for (const bool explore_rate : {true, false}) {
+        HelixUsablePlannerConfig config = base;
+        config.explore_rate = explore_rate;
+        HelixUsablePlanner planner = start(config);
+        HelixLocalizer back_end(rules);
+        fly(back_end);
+        HelixUsablePlannerStats st;
+        HelixMotionGoal goal = ahead;
+        planner.rank(back_end, map, poses.back(), z, {goal}, views, &st, 200.0);
+        const double first = st.rate;
+        goal.gain *= 2.0;
+        planner.rank(back_end, map, poses.back(), z, {goal}, views, &st, 200.0);
+        EXPECT_GT(first, 0.0);
+        EXPECT_NEAR(st.rate, 2.0 * first, 1e-9 * first);
+        double grown = 0.0, time = 0.0, path = 20.0;
+        int flown = 0;
+        for (const int frames : {3, 1, -2, 2}) {  // the third one is a look
+            planner.noteFlown(frames < 0 ? look : goal);
+            const int before = planner.surface().units();
+            for (int f = 0; f < std::abs(frames); ++f) {
+                const HelixPlanarPose pose(22.0 + 0.1 * ++flown, 0.0, M_PI / 2.0);
+                HelixSurfelList surfels;
+                addWall(pose, Eigen::Vector2d(26.0 + flown, 0.8), Eigen::Vector2d(27.0 + flown, 0.8), surfels);
+                path += 0.1;
+                planner.addKeyframe(pose, z, path, surfels);
+                back_end.addKeyframe(HelixPlanarPose(0.1, 0.0, 0.0), Eigen::Vector3d(2e-4, 2e-4, 1e-6).asDiagonal(), path, surfels, pose);
+            }
+            if (frames > 0 || !explore_rate) {
+                grown = 0.8 * grown + (planner.surface().units() - before);
+                time = 0.8 * time + std::abs(frames);
+            }
+            planner.rank(back_end, map, planner.surface().pose(planner.surface().size() - 1), z, {goal}, views, &st, 200.0);
+            EXPECT_GT(grown, 0.0);
+            EXPECT_NEAR(st.rate, grown / time, 1e-9 * st.rate);
+            EXPECT_EQ(planner.schedule().input().rate, st.rate);
         }
-        grown = 0.8 * grown + (planner.surface().units() - before);
-        time = 0.8 * time + frames;
-        planner.rank(backend, map, planner.surface().pose(planner.surface().size() - 1), z, {ahead}, views, &st, 200.0);
-        EXPECT_GT(grown, 0.0);
-        EXPECT_NEAR(st.rate, grown / time, 1e-9 * st.rate);
-        EXPECT_EQ(planner.schedule().input().rate, st.rate);
     }
 }
 

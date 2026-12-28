@@ -171,6 +171,8 @@ struct HelixUsablePlannerConfig {
     bool restore = true;             ///< later loops can restore what this motion gives
     bool steady_rate = true;         ///< surface to come as fast as the map grew during the last motions; false: at
                                      ///< the rate of the best goal of the moment
+    bool explore_rate = true;        ///< the motions of the explorer alone say how fast that is, because the price of a
+                                     ///< look back holds the surface that it shows; false: looks slow it down
     bool gaps = true;                ///< a look back shows gaps of the known map that no goal announces, as much per
                                      ///< second as the looks so far; false: only what the explorer counts
     bool own_loops = true;           ///< loops that the explorer closes on its way hold the surface between two
@@ -498,7 +500,7 @@ private:
     double kappa_surface_ = 0.0;
     double kappa_gain_ = 0.0;
     int new_surface_ = 0;          ///< since the last settle()
-    double grown_ = 0.0;           ///< new surface of the last motions, with forgetting [units]
+    double grown_ = 0.0;           ///< new surface of the last motions of the explorer, with forgetting [units]
     double grown_time_ = 0.0;      ///< and their time [s]
     double gaps_seen_ = 0.0;       ///< new surface of the last looks back that nobody counted, with forgetting [units]
     double gaps_time_ = 0.0;       ///< and their time [s]

@@ -642,6 +642,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "offer_rise") config.offer_rise = number != 0.0;
         else if (key == "offer_effect") config.offer_effect = number != 0.0;
         else if (key == "gaps") config.gaps = number != 0.0;
+        else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else if (key == "loop_weight") config.loop_weight = number;
@@ -1165,6 +1166,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"offer_rise\": " << (r.offer_rise ? "true" : "false")
           << ", \"offer_effect\": " << (r.offer_effect ? "true" : "false")
           << ", \"gaps\": " << (r.gaps ? "true" : "false")
+          << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"offer_stay\": " << fixed(r.offer_stay, 2)
           << ", \"restore\": " << (r.restore ? "true" : "false")
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")

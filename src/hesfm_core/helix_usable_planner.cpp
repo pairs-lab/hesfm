@@ -381,8 +381,11 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
     const std::size_t first = std::min(loops_seen_, loops.size());
     loops_seen_ = loops.size();
     if (flown_open_) {
-        grown_ = 0.8 * grown_ + new_surface_;
-        grown_time_ = 0.8 * grown_time_ + (surface_.size() - flown_from_) * config_.frame_period;
+        aside_ = flown_.source < 0;
+        if (!aside_ || !config_.explore_rate) {
+            grown_ = 0.8 * grown_ + new_surface_;
+            grown_time_ = 0.8 * grown_time_ + (surface_.size() - flown_from_) * config_.frame_period;
+        }
         // ---- surface per unit of gain ----
         // Explorer goals only: nobody counted the gain of a revisit.
         if (flown_.gain > 0.0 && flown_.source >= 0) {
@@ -395,7 +398,6 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
         if (flown_.source < 0 || flown_.glance_time >= 0.0) {
             looked_back_ = surface_.size();
         }
-        aside_ = flown_.source < 0;
         if (aside_ && flown_.shown >= 0.0) {
             gaps_seen_ = 0.8 * gaps_seen_ + new_surface_ - flown_.shown;
             gaps_time_ = 0.8 * gaps_time_ + (surface_.size() - flown_from_) * config_.frame_period;
