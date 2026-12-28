@@ -659,17 +659,22 @@ void HelixUsablePlanner::lookAhead(const HelixLocalizer& backend, double time_le
     const int entries = std::min(std::max(static_cast<int>(std::ceil(time_left_ / 4.0)), 1), 100);
     later_step_ = std::max(time_left_ / entries, 1e-3);
 
-    // ---- the graph without the loops that this planner flew for ----
+    // Until the next loop the robot drifts. Every loop is an offer of the
+    // schedule, also one on the way of the explorer, which costs nothing. Once
+    // a loop is closed, those on the way that led nowhere new still hold the
+    // stretch before it together, without the ones that this planner flew for.
     const HelixPoseGraph& graph = backend.graph();
-    HelixPoseGraph own(backend.config().graph);
+    HelixPoseGraph walk(backend.config().graph), own(backend.config().graph);
     for (const HelixPlanarPose& p : graph.poses()) {
+        walk.addPose(p);
         own.addPose(p);
     }
-    std::size_t kept = 0;
     for (const HelixPoseFactor& f : graph.factors()) {
+        if (!f.robust) {
+            walk.addFactor(f);
+        }
         if (!f.robust || (config_.own_loops && looked_[static_cast<std::size_t>(f.to)] == 0)) {
             own.addFactor(f);
-            ++kept;
         }
     }
     HelixLookAhead::Mission mission;
@@ -678,20 +683,24 @@ void HelixUsablePlanner::lookAhead(const HelixLocalizer& backend, double time_le
         mission.centres.push_back(surface_.centre(k));
         mission.surface.push_back(surface_.weight(k));
     }
-    if (config_.own_loops && kept == graph.factors().size()) {
-        own_ = accuracy_;
-    } else if (!own_.update(own, &mission.poses)) {
+    if (!walk_.update(walk, &mission.poses)) {
         return;
-    } else if (config_.own_loops) {
-        placeWhole(own_);  // without loops the errors stay a plain random walk
     }
-    mission.covariance = [this](int i, int j) -> Eigen::Matrix3d { return own_.covariance().block<3, 3>(3 * i, 3 * j); };
-    if (config_.own_loops) {
-        for (int k = static_cast<int>(first_.size()); k < n; ++k) {
-            first_.push_back(own_.marginal(k));
-        }
-        mission.first = first_;
+    if (own.factors().size() == walk.factors().size()) {
+        own_ = walk_;
+    } else if (own.factors().size() == graph.factors().size()) {
+        own_ = accuracy_;
+    } else if (own_.update(own, &mission.poses)) {
+        placeWhole(own_);
+    } else {
+        return;
     }
+    const auto in = [](const HelixAccuracyModel& model) {
+        return [&model](int i, int j) -> Eigen::Matrix3d { return model.covariance().block<3, 3>(3 * i, 3 * j); };
+    };
+    mission.covariance = in(own_);
+    between_.build(mission, config_.frame_period, later_step_, entries);
+    mission.covariance = in(walk_);
     ahead_.build(mission, config_.frame_period, later_step_, entries);
 }
 
@@ -761,7 +770,8 @@ HelixLoopSchedule::State HelixUsablePlanner::stateAt(const HelixPlanarPose& at, 
     const double units = static_cast<double>(surface_.units());
     HelixLoopSchedule::State state;
     state.since = since;
-    ahead_.shares(at.yaw, covariance, loop.head, table_, state.sure, state.kept);
+    state.sure = ahead_.sure(at.yaw, covariance, table_);
+    state.kept = between_.kept(at.yaw, covariance, loop.head, table_);
     state.lost = units - usable_then;
     for (std::size_t i = 0; i < fade_.size(); ++i) {
         const double then = usableAfter(loop, later + static_cast<double>(i) * later_step_);
@@ -954,7 +964,8 @@ HelixLoopSchedule HelixUsablePlanner::scheduleFrom(const LaterLoop& loop) const 
     in.decline = config_.decline;
     in.step = later_step_;
     in.since = loop.since;
-    ahead_.shares(loop.yaw, loop.then, loop.head, table_, in.fresh, in.kept);
+    in.fresh = ahead_.sure(loop.yaw, loop.then, table_);
+    in.kept = between_.kept(loop.yaw, loop.then, loop.head, table_);
     in.offers = later_offers_;
     in.stay = config_.offer_stay;
     HelixLoopSchedule schedule;

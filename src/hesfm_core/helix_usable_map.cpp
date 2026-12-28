@@ -901,21 +901,10 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
         };
         Sample sample;
         begin(start, HelixPlanarPose());
-        const auto when_new = [&](const Run& run, int k) -> Eigen::Matrix3d {
-            const Eigen::Matrix3d of = mission.first.empty() ? mission.covariance(k, k) : mission.first[static_cast<std::size_t>(k)];
-            return carried(run, k) * of * carried(run, k).transpose() + whole;
-        };
-        // The covariance of a stop when it is new. In the first run as it was in
-        // the mission, in the later ones it follows from the start of the run.
-        std::vector<Eigen::Matrix3d> starts{when_new(runs.front(), start)};
-        const auto first_sight = [&](const Stop& stop) -> Eigen::Matrix3d {
-            const Run& run = runs[static_cast<std::size_t>(stop.run)];
-            const Eigen::Matrix3d of = when_new(run, stop.keyframe);
-            if (stop.run == 0) {
-                return of;
-            }
-            return stop.keep * starts[static_cast<std::size_t>(stop.run)] * stop.keep.transpose() + stop.add +
-                   positivePart(of - joint(run, stop.keyframe, stop.keyframe));
+        // The covariance of the first pose of every run, and of a stop after it.
+        std::vector<Eigen::Matrix3d> starts{joint(runs.front(), start, start)};
+        const auto known = [&](const Stop& stop) -> Eigen::Matrix3d {
+            return stop.keep * starts[static_cast<std::size_t>(stop.run)] * stop.keep.transpose() + stop.add;
         };
 
         int at = start;
@@ -926,7 +915,7 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
             for (; done < std::lround(until / period); ++done) {
                 if (at == last) {
                     sample.runs.push_back(stopAt(last));
-                    starts.push_back(first_sight(sample.runs.back()));
+                    starts.push_back(known(sample.runs.back()));
                     begin(0, runs.back().moved.compose(mission.poses[static_cast<std::size_t>(last)]));
                     at = 0;
                 }
@@ -961,7 +950,7 @@ void HelixLookAhead::build(const Mission& mission, double period, double step, i
             const Eigen::Matrix3d back = leverOf(-end.at);
             const Eigen::Matrix3d part = there * keep * back;
             const Eigen::Matrix3d before = there * starts.front() * there.transpose();
-            const Eigen::Matrix3d after = there * first_sight(end) * there.transpose();
+            const Eigen::Matrix3d after = there * known(end) * there.transpose();
             Later& later = later_[static_cast<std::size_t>(i)];
             const double share = 1.0 / static_cast<double>(samples);
             const double keep_xy = std::min(std::max(0.5 * (part(0, 0) + part(1, 1)), 0.0), 1.0);
@@ -1003,38 +992,54 @@ HelixLookAhead::Later HelixLookAhead::later(double time) const {
     return out;
 }
 
-void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
-                            const HelixToleranceTable& table, std::vector<double>& sure,
-                            std::vector<double>& kept) const {
-    constexpr double kSurface = 1e-3;  // a view without new surface still counts a little
-    const Eigen::Matrix3d start = turned(-yaw, now);
+std::vector<Eigen::Matrix3d> HelixLookAhead::starts(const Sample& sample, const Eigen::Matrix3d& now) const {
+    std::vector<Eigen::Matrix3d> from{now};
+    for (const Stop& r : sample.runs) {
+        from.push_back(r.keep * from.back() * r.keep.transpose() + r.add);
+    }
+    return from;
+}
+
+namespace {
+constexpr double kSurface = 1e-3;  // a view without new surface still counts a little
+}  // namespace
+
+std::vector<double> HelixLookAhead::sure(double yaw, const Eigen::Matrix3d& now,
+                                         const HelixToleranceTable& table) const {
+    std::vector<double> out(later_.size(), 0.0), sum(later_.size(), 0.0);
+    for (const Sample& sample : samples_) {
+        const std::vector<Eigen::Matrix3d> from = starts(sample, turned(-yaw, now));
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const View& v = sample.views[i];
+            out[i] += (v.surface + kSurface) * table(displacement(v.stop.after(from), v.centre));
+            sum[i] += v.surface + kSurface;
+        }
+    }
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] /= sum[i];
+    }
+    return out;
+}
+
+std::vector<double> HelixLookAhead::kept(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
+                                         const HelixToleranceTable& table) const {
     const Eigen::Matrix3d end = turned(-yaw, closed);
     const std::size_t entries = later_.size();
-    std::vector<double> sum(entries, 0.0);
-    std::vector<double> kept_sum(closings_.size(), 0.0);
-    std::vector<double> kept_total(closings_.size(), 0.0);
+    std::vector<double> sum(closings_.size(), 0.0);
+    std::vector<double> total(closings_.size(), 0.0);
     std::vector<double> alone(entries);
     std::vector<Eigen::Matrix3d> covariances(entries);
-    sure.assign(entries, 0.0);
     for (const Sample& sample : samples_) {
-        // The first pose of every run.
-        std::vector<Eigen::Matrix3d> from{start};
-        for (const Stop& r : sample.runs) {
-            from.push_back(r.keep * from.back() * r.keep.transpose() + r.add);
-        }
+        const std::vector<Eigen::Matrix3d> from = starts(sample, turned(-yaw, now));
         for (std::size_t i = 0; i < entries; ++i) {
-            const View& v = sample.views[i];
-            covariances[i] = v.stop.keep * from[static_cast<std::size_t>(v.stop.run)] * v.stop.keep.transpose() + v.stop.add;
-            alone[i] = table(displacement(covariances[i], v.centre));
-            sure[i] += (v.surface + kSurface) * alone[i];
-            sum[i] += v.surface + kSurface;
+            covariances[i] = sample.views[i].stop.after(from);
+            alone[i] = table(displacement(covariances[i], sample.views[i].centre));
         }
         std::size_t next = 0;
         for (std::size_t x = 0; x < closings_.size(); ++x) {
             const Stop& at = sample.ends[x];
-            const Eigen::Matrix3d before = at.keep * from[static_cast<std::size_t>(at.run)] * at.keep.transpose() + at.add;
             const Eigen::Matrix3d back = leverOf(-at.at);
-            const Eigen::Matrix3d gain = gainOf(before, back * end * back.transpose());
+            const Eigen::Matrix3d gain = gainOf(at.after(from), back * end * back.transpose());
             for (const int i : closings_[x].views) {
                 const View& v = sample.views[static_cast<std::size_t>(i)];
                 Eigen::Matrix3d cross = v.stop.keep * from[static_cast<std::size_t>(v.stop.run)];
@@ -1048,25 +1053,22 @@ void HelixLookAhead::shares(double yaw, const Eigen::Matrix3d& now, const Eigen:
                     cross = cross * at.keep.transpose();
                 }
                 const double both = table(displacement(covariances[static_cast<std::size_t>(i)] - cross * gain * cross.transpose(), v.centre));
-                kept_sum[x] += (v.surface + kSurface) * std::max(both, alone[static_cast<std::size_t>(i)]);
-                kept_total[x] += v.surface + kSurface;
+                sum[x] += (v.surface + kSurface) * std::max(both, alone[static_cast<std::size_t>(i)]);
+                total[x] += v.surface + kSurface;
             }
         }
     }
-    kept.assign(entries, 0.0);
+    std::vector<double> out(entries, 0.0);
     std::size_t before = 0;
     for (std::size_t x = 0; x < closings_.size(); ++x) {
         const std::size_t at = static_cast<std::size_t>(closings_[x].entry);
-        kept[at] = kept_sum[x] / kept_total[x];
+        out[at] = sum[x] / total[x];
         for (std::size_t i = before + 1; i < at; ++i) {
-            kept[i] = kept[before] + (kept[at] - kept[before]) * static_cast<double>(i - before) /
-                                         static_cast<double>(at - before);
+            out[i] = out[before] + (out[at] - out[before]) * static_cast<double>(i - before) / static_cast<double>(at - before);
         }
         before = at;
     }
-    for (std::size_t i = 0; i < entries; ++i) {
-        sure[i] /= sum[i];
-    }
+    return out;
 }
 
 Eigen::Matrix3d helixMeasured(const Eigen::Matrix3d& known, const Eigen::Matrix3d& before,

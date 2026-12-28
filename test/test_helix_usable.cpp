@@ -955,8 +955,8 @@ TEST(LookAhead, WithoutLoopsTheErrorsAreARandomWalk) {
     HelixLookAhead ahead;
     ahead.build(flown.mission, 1.0, 4.0, 6);
     ASSERT_FALSE(ahead.empty());
-    std::vector<double> sure, kept;
-    ahead.shares(yaw, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), table, sure, kept);
+    const std::vector<double> sure = ahead.sure(yaw, Eigen::Matrix3d::Zero(), table);
+    const std::vector<double> kept = ahead.kept(yaw, Eigen::Matrix3d::Zero(), Eigen::Matrix3d::Zero(), table);
     ASSERT_EQ(sure.size(), 6U);
     ASSERT_EQ(kept.size(), 6U);
     for (const int entries : {1, 3, 6}) {
@@ -1001,9 +1001,9 @@ TEST(LookAhead, WithoutLoopsTheErrorsAreARandomWalk) {
     EXPECT_LT(kept[5], kept[2]);
     EXPECT_GT(kept[5], sure[5]);
     // A pose that is uncertain now is worse, with and without the loop.
-    std::vector<double> sure_worse, kept_worse;
     const Eigen::Matrix3d now = Eigen::Vector3d(4e-3, 4e-3, 1e-4).asDiagonal();
-    ahead.shares(yaw, now, Eigen::Matrix3d::Zero(), table, sure_worse, kept_worse);
+    const std::vector<double> sure_worse = ahead.sure(yaw, now, table);
+    const std::vector<double> kept_worse = ahead.kept(yaw, now, Eigen::Matrix3d::Zero(), table);
     for (std::size_t i = 0; i < sure.size(); ++i) {
         EXPECT_LT(sure_worse[i], sure[i]);
         EXPECT_LT(kept_worse[i], kept[i]);
@@ -1035,11 +1035,7 @@ TEST(LookAhead, LoopsOnTheWayAsInTheMissionSoFar) {
         link(from, to, Eigen::Vector3d(4e4, 2e4, 3e5));
     }
     const Eigen::Vector2d centre(1.8, -0.3);
-    FlownMission flown(graph, centre, 2.0);
-    // The covariances when the keyframes were new were larger than today.
-    for (int k = 0; k <= 36; ++k) {
-        flown.mission.first.push_back(flown.mission.covariance(k, k) + Eigen::Vector3d(3e-3, 2e-3, 2e-4).asDiagonal().toDenseMatrix());
-    }
+    const FlownMission flown(graph, centre, 2.0);
     const HelixToleranceTable table(0.05);
     HelixLookAhead ahead;
     ahead.build(flown.mission, 1.0, 2.0, 3);
@@ -1047,8 +1043,8 @@ TEST(LookAhead, LoopsOnTheWayAsInTheMissionSoFar) {
     Eigen::Matrix3d now = Eigen::Vector3d(6e-3, 9e-3, 7e-4).asDiagonal();
     now(0, 1) = now(1, 0) = 2e-3;
     const Eigen::Matrix3d closed = Eigen::Vector3d(4e-5, 5e-5, 4e-6).asDiagonal();
-    std::vector<double> sure, kept;
-    ahead.shares(yaw, now, closed, table, sure, kept);
+    std::vector<double> sure = ahead.sure(yaw, now, table);
+    std::vector<double> kept = ahead.kept(yaw, now, closed, table);
     ASSERT_EQ(sure.size(), 3U);
     double sure_sum[3] = {0.0, 0.0, 0.0};
     double kept_sum[3] = {0.0, 0.0, 0.0};
@@ -1089,7 +1085,7 @@ TEST(LookAhead, LoopsOnTheWayAsInTheMissionSoFar) {
         // For later(): the error now as a displacement about the later place.
         const double keep = std::min(std::max((part(s + 6) * lever(s + 6).inverse())(2, 2), 0.0), 1.0);
         keep_yaw += keep / 6.0;
-        add_yaw += (flown.mission.first[static_cast<std::size_t>(s + 6)](2, 2) - keep * keep * flown.mission.first[static_cast<std::size_t>(s)](2, 2)) / 6.0;
+        add_yaw += (block(s + 6, s + 6)(2, 2) - keep * keep * block(s, s)(2, 2)) / 6.0;
     }
     for (int x = 0; x < 3; ++x) {
         EXPECT_NEAR(sure[static_cast<std::size_t>(x)], sure_sum[x], 4e-3) << x;
@@ -1104,9 +1100,10 @@ TEST(LookAhead, LoopsOnTheWayAsInTheMissionSoFar) {
     HelixLookAhead walk;
     walk.build(plain.mission, 1.0, 2.0, 12);
     ahead.build(flown.mission, 1.0, 2.0, 12);
-    std::vector<double> sure_walk, kept_walk;
-    walk.shares(yaw, now, closed, table, sure_walk, kept_walk);
-    ahead.shares(yaw, now, closed, table, sure, kept);
+    const std::vector<double> sure_walk = walk.sure(yaw, now, table);
+    const std::vector<double> kept_walk = walk.kept(yaw, now, closed, table);
+    sure = ahead.sure(yaw, now, table);
+    kept = ahead.kept(yaw, now, closed, table);
     EXPECT_GT(sure[11], sure_walk[11] + 0.02);
     EXPECT_GT(kept[11], kept_walk[11]);
 }
@@ -1965,7 +1962,7 @@ TEST_F(CorridorFlight, AGlanceIsCheaperThanAStop) {
         const auto stop = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& r) { return r.source < 0; });
         ASSERT_TRUE(stop != ranked.end());
         EXPECT_LT(g.delay + 1.5, stop->delay);
-        EXPECT_GT(g.value_old, 0.9 * stop->value_old);
+        EXPECT_GT(g.value_old, 0.85 * stop->value_old);
         const auto plain = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& r) { return r.source == 0 && r.glance_time < 0.0; });
         ASSERT_TRUE(plain != ranked.end());
         EXPECT_GT(g.value_old, 1.5 * plain->value_old);

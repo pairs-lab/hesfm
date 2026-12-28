@@ -294,9 +294,8 @@ private:
 /// it reaches the end.
 ///
 /// The accuracy is the joint covariance C of the mission, of a graph without
-/// the loop closures that the planner flew for. The ones that the explorer
-/// closes on its way anyway are part of it. What differs from the mission is
-/// only what is known of a pose. An information J about pose a changes all
+/// loop closures or with those that the explorer closes on its way. What
+/// differs from the mission is only what is known of a pose. An information J about pose a changes all
 /// others by
 ///     C_bc <- C_bc - C_ba J (I + C_aa J)^-1 C_ac .
 /// At the start of a sample the pose is known with the covariance of now. A
@@ -315,12 +314,10 @@ public:
         std::vector<double> surface;            ///< how much that is [units]
         /// Covariance of the errors of the keyframes i and j, both about their own place [map axes].
         std::function<Eigen::Matrix3d(int i, int j)> covariance;
-        /// Covariance of each keyframe when it was new. Empty: as it is now.
-        std::vector<Eigen::Matrix3d> first;
     };
     /// What becomes of the error of the pose while the robot explores: the part
     /// that is left of it, and the variance that is added, in the position [m^2]
-    /// and in the heading [rad^2]. As known when the robot gets there.
+    /// and in the heading [rad^2].
     struct Later {
         double keep_xy = 1.0;
         double keep_yaw = 1.0;
@@ -339,15 +336,13 @@ public:
     /// `time` seconds after now, linear between the entries.
     Later later(double time) const;
 
-    /// Usable shares of the surface that is seen after a pose with heading
-    /// `yaw` and covariance `now` (map axes).
-    /// sure[i]  of the surface seen between i and i + 1 entries after now, with
-    ///          the loops that the explorer closes on its way
-    /// kept[i]  of all surface seen until i + 1 entries after now, once a loop
-    ///          closure at that time has left the robot with the covariance `closed`
-    void shares(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
-                const HelixToleranceTable& table, std::vector<double>& sure,
-                std::vector<double>& kept) const;
+    /// Usable share of the surface that is seen between i and i + 1 entries after
+    /// a pose with heading `yaw` and covariance `now` (map axes).
+    std::vector<double> sure(double yaw, const Eigen::Matrix3d& now, const HelixToleranceTable& table) const;
+    /// The same of all surface seen until i + 1 entries after it, once a loop
+    /// closure at that time has left the robot with the covariance `closed`.
+    std::vector<double> kept(double yaw, const Eigen::Matrix3d& now, const Eigen::Matrix3d& closed,
+                             const HelixToleranceTable& table) const;
 
 private:
     /// A pose of a sample, which follows from the start of its run by
@@ -358,6 +353,10 @@ private:
         Eigen::Vector2d at = Eigen::Vector2d::Zero();  ///< frame of now
         Eigen::Matrix3d keep = Eigen::Matrix3d::Identity();
         Eigen::Matrix3d add = Eigen::Matrix3d::Zero();
+        /// Its covariance when the first poses of the runs have the covariances `from`.
+        Eigen::Matrix3d after(const std::vector<Eigen::Matrix3d>& from) const {
+            return keep * from[static_cast<std::size_t>(run)] * keep.transpose() + add;
+        }
     };
     struct View {
         Stop stop;
@@ -372,6 +371,8 @@ private:
         /// noise with that of the closing, or of the end of their run before that.
         std::vector<Eigen::Matrix3d> shared;
     };
+    /// Covariance of the first pose of every run of a sample that starts with `now`.
+    std::vector<Eigen::Matrix3d> starts(const Sample& sample, const Eigen::Matrix3d& now) const;
     /// Entries at which `kept` is evaluated, linear in between, and the views it takes.
     struct Closing {
         int entry = 0;

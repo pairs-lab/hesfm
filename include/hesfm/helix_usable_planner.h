@@ -166,8 +166,8 @@ struct HelixUsablePlannerConfig {
     bool restore = true;             ///< later loops can restore what this motion gives
     bool steady_rate = true;         ///< surface to come as fast as the map grew during the last motions; false: at
                                      ///< the rate of the best goal of the moment
-    bool own_loops = true;           ///< the explorer goes on to close loops on its way as it did so far;
-                                     ///< false: it closes none
+    bool own_loops = true;           ///< loops that the explorer closes on its way hold the surface between two
+                                     ///< later loops together; false: nothing but the drift is between them
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     /// A second of a flight to an old place delays the exploration by this much
     /// [s] (all rules). The rule has none (1), for checks.
@@ -497,7 +497,6 @@ private:
     /// Per keyframe: taken in a motion with a look back. The explorer alone might have closed the
     /// loops of a glance as well, but it cannot tell, so none of them counts for the time to come.
     std::vector<char> looked_;
-    std::vector<Eigen::Matrix3d> first_;  ///< covariance of every keyframe in own_ when it was new
     std::vector<double> surface_before_;  ///< of every keyframe at the last rank() [units]
     double usable_before_ = 0.0;          ///< and how much of it was expected to be usable
 
@@ -514,8 +513,10 @@ private:
     double later_step_ = 1.0;      ///< [s] between the entries of the tables
     std::vector<double> known_;    ///< sureOf() every keyframe
     Prices prices_;                ///< of this decision
+    HelixAccuracyModel walk_;      ///< without any loop
     HelixAccuracyModel own_;       ///< without the loops that this planner flew for
-    HelixLookAhead ahead_;
+    HelixLookAhead ahead_;         ///< the time before the next loop, a random walk (walk_)
+    HelixLookAhead between_;       ///< and the same time once this loop is closed (own_)
     std::vector<double> fade_;     ///< after 0, later_step_, 2 later_step_, ... [s]
     LaterLoop later_;              ///< the loops after the motion that is judged
     std::vector<HelixLoopSchedule::Offer> later_offers_;  ///< and what they cost
