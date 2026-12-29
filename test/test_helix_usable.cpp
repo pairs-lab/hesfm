@@ -1802,7 +1802,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
         EXPECT_NEAR(st.came_old, change, 1e-9 * (1.0 + planner.surface().units()));
         double lately = 0.0, sure = 0.0;
         for (std::size_t k = 0; k < before.size(); ++k) {
-            const double counts = std::pow(0.8, explored - motions[k]) * weights[k];
+            const double counts = std::pow(planner.config().lately, explored - motions[k]) * weights[k];
             lately += counts;
             sure += counts * before[k];
         }

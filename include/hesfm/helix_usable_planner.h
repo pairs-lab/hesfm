@@ -167,7 +167,7 @@ struct HelixUsablePlannerConfig {
     bool usable_only = true;         ///< a delay costs the surface still to come that will be usable; false: all of it
     /// This share is taken from the map so far, where the surface of a motion counts so much less after every
     /// further motion of the explorer. 1: all of the map alike.
-    double lately = 0.8;
+    double lately = 0.6;
     double decline = 1.0;            ///< share of the exploration rate that is gone at the end
     /// A second of a flight to an old place delays the exploration by this much
     /// [s] (all rules). The rule has none (1), for checks.
