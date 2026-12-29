@@ -2441,6 +2441,9 @@ int usage() {
 namespace helix_sim {
 
 int benchmarkMain(int argc, char** argv) {
+    // Eigen splits a matrix product by the caches of the core it runs on, and one processor may have two kinds of cores.
+    // With fixed sizes the sums, and so the flights, are the same on all of them.
+    Eigen::setCpuCacheSizes(48 << 10, 2 << 20, 30 << 20);
     if (argc < 2) {
         return usage();
     }

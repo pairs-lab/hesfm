@@ -651,6 +651,9 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Eigen splits a matrix product by the caches of the core it runs on, and one processor may have two kinds of cores.
+    // With fixed sizes the sums, and so the flights, are the same on all of them.
+    Eigen::setCpuCacheSizes(48 << 10, 2 << 20, 30 << 20);
     std::string scan, root, cache_root, steps, cache_file, out_path, factor_path, prediction_path, ahead_path;
     std::string belief_path, map_path;
     double map_step = 30.0;
