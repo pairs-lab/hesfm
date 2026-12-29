@@ -53,8 +53,6 @@ public:
         Eigen::MatrixXd coefficients; ///< B, 3 columns for every loop
         Eigen::MatrixXd errors;       ///< covariance of all z_l
         std::vector<Eigen::Matrix3d> root;  ///< G with G G^T = information of the loop
-        Eigen::MatrixXd head_loops;   ///< cov(last frame, z_l)
-        Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< of the last frame, without a loop
         Eigen::MatrixXd columns;      ///< S(:, Q), with poses only
     };
     void begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
@@ -64,7 +62,6 @@ public:
         double usable = 0.0;       ///< surface expected within the tolerance
         double trace = 0.0;        ///< of the covariances of all keyframes, with poses only
         double log_det = 0.0;      ///< mean over all keyframes, with poses only
-        Eigen::Matrix3d head = Eigen::Matrix3d::Zero();  ///< covariance of the last frame
         std::vector<int> closed;   ///< the loops that pass the gate of the back end
     };
     /// Close the given loops of the motion, in ascending order.

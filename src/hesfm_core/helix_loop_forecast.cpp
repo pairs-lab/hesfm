@@ -154,15 +154,6 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
             motion.errors.block<3, 3>(3 * l, 3 * k) += both;
         }
     }
-    // ---- the last frame ----
-    const HelixPlanarPose& end = frames.empty() ? start : frames.back();
-    const Eigen::Matrix3d there = leverOf(start, end);
-    motion.head = there * known.topLeftCorner<3, 3>() * there.transpose() + sum;
-    motion.head_loops = there * of.topRows<3>();
-    for (long l = 0; l < count; ++l) {
-        const std::size_t f = static_cast<std::size_t>(loops[static_cast<std::size_t>(l)].frame);
-        motion.head_loops.middleCols<3>(3 * l) += leverOf(frames[f], end) * noise[f] * jt[static_cast<std::size_t>(l)].transpose();
-    }
     if (poses_) {
         motion.columns.resize(s.rows(), q);
         for (long a = 0; a < q; a += 3) {
@@ -180,9 +171,7 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
     std::vector<Eigen::Matrix3d> cross;  // row after row, a (a - 1) / 2 before row a
     std::vector<Eigen::Matrix3d> scale;
     Eigen::MatrixXd v(q, 3 * static_cast<long>(loops.size()));
-    Eigen::MatrixXd h(3, v.cols());
     out.closed.clear();
-    out.head = motion.head;
     for (const int l : loops) {
         const std::size_t a = out.closed.size();
         const std::size_t row = a * (a - (a > 0 ? 1 : 0)) / 2;
@@ -204,15 +193,10 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
         const Eigen::LLT<Eigen::Matrix3d> inside(Eigen::Matrix3d::Identity() + g.transpose() * p * g);
         const Eigen::Matrix3d u = inside.matrixL().solve(g.transpose()).transpose();
         Eigen::Matrix<double, Eigen::Dynamic, 3> of = motion.coefficients.middleCols<3>(3 * l);
-        Eigen::Matrix3d of_head = motion.head_loops.middleCols<3>(3 * l);
         for (std::size_t b = 0; b < a; ++b) {
             of.noalias() -= v.middleCols<3>(3 * static_cast<long>(b)) * cross[row + b].transpose();
-            of_head.noalias() -= h.middleCols<3>(3 * static_cast<long>(b)) * cross[row + b].transpose();
         }
         v.middleCols<3>(3 * static_cast<long>(a)).noalias() = of * u;
-        h.middleCols<3>(3 * static_cast<long>(a)).noalias() = of_head * u;
-        const Eigen::Matrix3d of_a = h.middleCols<3>(3 * static_cast<long>(a));
-        out.head.noalias() -= of_a * of_a.transpose();
         scale.push_back(u);
         out.closed.push_back(l);
     }

@@ -20,6 +20,7 @@
 #include "helix_sim/baselines.h"
 #include "helix_sim/helix_policy.h"
 #include "helix_sim/layers.h"
+#include "helix_sim/localization.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -2665,6 +2666,35 @@ TEST(HelixSimCoverage, OnlyObservableVoxelsCount) {
     EXPECT_EQ(tracker.numInRangeHits(), 5);
     EXPECT_EQ(tracker.numHitsNotObservable(), 1);
     EXPECT_EQ(tracker.numHitsOutsideGt(), 1);
+}
+
+TEST(HelixSimUsable, AMapInTwoPartsIsPlacedByTheLargerOne) {
+    // Each part is accurate in itself. The best place for all of the map suits neither.
+    using hesfm::HelixPlanarPose;
+    const VoxelSet set = makeFloorSet(0, 200, 0, 40);  // 10 m x 2 m
+    const HelixPlanarPose errors[2] = {HelixPlanarPose(0.4, -0.2, 0.3), HelixPlanarPose(-0.5, 0.1, -0.2)};
+    for (const double share : {0.6, 0.35, 1.0}) {  // of the first part
+        std::vector<SeenFrame> frames;
+        std::vector<HelixPlanarPose> estimates;
+        for (int k = 0; k < 30; ++k) {
+            const bool first = k < 17;
+            SeenFrame frame;
+            frame.pose = HelixPlanarPose(0.3 * k, 1.0, 0.1 * k);
+            for (std::size_t v = 0; v < set.size(); ++v) {
+                if ((set.voxels[v].ix < share * 200.0 - 0.5) == first) {
+                    frame.hits.push_back(static_cast<int32_t>(v));
+                }
+            }
+            estimates.push_back(errors[first ? 0 : 1].compose(frame.pose));
+            frames.push_back(frame);
+        }
+        UsableCoverage usable(set);
+        EXPECT_LT(usable.shares(frames, frames.size(), estimates, {0.05}).front(), 0.05);
+        const double placed = usable.placedShare(usable.placement(0.05), 0.05);
+        const double larger = std::max(share, 1.0 - share);
+        EXPECT_GE(placed, larger - 1e-9);
+        EXPECT_LT(placed, larger + 0.02);  // a few voxels of the other part come to lie right
+    }
 }
 
 TEST(HelixSimCoverage, MapCoverageAndVacuityOfAHalfMappedFloor) {

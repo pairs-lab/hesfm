@@ -9,15 +9,13 @@
  * the centre c_i of what keyframe i saw is Gaussian with covariance
  *     J_i S_ii J_i^T,   J_i = [1 0 -(c_y - y_i); 0 1 (c_x - x_i)],
  * and the surface is usable with probability P_i = Pr(|displacement| <= eps).
- * The expected usable map is U = sum_i w_i P_i, with w_i the surface that
- * keyframe i holds (a surface seen by m keyframes counts 1/m for each).
+ * A surface that several keyframes saw is only as good as the least certain of
+ * them, so this one holds it. With w_i the surface that keyframe i holds, the
+ * expected usable map is U = sum_i w_i P_i.
  *
- * A motion changes U in two ways. It adds new surface, usable with the
- * accuracy of the pose that will see it, and its frames may recognise old
- * places, which moves the whole trajectory closer to the truth. Both are
- * surface, so exploring and closing a loop compare without a weight:
- *     value(motion) = E[new surface] P_head + sum_i w_i (P_i' - P_i),
- * and the planner takes the motion with the largest value per second.
+ * The frames of a motion may recognise old places. This moves the whole
+ * trajectory closer to the truth and brings back sum_i w_i (P_i' - P_i).
+ * helix_usable_planner.h weighs this against the time that the motion takes.
  *
  * HelixSurfaceGrid    what the keyframes saw, and what a view would show again
  * HelixAccuracyModel  joint covariance and its prediction along a motion
@@ -115,11 +113,20 @@ public:
     int size() const { return static_cast<int>(keyframes_.size()); }
     /// Units of surface seen so far.
     std::size_t units() const { return units_.size(); }
-    /// The surface keyframe `index` holds: sum over its units of 1 / (number
-    /// of keyframes that saw the unit). Sums to units() over all keyframes.
+    /// The surface of keyframe `index` when every view counts alike: sum over
+    /// its units of 1 / (number of keyframes that saw the unit).
     double weight(int index) const { return keyframes_[static_cast<std::size_t>(index)].weight; }
     /// Centre of that surface, map frame.
     Eigen::Vector2d centre(int index) const;
+    /// Surface as the map score counts it. A unit is only as good as the least
+    /// certain keyframe that has seen it, so that one holds it. `sure[k]` is the
+    /// probability that what keyframe k shows is within the tolerance.
+    struct Holding {
+        std::vector<double> weight;      ///< of every keyframe: units it holds
+        std::vector<double> found;       ///< units it was the first to see
+        std::vector<double> found_sure;  ///< sum of sure[] of their holders
+    };
+    void hold(const std::vector<double>& sure, Holding& out) const;
     /// Normal matrix of a rigid displacement (x, y, yaw about the origin) that
     /// is fitted to that surface: sum of T_p^T T_p, T_p = [1 0 -p_y; 0 1 p_x].
     Eigen::Matrix3d placement(int index) const;
@@ -287,11 +294,6 @@ private:
     double gate_xy_ = 1e9;
     double gate_yaw_ = 1e9;
 };
-
-/// Covariance of a pose with the covariance `known`, after the measurements that
-/// make one with the covariance `before` as certain as `after`.
-Eigen::Matrix3d helixMeasured(const Eigen::Matrix3d& known, const Eigen::Matrix3d& before,
-                              const Eigen::Matrix3d& after);
 
 /// Covariance of the displacement of a point seen from `pose`.
 Eigen::Matrix2d helixPointCovariance(const HelixPlanarPose& pose, const Eigen::Matrix3d& covariance,

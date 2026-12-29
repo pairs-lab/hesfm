@@ -422,6 +422,32 @@ Eigen::Vector2d HelixSurfaceGrid::centre(int index) const {
     return k.moment / k.weight;
 }
 
+void HelixSurfaceGrid::hold(const std::vector<double>& sure, Holding& out) const {
+    // Sums of whole numbers, so the order of the units does not matter.
+    constexpr double kOne = 1 << 30;
+    struct Sum {
+        int64_t held = 0, found = 0, sure = 0;
+    };
+    std::vector<Sum> sums(keyframes_.size());
+    for (const auto& [key, seen] : units_) {
+        const int holder = *std::min_element(seen.begin(), seen.end(), [&](int a, int b) {
+            return sure[static_cast<std::size_t>(a)] < sure[static_cast<std::size_t>(b)];
+        });
+        ++sums[static_cast<std::size_t>(holder)].held;
+        Sum& finder = sums[static_cast<std::size_t>(seen.front())];
+        ++finder.found;
+        finder.sure += std::llround(kOne * sure[static_cast<std::size_t>(holder)]);
+    }
+    out.weight.clear();
+    out.found.clear();
+    out.found_sure.clear();
+    for (const Sum& s : sums) {
+        out.weight.push_back(static_cast<double>(s.held));
+        out.found.push_back(static_cast<double>(s.found));
+        out.found_sure.push_back(static_cast<double>(s.sure) / kOne);
+    }
+}
+
 Eigen::Matrix3d HelixSurfaceGrid::placement(int index) const {
     const Keyframe& k = keyframes_[static_cast<std::size_t>(index)];
     Eigen::Matrix3d a;
@@ -808,29 +834,6 @@ void HelixAccuracyModel::predict(const std::vector<HelixPlanarPose>& frames,
         }
         out.marginals[static_cast<std::size_t>(k)] = s;
     }
-}
-
-namespace {
-
-/// The part of a symmetric matrix with positive eigenvalues.
-Eigen::Matrix3d positivePart(const Eigen::Matrix3d& m) {
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> parts(0.5 * (m + m.transpose()));
-    return parts.eigenvectors() * parts.eigenvalues().cwiseMax(0.0).asDiagonal() * parts.eigenvectors().transpose();
-}
-
-/// Covariance after an information was added to it, for a covariance that may be singular.
-Eigen::Matrix3d informed(const Eigen::Matrix3d& covariance, const Eigen::Matrix3d& information) {
-    const Eigen::Matrix3d out =
-        (Eigen::Matrix3d::Identity() + covariance * information).partialPivLu().solve(covariance);
-    return 0.5 * (out + out.transpose());
-}
-
-}  // namespace
-
-Eigen::Matrix3d helixMeasured(const Eigen::Matrix3d& known, const Eigen::Matrix3d& before,
-                              const Eigen::Matrix3d& after) {
-    const Eigen::Matrix3d floor = Eigen::Vector3d(1e-12, 1e-12, 1e-14).asDiagonal();
-    return informed(known, positivePart((after + floor).inverse() - (before + floor).inverse()));
 }
 
 Eigen::Matrix2d helixPointCovariance(const HelixPlanarPose& pose, const Eigen::Matrix3d& covariance,

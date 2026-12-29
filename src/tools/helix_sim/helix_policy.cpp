@@ -617,24 +617,11 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "q_xy") config.q_xy = number;
         else if (key == "q_turn") config.q_turn = number;
         else if (key == "q_psi") config.q_psi = number;
-        else if (key == "revisit") config.revisit = number != 0.0;
-        else if (key == "path_loops") config.path_loops = number != 0.0;
-        else if (key == "side_view") config.side_view = number != 0.0;
-        else if (key == "glance") config.glance = number != 0.0;
-        else if (key == "glance_all") config.glance_all = number != 0.0;
         else if (key == "may_fail") config.may_fail = number != 0.0;
-        else if (key == "twice") config.twice = number != 0.0;
-        else if (key == "detour") config.detour = number != 0.0;
-        else if (key == "rerank") config.rerank = number != 0.0;
-        else if (key == "steady_rate") config.steady_rate = number != 0.0;
-        else if (key == "whole_map") config.whole_map = number != 0.0;
-        else if (key == "fit_passes") config.fit_passes = static_cast<int>(number);
-        else if (key == "greedy") config.greedy = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
-        else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "usable_only") config.usable_only = number != 0.0;
         else if (key == "lately") config.lately = std::min(number, 1.0);
         else if (key == "know_time") config.know_time = number != 0.0;
@@ -754,10 +741,6 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
         g.yaw = yawOf(c.pose);
         g.type = helixGoalTypeName(c.type);
         g.score = c.score;
-        if (rule_ != nullptr && goals.size() < ranked_.size()) {
-            g.glance_time = ranked_[goals.size()].glance_time;
-            g.glance_yaw = ranked_[goals.size()].glance_yaw;
-        }
         goals.push_back(g);
     }
 
@@ -823,8 +806,7 @@ int HelixPolicy::nextOfHost(const PolicyInput& input) const {
 }
 
 void HelixPolicy::tellHost(const CycleFeedback& feedback) {
-    // What happened to its goals, in its order. A look aside on the way to a
-    // goal and the goal itself are the same to it, a revisit is none of its goals.
+    // What happened to its goals, in its order. A revisit is none of them.
     CycleFeedback own = feedback;
     own.num_goals = static_cast<int>(host_goals_.size());
     own.executed = -1;
@@ -911,11 +893,11 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
     if (host_ != nullptr) {
         // First what is flown instead of its own goal, then all its goals in its order.
         std::vector<HelixMotionGoal> list;
-        if (!ranked_.empty() && (ranked_.front().source < 0 || ranked_.front().glance_time >= 0.0)) {
+        if (!ranked_.empty() && ranked_.front().source < 0) {
             list.push_back(ranked_.front());
         }
         const auto own = std::find_if(ranked_.begin(), ranked_.end(), [&](const HelixMotionGoal& g) {
-            return g.source == next && g.glance_time < 0.0;
+            return g.source == next;
         });
         for (std::size_t i = 0; i < candidates_.size(); ++i) {
             list.push_back(static_cast<int>(i) == next && own != ranked_.end() ? *own : goalOf(candidates_[i]));
@@ -932,9 +914,6 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
     for (const HelixMotionGoal& g : ranked_) {
         if (g.source >= 0) {
             goals.push_back(candidates_[static_cast<std::size_t>(g.source)]);
-            if (g.glance_time >= 0.0) {
-                goals.back().path_poses = posesOf(g.frames);
-            }
         } else {
             hesfm::HelixCandidate c;
             c.pose = makeBodyPose(g.pose.x, g.pose.y, input.pose.z, g.pose.yaw);
@@ -957,7 +936,6 @@ void HelixPolicy::onCycle(const CycleFeedback& feedback) {
         const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
         rule_->noteFlown(g);
         revisits_ += g.source < 0 ? 1 : 0;
-        glances_ += g.glance_time >= 0.0 ? 1 : 0;
         revisit_time_ += g.source < 0 ? g.time : 0.0;
     }
     if (executed_ >= 0 && executed_ < static_cast<int>(candidates_.size())) {
@@ -1027,7 +1005,6 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"share_lately\": " << fixed(s.share_lately, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
           << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
-          << ", \"glance_views\": " << s.glance_views << ", \"glance_goals\": " << s.glance_goals
           << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
@@ -1036,28 +1013,23 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
           << ", \"came_old\": " << fixed(s.came_old, 1)
-          << ", \"gain_all\": " << fixed(s.gain_all, 3) << ", \"rate\": " << fixed(s.rate, 1)
+          << ", \"rate\": " << fixed(s.rate, 1)
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
             const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
             o << "{\"revisit\": " << (g.source < 0 ? "true" : "false")
-              << ", \"glance\": " << (g.glance_time >= 0.0 ? "true" : "false")
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
               << ", \"loops\": " << g.loops << ", \"views\": " << g.promised.size()
               << ", \"success\": " << fixed(g.success, 3)
-              << ", \"value_new\": " << fixed(g.value_new, 2)
-              << ", \"sure\": " << fixed(g.sure, 4)
               << ", \"value_old\": " << fixed(g.value_old, 2)
-              << ", \"value_next\": " << fixed(g.value_next, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"surface\": " << fixed(g.surface, 1)
               << ", \"delay\": " << fixed(g.delay, 3)
               << ", \"worth\": " << fixed(g.worth, 1) << ", \"price\": " << fixed(g.price, 1)
               << ", \"score\": " << fixed(g.score, 3)
               << ", \"trace_drop\": " << fixed(g.trace_drop, 5)
-              << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5)
-              << ", \"deviation\": " << fixed(g.deviation, 4) << "}";
+              << ", \"log_det_drop\": " << fixed(g.log_det_drop, 5) << "}";
         } else {
             o << "null";
         }
@@ -1138,26 +1110,15 @@ std::string HelixPolicy::describeJson() const {
           << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
-          << ", \"greedy\": " << (r.greedy ? "true" : "false")
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"decline\": " << fixed(r.decline, 3)
           << ", \"look_share\": " << fixed(r.look_share, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
-          << ", \"revisit\": " << (r.revisit ? "true" : "false")
-          << ", \"path_loops\": " << (r.path_loops ? "true" : "false")
           << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
-          << ", \"twice\": " << (r.twice ? "true" : "false")
-          << ", \"detour\": " << (r.detour ? "true" : "false")
-          << ", \"rerank\": " << (r.rerank ? "true" : "false")
-          << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
           << ", \"lately\": " << fixed(r.lately, 3)
-          << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
-          << ", \"side_view\": " << (r.side_view ? "true" : "false")
-          << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")
-          << ", \"glances\": " << glances_
-          << ", \"whole_map\": " << (r.whole_map ? "true" : "false") << ", \"fit_passes\": " << r.fit_passes
+          << ", \"followers\": " << r.followers
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
           << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";
     }

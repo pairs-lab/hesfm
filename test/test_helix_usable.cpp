@@ -19,6 +19,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -120,6 +121,36 @@ TEST(SurfaceGrid, WeightsSumToTheSurface) {
     EXPECT_NEAR(sum, added, 1e-6);
     // The first keyframe shares its right part, so its centre moves left.
     EXPECT_LT(grid.centre(0).x(), 1.0);
+}
+
+TEST(SurfaceGrid, TheLeastCertainViewHoldsASurface) {
+    // Three frames along a wall, the first two see a part of it together.
+    const std::vector<HelixPlanarPose> poses = {HelixPlanarPose(0.0, 0.0, 0.0), HelixPlanarPose(1.0, 0.3, 0.0),
+                                                HelixPlanarPose(8.0, 0.0, 0.0)};
+    std::vector<HelixSurfelList> seen(3);
+    addWall(poses[0], Eigen::Vector2d(1.0, 1.0), Eigen::Vector2d(3.0, 1.0), seen[0]);
+    addWall(poses[1], Eigen::Vector2d(2.0, 1.0), Eigen::Vector2d(4.5, 1.0), seen[1]);
+    addWall(poses[2], Eigen::Vector2d(9.0, 1.0), Eigen::Vector2d(10.0, 1.0), seen[2]);
+    HelixSurfaceGrid grid, second;
+    std::vector<double> added;
+    for (int k = 0; k < 3; ++k) {
+        added.push_back(grid.addKeyframe(poses[static_cast<std::size_t>(k)], 1.25, k, seen[static_cast<std::size_t>(k)]));
+    }
+    const double both = second.addKeyframe(poses[1], 1.25, 0.0, seen[1]) - added[1];
+    ASSERT_GT(both, 0.0);
+    ASSERT_LT(both, added[0]);
+    HelixSurfaceGrid::Holding out;
+    for (const bool first_is_better : {true, false}) {
+        const double a = first_is_better ? 0.875 : 0.25, b = first_is_better ? 0.25 : 0.875;
+        grid.hold({a, b, 0.5}, out);
+        EXPECT_EQ(out.weight, first_is_better ? (std::vector<double>{added[0] - both, added[1] + both, added[2]})
+                                              : (std::vector<double>{added[0], added[1], added[2]}));
+        EXPECT_EQ(out.found, added);
+        ASSERT_EQ(out.found_sure.size(), 3U);
+        EXPECT_NEAR(out.found_sure[0], a * (added[0] - both) + 0.25 * both, 1e-6);
+        EXPECT_NEAR(out.found_sure[1], b * added[1], 1e-6);
+        EXPECT_NEAR(out.found_sure[2], 0.5 * added[2], 1e-6);
+    }
 }
 
 TEST(SurfaceGrid, AViewShowsWhatItsKeyframeSawAndNothingBehindAWall) {
@@ -589,7 +620,6 @@ TEST(LoopForecast, SameAsThePrediction) {
             ASSERT_EQ(static_cast<int>(out.closed.size()), truth.loops);
             const double sum = usable(truth.marginals);
             EXPECT_NEAR(out.usable, sum, 1e-9 * sum);
-            EXPECT_LT((out.head - truth.head).cwiseAbs().maxCoeff(), 1e-12);
             double trace = 0.0, log_det = 0.0;
             for (const Eigen::Matrix3d& m : truth.marginals) {
                 trace += m.trace();
@@ -745,7 +775,6 @@ TEST_F(CorridorFlight, AnotherExplorerMayFlyThroughKnownSpace) {
     for (const double shows : {0.0, 1e-6, 0.002, 1.0, 1.0}) {
         HelixUsablePlannerConfig config = base;
         config.judged = 1000;
-        config.glance = false;
         HelixUsablePlanner planner(config);
         for (std::size_t k = 0; k < poses.size(); ++k) {
             planner.addKeyframe(poses[k], z, static_cast<double>(k), seen[k]);
@@ -774,28 +803,19 @@ TEST_F(CorridorFlight, AnotherExplorerMayFlyThroughKnownSpace) {
         ASSERT_GT(st.rate, 0.0);
         EXPECT_EQ(st.kappa * own->gain / own->time > st.rate, shows == 1.0);
         counted = shows == 1.0 ? own->gain : -1.0;
-        std::vector<HelixPlanarPose> alone = own->frames;
-        alone.push_back(own->pose);
-        int more = 0;
+        int looks = 0;
         for (const HelixMotionGoal& g : ranked) {
             if (g.source >= 0) {
                 continue;
             }
             ASSERT_EQ(g.next, 0);  // the way back to the goal is part of the price
-            std::vector<HelixPlanarPose> frames = g.frames;
-            for (const HelixPlanarPose& f : planner.motionFrames({Eigen::Vector2d(g.pose.x, g.pose.y), Eigen::Vector2d(host.pose.x, 0.0)},
-                                                                 g.pose.yaw, host.pose.yaw, std::fmod(g.time, 1.0))) {
-                frames.push_back(f);
-            }
-            frames.push_back(host.pose);
-            const double surface = st.kappa * (gain(frames) - gain(alone));
-            EXPECT_NEAR(g.delay, std::max(g.time + g.time_next - own->time - surface / st.rate, 0.0), 1e-6);
-            more += surface > 0.0 ? 1 : 0;
+            EXPECT_NEAR(g.delay, std::max(g.time + g.time_next - own->time, 0.0), 1e-9);
+            ++looks;
             if (shows < 1e-3) {
                 delays[shows > 0.0 ? 1 : 0].push_back(g.delay);
             }
         }
-        EXPECT_GT(more, 5);
+        EXPECT_GT(looks, 5);
     }
     // Nothing and next to nothing are the same.
     ASSERT_EQ(delays[0].size(), delays[1].size());
@@ -814,7 +834,6 @@ TEST_F(CorridorFlight, AnotherExplorerMayLeaveTheKnownSpace) {
     for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::DETOUR, HelixGoalRule::TRACE, HelixGoalRule::PARETO}) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
-        config.path_loops = rule != HelixGoalRule::PARETO;
         config.max_delay = 1000.0;
         config.judged = 1000;
         HelixUsablePlanner planner = start(config);
@@ -909,21 +928,31 @@ TEST_F(CorridorFlight, TheToleranceDecidesBetweenExploringAndRevisiting) {
     EXPECT_LT(rich.look_worth, rich.look_price);
 }
 
-TEST_F(CorridorFlight, ATurnCostsCertainty) {
-    // A turn costs certainty of the heading: two goals at one place, one of them 2 rad aside.
-    HelixUsablePlannerConfig config;
+TEST_F(CorridorFlight, TheDriftFollowsTheWayAndTheTurn) {
+    // Two goals at one place, one of them 2 rad aside.
+    HelixUsablePlannerConfig config = base;
     config.rule = HelixGoalRule::PASSIVE;
-    config.q_xy = 2e-3;
-    config.q_psi = 1e-5;
     config.q_turn = 1e-6;
     HelixMotionGoal aside = ahead;
     aside.pose.yaw = 2.0;
-    const auto headingAt = [&](const HelixMotionGoal& goal) {
-        return start(config).rank(backend, map, poses.back(), z, {goal}, {}, nullptr, 100.0).front().head(2, 2);
-    };
-    const double straight = headingAt(ahead), turned = headingAt(aside);
-    EXPECT_GT(straight, 0.0);
-    EXPECT_NEAR(turned - straight, 2.0 * config.q_turn, 0.1 * 2.0 * config.q_turn);
+    for (const HelixMotionGoal& goal : {ahead, aside}) {
+        const HelixMotionGoal g = start(config).rank(backend, map, poses.back(), z, {goal}, {}, nullptr, 100.0).front();
+        ASSERT_GT(g.frames.size(), 1U);
+        ASSERT_EQ(g.odometry.size(), g.frames.size());
+        Eigen::Matrix3d sum = Eigen::Matrix3d::Zero();
+        for (const Eigen::Matrix3d& step : g.odometry) {
+            sum += step;
+        }
+        const double way = g.frames.back().distanceTo(poses.back());
+        const double turn = std::fabs(helixWrapAngle(g.frames.back().yaw - poses.back().yaw));
+        const double steps = static_cast<double>(g.frames.size());
+        EXPECT_GT(way, 0.5);
+        EXPECT_NEAR(turn, goal.pose.yaw == 0.0 ? 0.0 : 1.75, 0.25);
+        const double xy = config.q_xy * way + steps * std::pow(rules.odometry_floor_xy, 2);
+        const double yaw = config.q_psi * way + config.q_turn * turn + steps * std::pow(rules.odometry_floor_yaw, 2);
+        EXPECT_NEAR(sum(0, 0), xy, 0.03 * xy);  // this flight has steps without the floor
+        EXPECT_NEAR(sum(2, 2), yaw, 0.03 * yaw);
+    }
 }
 
 TEST_F(CorridorFlight, WithoutDriftTheExplorerDecides) {
@@ -977,16 +1006,17 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
         double none = 1.0, value = 0.0, all = 0.0, trace = 0.0, log_det = 0.0;
     };
     const HelixToleranceTable table(config.tolerance);
-    const auto average = [&](const HelixMotionGoal& g) {
+    const auto average = [&](const HelixUsablePlanner& by, const HelixMotionGoal& g) {
         const std::size_t n = g.promised.size();
+        const HelixAccuracyModel& model = by.accuracy();
         const auto with = [&](const std::vector<HelixPredictedLoop>& closed) {
             HelixAccuracyModel::Prediction out;
-            planner.accuracy().predict(g.frames, g.odometry, closed, out);
+            model.predict(g.frames, g.odometry, closed, out);
             double sum = 0.0;
-            for (int k = 0; k < planner.surface().size(); ++k) {
-                sum += planner.surface().weight(k) *
-                       table(helixPointCovariance(planner.surface().pose(k), out.marginals[static_cast<std::size_t>(k)],
-                                                  planner.surface().centre(k)));
+            for (int k = 0; k < by.surface().size(); ++k) {
+                sum += by.held().weight[static_cast<std::size_t>(k)] *
+                       table(helixPointCovariance(by.surface().pose(k), out.marginals[static_cast<std::size_t>(k)],
+                                                  by.surface().centre(k)));
             }
             return sum;
         };
@@ -1008,12 +1038,11 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
                 }
             }
             HelixAccuracyModel::Prediction end;
-            planner.accuracy().predict(g.frames, g.odometry, closed, end);
-            for (int k = 0; k < planner.surface().size(); ++k) {
+            model.predict(g.frames, g.odometry, closed, end);
+            for (int k = 0; k < model.size(); ++k) {
                 const Eigen::Matrix3d& after = end.marginals[static_cast<std::size_t>(k)];
-                out.trace += chance * (planner.accuracy().marginal(k) - after).trace();
-                out.log_det += chance * std::log(planner.accuracy().marginal(k).determinant() / after.determinant()) /
-                               planner.surface().size();
+                out.trace += chance * (model.marginal(k) - after).trace();
+                out.log_det += chance * (helixLogDeterminant(model.marginal(k)) - helixLogDeterminant(after)) / model.size();
             }
             out.value += chance * (with(closed) - now);
         }
@@ -1021,7 +1050,7 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
     };
     ASSERT_GT(first.promised.size(), 5U);
     ASSERT_LE(first.promised.size(), 13U);
-    const Average of = average(first);
+    const Average of = average(planner, first);
     std::printf("%zu loops promised: %.0f of %.0f units come back, the planner says %.0f\n", first.promised.size(), of.value,
                 of.all, first.value_old);
     EXPECT_NEAR(first.success, (1.0 - of.none) / 1.001, 1e-12);
@@ -1034,22 +1063,18 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
     by_trace.noteFlown(ahead);
     const std::vector<HelixMotionGoal> traced = by_trace.rank(flown, map, poses.back(), z, {ahead}, views);
     for (const HelixMotionGoal& g : planner.rank(flown, map, poses.back(), z, {ahead}, views)) {
-        if (g.loops > 0) {
-            // A loop never makes the pose at the goal less certain.
-            const Eigen::Matrix3d gained = g.head - g.head_loops;
-            EXPECT_GT(Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d>(gained).eigenvalues().minCoeff(), -1e-9);
-        }
         if (g.loops > 1 && g.promised.size() <= 4 && g.value_old > 1.0 && few < 20) {
-            const Average exact = average(g);
+            const Average exact = average(planner, g);
             EXPECT_NEAR(g.value_old, exact.value / 1.001, 1e-6 * exact.value + 1e-3);
             EXPECT_EQ(g.trace_drop, 0.0);
-            for (const HelixMotionGoal& t : traced) {
-                if (t.source < 0 && t.pose.distanceTo(g.pose) < 1e-9 && std::fabs(helixWrapAngle(t.pose.yaw - g.pose.yaw)) < 1e-9) {
-                    EXPECT_NEAR(t.trace_drop, exact.trace / (1.0 - exact.none), 1e-6 * exact.trace);
-                    ++same;
-                }
-            }
             ++few;
+        }
+    }
+    for (const HelixMotionGoal& g : traced) {
+        if (g.source < 0 && g.promised.size() <= 4 && same < 20) {
+            const Average exact = average(by_trace, g);
+            EXPECT_NEAR(g.trace_drop, exact.trace / (1.0 - exact.none), 1e-6 * exact.trace);
+            ++same;
         }
     }
     EXPECT_GT(few, 3);
@@ -1057,15 +1082,14 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
     {
         HelixUsablePlannerConfig accurate = config;
         accurate.rule = HelixGoalRule::PARETO;
-        accurate.path_loops = false;
         HelixUsablePlanner pareto = start(accurate);
         pareto.noteFlown(ahead);
         int compared = 0;
         for (const HelixMotionGoal& g : pareto.rank(flown, map, poses.back(), z, {ahead}, views)) {
             if (g.source < 0 && g.promised.size() <= 4 && compared < 5) {
-                const Average exact = average(g);
+                const Average exact = average(pareto, g);
                 EXPECT_NEAR(g.trace_drop, exact.trace / (1.0 - exact.none), 1e-6 * exact.trace);
-                EXPECT_NEAR(g.log_det_drop, exact.log_det / (1.0 - exact.none), 1e-3 * exact.log_det);  // of regular matrices
+                EXPECT_NEAR(g.log_det_drop, exact.log_det / (1.0 - exact.none), 1e-6 * exact.log_det);
                 ++compared;
             }
         }
@@ -1085,8 +1109,13 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
         }
         EXPECT_TRUE(found);
     }
+    const auto next = [&]() {
+        planner.rank(flown, map, poses.back(), z, {ahead}, views);
+        planner.noteFlown(ahead);  // the next look comes after a goal of the explorer
+        return planner.rank(flown, map, poses.back(), z, {ahead}, views);
+    };
     const auto again = [&]() {
-        const std::vector<HelixMotionGoal> ranked = planner.rank(flown, map, poses.back(), z, {ahead}, views);
+        const std::vector<HelixMotionGoal> ranked = next();
         const auto g = std::find_if(ranked.begin(), ranked.end(), [&](const HelixMotionGoal& r) {
             return r.source < 0 && r.pose.x == first.pose.x && r.pose.yaw == first.pose.yaw;
         });
@@ -1108,21 +1137,22 @@ TEST_F(CorridorFlight, EveryFrameIsATry) {
                       seen[0], HelixPlanarPose(2.0, 0.0, M_PI));
     ASSERT_EQ(flown.loops().size(), 1U);
     planner.addKeyframe(HelixPlanarPose(2.0, 0.0, M_PI), z, 40.0, seen[0]);
-    config.may_fail = false;
-    for (const HelixMotionGoal& r : planner.rank(flown, map, poses.back(), z, {ahead}, views)) {
+    int tries = 0;
+    for (const HelixMotionGoal& r : next()) {
         EXPECT_TRUE(r.loops == 0 || r.success > 0.3);  // one view of it alone is worth a try again
+        tries += r.loops > 0 ? 1 : 0;
     }
+    EXPECT_GT(tries, 0);
+    config.may_fail = false;
     HelixUsablePlanner sure = start(config);
     for (const HelixMotionGoal& r : sure.rank(backend, map, poses.back(), z, {ahead}, views)) {
         EXPECT_EQ(r.success, 1.0);
     }
 }
 
-TEST_F(CorridorFlight, WithoutRevisitsTheExplorerIsAlone) {
-    // Without revisits only the explorer's goals are left.
+TEST_F(CorridorFlight, ThePlainExplorerIsAlone) {
     HelixUsablePlannerConfig config;
-    config.tolerance = 0.1;
-    config.revisit = false;
+    config.rule = HelixGoalRule::PASSIVE;
     HelixUsablePlanner planner = start(config);
     EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {ahead}, views).size(), 1U);
 }
@@ -1156,12 +1186,10 @@ TEST_F(CorridorFlight, TheOtherRulesLookBackWhenTheySaySo) {
         for (const bool look_back : {false, true}) {
             HelixUsablePlannerConfig config = base;
             config.rule = c.rule;
-            config.path_loops = c.rule != HelixGoalRule::PARETO;
             config.*c.key = look_back ? c.yes : c.no;
             HelixUsablePlanner planner = start(config);
-            // Nothing explored yet.
             const std::vector<HelixMotionGoal> goals{c.rule == HelixGoalRule::PARETO ? behind : much};
-            EXPECT_EQ(planner.rank(backend, map, poses.back(), z, goals, views).front().source, 0);
+            planner.rank(backend, map, poses.back(), z, goals, views);
             planner.noteFlown(goals.front());
             const HelixMotionGoal g = planner.rank(backend, map, poses.back(), z, goals, views).front();
             EXPECT_EQ(g.source < 0, look_back) << helixGoalRuleName(c.rule);
@@ -1193,7 +1221,6 @@ TEST_F(CorridorFlight, TheCompromiseTakesTheNextOnTheTour) {
     for (const HelixMotionGoal& goal : {much, behind}) {
         HelixUsablePlannerConfig config = base;
         config.rule = HelixGoalRule::PARETO;
-        config.path_loops = false;
         config.priority = 1.0;
         HelixUsablePlanner planner = start(config);
         planner.noteFlown(goal);
@@ -1201,29 +1228,69 @@ TEST_F(CorridorFlight, TheCompromiseTakesTheNextOnTheTour) {
     }
 }
 
-TEST_F(CorridorFlight, TheOtherRulesLookBackOnceBetweenTwoGoals) {
-    // And so does HELIX when told to.
+TEST_F(CorridorFlight, EveryRuleLooksBackOnceBetweenTwoGoals) {
     for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TIMER, HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD}) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
-        config.interval = 1.0;
+        config.interval = 0.0;
         config.max_delay = 100.0;
         config.max_deviation = 0.01;
-        for (const bool twice : {true, false}) {
-            config.twice = twice;
-            HelixUsablePlanner planner = start(config);
-            planner.rank(backend, map, poses.back(), z, {much}, views);
-            planner.noteFlown(much);
-            HelixUsablePlannerStats st;
-            const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much}, views, &st);
-            const auto look = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
-            ASSERT_TRUE(look != ranked.end());
-            EXPECT_TRUE(st.due);
-            planner.noteFlown(*look);
-            planner.rank(backend, map, poses.back(), z, {much}, views, &st);
-            EXPECT_EQ(st.due, rule == HelixGoalRule::USABLE && twice);
+        HelixUsablePlanner planner = start(config);
+        planner.rank(backend, map, poses.back(), z, {much}, views);
+        planner.noteFlown(much);
+        HelixUsablePlannerStats st;
+        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much}, views, &st);
+        const auto look = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
+        ASSERT_TRUE(look != ranked.end());
+        EXPECT_TRUE(st.due);
+        planner.noteFlown(*look);
+        EXPECT_EQ(planner.rank(backend, map, poses.back(), z, {much}, views, &st).size(), 1U);
+        EXPECT_FALSE(st.due);
+        planner.noteFlown(much);
+        planner.rank(backend, map, poses.back(), z, {much}, views, &st);
+        EXPECT_TRUE(st.due);
+    }
+}
+
+TEST_F(CorridorFlight, TheRulesOfTheGraphCountFromTheStart) {
+    // The baselines that weigh the uncertainty of the pose or of the graph were published with the errors from the first
+    // pose on. The usable map does not care where the map lies as a whole.
+    Eigen::Matrix3d newest;
+    ASSERT_TRUE(backend.graph().marginal(backend.size() - 1, newest));
+    const double from_start = std::sqrt(Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(newest.topLeftCorner<2, 2>()).eigenvalues()(1));
+    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE, HelixGoalRule::PARETO}) {
+        HelixUsablePlannerConfig config = base;
+        config.rule = rule;
+        HelixUsablePlanner planner = start(config);
+        HelixUsablePlannerStats st;
+        planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
+        EXPECT_NEAR(st.head_deviation, from_start, 1e-9);
+        const double first = planner.accuracy().marginal(0).trace(), last = planner.accuracy().marginal(backend.size() - 1).trace();
+        const bool by_graph = rule == HelixGoalRule::TRACE || rule == HelixGoalRule::PARETO;
+        EXPECT_EQ(first < 1e-4, by_graph) << helixGoalRuleName(rule);
+        EXPECT_EQ(std::fabs(last - newest.trace()) < 1e-9, by_graph) << helixGoalRuleName(rule);
+    }
+}
+
+TEST_F(CorridorFlight, ALookThatDoesNotPayComesLast) {
+    // When the vehicle refuses the first motion, it takes the next one of the list.
+    HelixMotionGoal other = ahead;
+    other.pose.x = 12.0;
+    other.source = 1;
+    int before = 0, after = 0;
+    for (const HelixMotionGoal& best : {ahead, much}) {
+        const std::vector<HelixMotionGoal> ranked = start(base).rank(backend, map, poses.back(), z, {best, other}, views, nullptr, 100.0);
+        const auto at = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source == 1; });
+        ASSERT_TRUE(at != ranked.end());
+        for (auto g = ranked.begin(); g != ranked.end(); ++g) {
+            if (g->source < 0) {
+                EXPECT_EQ(g < at, g->worth > g->price);
+                ++(g < at ? before : after);
+            }
         }
     }
+    EXPECT_GT(before, 0);
+    EXPECT_GT(after, 0);
 }
 
 TEST_F(CorridorFlight, ACheapDetourHasToBringSomething) {
@@ -1264,7 +1331,6 @@ TEST_F(CorridorFlight, TheCompromiseMovesAlongTheFront) {
     for (const double priority : {0.0, 0.25, 0.5, 0.75, 1.0}) {
         HelixUsablePlannerConfig config = base;
         config.rule = HelixGoalRule::PARETO;
-        config.path_loops = false;
         config.priority = priority;
         HelixUsablePlanner planner = start(config);
         planner.noteFlown(behind);
@@ -1276,11 +1342,9 @@ TEST_F(CorridorFlight, TheCompromiseMovesAlongTheFront) {
     }
 }
 
-TEST_F(CorridorFlight, TheOrderOfTheExplorerMayStay) {
-    // With the explorer's own order only its best goal competes with a revisit.
-    HelixUsablePlannerConfig config = base;
-    config.rerank = false;
-    HelixUsablePlanner planner = start(config);
+TEST_F(CorridorFlight, TheOrderOfTheExplorerStays) {
+    // Only its best goal competes with a revisit.
+    HelixUsablePlanner planner = start(base);
     std::vector<HelixMotionGoal> goals;
     for (const auto& [x, gain] : {std::pair<double, double>{12.0, 0.4}, {23.0, 0.5}, {8.0, 0.1}}) {
         goals.push_back(ahead);
@@ -1299,23 +1363,16 @@ TEST_F(CorridorFlight, TheOrderOfTheExplorerMayStay) {
 
 TEST_F(CorridorFlight, TheGoalsThatTheExplorerLeavesAreNotJudged) {
     // A goal near the start sees the first wall again and shows a little less per
-    // second than the best one. Only a robot that may choose it has a cheap loop there.
+    // second than the best one. Its loop there does not count.
     HelixMotionGoal other = much;
     other.pose = HelixPlanarPose(2.0, 0.0, M_PI);  // its last frame is there
     other.source = 1;
-    for (const bool rerank : {true, false}) {
-        HelixUsablePlannerConfig config = base;
-        config.rerank = rerank;
-        HelixUsablePlanner planner = start(config);
-        const double best = much.gain / planner.motionTime(1.0, 0.0);
-        other.gain = 0.9 * best * planner.motionTime(20.0, M_PI);
-        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much, other}, views, nullptr, 200.0);
-        for (const HelixMotionGoal& g : ranked) {
-            if (g.source == 1) {
-                EXPECT_EQ(g.loops > 0, rerank);
-            }
-        }
-        EXPECT_TRUE(rerank || ranked.front().source != 1);
+    HelixUsablePlanner planner = start(base);
+    other.gain = 0.9 * much.gain / planner.motionTime(1.0, 0.0) * planner.motionTime(20.0, M_PI);
+    const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {much, other}, views, nullptr, 200.0);
+    EXPECT_NE(ranked.front().source, 1);
+    for (const HelixMotionGoal& g : ranked) {
+        EXPECT_TRUE(g.source != 1 || g.loops == 0);
     }
 }
 
@@ -1334,7 +1391,7 @@ TEST_F(CorridorFlight, AGoalThatIsNotTheBestDelays) {
     HelixUsablePlannerStats st;
     int seen_goals = 0;
     for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, goals, views, &st)) {
-        if (g.source >= 0 && g.glance_time < 0.0) {
+        if (g.source >= 0) {
             EXPECT_NEAR(g.delay, g.time - g.gain / st.gain_rate, 1e-9);
             EXPECT_GE(g.delay, -1e-9);
             ++seen_goals;
@@ -1353,12 +1410,12 @@ TEST_F(CorridorFlight, AGoalThatIsNotTheBestDelays) {
     int free = 0, late = 0;
     const std::vector<HelixMotionGoal> ranked = slow.rank(backend, map, poses.back(), z, goals, views, &st);
     const auto own = std::find_if(ranked.begin(), ranked.end(), [&](const HelixMotionGoal& g) {
-        return g.source >= 0 && g.glance_time < 0.0 && g.gain / g.time > (1.0 - 1e-9) * st.gain_rate;
+        return g.source >= 0 && g.gain / g.time > (1.0 - 1e-9) * st.gain_rate;
     });
     ASSERT_TRUE(own != ranked.end());
     ASSERT_LT(st.rate, 0.9 * st.kappa * st.gain_rate);
     for (const HelixMotionGoal& g : ranked) {
-        if (g.source >= 0 && g.glance_time < 0.0) {
+        if (g.source >= 0) {
             const double later = g.time - own->time - st.kappa * (g.gain - own->gain) / st.rate;
             EXPECT_NEAR(g.delay, std::max(later, 0.0), 1e-9);
             free += later < 0.0 ? 1 : 0;
@@ -1369,190 +1426,31 @@ TEST_F(CorridorFlight, AGoalThatIsNotTheBestDelays) {
     EXPECT_GT(late, 0);
 }
 
-TEST_F(CorridorFlight, NewSurfaceShortensTheDelay) {
-    // New surface that a revisit shows shortens its delay, as the explorer
-    // counts it: here every metre with a frame that looks to the left.
-    for (const double share : {1.0, 0.5}) {
-        const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
-            std::set<int> rooms;
-            for (const HelixPlanarPose& f : frames) {
-                if (std::sin(f.yaw) > 0.8) {
-                    rooms.insert(static_cast<int>(std::floor(f.x)));
-                }
-            }
-            return 0.004 * static_cast<double>(rooms.size());
-        };
-        std::vector<HelixMotionGoal> lists[2];
-        HelixUsablePlannerConfig config = base;
-        config.judged = 1000;
-        config.glance = false;
-        config.look_share = share;
-        for (const bool counted : {false, true}) {
-            HelixUsablePlanner planner = start(config);
-            lists[counted ? 1 : 0] = planner.rank(backend, map, poses.back(), z, {ahead}, views, nullptr, 0.0, 0.0,
-                                                  counted ? HelixUsablePlanner::FramesGain(gain) : nullptr);
-        }
-        const HelixUsablePlanner planner(config);
-        ASSERT_EQ(lists[0].size(), lists[1].size());
-        const auto own = std::find_if(lists[0].begin(), lists[0].end(), [](const HelixMotionGoal& g) { return g.source == 0; });
-        ASSERT_TRUE(own != lists[0].end());
-        int credited = 0;
-        for (const HelixMotionGoal& g : lists[1]) {
-            const auto plain = std::find_if(lists[0].begin(), lists[0].end(), [&](const HelixMotionGoal& o) {
-                return o.source == g.source && o.pose.x == g.pose.x && o.pose.yaw == g.pose.yaw;
-            });
-            ASSERT_TRUE(plain != lists[0].end());
-            if (g.source >= 0) {
-                EXPECT_EQ(g.delay, plain->delay);
-                continue;
-            }
-            ASSERT_EQ(g.next, 0);
-            EXPECT_NEAR(plain->delay, share * (g.time + g.time_next - own->time), 1e-9);
-            // With the way on to the explorer's goal; that goal alone shows no room.
-            std::vector<HelixPlanarPose> frames = g.frames;
-            for (const HelixPlanarPose& f : planner.motionFrames({Eigen::Vector2d(g.pose.x, g.pose.y), Eigen::Vector2d(23.0, 0.0)},
-                                                                 g.pose.yaw, 0.0, std::fmod(g.time, 1.0))) {
-                frames.push_back(f);
-            }
-            EXPECT_NEAR(g.delay, plain->delay - share * gain(frames) / ahead.gain * own->time, 1e-6);
-            credited += gain(frames) > 0.0 ? 1 : 0;
-        }
-        EXPECT_GT(credited, 5);
-    }
-}
-
 TEST_F(CorridorFlight, TheMapHoldsOnToItsLargestConsistentPart) {
     // One bad step between two parts of the flight that are accurate in themselves.
     HelixLocalizer back_end(rules);
-    double larger = 0.0, all = 0.0;
     HelixUsablePlanner planner = start(base);
     for (std::size_t k = 0; k < poses.size(); ++k) {
         const double q = k == 13 ? 0.1 : 1e-6;
         back_end.addKeyframe(k == 0 ? poses[0] : poses[k - 1].between(poses[k]), Eigen::Vector3d(q, q, 1e-9).asDiagonal(),
                              static_cast<double>(k), seen[k], poses[k]);
-        larger += k < 13 ? planner.surface().weight(static_cast<int>(k)) : 0.0;
-        all += planner.surface().weight(static_cast<int>(k));
     }
-    ASSERT_GT(larger, 0.55 * all);
-    ASSERT_LT(larger, 0.8 * all);
-    std::vector<double> share;
-    for (const int passes : {0, 1, 2, 4, 40}) {
-        HelixUsablePlannerConfig config = base;
-        config.fit_passes = passes;
-        HelixUsablePlannerStats st;
-        planner = start(config);
-        planner.rank(back_end, map, poses.back(), z, {ahead}, views, &st);
-        share.push_back(st.usable_share);
-    }
-    for (std::size_t i = 1; i < share.size(); ++i) {
-        EXPECT_GE(share[i], share[i - 1] - 1e-3);
-    }
-    EXPECT_LT(share.front(), 0.8 * larger / all);  // the best place for all of it suits neither part
-    EXPECT_GT(share.back(), 0.98 * larger / all);
-}
-
-TEST_F(CorridorFlight, ALookBackNeverSpeedsUpTheExploration) {
-    // The explorer counts much in the part of the corridor that the robot knows best. The time that a look back
-    // seems to save there is not believed.
-    const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
-        double sum = 0.0;
-        for (const HelixPlanarPose& p : frames) {
-            sum += p.x < 12.0 ? 0.3 : 0.001;
-        }
-        return sum;
-    };
-    HelixUsablePlannerConfig config = base;
-    config.judged = 100000;
-    HelixUsablePlanner planner = start(config);
-    HelixLocalizer back_end(rules);
-    fly(back_end);
+    // The best place for all of it suits neither part, the one that holds on to what fits suits the larger one.
     HelixUsablePlannerStats st;
-    const double left = 200.0;
-    const std::vector<HelixMotionGoal> ranked = planner.rank(back_end, map, poses.back(), z, {ahead}, views, &st, left, 0.0, gain);
-    const double rate = static_cast<double>(planner.surface().units()) / planner.surface().size() * st.gain_rate;
-    ASSERT_GT(rate, 0.0);
-    int saves = 0, costs = 0;
-    for (const HelixMotionGoal& g : ranked) {
-        EXPECT_GE(g.delay, 0.0);
-        EXPECT_GE(g.price, 0.0);
-        if (g.source >= 0) {
-            continue;
-        }
-        const double counted = g.time + g.time_next - g.surface / rate;  // the best goal of the explorer has no delay
-        EXPECT_NEAR(g.delay, std::max(counted, 0.0), 1e-6);
-        const double price = st.share_lately * std::min(g.delay, left) * 0.5 * st.rate * left;
-        EXPECT_NEAR(g.price, price, 1e-6 * price);
-        saves += counted < -1.0 ? 1 : 0;
-        costs += counted > 1.0 ? 1 : 0;
-    }
-    EXPECT_GT(saves, 5);
-    EXPECT_GT(costs, 5);
-}
-
-TEST_F(CorridorFlight, AGlanceIsCheaperThanAStop) {
-    // On the way to a goal the camera turns to the end wall, which only the
-    // first keyframe saw: cheaper than a stop, almost as good as one from there.
-    // The goal shows little, so a second is worth less than the wall.
-    HelixMotionGoal there = ahead;
-    there.pose = HelixPlanarPose(1.0, 0.0, 0.0);
-    there.gain = 0.2;
-    const auto gain = [&](const std::vector<HelixPlanarPose>& frames) { return frames.empty() ? 0.0 : there.gain; };
-    // It looked from 4 m, so nothing between the end wall and the next keyframe is unknown.
-    std::vector<HelixPlanarPose> places = poses;
-    std::vector<HelixSurfelList> shown = seen;
-    places[0].x = 4.0;
-    shown[0].clear();
-    addWall(places[0], Eigen::Vector2d(0.0, -0.8), Eigen::Vector2d(0.0, 0.8), shown[0]);
-    addWall(places[0], Eigen::Vector2d(0.0, -0.8), Eigen::Vector2d(3.2, -0.8), shown[0]);
-    addWall(places[0], Eigen::Vector2d(0.0, 0.8), Eigen::Vector2d(3.2, 0.8), shown[0]);
-    HelixLocalizer from_there(rules);
-    for (std::size_t k = 0; k < places.size(); ++k) {
-        from_there.addKeyframe(k == 0 ? places[0] : places[k - 1].between(places[k]),
-                               Eigen::Vector3d(2e-3, 2e-3, 1e-5).asDiagonal(), static_cast<double>(k), shown[k], places[k]);
-    }
-    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD}) {
-        HelixUsablePlannerConfig config = base;
-        config.rule = rule;
-        HelixUsablePlanner planner(config);
-        for (std::size_t k = 0; k < places.size(); ++k) {
-            planner.addKeyframe(places[k], z, static_cast<double>(k), shown[k]);
-        }
-        planner.noteFlown(there);
-        HelixUsablePlannerStats st;
-        const std::vector<HelixMotionGoal> ranked =
-            planner.rank(from_there, map, places.back(), z, {there}, views, &st, 200.0, 0.0, gain);
-        const HelixMotionGoal& g = ranked.front();
-        EXPECT_EQ(st.glance_goals > 0, rule == HelixGoalRule::USABLE);  // the other rules stay as published
-        if (rule != HelixGoalRule::USABLE) {
-            continue;
-        }
-        EXPECT_EQ(g.source, 0);
-        ASSERT_GE(g.glance_time, 0.0);
-        EXPECT_LT(std::cos(g.glance_yaw), -0.5);  // the end wall is behind the robot, in view from a little aside too
-        EXPECT_NEAR(g.time, planner.motionTime(21.0, 2.0 * std::fabs(g.glance_yaw)), 1e-6);
-        EXPECT_NEAR(g.gain, there.gain, 1e-12);
-        const auto look = std::find_if(g.frames.begin(), g.frames.end(), [&](const HelixPlanarPose& f) {
-            return std::fabs(helixWrapAngle(f.yaw - g.glance_yaw)) < 1e-6;
-        });
-        ASSERT_TRUE(look != g.frames.end());
-        EXPECT_LT(look->x, 4.0);  // the end wall is within the range of the camera
-        const auto stop = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& r) { return r.source < 0; });
-        ASSERT_TRUE(stop != ranked.end());
-        EXPECT_LT(g.delay + 1.5, stop->delay);
-        EXPECT_GT(g.value_old, 0.85 * stop->value_old);
-        const auto plain = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& r) { return r.source == 0 && r.glance_time < 0.0; });
-        ASSERT_TRUE(plain != ranked.end());
-        EXPECT_GT(g.value_old, 1.5 * plain->value_old);
-    }
+    planner.rank(back_end, map, poses.back(), z, {ahead}, views, &st);
+    const std::vector<double>& held = planner.held().weight;
+    const double all = static_cast<double>(planner.surface().units());
+    const double larger = std::accumulate(held.begin(), held.begin() + 13, 0.0);
+    ASSERT_GT(larger, 0.5 * all);
+    ASSERT_LT(larger, 0.8 * all);
+    EXPECT_GT(st.usable_share, 0.98 * larger / all);
 }
 
 TEST_F(CorridorFlight, AClosedLoopBringsWhatItPromised) {
     // When the loop closes, the motion brings back what it promised.
     HelixLocalizer flown(rules);
     fly(flown);
-    HelixUsablePlannerConfig config = base;
-    config.path_loops = false;
-    HelixUsablePlanner planner = start(config);
+    HelixUsablePlanner planner = start(base);
     HelixMotionGoal look;
     look.pose = HelixPlanarPose(2.0, 0.0, M_PI);
     HelixUsablePlannerStats st;
@@ -1560,8 +1458,23 @@ TEST_F(CorridorFlight, AClosedLoopBringsWhatItPromised) {
     const auto r = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source < 0; });
     ASSERT_TRUE(r != ranked.end());
     EXPECT_EQ(st.came_old, 0.0);
-    const double promised = r->value_old / r->success;
-    EXPECT_NEAR(promised, r->usable_loops - st.usable_share * planner.surface().units(), 1e-6 * promised);
+    // Only the last frame is taken, so its loop is the one that counts.
+    std::vector<HelixPredictedLoop> last;
+    std::copy_if(r->promised.begin(), r->promised.end(), std::back_inserter(last), [&](const HelixPredictedLoop& l) {
+        return l.frame + 1 == static_cast<int>(r->frames.size());
+    });
+    ASSERT_EQ(last.size(), 1U);
+    HelixAccuracyModel::Prediction then;
+    planner.accuracy().predict(r->frames, r->odometry, last, then);
+    const HelixToleranceTable table(base.tolerance);
+    double promised = 0.0;
+    for (int k = 0; k < planner.surface().size(); ++k) {
+        const auto share = [&](const Eigen::Matrix3d& marginal) {
+            return table(helixPointCovariance(planner.surface().pose(k), marginal, planner.surface().centre(k)));
+        };
+        promised += planner.held().weight[static_cast<std::size_t>(k)] *
+                    (share(then.marginals[static_cast<std::size_t>(k)]) - share(planner.accuracy().marginal(k)));
+    }
     flown.addKeyframe(poses.back().between(look.pose), Eigen::Vector3d(4e-2, 4e-2, 2e-4).asDiagonal(), 40.0, seen[0], look.pose);
     ASSERT_EQ(flown.loops().size(), 1U);
     planner.noteFlown(*r);
@@ -1590,18 +1503,6 @@ TEST_F(CorridorFlight, AStepIsAsTheBackEndMakesIt) {
     other.rank(with, map, poses.back(), z, {ahead}, views, &st);
     EXPECT_GT(st.step_share, 0.2);
     EXPECT_LT(st.step_share, 0.9);
-}
-
-TEST_F(CorridorFlight, TheDriftFollowsTheWay) {
-    HelixUsablePlanner planner = start(base);
-    const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {ahead}, {}, nullptr, 200.0);
-    ASSERT_EQ(ranked.size(), 1U);
-    ASSERT_EQ(ranked[0].loops, 0);
-    const double way = ranked[0].length;
-    EXPECT_NEAR(way, 1.0, 0.2);
-    const Eigen::Matrix3d more = ranked[0].head - planner.accuracy().marginal(planner.accuracy().size() - 1);
-    EXPECT_NEAR(more(0, 0), base.q_xy * way + base.q_psi * way * way * way / 3.0, 1e-9);
-    EXPECT_NEAR(more(2, 2), base.q_psi * way, 1e-9);
 }
 
 TEST_F(CorridorFlight, ALoopHasTheErrorsOfTheSubmap) {
@@ -1647,8 +1548,7 @@ TEST_F(CorridorFlight, ARevisitCostsItsDetour) {
     HelixUsablePlannerConfig config;
     config.q_xy = 2e-3;
     config.q_psi = 1e-5;
-    const auto detour = [&](const HelixPlanarPose& next, bool on) {
-        config.detour = on;
+    const auto detour = [&](const HelixPlanarPose& next) {
         HelixUsablePlanner planner = start(config);
         HelixMotionGoal goal = ahead;
         goal.pose = next;
@@ -1660,19 +1560,19 @@ TEST_F(CorridorFlight, ARevisitCostsItsDetour) {
         }
         for (const HelixMotionGoal& g : ranked) {
             if (g.source < 0) {
-                EXPECT_EQ(on, g.time_next > 0.0);
-                return g.time + g.time_next - alone;
+                EXPECT_GT(g.time_next, 0.0);
+                EXPECT_NEAR(g.delay, std::max(g.time + g.time_next - alone, 0.0), 1e-9);
+                return g.delay;
             }
         }
         ADD_FAILURE() << "no revisit goal";
         return 0.0;
     };
-    const double behind = detour(HelixPlanarPose(1.0, 0.0, M_PI), true);
-    const double before = detour(HelixPlanarPose(23.0, 0.0, 0.0), true);
+    const double behind = detour(HelixPlanarPose(1.0, 0.0, M_PI));
+    const double before = detour(HelixPlanarPose(23.0, 0.0, 0.0));
     std::printf("detour %.1f s on the way, %.1f s there and back\n", behind, before);
     EXPECT_LT(behind, 5.0);
     EXPECT_GT(before, 12.0);
-    detour(HelixPlanarPose(23.0, 0.0, 0.0), false);
 }
 
 TEST_F(CorridorFlight, ARevisitThatKeepsFailingLosesItsValue) {
@@ -1695,6 +1595,8 @@ TEST_F(CorridorFlight, ARevisitThatKeepsFailingLosesItsValue) {
         }
         ++revisits;
         planner.noteFlown(top);
+        planner.rank(backend, map, poses.back(), z, {ahead}, views);  // no loop came of it
+        planner.noteFlown(ahead);
     }
     std::printf("%d failed revisits before the explorer's goal\n", revisits);
     EXPECT_GT(before, 0.9);
@@ -1702,64 +1604,18 @@ TEST_F(CorridorFlight, ARevisitThatKeepsFailingLosesItsValue) {
     EXPECT_LT(revisits, 60);
 }
 
-TEST_F(CorridorFlight, AGlanceTurnsAndShowsLess) {
-    HelixMotionGoal there = ahead;
-    there.pose = HelixPlanarPose(12.0, 0.0, 0.0);
-    there.gain = 0.5;
-    // A frame that looks back does not see what it would see ahead.
-    const auto gain = [](const std::vector<HelixPlanarPose>& frames) {
-        return 0.5 - 0.02 * static_cast<double>(std::count_if(frames.begin(), frames.end(), [](const HelixPlanarPose& f) {
-                         return std::cos(f.yaw) < 0.5;
-                     }));
-    };
-    std::map<std::pair<double, double>, double> more[2];  // variance of the heading at the goal that a glance adds
-    int less = 0;
-    for (const int turns : {0, 1}) {
-        HelixUsablePlannerConfig config = base;
-        config.q_turn = turns * 1e-6;  // far below the other noise of these steps
-        config.judged = 1000;
-        HelixUsablePlanner planner = start(config);
-        planner.noteFlown(there);
-        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {there}, views, nullptr, 200.0, 0.0, gain);
-        const auto plain = std::find_if(ranked.begin(), ranked.end(), [](const HelixMotionGoal& g) { return g.source == 0 && g.glance_time < 0.0; });
-        ASSERT_TRUE(plain != ranked.end());
-        for (const HelixMotionGoal& g : ranked) {
-            if (g.source != 0 || g.glance_time < 0.0) {
-                continue;
-            }
-            more[turns][{g.glance_time, g.glance_yaw}] = g.head(2, 2) - plain->head(2, 2);
-            std::vector<HelixPlanarPose> frames = g.frames;
-            frames.push_back(g.pose);
-            EXPECT_NEAR(g.gain, std::max(there.gain + gain(frames) - gain({there.pose}), 0.0), 1e-9);
-            less += g.gain < there.gain - 1e-6 ? 1 : 0;
-            // With one goal its gain in its time is the best rate.
-            EXPECT_NEAR(g.delay, plain->delay + g.time - plain->time + (plain->gain - g.gain) / plain->gain * plain->time, 1e-6);
-        }
-    }
-    int glances = 0;
-    for (const auto& [look, variance] : more[1]) {
-        const auto without = more[0].find(look);
-        if (without != more[0].end()) {
-            const double turn = 2.0 * std::fabs(look.second);  // there and back, the goal looks as the robot does
-            EXPECT_NEAR(variance - without->second, 1e-6 * turn, 0.1e-6 * turn);
-            ++glances;
-        }
-    }
-    EXPECT_GT(glances, 0);
-    EXPECT_GT(less, 0);
-}
-
 TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
     // What a look brings back counts for the time that is left after it, a delay for the surface that is still to come
     // and will be usable, as much of it as of what the explorer has found lately. Every number is checked by hand.
     HelixUsablePlannerConfig config = base;
-    config.glance = false;
     config.judged = 100000;
     const HelixToleranceTable table(config.tolerance);
     const double mission = 70.0;
     HelixUsablePlanner planner(config);
     HelixLocalizer flown(rules);
-    std::vector<double> before, weights;
+    std::vector<double> before;
+    std::vector<Eigen::Vector2d> centres;
+    HelixSurfaceGrid::Holding held;
     std::vector<int> motions;  // of the explorer, up to and with the one in which a keyframe was taken
     int explored = 0;
     HelixPlanarPose last;
@@ -1783,29 +1639,32 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
         const double left = mission - planner.surface().size();
         const std::vector<HelixMotionGoal> ranked = planner.rank(flown, map, last, z, {ahead}, views, &st, left);
         const HelixAccuracyModel& model = planner.accuracy();
-        const auto share = [&](int k, const Eigen::Matrix3d& marginal) {
-            return table(helixPointCovariance(planner.surface().pose(k), marginal, planner.surface().centre(k)));
+        const auto share = [&](std::size_t k, const Eigen::Matrix3d& marginal) {
+            return table(helixPointCovariance(planner.surface().pose(static_cast<int>(k)), marginal, centres[k]));
         };
         // ---- the surface of the last decision, then all of it ----
         double change = 0.0;
-        for (std::size_t k = 0; k < static_cast<std::size_t>(model.size()); ++k) {
-            const double now = share(static_cast<int>(k), model.marginal(static_cast<int>(k)));
-            if (k < before.size()) {
-                change += weights[k] * (now - before[k]);
-            } else {
-                before.push_back(0.0);
-                weights.push_back(0.0);
-            }
-            before[k] = now;
-            weights[k] = planner.surface().weight(static_cast<int>(k));
+        for (std::size_t k = 0; k < before.size(); ++k) {
+            change += held.weight[k] * (share(k, model.marginal(static_cast<int>(k))) - before[k]);
         }
         EXPECT_NEAR(st.came_old, change, 1e-9 * (1.0 + planner.surface().units()));
-        double lately = 0.0, sure = 0.0;
-        for (std::size_t k = 0; k < before.size(); ++k) {
-            const double counts = std::pow(planner.config().lately, explored - motions[k]) * weights[k];
-            lately += counts;
-            sure += counts * before[k];
+        before.clear();
+        centres.clear();
+        for (std::size_t k = 0; k < static_cast<std::size_t>(model.size()); ++k) {
+            centres.push_back(planner.surface().centre(static_cast<int>(k)));
+            before.push_back(share(k, model.marginal(static_cast<int>(k))));
         }
+        planner.surface().hold(before, held);
+        EXPECT_EQ(held.weight, planner.held().weight);
+        EXPECT_NEAR(std::accumulate(held.weight.begin(), held.weight.end(), 0.0), planner.surface().units(), 1e-9);
+        double usable = 0.0, lately = 0.0, sure = 0.0;
+        for (std::size_t k = 0; k < before.size(); ++k) {
+            usable += held.weight[k] * before[k];
+            const double counts = std::pow(planner.config().lately, explored - motions[k]);
+            lately += counts * held.found[k];
+            sure += counts * held.found_sure[k];
+        }
+        EXPECT_NEAR(st.usable_share, usable / planner.surface().units(), 1e-9);
         EXPECT_NEAR(st.share_lately, sure / lately, 1e-9);
         // ---- the looks ----
         double best = -1e9, own = 0.0;
@@ -1818,7 +1677,11 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
             // The rate falls to zero at the end of the mission.
             const double price = st.share_lately * std::min(g.delay, left) * 0.5 * st.rate * left;
             EXPECT_NEAR(g.price, price, 1e-6 * price);
-            EXPECT_NEAR(g.score, (g.worth - g.price) / left, 1e-9 * (1.0 + std::fabs(g.score)));
+            if (g.worth > g.price) {
+                EXPECT_NEAR(g.score, (g.worth - g.price) / left, 1e-9 * (1.0 + g.score));
+            } else {
+                EXPECT_LT(g.score, -1e9);  // after all goals of the explorer
+            }
             if (g.promised.size() > 5) {
                 continue;  // the planner does not go through all sets
             }
@@ -1838,7 +1701,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
                 model.predict(g.frames, g.odometry, closed, then);
                 some += chance;
                 for (std::size_t k = 0; k < before.size(); ++k) {
-                    back += chance * weights[k] * (share(static_cast<int>(k), then.marginals[k]) - before[k]);
+                    back += chance * held.weight[k] * (share(k, then.marginals[k]) - before[k]);
                 }
             }
             several += g.promised.size() > 1 ? 1 : 0;
@@ -1852,7 +1715,7 @@ TEST_F(CorridorFlight, ALookPaysWhenItBringsBackMoreThanItCosts) {
         fly(poses[k], seen[k], 0.045);
     }
     rank();
-    EXPECT_NEAR(st.share_lately, st.usable_share, 1e-9);  // nothing was found lately
+    EXPECT_NEAR(st.share_lately, st.usable_share, 1e-6);  // nothing was found lately
     start_of(ahead, 0);  // which shows a little, so a delay has a price
     HelixSurfelList little;
     addWall(poses[13], Eigen::Vector2d(poses[13].x + 2.8, -0.8), Eigen::Vector2d(poses[13].x + 3.9, -0.8), little);
@@ -1894,7 +1757,6 @@ TEST_F(CorridorFlight, FarPlacesAreThinnedAndNotForgotten) {
     }
     HelixUsablePlannerConfig config = base;
     config.judged = 100000;
-    config.glance = false;
     int looks[2];
     double first[2] = {100.0, 100.0};
     for (const bool thin : {false, true}) {
@@ -1918,10 +1780,8 @@ TEST_F(CorridorFlight, TheMapGoesOnToGrowAsItDid) {
     HelixMotionGoal look = ahead;
     look.source = -1;
     look.gain = 0.0;
-    for (const bool explore_rate : {true, false}) {
-        HelixUsablePlannerConfig config = base;
-        config.explore_rate = explore_rate;
-        HelixUsablePlanner planner = start(config);
+    {
+        HelixUsablePlanner planner = start(base);
         HelixLocalizer back_end(rules);
         fly(back_end);
         HelixUsablePlannerStats st;
@@ -1945,7 +1805,7 @@ TEST_F(CorridorFlight, TheMapGoesOnToGrowAsItDid) {
                 planner.addKeyframe(pose, z, path, surfels);
                 back_end.addKeyframe(HelixPlanarPose(0.1, 0.0, 0.0), Eigen::Vector3d(2e-4, 2e-4, 1e-6).asDiagonal(), path, surfels, pose);
             }
-            if (frames > 0 || !explore_rate) {
+            if (frames > 0) {
                 grown = 0.8 * grown + (planner.surface().units() - before);
                 time = 0.8 * time + std::abs(frames);
             }
@@ -1964,7 +1824,7 @@ TEST_F(CorridorFlight, TheGainOfAHostIsCounted) {
     HelixUsablePlanner planner = start(base);
     int found = 0;
     for (const HelixMotionGoal& g : planner.rank(backend, map, poses.back(), z, {unknown}, views, nullptr, 200.0, 0.0, gain)) {
-        if (g.source == 0 && g.glance_time < 0.0) {
+        if (g.source == 0) {
             EXPECT_NEAR(g.gain, 0.1 * static_cast<double>(g.frames.size() + 1), 1e-9);
             ++found;
         }

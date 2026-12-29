@@ -66,8 +66,12 @@ public:
                                const std::vector<hesfm::HelixPlanarPose>& estimates,
                                const std::vector<double>& eps);
     /// The rigid motion that lays the whole map of the last shares() over the
-    /// building: least squares over all of its voxels, then up to ten times
-    /// over those that it leaves within 1.5 `eps`, as in trimmed ICP.
+    /// building so that most of it is usable. The search is a least squares fit
+    /// over all voxels, then up to ten times over those that it leaves within
+    /// 1.5 `eps`, as in trimmed ICP. A map that has broken into parts has a best
+    /// place for each of them, so it also starts where every tenth keyframe is
+    /// in its true place, with a part of the voxels. The best place of these is
+    /// refined with all voxels and taken when more of them are usable there.
     hesfm::HelixPlanarPose placement(double eps) const;
     /// The usable share of that map after a rigid motion.
     double placedShare(const hesfm::HelixPlanarPose& motion, double eps) const;
@@ -79,12 +83,17 @@ private:
     /// Mean square distance of a seen voxel from its true place after a rigid
     /// motion (`s` and `c`: sine and cosine of its yaw).
     double squareAfter(const hesfm::HelixPlanarPose& motion, double s, double c, std::size_t voxel) const;
+    /// Trimmed least squares from `motion` (null: from the fit over all voxels) over these voxels.
+    hesfm::HelixPlanarPose fit(const std::vector<uint32_t>& voxels, const hesfm::HelixPlanarPose* motion, double eps) const;
+    /// How many of these voxels are usable after a rigid motion.
+    std::size_t good(const std::vector<uint32_t>& voxels, const hesfm::HelixPlanarPose& motion, double eps) const;
 
     std::vector<Eigen::Vector2f> centre_;  ///< of every V_gt voxel
     std::size_t observable_ = 0;
     std::vector<Eigen::Vector2d> sum_;     ///< of the displacements
     std::vector<double> sum_sq_;
     std::vector<uint16_t> seen_;
+    std::vector<hesfm::HelixPlanarPose> back_;  ///< of every tenth keyframe: the motion that takes its error off
 };
 
 /// The scores of 3D reconstruction, by nearest neighbour, of the map that a

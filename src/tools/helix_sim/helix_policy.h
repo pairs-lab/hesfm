@@ -135,9 +135,9 @@ std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
                                    long long blocked_clusters);
 
 /// Apply "key=value;key=value" to a goal rule: rule, tolerance, interval,
-/// max_delay, max_deviation, trace_factor, priority, max_views, judged, side_view, revisit_spacing,
-/// path_margin, min_overlap, q_xy, q_psi, q_turn, greedy, decline, look_share,
-/// twice, detour, rerank, followers, path_loops, may_fail, know_time, ...
+/// max_delay, max_deviation, trace_factor, priority, max_views, judged, revisit_spacing,
+/// path_margin, min_overlap, q_xy, q_psi, q_turn, decline, look_share, followers,
+/// may_fail, usable_only, lately, know_time.
 bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& config,
                    std::string& error);
 
@@ -211,7 +211,6 @@ private:
     hesfm::HelixUsablePlannerStats rule_stats_;
     std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_
     int revisits_ = 0;                            ///< executed goals of the revisit search
-    int glances_ = 0;                             ///< and those that look at an old place on the way
     double revisit_time_ = 0.0;                   ///< [s] predicted time of those
     std::unique_ptr<Policy> host_;
     std::vector<Goal> host_goals_;                ///< of the last planning step
