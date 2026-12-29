@@ -76,6 +76,45 @@ def test_points_without_evidence_never_change_a_label():
             assert blind[at]["label"] == "0" and float(blind[at]["vacuity"]) == 1.0, (name, at)
 
 
+def test_a_map_that_is_served_is_the_map_of_the_batch_run():
+    for name, options in METHODS.items():
+        with tempfile.TemporaryDirectory() as d:
+            _frames(os.path.join(d, "street"), 20)
+            batch = _map(os.path.join(d, "street"), options)
+            lo, hi = np.full(3, np.inf), np.full(3, -np.inf)                 # the batch run adds 2 m to the box of its points
+            files = [os.path.join(d, "street", ff.frame_filename(i)) for i in range(3)]
+            for f in files:
+                p = np.vstack([ff.read_frame(f)["xyz"], [[0, 0, 1.5]]])
+                lo, hi = np.minimum(lo, p.min(0)), np.maximum(hi, p.max(0))
+            args = [BIN, "--frames", os.path.join(d, "street"), "--config", os.path.join(PKG, "config/benchmark_stone.yaml"),
+                    "--accumulate", "--set", "map.occupied_weight=0", "--quiet",
+                    "--serve", ",".join(repr(float(v)) for v in np.r_[lo - 2, hi + 2])]
+            for o in options:
+                args += ["--drop-top-uncertain-pct", o[5:]] if o.startswith("drop=") else ["--set", o]
+            columns, cells = os.path.join(d, "columns.bin"), os.path.join(d, "cells.csv")
+            asked = [f"frame {f}" for f in files] + [f"columns -1 3 0.5 {columns}", f"map {cells}", "frame nowhere", "columns 1"]
+            run = subprocess.run(args, input="\n".join(asked) + "\n", stdout=subprocess.PIPE, universal_newlines=True,
+                                 env=dict(os.environ, OMP_NUM_THREADS="2"))
+            answers = run.stdout.splitlines()
+            assert run.returncode == 0 and len(answers) == len(asked), (name, answers)
+            assert all(a.startswith("ok") for a in answers[:5]) and all(a.startswith("failed") for a in answers[5:]), answers
+            with open(cells) as f:
+                served = {(c["x"], c["y"], c["z"]): c for c in csv.DictReader(f)}
+            assert served == batch, name
+            nx, ny, x0, y0, side = (float(v) for v in answers[3].split()[1:])
+            got = np.fromfile(columns, np.float32).reshape(int(ny), int(nx))
+        want = {}
+        for c in batch.values():
+            if -1 <= float(c["z"]) <= 3:
+                at = int((float(c["y"]) - y0) / side), int((float(c["x"]) - x0) / side)
+                want.setdefault(at, []).append((float(c["z"]), int(c["measured"]), int(c["nav_cost"]) / 100))
+        assert set(want) == set(zip(*np.nonzero(np.isfinite(got)))), name
+        for at, column in want.items():
+            low = min(c[0] for c in column)
+            risk = max(c[1:] for c in column if c[0] <= low + 0.5 + 1e-4)[1]  # measured cells first, then the riskiest
+            assert abs(got[at] - risk) < 1e-5, (name, at)
+
+
 def _main() -> int:
     if not os.path.exists(BIN):
         print(f"SKIPPED, not built: {BIN}")

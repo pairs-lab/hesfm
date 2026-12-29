@@ -462,6 +462,7 @@ struct Options {
     int dump_prims_frame = -1;  // --dump-primitives-frame: source frame index to dump
     std::string dump_dir;
     std::string print_frame;        // debug: dump one .hbf and exit
+    std::string serve;              // --serve: bounds of a map that stays alive and answers commands
     int bin_size = -1;              // -1: YAML benchmark.bin_frames, else 30
     int reset_per_bin = -1;         // -1: YAML benchmark.reset_map_per_bin, else true
     int input_stride = -1;          // -1: YAML benchmark.input_frame_stride, else 1
@@ -520,6 +521,8 @@ void printUsage() {
         "                            point,space,time, the surface shape and measured or filled)\n"
         "  --dump-primitives <csv> --dump-primitives-frame N\n"
         "                            write the primitives and points of source frame N (figures)\n"
+        "  --serve x0,y0,z0,x1,y1,z1 keep one empty map with these bounds alive and answer the commands on stdin, for a\n"
+        "                            robot that drives with its map (drive_eval.py). --frames gives only the classes\n"
         "  --print-frame <file.hbf>  debug: print the header, per-point sample and checksums of one frame, then exit\n"
         "  --quiet                   only print the summary table\n"
         "  --help\n"
@@ -585,6 +588,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
             if (eq == std::string::npos) { std::cerr << "--set expects key=value: " << kv << "\n"; return false; }
             o.overrides.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
         }
+        else if (a == "--serve") { if (!(v = need(i, "--serve"))) return false; o.serve = v; }
         else if (a == "--print-frame") { if (!(v = need(i, "--print-frame"))) return false; o.print_frame = v; }
         else if (a == "--quiet") { o.quiet = true; }
         else if (a == "--help" || a == "-h") { printUsage(); std::exit(0); }
@@ -1495,6 +1499,73 @@ bool dumpMap(const hesfm::SemanticMap& map, const std::string& path) {
 }
 
 // =============================================================================
+// A map that a driving robot asks
+// =============================================================================
+
+/// The risk that a robot of this height meets in every column of the map, NaN where no cell lies between z_min and z_max. It is the
+/// largest risk of the cells up to `tall` above the lowest one. Filled cells only count in columns without a measured one.
+bool writeColumns(const hesfm::SemanticMap& map, const hesfm::MapConfig& m, double z_min, double z_max, double tall,
+                  const std::string& path, int& nx, int& ny) {
+    nx = static_cast<int>(std::ceil(m.size_x / m.resolution));
+    ny = static_cast<int>(std::ceil(m.size_y / m.resolution));
+    const float none = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> low(static_cast<size_t>(nx) * ny, none), seen = low, risk = low;
+    const auto cells = map.getCellViews();
+    auto column = [&](const hesfm::SemanticMap::CellView& v) -> long {
+        const long i = static_cast<long>(std::floor((v.x - m.origin_x) / m.resolution));
+        const long j = static_cast<long>(std::floor((v.y - m.origin_y) / m.resolution));
+        return i >= 0 && i < nx && j >= 0 && j < ny && v.z >= z_min && v.z <= z_max ? j * nx + i : -1;
+    };
+    for (const auto& v : cells) {
+        const long c = column(v);
+        if (c >= 0 && !(low[c] <= v.z)) low[c] = v.z;
+    }
+    for (const auto& v : cells) {
+        const long c = column(v);
+        if (c < 0 || v.z > low[c] + tall) continue;
+        const float r = v.nav_cost < 0 ? 1.0f : 0.01f * static_cast<float>(v.nav_cost), s = v.measured ? 1.0f : 0.0f;
+        if (!(seen[c] >= s)) { seen[c] = s; risk[c] = r; }                    // the first cell, or the first measured one
+        else if (seen[c] == s && r > risk[c]) risk[c] = r;
+    }
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(risk.data()), static_cast<std::streamsize>(risk.size() * sizeof(float)));
+    return static_cast<bool>(file.flush());
+}
+
+/// Answers one line per command.
+///   frame <file.hbf>                        inserts a frame       -> ok <cells of the map>
+///   columns <z_min> <z_max> <tall> <file>   see writeColumns      -> ok <nx> <ny> <origin x> <origin y> <cell size>
+///   map <file.csv>                          all cells, dumpMap    -> ok
+int serve(hesfm::HESFMPipeline& pipeline, int C, const std::set<int>& trav_set, double drop_top_pct) {
+    const hesfm::MapConfig& m = pipeline.getConfig().map;
+    ProcessState state;
+    Frame fr;
+    std::vector<hesfm::SemanticPoint> pts;
+    for (std::string line; std::getline(std::cin, line);) {
+        std::stringstream words(line);
+        std::string what, path, err;
+        words >> what;
+        if (what == "frame" && words >> path && readHBF(path, fr, err) && static_cast<int>(fr.c) == C) {
+            hesfm::Vector3d origin;
+            buildPoints(fr, C, trav_set, pts, origin);
+            if (!pts.empty()) processFrame(pipeline, pts, origin, drop_top_pct, false, state);
+            std::cout << "ok " << pipeline.getMap().getNumCells() << std::endl;
+        } else if (what == "columns") {
+            double z_min, z_max, tall; int nx = 0, ny = 0;
+            if (words >> z_min >> z_max >> tall >> path && writeColumns(pipeline.getMap(), m, z_min, z_max, tall, path, nx, ny))
+                std::cout << "ok " << nx << " " << ny << " " << std::setprecision(12) << m.origin_x << " " << m.origin_y << " "
+                          << m.resolution << std::endl;
+            else std::cout << "failed " << line << std::endl;
+        } else if (what == "map" && words >> path && dumpMap(pipeline.getMap(), path)) {
+            std::cout << "ok" << std::endl;
+        } else {
+            std::cout << "failed " << line << " " << err << std::endl;
+        }
+    }
+    return 0;
+}
+
+// =============================================================================
 // Per-bin bookkeeping + table
 // =============================================================================
 
@@ -2008,6 +2079,15 @@ static int run(int argc, char** argv) {
         }
         return p;
     };
+
+    if (!opt.serve.empty()) {
+        double b[6];
+        if (std::sscanf(opt.serve.c_str(), "%lf,%lf,%lf,%lf,%lf,%lf", b, b + 1, b + 2, b + 3, b + 4, b + 5) != 6) {
+            std::cerr << "--serve expects x0,y0,z0,x1,y1,z1\n"; return 1;
+        }
+        opt.margin = 0.0;
+        return serve(*makePipeline({b[0], b[1], b[2]}, {b[3], b[4], b[5]}), C, trav_set, drop_top_pct);
+    }
 
     std::unique_ptr<hesfm::HESFMPipeline> pipeline;
     ProcessState pstate;

@@ -65,6 +65,7 @@ if _SCRIPTS not in sys.path:
 
 from evidential.segformer_evidential import build_segformer_evidential  # noqa: E402
 from evidential.fedl_loss import FEDLSegLoss  # noqa: E402
+from evidential.ckpt_io import build_model_from_checkpoint, load_checkpoint  # noqa: E402
 from datasets.rellis_offroad import RellisOffroad  # noqa: E402
 from datasets.rugd_offroad import RugdOffroad  # noqa: E402
 from datasets.sunrgbd_indoor import SunRgbdIndoor  # noqa: E402
@@ -650,6 +651,8 @@ def main():
     ap.add_argument("--max-train-steps", type=int, default=None,
                     help="stop each epoch after N batches (timing probes only)")
     ap.add_argument("--no-pretrained", action="store_true")
+    ap.add_argument("--init", default=None,
+                    help="start from this checkpoint of the same classes instead of the ImageNet weights")
     ap.add_argument("--out-dir", default="checkpoints/segformer_evidential")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -723,11 +726,17 @@ def main():
 
     # --- model ---
     flexible = args.edl_mode == "flexible"
-    model = build_segformer_evidential(
-        backbone=args.backbone, num_classes=args.num_classes,
-        flexible=flexible, evidence=args.evidence,
-        pretrained=not args.no_pretrained,
-    ).to(device)
+    if args.init:
+        ckpt = load_checkpoint(args.init)
+        if (ckpt["num_classes"], ckpt["edl_mode"], ckpt["evidence"]) != (args.num_classes, args.edl_mode, args.evidence):
+            raise SystemExit(f"--init {args.init} has other classes or another head")
+        model = build_model_from_checkpoint(ckpt, device=device)
+    else:
+        model = build_segformer_evidential(
+            backbone=args.backbone, num_classes=args.num_classes,
+            flexible=flexible, evidence=args.evidence,
+            pretrained=not args.no_pretrained,
+        ).to(device)
     if device == "cuda" and torch.cuda.device_count() > 1:
         model = torch.nn.DataParallel(model)
     fwd = (lambda *a, **k: model(*a, **k))
