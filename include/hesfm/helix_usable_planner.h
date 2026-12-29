@@ -25,15 +25,16 @@
  * in the same time. The robot flies the look with the largest difference, unless the
  * explorer's own motion with the loops on its way has a larger one. No threshold,
  * interval or weight is needed, and nobody has to know when the mission ends.
- * The pace, the odds of a loop and the noise of a step are measured during the mission.
+ * The pace and the noise of a step are measured during the mission. Every loop that the
+ * back end is predicted to close counts as closed.
  * Waiting for a look that brings back more at once does not help much: a loop ties
  * the two ends of a stretch and leaves errors in its middle, so what waits too long
  * does not come back at all.
  *
  * The other rules of HelixGoalRule are baselines. They see the same revisits
- * with the same goals after them, the same predicted loops with the same
- * success and the same back end. All rules fly at most one revisit between two
- * goals of the explorer, and none changes the order of its goals.
+ * with the same goals after them, the same predicted loops and the same back
+ * end. All rules fly at most one revisit between two goals of the explorer, and
+ * none changes the order of its goals.
  * TIMER, DETOUR and THRESHOLD fix only when to look back and take the place that
  * is worth most by the rule above. TRACE and PARETO also choose the place, by the
  * uncertainty of the graph.
@@ -133,11 +134,9 @@ struct HelixUsablePlannerConfig {
 
     // ---- search ----
     int max_views = 400;             ///< revisit goals evaluated; when there are more, far ones only at twice the spacing
-    int judged = 64;                 ///< motions that look back which are judged, the ones that hardly any other beats
     double revisit_spacing = 1.0;    ///< [m] between positions of revisit goals
 
     // ---- parts of USABLE, for ablations ----
-    bool may_fail = true;            ///< false: every promised loop counts as sure
     bool usable_only = true;         ///< false: the pace counts all surface that exploring finds, usable or not
     double memory = 0.8;             ///< a motion counts so much less for the pace after every further one
     bool explain = false;            ///< keep what explainJson() needs, changes no decision
@@ -159,7 +158,7 @@ struct HelixMotionGoal {
     // ---- filled by rank() ----
     double length = 0.0;   ///< [m]
     double time = 0.0;     ///< [s]
-    double worth = 0.0;    ///< usable old surface that its loops are expected to bring back [units], see also came_old
+    double worth = 0.0;    ///< usable old surface that its loops bring back [units], see also came_old
     HelixPlanarPose pose_next;  ///< the explorer's goal, which follows a revisit
     double length_next = 0.0;  ///< [m] from here to it
     double time_next = 0.0;  ///< [s]
@@ -167,12 +166,11 @@ struct HelixMotionGoal {
     double price = 0.0;      ///< usable surface that exploring finds in the time of the delay [units]
     double score = 0.0;    ///< of the rule
     int loops = 0;         ///< predicted loop closures
-    double success = 1.0;  ///< probability that at least one of them comes true
-    double trace_drop = 0.0; ///< trace of the covariance of all keyframes: now minus after, if a loop comes true
-    double log_det_drop = 0.0;  ///< mean log det of the marginals: now minus after, if a loop comes true
+    double trace_drop = 0.0; ///< trace of the covariance of all keyframes: now minus after the loops
+    double log_det_drop = 0.0;  ///< mean log det of the marginals: now minus after the loops
     std::vector<HelixPlanarPose> frames;
     std::vector<Eigen::Matrix3d> odometry;   ///< covariance of the step to every frame
-    std::vector<HelixPredictedLoop> promised;  ///< every old place that a frame sees
+    std::vector<HelixPredictedLoop> promised;  ///< these loops
 };
 
 struct HelixUsablePlannerStats {
@@ -185,7 +183,6 @@ struct HelixUsablePlannerStats {
     double trace_drop = 0.0;      ///< largest of the revisit goals
     double look_worth = 0.0;      ///< worth of the look back that is worth most beyond its price [units]
     double look_price = 0.0;      ///< and this price [units]
-    double success = 1.0;         ///< motions that closed a loop so far / promised (sum of their success)
     double came_old = 0.0;        ///< what the last motion brought back of the surface before it [units]
     double pace = 0.0;            ///< usable surface per second that the last motions of the explorer have found [units/s]
     double step_share = 1.0;      ///< variance of a step after the matches / of its odometry
@@ -265,7 +262,7 @@ private:
     /// What follows from them: the noise of a step and the errors inside the submaps.
     void measureErrors(const HelixLocalizerConfig& rules);
     /// What came of the motion of noteFlown().
-    void settle(const HelixLocalizer& backend);
+    void settle();
     /// Loops the back end would find in a frame at `pose`, `path` metres into
     /// the mission.
     void predictLoops(const HelixLocalizer& backend, const HelixPlanarPose& pose, double z,
@@ -273,15 +270,9 @@ private:
     /// First and last keyframe of the submap that a loop with keyframe `index`
     /// is registered against.
     std::pair<int, int> submapOf(const HelixLocalizerConfig& rules, int index) const;
-    /// Values of a motion from its frames, `lengths` metres after the newest keyframe.
+    /// What the loops of a motion bring back. Its frames are `lengths` metres after the newest keyframe.
     void evaluate(const HelixLocalizer& backend, double z, double path_now, const std::vector<double>& lengths,
                   HelixMotionGoal& goal) const;
-    /// What the promised loops of a motion bring back. Every frame that sees an
-    /// old place is a try of its own, so this is an average over the sets of
-    /// loops that may close: all sets of up to five loops, 32 draws of more.
-    /// `quick`: as if all of them closed or none. This also leaves out those
-    /// that the back end would not try.
-    void promise(HelixMotionGoal& goal, bool quick) const;
     /// Which keyframe holds which surface, and how likely it is usable now. Returns how much
     /// more of the surface at the last call is usable [units].
     double noteSurface();
@@ -314,7 +305,6 @@ private:
     void compromise(std::vector<HelixMotionGoal>& goals) const;
 
     HelixUsablePlannerConfig config_;
-    std::vector<std::vector<double>> draws_;  ///< [loop][set] in (0, 1), evenly spread over the sets
     HelixSurfaceGrid surface_;
     HelixAccuracyModel accuracy_;
     HelixLoopForecast forecast_;   ///< of accuracy_
@@ -329,13 +319,7 @@ private:
     bool flown_open_ = false;      ///< flown_ is not settled yet
     bool looked_ = false;          ///< the last motion was a revisit
     int flown_from_ = 0;           ///< keyframes there were when it started
-    std::size_t loops_seen_ = 0;   ///< records of the back end settled so far
     int looked_back_ = 0;          ///< keyframes there were after the last revisit
-    double promised_ = 0.0;        ///< sum of the success of all motions flown
-    int kept_ = 0;                 ///< and those with a promised loop that closed one
-    /// Odds that the back end closes no loops here at all, whatever the frames
-    /// show. Every promise that fails raises them, a loop takes them back.
-    double doubt_ = 1e-3;
     std::vector<double> times_;    ///< [s] of the explorer's motions that are settled
     std::vector<double> gains_;    ///< and their gain
     std::vector<int> motion_of_;   ///< of every keyframe: the motion of the explorer that it was taken in, 0: none

@@ -645,8 +645,6 @@ Eigen::Matrix3d HelixSurfaceGrid::normalMatrix(const HelixPredictedView& view, i
 // Accuracy along a motion
 // =============================================================================
 
-double helixLoopChance(double overlap) { return 1.0 / (1.0 + std::exp(0.1 - 2.8 * (overlap - 0.5))); }
-
 bool HelixAccuracyModel::update(const HelixPoseGraph& graph,
                                 const std::vector<HelixPlanarPose>* poses) {
     poses_ = poses != nullptr ? *poses : graph.poses();

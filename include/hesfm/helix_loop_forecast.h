@@ -1,14 +1,14 @@
 /**
  * @file helix_loop_forecast.h
- * @brief What do these loop closures bring back? Asked thousands of times per decision.
+ * @brief What do these loop closures bring back? Asked for hundreds of motions per decision.
  * @author Anonymous Authors
  * @date 2026
  *
- * A decision compares a few thousand motions, and every motion may close any
- * subset of its loops. HelixAccuracyModel::predict() answers one such question
- * with the covariance of every keyframe. The planner needs less, the surface
- * that is within the tolerance afterwards, and the questions have much in
- * common. So the same numbers are found in three steps.
+ * A decision compares hundreds of motions, each with loops of its own.
+ * HelixAccuracyModel::predict() answers one such question with the covariance
+ * of every keyframe. The planner needs less, the surface that is within the
+ * tolerance afterwards, and the questions have much in common. So the same
+ * numbers are found in two steps.
  *
  * Per decision   With S the joint covariance of the keyframes, the rows
  *                    R_k S,   R_k = [ 1  0  -(c_y - y_k) ]
@@ -18,8 +18,8 @@
  *                with the old keyframe i, the newest keyframe n and the motion
  *                T_f from there to the frame of the loop. So cov(e_k, z_l) =
  *                S(k, Q) B_l with the few keyframes Q that the loops of this
- *                motion are about, and cov(z_l, z_m) needs these alone.
- * Per set        The loops are closed one after another in this small space.
+ *                motion are about, and cov(z_l, z_m) needs these alone. The
+ *                loops are closed one after another in this small space.
  *                Together they take D_k D_k^T off the covariance of the surface
  *                of keyframe k, D_k = R_k S(k, Q) V with one V for all of them.
  */
@@ -47,27 +47,26 @@ public:
     /// Surface expected within the tolerance without any loop.
     double usable() const { return usable_; }
 
-    /// The loops of one motion, see HelixAccuracyModel::predict().
-    struct Motion {
-        std::vector<int> about;       ///< Q: the newest keyframe, then the old ones
-        Eigen::MatrixXd coefficients; ///< B, 3 columns for every loop
-        Eigen::MatrixXd errors;       ///< covariance of all z_l
-        std::vector<Eigen::Matrix3d> root;  ///< G with G G^T = information of the loop
-        Eigen::MatrixXd columns;      ///< S(:, Q), with poses only
-    };
-    void begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
-               const std::vector<HelixPredictedLoop>& loops, Motion& motion) const;
-
     struct Outcome {
         double usable = 0.0;       ///< surface expected within the tolerance
         double trace = 0.0;        ///< of the covariances of all keyframes, with poses only
         double log_det = 0.0;      ///< mean over all keyframes, with poses only
         std::vector<int> closed;   ///< the loops that pass the gate of the back end
     };
-    /// Close the given loops of the motion, in ascending order.
-    void close(const Motion& motion, const std::vector<int>& loops, Outcome& out) const;
+    /// Close the loops of a motion in their order, see HelixAccuracyModel::predict().
+    Outcome close(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
+                  const std::vector<HelixPredictedLoop>& loops) const;
 
 private:
+    /// The errors of the loops of one motion.
+    struct Errors {
+        std::vector<int> about;       ///< Q: the newest keyframe, then the old ones
+        Eigen::MatrixXd coefficients; ///< B, 3 columns for every loop
+        Eigen::MatrixXd covariance;   ///< of all z_l
+    };
+    Errors errorsOf(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
+                    const std::vector<HelixPredictedLoop>& loops) const;
+
     const HelixAccuracyModel* model_ = nullptr;
     const HelixToleranceTable* table_ = nullptr;
     bool poses_ = false;

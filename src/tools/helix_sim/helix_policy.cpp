@@ -610,14 +610,12 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "trace_factor") config.trace_factor = number;
         else if (key == "priority") config.priority = number;
         else if (key == "max_views") config.max_views = static_cast<int>(number);
-        else if (key == "judged") config.judged = static_cast<int>(number);
         else if (key == "revisit_spacing") config.revisit_spacing = number;
         else if (key == "path_margin") config.path_margin = number;
         else if (key == "min_overlap") config.min_overlap = number;
         else if (key == "q_xy") config.q_xy = number;
         else if (key == "q_turn") config.q_turn = number;
         else if (key == "q_psi") config.q_psi = number;
-        else if (key == "may_fail") config.may_fail = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
@@ -866,8 +864,10 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
     }
     const hesfm::HelixPlanarPose robot(input.pose.x, input.pose.y, input.pose.yaw);
     const double now = input.sim_time;
-    hesfm::HelixFreeMask mask;
-    mask.build(map, occupancy);
+    hesfm::HelixFreeMask mask;  // makes the gain of a host's goal faster to count
+    if (host_ != nullptr) {
+        mask.build(map, occupancy);
+    }
     const auto posesOf = [&](const std::vector<hesfm::HelixPlanarPose>& frames) {
         std::vector<Eigen::Isometry3d> poses;
         for (const hesfm::HelixPlanarPose& f : frames) {
@@ -998,7 +998,6 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"revisit_views\": " << s.revisit_views << ", \"revisit_goals\": " << s.revisit_goals
           << ", \"usable_share\": " << fixed(s.usable_share, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
-          << ", \"success\": " << fixed(s.success, 3)
           << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
@@ -1014,8 +1013,7 @@ std::string HelixPolicy::cycleJson() const {
             o << "{\"revisit\": " << (g.source < 0 ? "true" : "false")
               << ", \"gain\": " << fixed(g.gain, 4) << ", \"length\": " << fixed(g.length, 3)
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
-              << ", \"loops\": " << g.loops << ", \"views\": " << g.promised.size()
-              << ", \"success\": " << fixed(g.success, 3)
+              << ", \"loops\": " << g.loops
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"delay\": " << fixed(g.delay, 3)
               << ", \"worth\": " << fixed(g.worth, 1) << ", \"price\": " << fixed(g.price, 1)
@@ -1098,13 +1096,11 @@ std::string HelixPolicy::describeJson() const {
           << ", \"q_psi\": " << fixed(r.q_psi, 8) << ", \"max_deviation\": " << fixed(r.max_deviation, 4)
           << ", \"trace_factor\": " << fixed(r.trace_factor, 4)
           << ", \"priority\": " << fixed(r.priority, 4) << ", \"max_views\": " << r.max_views
-          << ", \"judged\": " << r.judged
           << ", \"revisit_spacing\": " << fixed(r.revisit_spacing, 3)
           << ", \"path_margin\": " << fixed(r.path_margin, 3)
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
-          << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
           << ", \"memory\": " << fixed(r.memory, 3)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2) << "}";

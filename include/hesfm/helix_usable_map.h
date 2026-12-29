@@ -210,13 +210,6 @@ struct HelixPredictedLoop {
     Eigen::Matrix3d information = Eigen::Matrix3d::Zero();  ///< frame of the keyframe
 };
 
-/// Probability that a frame closes a loop with an old place that has seen this
-/// share of its view. The back end tries a place only when the real overlap is
-/// large enough, and matches it better when there is more of it. A logistic
-/// curve, fitted to recorded flights in which every frame that sees an old
-/// place is another try, on its own.
-double helixLoopChance(double overlap);
-
 class HelixAccuracyModel {
 public:
     /// Take the joint covariance of a graph, and its poses or the poses of

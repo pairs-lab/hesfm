@@ -1,6 +1,6 @@
 /**
  * @file helix_loop_forecast.cpp
- * @brief What do these loop closures bring back? Asked thousands of times per decision.
+ * @brief What do these loop closures bring back? Asked for hundreds of motions per decision.
  * @author Anonymous Authors
  * @date 2026
  */
@@ -93,8 +93,10 @@ void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<d
     usable_ = (weight_ * share).sum();
 }
 
-void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
-                              const std::vector<HelixPredictedLoop>& loops, Motion& motion) const {
+HelixLoopForecast::Errors HelixLoopForecast::errorsOf(const std::vector<HelixPlanarPose>& frames,
+                                                      const std::vector<Eigen::Matrix3d>& odometry,
+                                                      const std::vector<HelixPredictedLoop>& loops) const {
+    Errors out;
     const Eigen::MatrixXd& s = model_->covariance();
     const int newest = model_->size() - 1;
     const HelixPlanarPose& start = model_->pose(newest);
@@ -110,27 +112,26 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
         noise.push_back(sum);
     }
     // ---- the keyframes that the loops are about ----
-    motion.about.assign(1, newest);
+    out.about.assign(1, newest);
     std::vector<long> place;
     for (const HelixPredictedLoop& l : loops) {
-        const auto known = std::find(motion.about.begin() + 1, motion.about.end(), l.keyframe);
-        place.push_back(known - motion.about.begin());
-        if (known == motion.about.end()) {
-            motion.about.push_back(l.keyframe);
+        const auto known = std::find(out.about.begin() + 1, out.about.end(), l.keyframe);
+        place.push_back(known - out.about.begin());
+        if (known == out.about.end()) {
+            out.about.push_back(l.keyframe);
         }
     }
-    const long q = 3L * static_cast<long>(motion.about.size());
+    const long q = 3L * static_cast<long>(out.about.size());
     Eigen::MatrixXd known(q, q);
     for (long a = 0; a < q; a += 3) {
         for (long b = 0; b < q; b += 3) {
-            known.block<3, 3>(a, b) = s.block<3, 3>(3 * motion.about[static_cast<std::size_t>(a / 3)],
-                                                    3 * motion.about[static_cast<std::size_t>(b / 3)]);
+            known.block<3, 3>(a, b) = s.block<3, 3>(3 * out.about[static_cast<std::size_t>(a / 3)],
+                                                    3 * out.about[static_cast<std::size_t>(b / 3)]);
         }
     }
     // ---- the error of every loop ----
     const long count = static_cast<long>(loops.size());
-    motion.coefficients.setZero(q, 3 * count);
-    motion.root.clear();
+    out.coefficients.setZero(q, 3 * count);
     std::vector<Eigen::Matrix3d> jt;
     for (long l = 0; l < count; ++l) {
         const HelixPredictedLoop& loop = loops[static_cast<std::size_t>(l)];
@@ -138,47 +139,44 @@ void HelixLoopForecast::begin(const std::vector<HelixPlanarPose>& frames, const 
         const HelixPlanarPose& to = frames[static_cast<std::size_t>(loop.frame)];
         Eigen::Matrix3d ji, jf;
         helixFactorError(from, to, from.between(to), &ji, &jf);
-        motion.coefficients.block<3, 3>(0, 3 * l) = leverOf(start, to).transpose() * jf.transpose();
-        motion.coefficients.block<3, 3>(3 * place[static_cast<std::size_t>(l)], 3 * l) = ji.transpose();
-        motion.root.push_back(rootOf(loop.information));
+        out.coefficients.block<3, 3>(0, 3 * l) = leverOf(start, to).transpose() * jf.transpose();
+        out.coefficients.block<3, 3>(3 * place[static_cast<std::size_t>(l)], 3 * l) = ji.transpose();
         jt.push_back(jf);
     }
-    const Eigen::MatrixXd of = known * motion.coefficients;
-    motion.errors = motion.coefficients.transpose() * of;
+    const Eigen::MatrixXd of = known * out.coefficients;
+    out.covariance = out.coefficients.transpose() * of;
     for (long l = 0; l < count; ++l) {
         const std::size_t later = static_cast<std::size_t>(loops[static_cast<std::size_t>(l)].frame);
         for (long k = 0; k <= l; ++k) {
             const std::size_t first = static_cast<std::size_t>(loops[static_cast<std::size_t>(k)].frame);
             const Eigen::Matrix3d both = jt[static_cast<std::size_t>(l)] * leverOf(frames[first], frames[later]) *
                                          noise[first] * jt[static_cast<std::size_t>(k)].transpose();
-            motion.errors.block<3, 3>(3 * l, 3 * k) += both;
+            out.covariance.block<3, 3>(3 * l, 3 * k) += both;
         }
     }
-    if (poses_) {
-        motion.columns.resize(s.rows(), q);
-        for (long a = 0; a < q; a += 3) {
-            motion.columns.middleCols<3>(a) = s.middleCols<3>(3 * motion.about[static_cast<std::size_t>(a / 3)]);
-        }
-    }
+    return out;
 }
 
-void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loops, Outcome& out) const {
+HelixLoopForecast::Outcome HelixLoopForecast::close(const std::vector<HelixPlanarPose>& frames,
+                                                    const std::vector<Eigen::Matrix3d>& odometry,
+                                                    const std::vector<HelixPredictedLoop>& loops) const {
+    const Errors errors = errorsOf(frames, odometry, loops);
+    Outcome out;
     // ---- the loops, one after another ----
     // What loop a tells beyond the ones before it, scaled to unit variance, is
     // w_a. cross(a, b) = cov(z_a, w_b), and w_a changes a keyframe k by
     // S(k, Q) v_a.
-    const long q = motion.coefficients.rows();
+    const long q = errors.coefficients.rows();
     std::vector<Eigen::Matrix3d> cross;  // row after row, a (a - 1) / 2 before row a
     std::vector<Eigen::Matrix3d> scale;
     Eigen::MatrixXd v(q, 3 * static_cast<long>(loops.size()));
-    out.closed.clear();
-    for (const int l : loops) {
+    for (int l = 0; l < static_cast<int>(loops.size()); ++l) {
         const std::size_t a = out.closed.size();
         const std::size_t row = a * (a - (a > 0 ? 1 : 0)) / 2;
         cross.resize(row + a);
-        Eigen::Matrix3d p = motion.errors.block<3, 3>(3 * l, 3 * l);
+        Eigen::Matrix3d p = errors.covariance.block<3, 3>(3 * l, 3 * l);
         for (std::size_t b = 0; b < a; ++b) {
-            Eigen::Matrix3d c = motion.errors.block<3, 3>(3 * l, 3 * out.closed[b]);
+            Eigen::Matrix3d c = errors.covariance.block<3, 3>(3 * l, 3 * out.closed[b]);
             const std::size_t row_b = b * (b - (b > 0 ? 1 : 0)) / 2;
             for (std::size_t e = 0; e < b; ++e) {
                 c.noalias() -= cross[row + e] * cross[row_b + e].transpose();
@@ -189,10 +187,10 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
         if (!model_->passes(p)) {
             continue;
         }
-        const Eigen::Matrix3d& g = motion.root[static_cast<std::size_t>(l)];
+        const Eigen::Matrix3d g = rootOf(loops[static_cast<std::size_t>(l)].information);
         const Eigen::LLT<Eigen::Matrix3d> inside(Eigen::Matrix3d::Identity() + g.transpose() * p * g);
         const Eigen::Matrix3d u = inside.matrixL().solve(g.transpose()).transpose();
-        Eigen::Matrix<double, Eigen::Dynamic, 3> of = motion.coefficients.middleCols<3>(3 * l);
+        Eigen::Matrix<double, Eigen::Dynamic, 3> of = errors.coefficients.middleCols<3>(3 * l);
         for (std::size_t b = 0; b < a; ++b) {
             of.noalias() -= v.middleCols<3>(3 * static_cast<long>(b)) * cross[row + b].transpose();
         }
@@ -214,7 +212,7 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
         std::copy_n(xy_.data() + first, n, xy);
         std::copy_n(yy_.data() + first, n, yy);
         const auto column = [&](const Eigen::MatrixXd& m, long c) {
-            return m.data() + (3L * motion.about[static_cast<std::size_t>(c / 3)] + c % 3) * m.rows() + first;
+            return m.data() + (3L * errors.about[static_cast<std::size_t>(c / 3)] + c % 3) * m.rows() + first;
         };
         for (long p = 0; p < q; ++p) {
             const double* xp = column(x_, p);
@@ -255,14 +253,19 @@ void HelixLoopForecast::close(const Motion& motion, const std::vector<int>& loop
 
     // ---- the poses of all keyframes ----
     if (poses_) {
-        const Eigen::MatrixXd change = motion.columns * v.leftCols(3 * count);
-        out.trace = model_->covariance().trace() - change.squaredNorm();
-        out.log_det = 0.0;
+        const Eigen::MatrixXd& s = model_->covariance();
+        Eigen::MatrixXd columns(s.rows(), q);  // S(:, Q)
+        for (long a = 0; a < q; a += 3) {
+            columns.middleCols<3>(a) = s.middleCols<3>(3 * errors.about[static_cast<std::size_t>(a / 3)]);
+        }
+        const Eigen::MatrixXd change = columns * v.leftCols(3 * count);
+        out.trace = s.trace() - change.squaredNorm();
         for (int k = 0; k < model_->size(); ++k) {
             const auto of = change.middleRows<3>(3L * k);
             out.log_det += helixLogDeterminant(model_->marginal(k) - of * of.transpose()) / model_->size();
         }
     }
+    return out;
 }
 
 }  // namespace hesfm
