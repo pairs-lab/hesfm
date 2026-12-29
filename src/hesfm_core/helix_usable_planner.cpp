@@ -50,7 +50,7 @@ double planarDeviation(const Eigen::Matrix3d& c) {
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule) {
     for (const HelixGoalRule r : {HelixGoalRule::PASSIVE, HelixGoalRule::USABLE, HelixGoalRule::TIMER,
                                   HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE,
-                                  HelixGoalRule::PARETO}) {
+                                  HelixGoalRule::PARETO, HelixGoalRule::ENTROPY}) {
         if (name == helixGoalRuleName(r)) {
             rule = r;
             return true;
@@ -75,6 +75,8 @@ const char* helixGoalRuleName(HelixGoalRule rule) {
             return "trace";
         case HelixGoalRule::PARETO:
             return "pareto";
+        case HelixGoalRule::ENTROPY:
+            return "entropy";
     }
     return "";
 }
@@ -540,7 +542,9 @@ double HelixUsablePlanner::noteSurface() {
 }
 
 double HelixUsablePlanner::pace() const {
-    const std::vector<double>& counted = config_.usable_only ? held_.found_sure : held_.found;
+    const bool entropy = config_.rule == HelixGoalRule::ENTROPY;
+    const std::vector<double> area = entropy ? surface_.newArea() : std::vector<double>();
+    const std::vector<double>& counted = entropy ? area : config_.usable_only ? held_.found_sure : held_.found;
     double found = 0.0, time = 0.0;
     for (std::size_t k = 0; k < counted.size(); ++k) {
         found += motion_of_[k] > 0 ? recent(motion_of_[k]) * counted[k] : 0.0;
@@ -548,7 +552,7 @@ double HelixUsablePlanner::pace() const {
     for (std::size_t m = 0; m < times_.size(); ++m) {
         time += recent(static_cast<int>(m) + 1) * times_[m];
     }
-    return time > 0.0 ? found / time : 0.0;
+    return time > 0.0 ? (entropy ? std::log(2.0) : 1.0) * found / time : 0.0;
 }
 
 double HelixUsablePlanner::Next::distance(const Eigen::Vector2d& from) const {
@@ -599,9 +603,9 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
             goal.promised.push_back(seen[static_cast<std::size_t>(l)]);
         }
         if (!goal.promised.empty()) {
-            goal.worth = after.usable - usable_now_;
             goal.trace_drop = byGraph() ? trace_now_ - after.trace : 0.0;
             goal.log_det_drop = byGraph() ? log_det_now_ - after.log_det : 0.0;
+            goal.worth = config_.rule == HelixGoalRule::ENTROPY ? 0.5 * goal.log_det_drop : after.usable - usable_now_;
         }
     }
     goal.loops = static_cast<int>(goal.promised.size());
@@ -613,6 +617,7 @@ bool HelixUsablePlanner::due() const {
         case HelixGoalRule::PASSIVE:
             return false;
         case HelixGoalRule::USABLE:
+        case HelixGoalRule::ENTROPY:
             return explored;
         case HelixGoalRule::TIMER:
             return explored && (surface_.size() - looked_back_) * config_.frame_period >= config_.interval;
@@ -752,8 +757,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
 
     // ---- the explorer's goals ----
     t0 = Clock::now();
-    const bool ours = config_.rule == HelixGoalRule::USABLE;
-    const bool priced = !byGraph() && config_.rule != HelixGoalRule::PASSIVE && accurate;
+    const bool priced = (compares() || !byGraph()) && config_.rule != HelixGoalRule::PASSIVE && accurate;
     if (accurate) {
         forecast_.set(accuracy_, held_.weight, centre_, table_, byGraph());
     }
@@ -775,7 +779,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     for (std::size_t i = 0; i < goals.size(); ++i) {
         score(goals[i]);
-        goals[i].score -= ours && i != own ? kBehind : 0.0;
+        goals[i].score -= compares() && i != own ? kBehind : 0.0;
     }
     st.gain_rate = goals.empty() ? 0.0 : std::max(rateOf(goals[own]), 0.0);
     if (std::any_of(explorer.begin(), explorer.end(), [](const HelixMotionGoal& g) { return g.gain < 0.0; })) {
@@ -903,7 +907,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             st.look_price = kept[i].price;
         }
     }
-    if (ours) {
+    if (compares()) {
         if (!goals.empty() && priced) {
             weigh(goals[own]);
         }

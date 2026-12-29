@@ -127,6 +127,8 @@ public:
         std::vector<double> found_sure;  ///< sum of sure[] of their holders
     };
     void hold(const std::vector<double>& sure, Holding& out) const;
+    /// Floor area [m^2] in which every keyframe was the first to see anything, what it adds to a flat map of the building.
+    std::vector<double> newArea() const;
     /// Normal matrix of a rigid displacement (x, y, yaw about the origin) that
     /// is fitted to that surface: sum of T_p^T T_p, T_p = [1 0 -p_y; 0 1 p_x].
     Eigen::Matrix3d placement(int index) const;

@@ -448,6 +448,25 @@ void HelixSurfaceGrid::hold(const std::vector<double>& sure, Holding& out) const
     }
 }
 
+std::vector<double> HelixSurfaceGrid::newArea() const {
+    std::unordered_map<uint64_t, int> first;  // column of units, the keyframe that saw something there first
+    for (const auto& [key, seen] : units_) {
+        const auto [column, fresh] = first.emplace(key >> 22, seen.front());  // x and y, see unitKey()
+        if (!fresh) {
+            column->second = std::min(column->second, seen.front());
+        }
+    }
+    std::vector<int> columns(keyframes_.size(), 0);
+    for (const auto& [column, keyframe] : first) {
+        ++columns[static_cast<std::size_t>(keyframe)];
+    }
+    std::vector<double> area;
+    for (const int n : columns) {
+        area.push_back(n * config_.unit * config_.unit);
+    }
+    return area;
+}
+
 Eigen::Matrix3d HelixSurfaceGrid::placement(int index) const {
     const Keyframe& k = keyframes_[static_cast<std::size_t>(index)];
     Eigen::Matrix3d a;

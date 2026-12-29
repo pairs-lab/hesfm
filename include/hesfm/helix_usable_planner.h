@@ -37,7 +37,10 @@
  * none changes the order of its goals.
  * TIMER, DETOUR and THRESHOLD fix only when to look back and take the place that
  * is worth most by the rule above. TRACE and PARETO also choose the place, by the
- * uncertainty of the graph.
+ * uncertainty of the graph. ENTROPY is the rule above in the unit of information. A look
+ * is worth the drop of the path's entropy, the mean over its poses, and its price is the
+ * entropy that the flat map loses in the same time, ln 2 per unknown cell weighted with the
+ * area of the cell (Stachniss et al., RSS 2005; Valencia et al., IROS 2012).
  */
 
 #ifndef HESFM_HELIX_USABLE_PLANNER_H
@@ -107,9 +110,10 @@ enum class HelixGoalRule {
     THRESHOLD,  ///< look back when the pose is less certain than max_deviation
     TRACE,      ///< when factor * trace reduction of the graph > gain / time of the explorer
     PARETO,     ///< compromise between delay and graph uncertainty (priority)
+    ENTROPY,    ///< look back when this lowers the entropy of path and map by more than exploring would
 };
 
-/// "passive", "usable", "timer", "detour", "threshold", "trace", "pareto".
+/// "passive", "usable", "timer", "detour", "threshold", "trace", "pareto", "entropy".
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule);
 const char* helixGoalRuleName(HelixGoalRule rule);
 
@@ -158,12 +162,12 @@ struct HelixMotionGoal {
     // ---- filled by rank() ----
     double length = 0.0;   ///< [m]
     double time = 0.0;     ///< [s]
-    double worth = 0.0;    ///< usable old surface that its loops bring back [units], see also came_old
+    double worth = 0.0;    ///< usable old surface that its loops bring back [units], see also came_old; ENTROPY: [nats]
     HelixPlanarPose pose_next;  ///< the explorer's goal, which follows a revisit
     double length_next = 0.0;  ///< [m] from here to it
     double time_next = 0.0;  ///< [s]
     double delay = 0.0;      ///< [s] by which it delays the exploration
-    double price = 0.0;      ///< usable surface that exploring finds in the time of the delay [units]
+    double price = 0.0;      ///< usable surface that exploring finds in the time of the delay [units]; ENTROPY: [nats]
     double score = 0.0;    ///< of the rule
     int loops = 0;         ///< predicted loop closures
     double trace_drop = 0.0; ///< trace of the covariance of all keyframes: now minus after the loops
@@ -254,7 +258,12 @@ public:
 
 private:
     /// The rule weighs the uncertainty of the whole graph and not of the surface.
-    bool byGraph() const { return config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO; }
+    bool byGraph() const {
+        return config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO ||
+               config_.rule == HelixGoalRule::ENTROPY;
+    }
+    /// The rule compares what a look is worth with its price.
+    bool compares() const { return config_.rule == HelixGoalRule::USABLE || config_.rule == HelixGoalRule::ENTROPY; }
     /// The covariances of the back end, for the poses the surface is kept with.
     bool takeCovariance(const HelixLocalizer& backend);
     /// Errors from the best place of the map as a whole, see HelixAccuracyModel::place().

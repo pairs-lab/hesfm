@@ -153,6 +153,22 @@ TEST(SurfaceGrid, TheLeastCertainViewHoldsASurface) {
     }
 }
 
+TEST(SurfaceGrid, NewFloorCountsEveryCellOnce) {
+    // Walls of 2 m over the cells of a flat map. The second frame sees a half of the first wall again, the third nothing new.
+    HelixSurfaceGrid grid;
+    const HelixPlanarPose pose(2.0, 0.0, 0.0);
+    for (const auto& [from, to] : {std::make_pair(1.0, 3.0), std::make_pair(2.0, 4.5), std::make_pair(2.0, 3.0)}) {
+        HelixSurfelList surfels;
+        addWall(pose, Eigen::Vector2d(from, 1.05), Eigen::Vector2d(to, 1.05), surfels);
+        grid.addKeyframe(pose, 1.25, grid.size(), surfels);
+    }
+    const std::vector<double> area = grid.newArea();
+    ASSERT_EQ(area.size(), 3U);
+    EXPECT_NEAR(area[0], 0.20, 1e-9);
+    EXPECT_NEAR(area[1], 0.15, 1e-9);
+    EXPECT_NEAR(area[2], 0.0, 1e-9);
+}
+
 TEST(SurfaceGrid, AViewShowsWhatItsKeyframeSawAndNothingBehindAWall) {
     // Two rooms with a common wall at x = 4; keyframe 0 in the left room,
     // keyframe 1 in the right one.
@@ -940,7 +956,7 @@ TEST_F(CorridorFlight, WithoutDriftTheExplorerDecides) {
 TEST_F(CorridorFlight, EveryPredictedLoopCounts) {
     // A look is worth what the full prediction gives with all of its loops, for every rule in its own unit.
     const HelixToleranceTable table(base.tolerance);
-    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TRACE, HelixGoalRule::PARETO}) {
+    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TRACE, HelixGoalRule::PARETO, HelixGoalRule::ENTROPY}) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
         HelixUsablePlanner planner = start(config);
@@ -967,6 +983,7 @@ TEST_F(CorridorFlight, EveryPredictedLoopCounts) {
                 log_det += (helixLogDeterminant(now) - helixLogDeterminant(then)) / model.size();
             }
             const bool by_graph = rule != HelixGoalRule::USABLE;
+            worth = rule == HelixGoalRule::ENTROPY ? 0.5 * log_det : worth;  // the mean entropy of a pose
             EXPECT_NEAR(g.worth, worth, 1e-6 * (1.0 + std::fabs(worth))) << helixGoalRuleName(rule);
             EXPECT_NEAR(g.trace_drop, by_graph ? trace : 0.0, 1e-6 * trace) << helixGoalRuleName(rule);
             EXPECT_NEAR(g.log_det_drop, by_graph ? log_det : 0.0, 1e-6 * log_det) << helixGoalRuleName(rule);
@@ -976,6 +993,37 @@ TEST_F(CorridorFlight, EveryPredictedLoopCounts) {
         EXPECT_GT(looks, 5) << helixGoalRuleName(rule);
         EXPECT_GT(several, 0) << helixGoalRuleName(rule);
     }
+}
+
+TEST_F(CorridorFlight, EntropyIsTheSameComparisonInAnotherUnit) {
+    // The price is the entropy of the floor that the last motions have mapped, for the time of the delay. The tolerance of
+    // the map means nothing to this rule.
+    HelixUsablePlannerConfig config = base;
+    config.usable_only = false;
+    HelixUsablePlannerStats all, st;
+    startFlying(config).rank(backend, map, poses.back(), z, {ahead}, views, &all);
+    ASSERT_TRUE(helixGoalRuleFromName("entropy", config.rule));
+    std::vector<double> worths[2];
+    for (const int i : {0, 1}) {
+        config.tolerance = i == 0 ? 0.05 : 0.5;
+        HelixUsablePlanner planner = startFlying(config);
+        const std::vector<HelixMotionGoal> ranked = planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
+        const std::vector<double> area = planner.surface().newArea(), &units = planner.held().found;
+        // The first frame came before the motion.
+        const double floor = std::accumulate(area.begin() + 1, area.end(), 0.0), surface = std::accumulate(units.begin() + 1, units.end(), 0.0);
+        ASSERT_GT(floor, 0.0);
+        EXPECT_NEAR(st.pace, all.pace * std::log(2.0) * floor / surface, 1e-9 * st.pace);
+        for (const HelixMotionGoal& g : ranked) {
+            if (g.source < 0) {
+                EXPECT_GT(g.worth, 0.0);
+                EXPECT_NEAR(g.price, st.pace * g.delay, 1e-9);
+                worths[i].push_back(g.worth);
+                EXPECT_EQ(g.score > 0.0, g.worth > g.price);
+            }
+        }
+    }
+    EXPECT_GT(worths[0].size(), 5U);
+    EXPECT_EQ(worths[0], worths[1]);
 }
 
 TEST_F(CorridorFlight, ThePlainExplorerIsAlone) {
@@ -1057,7 +1105,7 @@ TEST_F(CorridorFlight, TheCompromiseTakesTheNextOnTheTour) {
 }
 
 TEST_F(CorridorFlight, EveryRuleLooksBackOnceBetweenTwoGoals) {
-    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TIMER, HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD}) {
+    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::TIMER, HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD, HelixGoalRule::ENTROPY}) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
         config.interval = 0.0;
@@ -1086,7 +1134,7 @@ TEST_F(CorridorFlight, TheRulesOfTheGraphCountFromTheStart) {
     Eigen::Matrix3d newest;
     ASSERT_TRUE(backend.graph().marginal(backend.size() - 1, newest));
     const double from_start = std::sqrt(Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(newest.topLeftCorner<2, 2>()).eigenvalues()(1));
-    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE, HelixGoalRule::PARETO}) {
+    for (const HelixGoalRule rule : {HelixGoalRule::USABLE, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE, HelixGoalRule::PARETO, HelixGoalRule::ENTROPY}) {
         HelixUsablePlannerConfig config = base;
         config.rule = rule;
         HelixUsablePlanner planner = start(config);
@@ -1094,7 +1142,7 @@ TEST_F(CorridorFlight, TheRulesOfTheGraphCountFromTheStart) {
         planner.rank(backend, map, poses.back(), z, {ahead}, views, &st);
         EXPECT_NEAR(st.head_deviation, from_start, 1e-9);
         const double first = planner.accuracy().marginal(0).trace(), last = planner.accuracy().marginal(backend.size() - 1).trace();
-        const bool by_graph = rule == HelixGoalRule::TRACE || rule == HelixGoalRule::PARETO;
+        const bool by_graph = rule != HelixGoalRule::USABLE && rule != HelixGoalRule::THRESHOLD;
         EXPECT_EQ(first < 1e-4, by_graph) << helixGoalRuleName(rule);
         EXPECT_EQ(std::fabs(last - newest.trace()) < 1e-9, by_graph) << helixGoalRuleName(rule);
     }
