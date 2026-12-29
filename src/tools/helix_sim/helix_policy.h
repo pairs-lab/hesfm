@@ -136,8 +136,8 @@ std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
 
 /// Apply "key=value;key=value" to a goal rule: rule, tolerance, interval,
 /// max_delay, max_deviation, trace_factor, priority, max_views, judged, revisit_spacing,
-/// path_margin, min_overlap, q_xy, q_psi, q_turn, decline, look_share, followers,
-/// may_fail, usable_only, lately, know_time.
+/// path_margin, min_overlap, q_xy, q_psi, q_turn, may_fail, usable_only, memory,
+/// know_time, look_share.
 bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& config,
                    std::string& error);
 

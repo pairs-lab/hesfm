@@ -620,12 +620,10 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "may_fail") config.may_fail = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
-        else if (key == "decline") config.decline = std::min(number, 1.0);
         else if (key == "look_share") config.look_share = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
-        else if (key == "lately") config.lately = std::min(number, 1.0);
+        else if (key == "memory") config.memory = std::min(number, 1.0);
         else if (key == "know_time") config.know_time = number != 0.0;
-        else if (key == "followers") config.followers = static_cast<int>(number);
         else {
             error = "--goal-rule: unknown key \"" + key + "\"";
             return false;
@@ -1002,9 +1000,8 @@ std::string HelixPolicy::cycleJson() const {
         o << ", \"goal_rule\": {\"explorer_goals\": " << s.explorer_goals
           << ", \"revisit_views\": " << s.revisit_views << ", \"revisit_goals\": " << s.revisit_goals
           << ", \"usable_share\": " << fixed(s.usable_share, 4)
-          << ", \"share_lately\": " << fixed(s.share_lately, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
-          << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
+          << ", \"success\": " << fixed(s.success, 3)
           << ", \"step_share\": " << fixed(s.step_share, 3)
           << ", \"gain_rate\": " << fixed(s.gain_rate, 4)
           << ", \"trace_drop\": " << fixed(s.trace_drop, 5)
@@ -1013,7 +1010,7 @@ std::string HelixPolicy::cycleJson() const {
           << ", \"due\": " << (s.due ? "true" : "false")
           << ", \"units\": " << rule_->surface().units()
           << ", \"came_old\": " << fixed(s.came_old, 1)
-          << ", \"rate\": " << fixed(s.rate, 1)
+          << ", \"pace\": " << fixed(s.pace, 2)
           << ", \"localization\": " << localization_->cycleJson() << ", \"goal\": ";
         if (executed_ >= 0 && executed_ < static_cast<int>(ranked_.size())) {
             const hesfm::HelixMotionGoal& g = ranked_[static_cast<std::size_t>(executed_)];
@@ -1024,7 +1021,6 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"success\": " << fixed(g.success, 3)
               << ", \"value_old\": " << fixed(g.value_old, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
-              << ", \"surface\": " << fixed(g.surface, 1)
               << ", \"delay\": " << fixed(g.delay, 3)
               << ", \"worth\": " << fixed(g.worth, 1) << ", \"price\": " << fixed(g.price, 1)
               << ", \"score\": " << fixed(g.score, 3)
@@ -1112,15 +1108,12 @@ std::string HelixPolicy::describeJson() const {
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
-          << ", \"decline\": " << fixed(r.decline, 3)
           << ", \"look_share\": " << fixed(r.look_share, 3)
           << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
-          << ", \"lately\": " << fixed(r.lately, 3)
-          << ", \"followers\": " << r.followers
-          << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2)
-          << ", \"kappa\": " << fixed(rule_->kappa(), 3) << "}";
+          << ", \"memory\": " << fixed(r.memory, 3)
+          << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2) << "}";
     }
     o << "}";
     return o.str();
