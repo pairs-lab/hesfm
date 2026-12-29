@@ -8,7 +8,9 @@
 #include "hesfm/helix_occupancy.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <utility>
 
@@ -30,28 +32,32 @@ struct ScanRay {
     bool hit;
 };
 
-/// Four numbers that are computed with side by side.
-typedef double Numbers __attribute__((vector_size(32)));
-typedef int64_t Integers __attribute__((vector_size(32)));
+/// Eight numbers that are computed with side by side.
+typedef float Floats __attribute__((vector_size(32)));
+typedef int32_t Places __attribute__((vector_size(32)));
 
-/// Four segments from one origin, on their way through the voxels. Per axis the
-/// next boundary, the steps left, the distance per unit and that to the boundary.
+/// Eight segments from one origin, on their way through the voxels. Per axis the
+/// distance to the next boundary, that between two boundaries and the way to the
+/// next voxel.
 struct Walk {
-    Numbers edge[3], step[3], left[3], scale[3], cross[3];
-    Integers move[3], at;
+    Floats cross[3], step[3];
+    Places move[3], at;
 };
 
 /// Marks the voxels of many segments from one origin as missed, the same ones that
 /// helixTraverseVoxels() visits. @p first is the mark of the origin, @p stride the
 /// way to the next voxel along every axis.
+///
+/// Single precision is enough for nearly all segments. A step is taken only when the
+/// nearest boundary is nearer than the other two by more than the rounding errors.
+/// A segment that waits at such a tie does not arrive and is walked in double.
 void markRays(const Eigen::Vector3d& origin, const Key& start, const std::vector<ScanRay>& rays, double resolution,
               const std::ptrdiff_t stride[3], uint8_t* first) {
     constexpr int kWalks = 3;
-    constexpr int kLanes = 4 * kWalks;
-    const Numbers zero = {0.0, 0.0, 0.0, 0.0};
-    const Numbers one = zero + 1.0;
-    const Numbers most = zero + std::numeric_limits<double>::max();
-    const Numbers never = zero + std::numeric_limits<double>::infinity();
+    constexpr int kLanes = 8 * kWalks;
+    constexpr double kSteep = 1e5;  // more length than this per unit along an axis is walked in double
+    const Floats never = Floats{} + std::numeric_limits<float>::infinity();
+    const float wait = std::numeric_limits<float>::quiet_NaN();
     // Segments with as many steps go together, sorted by counting them.
     const auto stepsOf = [&](const ScanRay& ray) {
         return static_cast<std::size_t>(std::abs(ray.end.x - start.x) + std::abs(ray.end.y - start.y) +
@@ -70,57 +76,62 @@ void markRays(const Eigen::Vector3d& origin, const Key& start, const std::vector
     }
     *first = kMarkMiss;
     const int from[3] = {start.x, start.y, start.z};
-    const auto measure = [&](Walk& w, int a) {
-        Numbers t = (w.edge[a] * resolution - origin[a]) * w.scale[a];
-        t = t > zero ? t : zero;
-        t = t < most ? t : most;
-        w.cross[a] = w.left[a] > zero ? t : never;
-    };
-    for (std::size_t begin = 0; begin < order.size(); begin += kLanes) {
+    for (std::size_t begin = 0, end = 0; begin < order.size(); begin = end) {
+        const std::size_t steps = stepsOf(*order[begin]);
+        while (end < order.size() && end < begin + kLanes && stepsOf(*order[end]) == steps) {
+            ++end;
+        }
         Walk walks[kWalks] = {};
-        const int lanes = static_cast<int>(std::min<std::size_t>(kLanes, order.size() - begin));
-        for (int l = 0; l < lanes; ++l) {
-            const ScanRay& ray = *order[begin + static_cast<std::size_t>(l)];
-            const Eigen::Vector3d delta = ray.endpoint - origin;
+        for (Walk& w : walks) {
+            w.cross[0] = w.cross[1] = w.cross[2] = never;
+        }
+        std::ptrdiff_t goal[kLanes] = {};
+        double longest = 0.0;
+        for (std::size_t i = begin; i < end; ++i) {
+            const int l = static_cast<int>(i - begin);
+            const Eigen::Vector3d delta = order[i]->endpoint - origin;
             const double length = delta.norm();
-            const int to[3] = {ray.end.x, ray.end.y, ray.end.z};
-            Walk& w = walks[l / 4];
+            const int to[3] = {order[i]->end.x, order[i]->end.y, order[i]->end.z};
+            Walk& w = walks[l / 8];
+            longest = std::max(longest, length);
             for (int a = 0; a < 3; ++a) {
                 const int s = (to[a] > from[a]) - (to[a] < from[a]);
-                w.edge[a][l % 4] = from[a] + (s > 0 ? 1 : 0);
-                w.step[a][l % 4] = s;
-                w.left[a][l % 4] = std::abs(to[a] - from[a]);
-                w.scale[a][l % 4] = s != 0 ? length / delta[a] : 0.0;
-                w.move[a][l % 4] = s * stride[a];
+                goal[l] += (to[a] - from[a]) * stride[a];
+                if (s == 0) {
+                    continue;
+                }
+                const double scale = length / delta[a];
+                const double cross = ((from[a] + (s > 0 ? 1 : 0)) * resolution - origin[a]) * scale;
+                w.cross[a][l % 8] = std::abs(scale) < kSteep ? static_cast<float>(std::max(cross, 0.0)) : wait;
+                w.step[a][l % 8] = static_cast<float>(resolution * std::abs(scale));
+                w.move[a][l % 8] = static_cast<int32_t>(s * stride[a]);
             }
         }
-        for (Walk& w : walks) {
-            measure(w, 0);
-            measure(w, 1);
-            measure(w, 2);
-        }
-        for (std::size_t n = stepsOf(*order[begin + static_cast<std::size_t>(lanes) - 1]); n > 0; --n) {
+        const float margin = std::numeric_limits<float>::epsilon() * static_cast<float>(steps + 4) * static_cast<float>(longest);
+        for (std::size_t n = 0; n < steps; ++n) {
             for (Walk& w : walks) {
-                // The nearest boundary comes next, of equal ones that of the first axis.
-                const Integers second = w.cross[1] < w.cross[0];
-                const Numbers least = second ? w.cross[1] : w.cross[0];
-                const Integers z = w.cross[2] < least;
-                const Integers y = second & ~z;
-                const Integers x = ~second & ~z & (w.cross[0] < never);  // else this segment has ended
-                w.edge[0] += x ? w.step[0] : zero;
-                w.edge[1] += y ? w.step[1] : zero;
-                w.edge[2] += z ? w.step[2] : zero;
-                w.left[0] -= x ? one : zero;
-                w.left[1] -= y ? one : zero;
-                w.left[2] -= z ? one : zero;
+                const Floats past[3] = {w.cross[0] + margin, w.cross[1] + margin, w.cross[2] + margin};
+                const Places x = (past[0] < w.cross[1]) & (past[0] < w.cross[2]);
+                const Places y = (past[1] < w.cross[0]) & (past[1] < w.cross[2]);
+                const Places z = (past[2] < w.cross[0]) & (past[2] < w.cross[1]);
+                w.cross[0] += reinterpret_cast<Floats>(x & reinterpret_cast<Places>(w.step[0]));
+                w.cross[1] += reinterpret_cast<Floats>(y & reinterpret_cast<Places>(w.step[1]));
+                w.cross[2] += reinterpret_cast<Floats>(z & reinterpret_cast<Places>(w.step[2]));
                 w.at += (x & w.move[0]) + (y & w.move[1]) + (z & w.move[2]);
-                measure(w, 0);
-                measure(w, 1);
-                measure(w, 2);
-                for (int l = 0; l < 4; ++l) {
+                for (int l = 0; l < 8; ++l) {
                     first[w.at[l]] = kMarkMiss;
                 }
             }
+        }
+        for (std::size_t i = begin; i < end; ++i) {
+            const int l = static_cast<int>(i - begin);
+            if (walks[l / 8].at[l % 8] == goal[l]) {
+                continue;
+            }
+            helixTraverseVoxels(origin, order[i]->endpoint, resolution, [&](const Key& key, double) {
+                first[(key.x - start.x) * stride[0] + (key.y - start.y) * stride[1] + (key.z - start.z) * stride[2]] = kMarkMiss;
+                return true;
+            });
         }
     }
 }
@@ -233,7 +244,7 @@ void HelixOccupancy::integrateScan(
     const size_t nx = static_cast<size_t>(static_cast<long long>(hi.x) - lo.x + 1);
     const size_t ny = static_cast<size_t>(static_cast<long long>(hi.y) - lo.y + 1);
     const size_t nz = static_cast<size_t>(static_cast<long long>(hi.z) - lo.z + 1);
-    const size_t limit = config_.max_dense_scan_voxels;
+    const size_t limit = std::min<size_t>(config_.max_dense_scan_voxels, std::numeric_limits<int32_t>::max());
     // Overflow-safe test of nx * ny * nz <= limit.
     const bool dense = limit > 0 && nx <= limit && ny <= limit / nx &&
                        nz <= limit / (nx * ny);

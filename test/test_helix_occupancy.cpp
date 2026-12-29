@@ -722,7 +722,7 @@ TEST(HelixVoxelBlocks, HoldsTheValuesOfAMap) {
 TEST(HelixOccupancy, RaysSideBySideMarkWhatSingleRaysVisit) {
     // The dense path walks along many rays at once, the sparse one follows
     // helixTraverseVoxels() ray by ray. Rays of all lengths, some of them along
-    // an axis or through the edges of the voxels.
+    // an axis, nearly so, or through the edges of the voxels.
     std::mt19937 rng(11);
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
     HelixOccupancyConfig config;
@@ -741,6 +741,9 @@ TEST(HelixOccupancy, RaysSideBySideMarkWhatSingleRaysVisit) {
             Eigen::Vector3d d(uniform(rng), uniform(rng), 0.5 * uniform(rng));
             if (r % 11 == 0) {
                 d = Eigen::Vector3d(d.x() > 0.0 ? 1.0 : -1.0, r % 2 == 0 ? 0.0 : 1.0, 0.0);
+            }
+            if (r % 11 == 1) {
+                d[r % 3] = std::pow(10.0, -4.0 - 10.0 * std::fabs(uniform(rng))) * uniform(rng);
             }
             if (r % 3 == 0) {
                 directions.push_back(d);
