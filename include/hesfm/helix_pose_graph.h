@@ -132,10 +132,16 @@ private:
     /// Columns of the covariance for the three coordinates of `index`.
     bool columns(int index, Eigen::MatrixXd& out) const;
 
+    /// Factorise in solver_. The elimination order only depends on which poses
+    /// the factors link, so it is kept until a pose or a factor is added.
+    bool factorize(const Sparse& hessian) const;
+
     HelixPoseGraphConfig config_;
     std::vector<HelixPlanarPose> poses_;
     std::vector<HelixPoseFactor> factors_;
     mutable std::unique_ptr<Solver> solver_;
+    mutable bool ordered_ = false;     ///< solver_ knows the elimination order
+    mutable bool factorized_ = false;  ///< and holds the factorisation at the current poses
     mutable bool solver_ok_ = false;
 };
 

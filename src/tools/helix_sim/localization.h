@@ -80,19 +80,27 @@ public:
     std::vector<float> displacements(const hesfm::HelixPlanarPose& motion = hesfm::HelixPlanarPose()) const;
 
 private:
-    /// Mean square distance of a seen voxel from its true place after a rigid
-    /// motion (`s` and `c`: sine and cosine of its yaw).
-    double squareAfter(const hesfm::HelixPlanarPose& motion, double s, double c, std::size_t voxel) const;
+    /// Voxels that a keyframe saw, in columns, so that a loop over them is fast.
+    struct Seen {
+        std::vector<uint32_t> voxel;
+        std::vector<double> px, py;    ///< the true place
+        std::vector<double> qx, qy;    ///< the mean of its places on the map
+        std::vector<double> variance;  ///< mean square distance of these places from their mean
+        void clear();
+        void add(const Seen& other, std::size_t i);
+    };
     /// Trimmed least squares from `motion` (null: from the fit over all voxels) over these voxels.
-    hesfm::HelixPlanarPose fit(const std::vector<uint32_t>& voxels, const hesfm::HelixPlanarPose* motion, double eps) const;
+    static hesfm::HelixPlanarPose fit(const Seen& voxels, const hesfm::HelixPlanarPose* motion, double eps);
     /// How many of these voxels are usable after a rigid motion.
-    std::size_t good(const std::vector<uint32_t>& voxels, const hesfm::HelixPlanarPose& motion, double eps) const;
+    static std::size_t good(const Seen& voxels, const hesfm::HelixPlanarPose& motion, double eps);
 
     std::vector<Eigen::Vector2f> centre_;  ///< of every V_gt voxel
     std::size_t observable_ = 0;
     std::vector<Eigen::Vector2d> sum_;     ///< of the displacements
     std::vector<double> sum_sq_;
     std::vector<uint16_t> seen_;
+    Seen all_;   ///< every voxel that a keyframe saw
+    Seen part_;  ///< some of them for the search
     std::vector<hesfm::HelixPlanarPose> back_;  ///< of every tenth keyframe: the motion that takes its error off
 };
 

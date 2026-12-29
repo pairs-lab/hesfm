@@ -80,7 +80,7 @@ HelixPoseGraph::HelixPoseGraph(const HelixPoseGraphConfig& config) : config_(con
 
 int HelixPoseGraph::addPose(const HelixPlanarPose& initial) {
     poses_.push_back(initial);
-    solver_.reset();
+    ordered_ = factorized_ = false;
     return size() - 1;
 }
 
@@ -90,7 +90,7 @@ void HelixPoseGraph::addFactor(const HelixPoseFactor& factor) {
         throw std::invalid_argument("HelixPoseGraph::addFactor: bad pose index");
     }
     factors_.push_back(factor);
-    solver_.reset();
+    ordered_ = factorized_ = false;
 }
 
 double HelixPoseGraph::robustWeight(const HelixPoseFactor& factor, double chi2) const {
@@ -179,23 +179,32 @@ void HelixPoseGraph::linearize(const std::vector<HelixPlanarPose>& poses, Sparse
     hessian.setFromTriplets(entries.begin(), entries.end());
 }
 
+bool HelixPoseGraph::factorize(const Sparse& hessian) const {
+    if (!ordered_) {
+        solver_ = std::make_unique<Solver>();
+        solver_->analyzePattern(hessian);
+        ordered_ = true;
+    }
+    solver_->factorize(hessian);
+    return solver_->info() == Eigen::Success && solver_->vectorD().minCoeff() > 0.0;
+}
+
 int HelixPoseGraph::optimize() {
     if (size() < 2) {
         return 0;
     }
+    factorized_ = false;
     std::vector<HelixPlanarPose> current = poses_;
     double current_cost = costAt(current);
     Sparse hessian;
     Eigen::VectorXd gradient;
-    Solver solver;
     int iteration = 0;
     for (; iteration < config_.max_iterations; ++iteration) {
         linearize(current, hessian, &gradient);
-        solver.compute(hessian);
-        if (solver.info() != Eigen::Success || solver.vectorD().minCoeff() <= 0.0) {
+        if (!factorize(hessian)) {
             return -1;
         }
-        const Eigen::VectorXd step = solver.solve(-gradient);
+        const Eigen::VectorXd step = solver_->solve(-gradient);
         if (!step.allFinite()) {
             return -1;
         }
@@ -226,20 +235,18 @@ int HelixPoseGraph::optimize() {
         }
     }
     poses_ = current;
-    solver_.reset();
     return iteration;
 }
 
 const HelixPoseGraph::Solver* HelixPoseGraph::solver() const {
-    if (!solver_) {
+    if (!factorized_) {
         solver_ok_ = false;
-        solver_ = std::make_unique<Solver>();
         if (size() >= 2) {
             Sparse hessian;
             linearize(poses_, hessian, nullptr);
-            solver_->compute(hessian);
-            solver_ok_ = solver_->info() == Eigen::Success && solver_->vectorD().minCoeff() > 0.0;
+            solver_ok_ = factorize(hessian);
         }
+        factorized_ = true;
     }
     return solver_ok_ ? solver_.get() : nullptr;
 }

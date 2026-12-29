@@ -97,6 +97,7 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
         }
     }
     std::vector<std::size_t> good(eps.size(), 0);
+    all_.clear();
     for (std::size_t v = 0; v < seen_.size(); ++v) {
         if (seen_[v] == 0) {
             continue;
@@ -105,6 +106,21 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
         for (std::size_t j = 0; j < eps.size(); ++j) {
             good[j] += ms <= eps[j] * eps[j] ? 1U : 0U;
         }
+        // The mean of the points that the keyframes give and their variance
+        // about it, which a rigid motion does not change.
+        const Eigen::Vector2d mean = sum_[v] / seen_[v];
+        const Eigen::Vector2d p = centre_[v].cast<double>();
+        all_.voxel.push_back(static_cast<uint32_t>(v));
+        all_.px.push_back(p.x());
+        all_.py.push_back(p.y());
+        all_.qx.push_back(p.x() + mean.x());
+        all_.qy.push_back(p.y() + mean.y());
+        all_.variance.push_back(std::max(ms - mean.squaredNorm(), 0.0));
+    }
+    constexpr std::size_t kPart = 4000;  ///< voxels for the search
+    part_.clear();
+    for (std::size_t i = 0; i < all_.voxel.size(); i += std::max<std::size_t>(all_.voxel.size() / kPart, 1)) {
+        part_.add(all_, i);
     }
     std::vector<double> out;
     for (const std::size_t g : good) {
@@ -114,110 +130,119 @@ std::vector<double> UsableCoverage::shares(const std::vector<SeenFrame>& frames,
     return out;
 }
 
-double UsableCoverage::squareAfter(const HelixPlanarPose& motion, double s, double c, std::size_t v) const {
-    // The mean of the points that the keyframes give, moved, and their
-    // variance about it, which a rigid motion does not change.
-    const Eigen::Vector2d mean = sum_[v] / seen_[v];
-    const Eigen::Vector2d p = centre_[v].cast<double>();
-    const Eigen::Vector2d q = p + mean;
-    const double dx = c * q.x() - s * q.y() + motion.x - p.x();
-    const double dy = s * q.x() + c * q.y() + motion.y - p.y();
-    return std::max(sum_sq_[v] / seen_[v] - mean.squaredNorm(), 0.0) + dx * dx + dy * dy;
+void UsableCoverage::Seen::clear() {
+    voxel.clear();
+    for (std::vector<double>* column : {&px, &py, &qx, &qy, &variance}) {
+        column->clear();
+    }
 }
 
-HelixPlanarPose UsableCoverage::fit(const std::vector<uint32_t>& voxels, const HelixPlanarPose* start,
-                                    double eps) const {
+void UsableCoverage::Seen::add(const Seen& other, std::size_t i) {
+    voxel.push_back(other.voxel[i]);
+    px.push_back(other.px[i]);
+    py.push_back(other.py[i]);
+    qx.push_back(other.qx[i]);
+    qy.push_back(other.qy[i]);
+    variance.push_back(other.variance[i]);
+}
+
+HelixPlanarPose UsableCoverage::fit(const Seen& voxels, const HelixPlanarPose* start, double eps) {
     constexpr int kTrims = 10;
     HelixPlanarPose motion = start != nullptr ? *start : HelixPlanarPose();
-    std::size_t before = 0;
+    double before = 0.0;
+    const std::size_t size = voxels.voxel.size();
+    const double* px = voxels.px.data();
+    const double* py = voxels.py.data();
+    const double* qx = voxels.qx.data();
+    const double* qy = voxels.qy.data();
+    const double* variance = voxels.variance.data();
     for (int trim = start != nullptr ? 1 : 0; trim <= kTrims; ++trim) {
         const double limit = trim == 0 ? 1e18 : 2.25 * eps * eps;
         const double c = std::cos(motion.yaw);
         const double s = std::sin(motion.yaw);
-        std::size_t count = 0;
-        Eigen::Vector2d from = Eigen::Vector2d::Zero();
-        Eigen::Vector2d to = Eigen::Vector2d::Zero();
+        const double x = motion.x;
+        const double y = motion.y;
+        double n = 0.0;
+        double from_x = 0.0;
+        double from_y = 0.0;
+        double to_x = 0.0;
+        double to_y = 0.0;
         double dot = 0.0;
         double cross = 0.0;
-        for (const uint32_t v : voxels) {
-            if (squareAfter(motion, s, c, v) > limit) {
-                continue;
-            }
-            const Eigen::Vector2d p = centre_[v].cast<double>();
-            const Eigen::Vector2d q = p + sum_[v] / seen_[v];
-            ++count;
-            from += q;
-            to += p;
-            dot += q.dot(p);
-            cross += q.x() * p.y() - q.y() * p.x();
+#pragma omp simd reduction(+ : n, from_x, from_y, to_x, to_y, dot, cross)
+        for (std::size_t i = 0; i < size; ++i) {
+            const double dx = c * qx[i] - s * qy[i] + x - px[i];
+            const double dy = s * qx[i] + c * qy[i] + y - py[i];
+            const double w = variance[i] + dx * dx + dy * dy > limit ? 0.0 : 1.0;
+            n += w;
+            from_x += w * qx[i];
+            from_y += w * qy[i];
+            to_x += w * px[i];
+            to_y += w * py[i];
+            dot += w * (qx[i] * px[i] + qy[i] * py[i]);
+            cross += w * (qx[i] * py[i] - qy[i] * px[i]);
         }
-        if (count < 3 || (trim > 1 && count == before)) {
+        if (n < 3.0 || (trim > 1 && n == before)) {
             break;
         }
-        before = count;
-        const double n = static_cast<double>(count);
-        motion.yaw = std::atan2(cross - (from.x() * to.y() - from.y() * to.x()) / n, dot - from.dot(to) / n);
-        motion.x = (to.x() - std::cos(motion.yaw) * from.x() + std::sin(motion.yaw) * from.y()) / n;
-        motion.y = (to.y() - std::sin(motion.yaw) * from.x() - std::cos(motion.yaw) * from.y()) / n;
+        before = n;
+        motion.yaw = std::atan2(cross - (from_x * to_y - from_y * to_x) / n, dot - (from_x * to_x + from_y * to_y) / n);
+        motion.x = (to_x - std::cos(motion.yaw) * from_x + std::sin(motion.yaw) * from_y) / n;
+        motion.y = (to_y - std::sin(motion.yaw) * from_x - std::cos(motion.yaw) * from_y) / n;
     }
     return motion;
 }
 
-std::size_t UsableCoverage::good(const std::vector<uint32_t>& voxels, const HelixPlanarPose& motion,
-                                 double eps) const {
+std::size_t UsableCoverage::good(const Seen& voxels, const HelixPlanarPose& motion, double eps) {
     const double c = std::cos(motion.yaw);
     const double s = std::sin(motion.yaw);
-    std::size_t count = 0;
-    for (const uint32_t v : voxels) {
-        count += squareAfter(motion, s, c, v) <= eps * eps ? 1U : 0U;
+    const double limit = eps * eps;
+    const double x = motion.x;
+    const double y = motion.y;
+    const double* px = voxels.px.data();
+    const double* py = voxels.py.data();
+    const double* qx = voxels.qx.data();
+    const double* qy = voxels.qy.data();
+    const double* variance = voxels.variance.data();
+    double count = 0.0;
+    const std::size_t size = voxels.voxel.size();
+#pragma omp simd reduction(+ : count)
+    for (std::size_t i = 0; i < size; ++i) {
+        const double dx = c * qx[i] - s * qy[i] + x - px[i];
+        const double dy = s * qx[i] + c * qy[i] + y - py[i];
+        count += variance[i] + dx * dx + dy * dy <= limit ? 1.0 : 0.0;
     }
-    return count;
+    return static_cast<std::size_t>(count);
 }
 
 HelixPlanarPose UsableCoverage::placement(double eps) const {
-    constexpr std::size_t kPart = 4000;  ///< voxels for the search
-    std::vector<uint32_t> all;
-    for (std::size_t v = 0; v < seen_.size(); ++v) {
-        if (seen_[v] > 0) {
-            all.push_back(static_cast<uint32_t>(v));
-        }
-    }
-    const HelixPlanarPose whole = fit(all, nullptr, eps);
-    std::vector<uint32_t> part;
-    for (std::size_t i = 0; i < all.size(); i += std::max<std::size_t>(all.size() / kPart, 1)) {
-        part.push_back(all[i]);
-    }
+    const HelixPlanarPose whole = fit(all_, nullptr, eps);
     HelixPlanarPose best = whole;
-    std::size_t most = good(part, whole, eps);
+    std::size_t most = good(part_, whole, eps);
     for (const HelixPlanarPose& start : back_) {
-        const HelixPlanarPose motion = fit(part, &start, eps);
-        if (const std::size_t count = good(part, motion, eps); count > most) {
+        const HelixPlanarPose motion = fit(part_, &start, eps);
+        if (const std::size_t count = good(part_, motion, eps); count > most) {
             most = count;
             best = motion;
         }
     }
-    best = fit(all, &best, eps);
-    return good(all, best, eps) > good(all, whole, eps) ? best : whole;
+    best = fit(all_, &best, eps);
+    return good(all_, best, eps) > good(all_, whole, eps) ? best : whole;
 }
 
 double UsableCoverage::placedShare(const HelixPlanarPose& motion, double eps) const {
-    const double c = std::cos(motion.yaw);
-    const double s = std::sin(motion.yaw);
-    std::size_t good = 0;
-    for (std::size_t v = 0; v < seen_.size(); ++v) {
-        good += seen_[v] > 0 && squareAfter(motion, s, c, v) <= eps * eps ? 1U : 0U;
-    }
-    return static_cast<double>(good) / static_cast<double>(std::max<std::size_t>(observable_, 1));
+    return static_cast<double>(good(all_, motion, eps)) /
+           static_cast<double>(std::max<std::size_t>(observable_, 1));
 }
 
 std::vector<float> UsableCoverage::displacements(const HelixPlanarPose& motion) const {
     const double c = std::cos(motion.yaw);
     const double s = std::sin(motion.yaw);
     std::vector<float> out(seen_.size(), -1.0F);
-    for (std::size_t v = 0; v < seen_.size(); ++v) {
-        if (seen_[v] > 0) {
-            out[v] = static_cast<float>(std::sqrt(squareAfter(motion, s, c, v)));
-        }
+    for (std::size_t i = 0; i < all_.voxel.size(); ++i) {
+        const double dx = c * all_.qx[i] - s * all_.qy[i] + motion.x - all_.px[i];
+        const double dy = s * all_.qx[i] + c * all_.qy[i] + motion.y - all_.py[i];
+        out[all_.voxel[i]] = static_cast<float>(std::sqrt(all_.variance[i] + dx * dx + dy * dy));
     }
     return out;
 }
