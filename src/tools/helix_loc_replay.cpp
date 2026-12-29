@@ -19,7 +19,7 @@
  *     [--level name:q_xy:q_psi[:q_turn] ...] [--mode odometry|sequential|loops|full ...]
  *     [--eps e1,e2,...] [--time-step 5] [--threads 1] [--factors FILE] --out FILE.tsv
  *     [--predictions FILE] [--beliefs FILE] [--map-scores FILE [--map-step 30]]
- *     [--dump PREFIX [--dump-time T]] [--covariances PREFIX]
+ *     [--dump PREFIX [--dump-time T] [--film S]] [--covariances PREFIX]
  *
  * --predictions checks the planner's loop prediction: before frame k is
  * added, the planner (which knows frames 0 .. k-1) says which loops the frame
@@ -33,6 +33,11 @@
  * nothing was seen; observable voxels only), PREFIX.map.bin (the map as the
  * robot has it: float32 x, y, z, displacement [m] of every point),
  * PREFIX.poses.tsv (true and estimated poses) and PREFIX.loops.tsv.
+ * --film adds the same map every S seconds: PREFIX.film.xyz (float32 x, y, z of
+ * the observable voxels), PREFIX.film.bin (one byte per voxel and moment, 0 not
+ * seen, else 1 + the displacement in mm, 255 at most), PREFIX.film.poses (float32
+ * x, y, yaw of all keyframes so far, estimated) and PREFIX.film.tsv (time,
+ * keyframes, loops, share of the building seen and usable at the first of --eps).
  *
  * The columns auc_E and end_E are in the frame of the first pose, placed_auc_E
  * and placed_end_E after the whole map has been laid over the building
@@ -329,7 +334,7 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                    const hesfm::HelixLocalizerConfig& base, std::vector<FactorRow>* factors,
                    std::vector<PredictionRow>* predictions, std::vector<AheadRow>* aheads, std::vector<BeliefRow>* beliefs,
                    const helix_sim::MapScores* map_scores, double map_step, std::vector<MapRow>* map_rows,
-                   const std::string& dump, double dump_time, const std::string& covariances) {
+                   const std::string& dump, double dump_time, double film_step, const std::string& covariances) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = rec.frames.size();
     hesfm::HelixLocalizerConfig config = base;
@@ -345,6 +350,21 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
     double next_belief = 20.0;
     double next_map = map_step;
     bool dumped = false;
+    double next_film = film_step;
+    std::ofstream film, film_poses, film_index;
+    if (film_step > 0.0 && !dump.empty()) {
+        std::ofstream xyz(dump + ".film.xyz", std::ios::binary);
+        for (const auto& v : voxels.voxels) {
+            if (v.observable()) {
+                const Eigen::Vector3f c = voxels.centre(v).cast<float>();
+                xyz.write(reinterpret_cast<const char*>(c.data()), 3 * sizeof(float));
+            }
+        }
+        film.open(dump + ".film.bin", std::ios::binary);
+        film_poses.open(dump + ".film.poses", std::ios::binary);
+        film_index.open(dump + ".film.tsv");
+        film_index << "time\tkeyframes\tloops\tseen\tusable\n";
+    }
 
     DrawResult out;
     std::vector<double> times;
@@ -554,6 +574,31 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
                 lo << l.from << '\t' << l.to << "\n";
             }
         }
+        if (film.is_open() && (f.time + 1e-9 >= next_film || k + 1 == n)) {
+            next_film = f.time + film_step;
+            const std::vector<HelixPlanarPose> estimates = placedPoses(k + 1, planner_config.tolerance);
+            coverage.shares(rec.seen, k + 1, estimates, {});
+            const std::vector<float> moved = coverage.displacements();
+            std::vector<uint8_t> row;
+            std::size_t seen = 0;
+            std::size_t good = 0;
+            for (std::size_t v = 0; v < moved.size(); ++v) {
+                if (voxels.voxels[v].observable()) {
+                    row.push_back(moved[v] < 0.0F ? 0 : static_cast<uint8_t>(std::min(255.0F, 1.0F + std::round(1000.0F * moved[v]))));
+                    seen += moved[v] >= 0.0F ? 1 : 0;
+                    good += moved[v] >= 0.0F && moved[v] <= planner_config.tolerance ? 1 : 0;
+                }
+            }
+            film.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+            for (std::size_t i = 0; i <= k; ++i) {
+                const float pose[3] = {static_cast<float>(estimates[i].x), static_cast<float>(estimates[i].y),
+                                       static_cast<float>(estimates[i].yaw)};
+                film_poses.write(reinterpret_cast<const char*>(pose), sizeof(pose));
+            }
+            film_index << f.time << '\t' << k + 1 << '\t' << localizer.loops().size() << '\t'
+                       << static_cast<double>(seen) / static_cast<double>(row.size()) << '\t'
+                       << static_cast<double>(good) / static_cast<double>(row.size()) << "\n";
+        }
         const HelixPlanarPose& now = localizer.pose(static_cast<int>(k));
         out.final_error = std::hypot(now.x - f.x, now.y - f.y);
         out.final_yaw = std::fabs(hesfm::helixWrapAngle(now.yaw - f.yaw)) * 180.0 / 3.14159265358979;
@@ -665,6 +710,7 @@ int main(int argc, char** argv) {
     double map_step = 30.0;
     std::string dump_path, covariance_path;
     double dump_time = 1e9;
+    double film_step = 0.0;
     uint64_t seed = 1;
     int draws = 10;
     int first_draw = 0;
@@ -704,6 +750,7 @@ int main(int argc, char** argv) {
         else if (key == "--map-step") map_step = std::atof(value.c_str());
         else if (key == "--dump") dump_path = value;
         else if (key == "--dump-time") dump_time = std::atof(value.c_str());
+        else if (key == "--film") film_step = std::atof(value.c_str());
         else if (key == "--max-contradiction") config.registration.max_contradiction = std::atof(value.c_str());
         else if (key == "--independent") config.registration.independent = std::atoi(value.c_str()) != 0;
         else if (key == "--normal-noise") config.registration.normal_noise = std::atof(value.c_str());
@@ -838,7 +885,7 @@ int main(int argc, char** argv) {
                              ahead_path.empty() ? nullptr : &aheads[j],
                              belief_path.empty() ? nullptr : &beliefs[j], &map_scores, map_step,
                              map_path.empty() ? nullptr : &map_rows[j], j == 0 ? dump_path : std::string(),
-                             dump_time, j == 0 ? covariance_path : std::string());
+                             dump_time, film_step, j == 0 ? covariance_path : std::string());
     }
 
     std::ofstream out(out_path);
