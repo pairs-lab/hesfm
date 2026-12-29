@@ -620,6 +620,9 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "max_delay") config.max_delay = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
         else if (key == "memory") config.memory = std::min(number, 1.0);
+        else if (key == "nearest") config.nearest = number != 0.0;
+        else if (key == "cell") config.cell = std::max(number, 1e-3);
+        else if (key == "delay_weight") config.delay_weight = number;
         else {
             error = "--goal-rule: unknown key \"" + key + "\"";
             return false;
@@ -1103,6 +1106,9 @@ std::string HelixPolicy::describeJson() const {
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
           << ", \"memory\": " << fixed(r.memory, 3)
+          << ", \"nearest\": " << (r.nearest ? "true" : "false")
+          << ", \"cell\": " << fixed(r.cell, 3)
+          << ", \"delay_weight\": " << fixed(r.delay_weight, 4)
           << ", \"revisits\": " << revisits_ << ", \"revisit_time\": " << fixed(revisit_time_, 2) << "}";
     }
     o << "}";

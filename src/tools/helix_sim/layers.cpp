@@ -161,7 +161,21 @@ double drawNormal(SimRng& rng) {
 }
 
 OdometryDrift::OdometryDrift(const DriftConfig& config, uint64_t seed)
-    : config_(config), rng_(seed) {}
+    : config_(config), rng_(seed) {
+    // A stream of its own, so the noise is the same with and without these errors.
+    SimRng constant = rng_.fork(0x62696173ULL);
+    scale_ = config.bias_scale * drawNormal(constant);
+    turn_ = config.bias_psi * drawNormal(constant);
+}
+
+void OdometryDrift::moveTo(const Eigen::Vector3d& e, double dyaw) {
+    // G is the transform that gives this E at the present true position.
+    drift_.yaw += dyaw;
+    const double c = std::cos(drift_.yaw);
+    const double s = std::sin(drift_.yaw);
+    drift_.x = e.x() - (c * truth_.x - s * truth_.y);
+    drift_.y = e.y() - (s * truth_.x + c * truth_.y);
+}
 
 RobotPose OdometryDrift::estimate() const {
     const Eigen::Vector3d p = drift_.apply(Eigen::Vector3d(truth_.x, truth_.y, truth_.z));
@@ -183,22 +197,19 @@ RobotPose OdometryDrift::advance(const RobotPose& true_pose, double path_length)
     const double ds = std::max(path_length - last_path_, 0.0);
     const Eigen::Vector3d variance = config_.step(ds, wrapAngle(true_pose.yaw - truth_.yaw)).diagonal();
     last_path_ = path_length;
+    const Eigen::Vector3d way(true_pose.x - truth_.x, true_pose.y - truth_.y, 0.0);
     truth_ = true_pose;
+    const Eigen::Vector3d at(true_pose.x, true_pose.y, 0.0);
     if (variance.maxCoeff() > 0.0) {
         // Always three draws, in this order.
         const double nx = drawNormal(rng_) * std::sqrt(variance.x());
         const double ny = drawNormal(rng_) * std::sqrt(variance.y());
         const double npsi = drawNormal(rng_) * std::sqrt(variance.z());
-        // E = (G o T) + noise, then G is the transform that gives this E.
-        const Eigen::Vector3d e =
-            drift_.apply(Eigen::Vector3d(true_pose.x, true_pose.y, 0.0)) +
-            Eigen::Vector3d(nx, ny, 0.0);
-        drift_.yaw += npsi;
-        const double c = std::cos(drift_.yaw);
-        const double s = std::sin(drift_.yaw);
-        drift_.x = e.x() - (c * true_pose.x - s * true_pose.y);
-        drift_.y = e.y() - (s * true_pose.x + c * true_pose.y);
+        moveTo(drift_.apply(at) + Eigen::Vector3d(nx, ny, 0.0), npsi);
         distance_ += ds;
+    }
+    if (scale_ != 0.0 || turn_ != 0.0) {
+        moveTo(drift_.apply(at) + scale_ * (drift_.rotation() * way), turn_ * ds);
     }
     return estimate();
 }

@@ -2729,6 +2729,20 @@ TEST(HelixSimUsable, TheStandardScoresForgiveASlideAndTheUsableShareDoesNot) {
     EXPECT_NEAR(apart.precision, 0.75, 0.012);
 }
 
+TEST(HelixSimUsable, TheOptionsOfTheLocalization) {
+    LocalizationConfig config;
+    std::string error;
+    EXPECT_EQ(config.first_draw, 0U);
+    ASSERT_TRUE(parseLocalization("q_xy=3e-4;bias_scale=0.01;bias_psi=8.7e-4;draw=7;replays=8;first_draw=700", config, error)) << error;
+    EXPECT_DOUBLE_EQ(config.drift.q_xy, 3e-4);
+    EXPECT_DOUBLE_EQ(config.drift.bias_scale, 0.01);
+    EXPECT_DOUBLE_EQ(config.drift.bias_psi, 8.7e-4);
+    EXPECT_EQ(config.draw, 7U);
+    EXPECT_EQ(config.replays, 8);
+    EXPECT_EQ(config.first_draw, 700U);
+    EXPECT_FALSE(parseLocalization("bias=1", config, error));
+}
+
 TEST(HelixSimUsable, TheTrajectoryErrorIsTheLeastOverAllFrames) {
     using hesfm::HelixPlanarPose;
     SimRng rng(11);
@@ -2742,7 +2756,14 @@ TEST(HelixSimUsable, TheTrajectoryErrorIsTheLeastOverAllFrames) {
         noisy.back().x += rng.uniform(-0.3, 0.3);
         noisy.back().y += rng.uniform(-0.3, 0.3);
     }
-    EXPECT_NEAR(trajectoryError(frames, exact), 0.0, 1e-6);
+    EXPECT_NEAR(fitTrajectory(frames, exact).error, 0.0, 1e-6);
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const HelixPlanarPose p = fitTrajectory(frames, exact).motion.compose(exact[i]);
+        EXPECT_NEAR(p.distanceTo(frames[i].pose), 0.0, 1e-9);
+        EXPECT_NEAR(hesfm::helixWrapAngle(p.yaw - frames[i].pose.yaw), 0.0, 1e-9);
+    }
+    // The first estimates belong to the first frames.
+    EXPECT_NEAR(fitTrajectory(frames, {exact[0], exact[1], exact[2]}).error, 0.0, 1e-6);
     // Against a search over the angle, the best shift takes the means off.
     double best = 1e9;
     for (double yaw = -2.6; yaw < -2.4; yaw += 1e-5) {
@@ -2757,7 +2778,13 @@ TEST(HelixSimUsable, TheTrajectoryErrorIsTheLeastOverAllFrames) {
         }
         best = std::min(best, std::sqrt(sq - mx * mx - my * my));
     }
-    EXPECT_NEAR(trajectoryError(frames, noisy), best, 1e-6);
+    const TrajectoryFit fit = fitTrajectory(frames, noisy);
+    EXPECT_NEAR(fit.error, best, 1e-6);
+    double sq = 0.0;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        sq += std::pow(fit.motion.compose(noisy[i]).distanceTo(frames[i].pose), 2) / 40.0;
+    }
+    EXPECT_NEAR(std::sqrt(sq), best, 1e-6);
     EXPECT_GT(best, 0.1);
 }
 
@@ -5446,6 +5473,38 @@ TEST(HelixSimDrift, TurnsAddNoiseToTheHeadingOnly) {
     EXPECT_NEAR(step(1, 1), 0.04, 1e-15);
     EXPECT_NEAR(step(2, 2), 2e-3 + 2e-4, 1e-15);
     EXPECT_EQ(step(0, 2), 0.0);
+}
+
+TEST(HelixSimDrift, ConstantErrorsGrowWithTheWayAndLeaveTheNoiseAlone) {
+    DriftConfig noise, constant, both;
+    noise.q_xy = both.q_xy = 3e-4;
+    noise.q_psi = both.q_psi = 2.5e-5;
+    constant.bias_scale = both.bias_scale = 0.01;
+    constant.bias_psi = both.bias_psi = 8.7e-4;
+    double scale = 0.0, turn = 0.0;
+    const int seeds = 4000;
+    for (int seed = 0; seed < seeds; ++seed) {
+        OdometryDrift a(noise, seed), b(constant, seed), c(both, seed);
+        RobotPose p;
+        for (OdometryDrift* d : {&a, &b, &c}) {
+            d->advance(p, 0.0);
+        }
+        for (int i = 1; i <= 20; ++i) {
+            p.x = 0.5 * i;
+            for (OdometryDrift* d : {&a, &b, &c}) {
+                d->advance(p, 0.5 * i);
+            }
+            // The heading has both errors, one on top of the other.
+            EXPECT_NEAR(c.drift().yaw, a.drift().yaw + b.drift().yaw, 1e-12);
+        }
+        scale += std::pow(b.estimate().x / 10.0 - 1.0, 2) / seeds;
+        turn += std::pow(b.yawError() / 10.0, 2) / seeds;
+        // On a straight line the constant errors bend the way into an arc, d and h after 10 m.
+        const double k = b.yawError() / 10.0, s = b.estimate().x;
+        EXPECT_NEAR(b.estimate().y, 0.5 * k * s * 10.0, 0.06 * std::fabs(k) * 100.0 + 1e-6);
+    }
+    EXPECT_NEAR(std::sqrt(scale), 0.01, 5e-4);
+    EXPECT_NEAR(std::sqrt(turn), 8.7e-4, 4e-5);
 }
 
 TEST(HelixSimDrift, LandmarkFrameConversionRoundTrip) {

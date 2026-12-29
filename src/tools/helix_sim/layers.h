@@ -83,6 +83,11 @@ struct DriftConfig {
     double q_xy = 0.0;   ///< [m^2/m] variance per axis per metre travelled
     double q_psi = 0.0;  ///< [rad^2/m] yaw variance per metre travelled
     double q_turn = 0.0; ///< [rad^2/rad] yaw variance per radian turned
+    /// Errors that stay the same during a mission and that no planner models,
+    /// drawn once per seed: standard deviations of the scale of the way and of
+    /// the turn per metre [rad/m].
+    double bias_scale = 0.0;
+    double bias_psi = 0.0;
 
     /// Covariance of the noise of a step of `ds` metres with a turn of `dyaw`.
     Eigen::Matrix3d step(double ds, double dyaw) const {
@@ -134,8 +139,13 @@ public:
     int corrections() const { return corrections_; }
 
 private:
+    /// The estimate of the present position becomes `e`, and the heading gains `dyaw`.
+    void moveTo(const Eigen::Vector3d& e, double dyaw);
+
     DriftConfig config_;
     SimRng rng_;
+    double scale_ = 0.0;   ///< constant errors of this seed
+    double turn_ = 0.0;    ///< [rad/m]
     PlanarTransform drift_;
     RobotPose truth_;
     bool started_ = false;

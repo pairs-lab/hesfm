@@ -137,9 +137,14 @@ private:
 /// The seed of odometry noise draw `draw`. The same in a run and in a replay.
 uint64_t odometryDrawSeed(uint64_t draw);
 
-/// Absolute trajectory error [m]: root mean square of the position errors
-/// after the rigid motion in the plane that fits the trajectories best.
-double trajectoryError(const std::vector<SeenFrame>& frames, const std::vector<hesfm::HelixPlanarPose>& estimates);
+/// The rigid motion in the plane that lays the estimated trajectory over the
+/// true one, and the root mean square of the position errors that remain, the
+/// absolute trajectory error [m]. The first frames, one per estimate.
+struct TrajectoryFit {
+    hesfm::HelixPlanarPose motion;
+    double error = 0.0;
+};
+TrajectoryFit fitTrajectory(const std::vector<SeenFrame>& frames, const std::vector<hesfm::HelixPlanarPose>& estimates);
 
 /// Loop closures that are off by more than 0.15 m or 3 degrees and by more
 /// than their covariance explains (99.9 %).
@@ -151,13 +156,14 @@ struct LocalizationConfig {
     uint64_t draw = 0;                   ///< which noise
     std::vector<double> eps = {0.05, 0.1, 0.2, 0.3, 0.5};  ///< [m]
     double time_step = 5.0;              ///< [s] between two values of the usable coverage
-    int replays = 0;                     ///< noise draws 0 .. replays-1 on the finished flight
+    int replays = 0;                     ///< so many noise draws on the finished flight
+    uint64_t first_draw = 0;             ///< the first of them
     hesfm::HelixLocalizerConfig backend;
     hesfm::HelixSurfelConfig surfels;
 };
 
-/// Apply "key=value;key=value": q_xy, q_psi, q_turn, believed, draw, sequential, loops,
-/// covariance_scale, max_contradiction, time_step, replays.
+/// Apply "key=value;key=value": q_xy, q_psi, q_turn, bias_scale, bias_psi, believed, draw,
+/// sequential, loops, covariance_scale, max_contradiction, time_step, replays, first_draw.
 bool parseLocalization(const std::string& text, LocalizationConfig& config, std::string& error);
 
 class LocalizationLayer : public FrameObserver {
@@ -198,8 +204,8 @@ private:
         std::vector<std::vector<double>> placed;
         double final_error = 0.0;
         double rmse_final = 0.0;
-        double trajectory_error = 0.0;  ///< [m] trajectoryError() at the end
-        MapScores::Score map;           ///< of the placed map at the end, at the smallest tolerance
+        double trajectory_error = 0.0;  ///< [m] of fitTrajectory() at the end
+        MapScores::Score map;           ///< of the map at the end after this fit, at the smallest tolerance
         int loops_added = 0;
         int false_loops = 0;
     };

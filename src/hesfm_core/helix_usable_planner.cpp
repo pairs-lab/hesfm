@@ -31,6 +31,10 @@ namespace {
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 /// Puts a motion behind all others and keeps the order among such motions.
 constexpr double kBehind = 1e9;
+/// VIRTUAL: surface of one landmark [units], a cell of 2 m as in the original, and the noise of the depth camera at its
+/// mean range [m].
+constexpr double kLandmark = 400.0;
+constexpr double kLandmarkNoise = 0.03;
 
 using Clock = std::chrono::steady_clock;
 
@@ -50,7 +54,7 @@ double planarDeviation(const Eigen::Matrix3d& c) {
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule) {
     for (const HelixGoalRule r : {HelixGoalRule::PASSIVE, HelixGoalRule::USABLE, HelixGoalRule::TIMER,
                                   HelixGoalRule::DETOUR, HelixGoalRule::THRESHOLD, HelixGoalRule::TRACE,
-                                  HelixGoalRule::PARETO, HelixGoalRule::ENTROPY}) {
+                                  HelixGoalRule::PARETO, HelixGoalRule::ENTROPY, HelixGoalRule::VIRTUAL}) {
         if (name == helixGoalRuleName(r)) {
             rule = r;
             return true;
@@ -77,6 +81,8 @@ const char* helixGoalRuleName(HelixGoalRule rule) {
             return "pareto";
         case HelixGoalRule::ENTROPY:
             return "entropy";
+        case HelixGoalRule::VIRTUAL:
+            return "virtual";
     }
     return "";
 }
@@ -314,9 +320,8 @@ bool HelixUsablePlanner::takeCovariance(const HelixLocalizer& backend) {
     if (!accuracy_.update(backend.graph(), &poses)) {
         return false;
     }
-    // The rules that weigh the uncertainty of the graph were published with the errors from the start on.
     head_deviation_ = planarDeviation(accuracy_.marginal(accuracy_.size() - 1));
-    if (!byGraph()) {
+    if (!fromStart()) {
         placeWhole(accuracy_);
     }
     return true;
@@ -542,6 +547,9 @@ double HelixUsablePlanner::noteSurface() {
 }
 
 double HelixUsablePlanner::pace() const {
+    if (config_.rule == HelixGoalRule::VIRTUAL) {
+        return config_.delay_weight;
+    }
     const bool entropy = config_.rule == HelixGoalRule::ENTROPY;
     const std::vector<double> area = entropy ? surface_.newArea() : std::vector<double>();
     const std::vector<double>& counted = entropy ? area : config_.usable_only ? held_.found_sure : held_.found;
@@ -552,7 +560,7 @@ double HelixUsablePlanner::pace() const {
     for (std::size_t m = 0; m < times_.size(); ++m) {
         time += recent(static_cast<int>(m) + 1) * times_[m];
     }
-    return time > 0.0 ? (entropy ? std::log(2.0) : 1.0) * found / time : 0.0;
+    return time > 0.0 ? (entropy ? std::log(2.0) / (config_.cell * config_.cell) : 1.0) * found / time : 0.0;
 }
 
 double HelixUsablePlanner::Next::distance(const Eigen::Vector2d& from) const {
@@ -605,7 +613,9 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
         if (!goal.promised.empty()) {
             goal.trace_drop = byGraph() ? trace_now_ - after.trace : 0.0;
             goal.log_det_drop = byGraph() ? log_det_now_ - after.log_det : 0.0;
-            goal.worth = config_.rule == HelixGoalRule::ENTROPY ? 0.5 * goal.log_det_drop : after.usable - usable_now_;
+            goal.worth = config_.rule == HelixGoalRule::ENTROPY   ? 0.5 * goal.log_det_drop
+                         : config_.rule == HelixGoalRule::VIRTUAL ? (forecast_.landmarks() - after.landmarks) / kLandmark
+                                                                  : after.usable - usable_now_;
         }
     }
     goal.loops = static_cast<int>(goal.promised.size());
@@ -618,6 +628,7 @@ bool HelixUsablePlanner::due() const {
             return false;
         case HelixGoalRule::USABLE:
         case HelixGoalRule::ENTROPY:
+        case HelixGoalRule::VIRTUAL:
             return explored;
         case HelixGoalRule::TIMER:
             return explored && (surface_.size() - looked_back_) * config_.frame_period >= config_.interval;
@@ -759,7 +770,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     t0 = Clock::now();
     const bool priced = (compares() || !byGraph()) && config_.rule != HelixGoalRule::PASSIVE && accurate;
     if (accurate) {
-        forecast_.set(accuracy_, held_.weight, centre_, table_, byGraph());
+        forecast_.set(accuracy_, held_.weight, centre_, table_, byGraph(),
+                      config_.rule == HelixGoalRule::VIRTUAL ? kLandmarkNoise : 0.0);
     }
     st.due = accurate && due();
     const long num_goals = static_cast<long>(goals.size());
@@ -848,9 +860,10 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     }
     st.revisit_views = static_cast<int>(kept.size());
     const auto bringsBack = [&](const HelixMotionGoal& g) {
-        return g.loops > 0 && (config_.rule == HelixGoalRule::TRACE    ? g.trace_drop
-                               : config_.rule == HelixGoalRule::PARETO ? g.log_det_drop
-                                                                       : g.worth) > 0.0;
+        return g.loops > 0 && (takesNearest() ||
+                               (config_.rule == HelixGoalRule::TRACE    ? g.trace_drop
+                                : config_.rule == HelixGoalRule::PARETO ? g.log_det_drop
+                                                                        : g.worth) > 0.0);
     };
     /// Keep the motions for which `good` holds after `work` on them, side by side.
     const auto filter = [&](const std::function<bool(HelixMotionGoal&)>& work) {
@@ -901,6 +914,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     double most = -kInfinity;
     for (std::size_t i = 0; i < kept.size() && priced; ++i) {
         weigh(kept[i]);
+        kept[i].score = takesNearest() ? -kept[i].delay : kept[i].score;
         if (kept[i].score > most) {
             most = kept[i].score;
             st.look_worth = kept[i].worth;

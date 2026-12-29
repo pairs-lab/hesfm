@@ -36,7 +36,8 @@
  *
  * The columns auc_E and end_E are in the frame of the first pose, placed_auc_E
  * and placed_end_E after the whole map has been laid over the building
- * (UsableCoverage::placement()). The maps, beliefs and map scores are placed.
+ * (UsableCoverage::placement()). The maps and beliefs are placed, the map scores
+ * are for the map after the fit of the trajectory (fitTrajectory()).
  *
  * --beliefs checks the covariances the planner works with, every 20 s: the
  * expected usable share of the surface against the true one (tolerance: the
@@ -516,7 +517,12 @@ DrawResult runDraw(const Recording& rec, const helix_sim::VoxelSet& voxels, cons
         }
         if (map_rows != nullptr && (f.time + 1e-9 >= next_map || k + 1 == n)) {
             next_map = f.time + map_step;
-            map_rows->push_back({f.time, map_scores->scores(rec.seen, k + 1, placedPoses(k + 1, kMapDistances.front()), kMapDistances)});
+            std::vector<HelixPlanarPose> estimates = localizer.graph().poses();
+            const HelixPlanarPose motion = helix_sim::fitTrajectory(rec.seen, estimates).motion;
+            for (HelixPlanarPose& e : estimates) {
+                e = motion.compose(e);
+            }
+            map_rows->push_back({f.time, map_scores->scores(rec.seen, k + 1, estimates, kMapDistances)});
         }
         if (!dump.empty() && !dumped && (f.time + 1e-9 >= dump_time || k + 1 == n)) {
             dumped = true;

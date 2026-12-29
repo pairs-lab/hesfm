@@ -41,16 +41,22 @@ public:
     /// keyframe k and `centres[k]` where it lies. The model and the table must
     /// stay as they are while the forecast is in use. With `poses` it also
     /// gives the trace and the determinant of the covariances of all keyframes.
+    /// With `landmark_noise` [m] it gives the log determinants of the surface,
+    /// every covariance with this much noise of the camera on top.
     void set(const HelixAccuracyModel& model, const std::vector<double>& weights,
-             const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table, bool poses);
+             const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table, bool poses,
+             double landmark_noise = 0.0);
 
     /// Surface expected within the tolerance without any loop.
     double usable() const { return usable_; }
+    /// Outcome::landmarks without any loop.
+    double landmarks() const { return landmarks_; }
 
     struct Outcome {
         double usable = 0.0;       ///< surface expected within the tolerance
         double trace = 0.0;        ///< of the covariances of all keyframes, with poses only
         double log_det = 0.0;      ///< mean over all keyframes, with poses only
+        double landmarks = 0.0;    ///< log determinants of the surface, summed with its weights, with landmark noise only
         std::vector<int> closed;   ///< the loops that pass the gate of the back end
     };
     /// Close the loops of a motion in their order, see HelixAccuracyModel::predict().
@@ -66,11 +72,15 @@ private:
     };
     Errors errorsOf(const std::vector<HelixPlanarPose>& frames, const std::vector<Eigen::Matrix3d>& odometry,
                     const std::vector<HelixPredictedLoop>& loops) const;
+    /// Weighted sum of the log determinants of these covariances with the noise of the camera, 0 without it.
+    double landmarksOf(const double* weight, const double* xx, const double* xy, const double* yy, int count) const;
 
     const HelixAccuracyModel* model_ = nullptr;
     const HelixToleranceTable* table_ = nullptr;
     bool poses_ = false;
+    double landmark_variance_ = 0.0;
     double usable_ = 0.0;
+    double landmarks_ = 0.0;
     /// Only the keyframes with surface, one per row.
     Eigen::MatrixXd x_, y_;       ///< R S, for every column of S
     Eigen::ArrayXd weight_;

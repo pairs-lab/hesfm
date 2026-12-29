@@ -41,6 +41,9 @@
  * is worth the drop of the path's entropy, the mean over its poses, and its price is the
  * entropy that the flat map loses in the same time, ln 2 per unknown cell weighted with the
  * area of the cell (Stachniss et al., RSS 2005; Valencia et al., IROS 2012).
+ * VIRTUAL follows the virtual maps of Wang et al. (arXiv 2202.08359). The surface is a set of
+ * landmarks, one per cell of 2 m, and a look is worth the drop of their summed log determinants.
+ * Its price is a weight times the delay.
  */
 
 #ifndef HESFM_HELIX_USABLE_PLANNER_H
@@ -111,9 +114,10 @@ enum class HelixGoalRule {
     TRACE,      ///< when factor * trace reduction of the graph > gain / time of the explorer
     PARETO,     ///< compromise between delay and graph uncertainty (priority)
     ENTROPY,    ///< look back when this lowers the entropy of path and map by more than exploring would
+    VIRTUAL,    ///< look back when the log determinants of the surface drop by more than delay_weight * delay
 };
 
-/// "passive", "usable", "timer", "detour", "threshold", "trace", "pareto", "entropy".
+/// "passive", "usable", "timer", "detour", "threshold", "trace", "pareto", "entropy", "virtual".
 bool helixGoalRuleFromName(const std::string& name, HelixGoalRule& rule);
 const char* helixGoalRuleName(HelixGoalRule rule);
 
@@ -147,10 +151,13 @@ struct HelixUsablePlannerConfig {
 
     // ---- baselines ----
     double interval = 45.0;          ///< TIMER [s]
+    bool nearest = false;            ///< TIMER: fly to the loop closure that delays the exploration least, whatever it brings
     double max_delay = 4.0;          ///< DETOUR [s], as `delay` below; one more motion costs at least `overhead`
     double max_deviation = 0.15;     ///< THRESHOLD [m]
     double trace_factor = 6.0;       ///< TRACE
     double priority = 0.5;           ///< PARETO: 0 = time, 1 = accuracy
+    double cell = 1.0;               ///< ENTROPY: [m] side of the cells of the flat map, 1 is the weighting by area
+    double delay_weight = 3.0;       ///< VIRTUAL [nats/s]
 };
 
 /// A goal of the explorer, or of the revisit search (`source` < 0).
@@ -162,12 +169,12 @@ struct HelixMotionGoal {
     // ---- filled by rank() ----
     double length = 0.0;   ///< [m]
     double time = 0.0;     ///< [s]
-    double worth = 0.0;    ///< usable old surface that its loops bring back [units], see also came_old; ENTROPY: [nats]
+    double worth = 0.0;    ///< usable old surface that its loops bring back [units], see also came_old; ENTROPY, VIRTUAL: [nats]
     HelixPlanarPose pose_next;  ///< the explorer's goal, which follows a revisit
     double length_next = 0.0;  ///< [m] from here to it
     double time_next = 0.0;  ///< [s]
     double delay = 0.0;      ///< [s] by which it delays the exploration
-    double price = 0.0;      ///< usable surface that exploring finds in the time of the delay [units]; ENTROPY: [nats]
+    double price = 0.0;      ///< usable surface that exploring finds in the time of the delay [units]; ENTROPY, VIRTUAL: [nats]
     double score = 0.0;    ///< of the rule
     int loops = 0;         ///< predicted loop closures
     double trace_drop = 0.0; ///< trace of the covariance of all keyframes: now minus after the loops
@@ -262,8 +269,15 @@ private:
         return config_.rule == HelixGoalRule::TRACE || config_.rule == HelixGoalRule::PARETO ||
                config_.rule == HelixGoalRule::ENTROPY;
     }
+    /// The rule was published with the errors from the start on, and not after the best fit of the map as a whole.
+    bool fromStart() const { return byGraph() || config_.rule == HelixGoalRule::VIRTUAL; }
     /// The rule compares what a look is worth with its price.
-    bool compares() const { return config_.rule == HelixGoalRule::USABLE || config_.rule == HelixGoalRule::ENTROPY; }
+    bool compares() const {
+        return config_.rule == HelixGoalRule::USABLE || config_.rule == HelixGoalRule::ENTROPY ||
+               config_.rule == HelixGoalRule::VIRTUAL;
+    }
+    /// The timer that does not ask what a look brings.
+    bool takesNearest() const { return config_.rule == HelixGoalRule::TIMER && config_.nearest; }
     /// The covariances of the back end, for the poses the surface is kept with.
     bool takeCovariance(const HelixLocalizer& backend);
     /// Errors from the best place of the map as a whole, see HelixAccuracyModel::place().
@@ -287,7 +301,8 @@ private:
     double noteSurface();
     /// Weight of a motion of the explorer (1: the first one) in all that is learned from them.
     double recent(int motion) const { return std::pow(config_.memory, static_cast<int>(times_.size()) - motion); }
-    /// Usable surface per second that the last motions of the explorer have found, as the map stands now.
+    /// Usable surface per second that the last motions of the explorer have found, as the map stands now. The price of a
+    /// second for the rules that compare, ENTROPY and VIRTUAL in their unit.
     double pace() const;
     /// The explorer's goal, with the paths from it.
     struct Next {

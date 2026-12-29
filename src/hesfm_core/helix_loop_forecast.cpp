@@ -46,10 +46,11 @@ Eigen::Matrix3d rootOf(const Eigen::Matrix3d& m) {
 
 void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<double>& weights,
                             const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table,
-                            bool poses) {
+                            bool poses, double landmark_noise) {
     model_ = &model;
     table_ = &table;
     poses_ = poses;
+    landmark_variance_ = landmark_noise * landmark_noise;
     std::vector<int> with;
     for (int k = 0; k < model.size(); ++k) {
         if (weights[static_cast<std::size_t>(k)] > 1e-9) {
@@ -91,6 +92,16 @@ void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<d
     Eigen::ArrayXd share(rows);
     table.within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
     usable_ = (weight_ * share).sum();
+    landmarks_ = landmarksOf(weight_.data(), xx_.data(), xy_.data(), yy_.data(), static_cast<int>(rows));
+}
+
+double HelixLoopForecast::landmarksOf(const double* weight, const double* xx, const double* xy, const double* yy,
+                                      int count) const {
+    double sum = 0.0;
+    for (int i = 0; i < count && landmark_variance_ > 0.0; ++i) {
+        sum += weight[i] * std::log((xx[i] + landmark_variance_) * (yy[i] + landmark_variance_) - xy[i] * xy[i]);
+    }
+    return sum;
 }
 
 HelixLoopForecast::Errors HelixLoopForecast::errorsOf(const std::vector<HelixPlanarPose>& frames,
@@ -200,6 +211,7 @@ HelixLoopForecast::Outcome HelixLoopForecast::close(const std::vector<HelixPlana
     }
     const long count = static_cast<long>(out.closed.size());
     out.usable = count > 0 ? 0.0 : usable_;
+    out.landmarks = count > 0 ? 0.0 : landmarks_;
 
     // ---- the surface of every keyframe ----
     // All loops at once: x^T M x with the symmetric M = V V^T.
@@ -249,6 +261,7 @@ HelixLoopForecast::Outcome HelixLoopForecast::close(const std::vector<HelixPlana
             usable += w[i] * share[i];
         }
         out.usable += usable;
+        out.landmarks += landmarksOf(w, xx, xy, yy, n);
     }
 
     // ---- the poses of all keyframes ----
