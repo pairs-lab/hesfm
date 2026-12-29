@@ -365,6 +365,31 @@ uint64_t odometryDrawSeed(uint64_t draw) {
     return SimRng(0x9e3779b97f4a7c15ULL).fork(draw + 1).state();
 }
 
+double trajectoryError(const std::vector<SeenFrame>& frames, const std::vector<HelixPlanarPose>& estimates) {
+    if (frames.empty()) {
+        return 0.0;
+    }
+    const double n = static_cast<double>(frames.size());
+    Eigen::Vector2d from = Eigen::Vector2d::Zero();
+    Eigen::Vector2d to = Eigen::Vector2d::Zero();
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        from += Eigen::Vector2d(estimates[i].x, estimates[i].y) / n;
+        to += Eigen::Vector2d(frames[i].pose.x, frames[i].pose.y) / n;
+    }
+    double dot = 0.0;
+    double cross = 0.0;
+    double sq = 0.0;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const Eigen::Vector2d a = Eigen::Vector2d(estimates[i].x, estimates[i].y) - from;
+        const Eigen::Vector2d b = Eigen::Vector2d(frames[i].pose.x, frames[i].pose.y) - to;
+        dot += a.dot(b);
+        cross += a.x() * b.y() - a.y() * b.x();
+        sq += a.squaredNorm() + b.squaredNorm();
+    }
+    // The best rotation leaves |a|^2 + |b|^2 - 2 |(dot, cross)| in total.
+    return std::sqrt(std::max(sq - 2.0 * std::hypot(dot, cross), 0.0) / n);
+}
+
 int countFalseLoops(const hesfm::HelixLocalizer& localizer, const std::vector<SeenFrame>& frames) {
     int count = 0;
     for (const hesfm::HelixLoopRecord& l : localizer.loops()) {
@@ -500,6 +525,14 @@ void LocalizationLayer::replay(uint64_t draw) {
     r.placed = std::move(other.placed_);
     r.final_error = other.error_;
     r.rmse_final = other.rmseFinal();
+    std::vector<HelixPlanarPose> placed = other.backend_.graph().poses();
+    r.trajectory_error = trajectoryError(other.frames_, placed);
+    const double eps = config_.eps.front();
+    const HelixPlanarPose motion = other.coverage_.placement(eps);
+    for (HelixPlanarPose& p : placed) {
+        p = motion.compose(p);
+    }
+    r.map = MapScores(voxels_).scores(other.frames_, other.frames_.size(), placed, {eps}).front();
     r.loops_added = other.backend_.stats().loops_added;
     r.false_loops = countFalseLoops(other.backend_, other.frames_);
     replays_.push_back(std::move(r));
@@ -585,9 +618,11 @@ std::string LocalizationLayer::resultJson(double time_range) const {
             };
             std::snprintf(buf, sizeof(buf),
                           "%s\n      {\"draw\": %llu, \"final_error\": %.5f, \"rmse_final\": %.5f, "
+                          "\"trajectory_error\": %.5f, \"completion\": %.5f, \"precision\": %.5f, "
                           "\"loops_added\": %d, \"false_loops\": %d",
                           i > 0 ? "," : "", static_cast<unsigned long long>(r.draw), r.final_error,
-                          r.rmse_final, r.loops_added, r.false_loops);
+                          r.rmse_final, r.trajectory_error, r.map.completion, r.map.precision, r.loops_added,
+                          r.false_loops);
             out += buf;
             out += ", \"usable_auc\": " + listJson(aucs(r.usable), "%.6f") +
                    ", \"usable_end\": " + listJson(lasts(r.usable), "%.6f") +

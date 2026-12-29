@@ -2697,6 +2697,70 @@ TEST(HelixSimUsable, AMapInTwoPartsIsPlacedByTheLargerOne) {
     }
 }
 
+TEST(HelixSimUsable, TheStandardScoresForgiveASlideAndTheUsableShareDoesNot) {
+    using hesfm::HelixPlanarPose;
+    const VoxelSet set = makeFloorSet(0, 200, 0, 40);  // 10 m x 2 m
+    std::vector<SeenFrame> frames(2);
+    frames[0].pose = HelixPlanarPose(1.0, 1.0, 0.3);
+    frames[1].pose = HelixPlanarPose(8.0, 1.0, 2.0);
+    for (std::size_t v = 0; v < set.size(); ++v) {
+        if (set.voxels[v].ix < 160) {  // the last 2 m stay unseen
+            frames[set.voxels[v].ix < 80 ? 0 : 1].hits.push_back(static_cast<int32_t>(v));
+        }
+    }
+    const MapScores scores(set);
+    std::vector<HelixPlanarPose> estimates = {frames[0].pose, frames[1].pose};
+    const MapScores::Score exact = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(exact.completion, 0.8, 0.006);  // the first unseen row lies within 5 cm
+    EXPECT_DOUBLE_EQ(exact.precision, 1.0);
+    // The floor of the second view slides 0.5 m to the right. Its points still lie on the floor.
+    estimates[1].x += 0.5;
+    const MapScores::Score slid = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(slid.completion, 0.8, 0.012);  // a gap of 0.5 m in the middle, 0.5 m more at the end
+    EXPECT_DOUBLE_EQ(slid.precision, 1.0);
+    UsableCoverage usable(set);
+    usable.shares(frames, 2, estimates, {0.05});
+    EXPECT_NEAR(usable.placedShare(usable.placement(0.05), 0.05), 0.4, 1e-9);
+    // It leaves the floor by 1 m at the side, half of its points are wrong.
+    estimates[1].x -= 0.5;
+    estimates[1].y += 1.0;
+    const MapScores::Score apart = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(apart.completion, 0.6, 0.015);  // the rows next to the edges lie within 5 cm
+    EXPECT_NEAR(apart.precision, 0.75, 0.012);
+}
+
+TEST(HelixSimUsable, TheTrajectoryErrorIsTheLeastOverAllFrames) {
+    using hesfm::HelixPlanarPose;
+    SimRng rng(11);
+    std::vector<SeenFrame> frames(40);
+    std::vector<HelixPlanarPose> exact, noisy;
+    const HelixPlanarPose motion(3.0, -2.0, 2.5);
+    for (SeenFrame& f : frames) {
+        f.pose = HelixPlanarPose(rng.uniform(-5.0, 5.0), rng.uniform(-3.0, 3.0), rng.uniform(-3.0, 3.0));
+        exact.push_back(motion.compose(f.pose));
+        noisy.push_back(exact.back());
+        noisy.back().x += rng.uniform(-0.3, 0.3);
+        noisy.back().y += rng.uniform(-0.3, 0.3);
+    }
+    EXPECT_NEAR(trajectoryError(frames, exact), 0.0, 1e-6);
+    // Against a search over the angle, the best shift takes the means off.
+    double best = 1e9;
+    for (double yaw = -2.6; yaw < -2.4; yaw += 1e-5) {
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        double mx = 0.0, my = 0.0, sq = 0.0;
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            const double dx = c * noisy[i].x - s * noisy[i].y - frames[i].pose.x;
+            const double dy = s * noisy[i].x + c * noisy[i].y - frames[i].pose.y;
+            mx += dx / 40.0;
+            my += dy / 40.0;
+            sq += (dx * dx + dy * dy) / 40.0;
+        }
+        best = std::min(best, std::sqrt(sq - mx * mx - my * my));
+    }
+    EXPECT_NEAR(trajectoryError(frames, noisy), best, 1e-6);
+    EXPECT_GT(best, 0.1);
+}
+
 TEST(HelixSimCoverage, MapCoverageAndVacuityOfAHalfMappedFloor) {
     // 80 x 80 floor voxels; the map holds the half with x < 0 at vacuity 0.2.
     VoxelSet set = makeFloorSet(-40, 40, -40, 40);

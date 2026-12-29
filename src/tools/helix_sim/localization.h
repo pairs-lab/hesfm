@@ -137,6 +137,10 @@ private:
 /// The seed of odometry noise draw `draw`. The same in a run and in a replay.
 uint64_t odometryDrawSeed(uint64_t draw);
 
+/// Absolute trajectory error [m]: root mean square of the position errors
+/// after the rigid motion in the plane that fits the trajectories best.
+double trajectoryError(const std::vector<SeenFrame>& frames, const std::vector<hesfm::HelixPlanarPose>& estimates);
+
 /// Loop closures that are off by more than 0.15 m or 3 degrees and by more
 /// than their covariance explains (99.9 %).
 int countFalseLoops(const hesfm::HelixLocalizer& localizer, const std::vector<SeenFrame>& frames);
@@ -194,6 +198,8 @@ private:
         std::vector<std::vector<double>> placed;
         double final_error = 0.0;
         double rmse_final = 0.0;
+        double trajectory_error = 0.0;  ///< [m] trajectoryError() at the end
+        MapScores::Score map;           ///< of the placed map at the end, at the smallest tolerance
         int loops_added = 0;
         int false_loops = 0;
     };
