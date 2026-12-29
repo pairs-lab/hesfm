@@ -313,11 +313,11 @@ HelixUsablePlanner::HelixUsablePlanner(const HelixUsablePlannerConfig& config)
 int HelixUsablePlanner::addKeyframe(const HelixPlanarPose& pose, double z, double path_length,
                                     const HelixSurfelList& surfels) {
     const int added = surface_.addKeyframe(pose, z, path_length, surfels);
-    if (static_cast<std::size_t>(surface_.size()) <= looked_.size()) {
+    if (static_cast<std::size_t>(surface_.size()) <= motion_of_.size()) {
         return added;  // an old keyframe, after clearSurface()
     }
     new_surface_ += added;
-    looked_.push_back(flown_open_ && (flown_.source < 0 || flown_.glance_time >= 0.0) ? 1 : 0);
+    motion_of_.push_back(explored_ + (flown_open_ && flown_.source >= 0 ? 1 : 0));
     if (kappa_gain_ <= 0.0 && !flown_open_) {
         // Before the first motion: a frame that sees only unknown space has
         // an explorer's gain of about 1.
@@ -385,6 +385,7 @@ void HelixUsablePlanner::settle(const HelixLocalizer& backend) {
             grown_ = 0.8 * grown_ + new_surface_;
             grown_time_ = 0.8 * grown_time_ + (surface_.size() - flown_from_) * config_.frame_period;
         }
+        explored_ += flown_.source >= 0 ? 1 : 0;
         // ---- surface per unit of gain ----
         // Explorer goals only: nobody counted the gain of a revisit.
         if (flown_.gain > 0.0 && flown_.source >= 0) {
@@ -552,12 +553,11 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
 }
 
 double HelixUsablePlanner::stillToCome() const {
-    return steadyRate() * time_left_ * (1.0 - 0.5 * config_.decline);
+    return rate_ * time_left_ * (1.0 - 0.5 * config_.decline);
 }
 
 void HelixUsablePlanner::weigh(HelixMotionGoal& goal) const {
-    const double units = std::max(static_cast<double>(surface_.units()), 1.0);
-    const double share = config_.usable_only ? std::min(usable_now_ / units, 1.0) : 1.0;
+    const double share = config_.usable_only ? share_lately_ : 1.0;
     goal.price = std::min(goal.delay, time_left_) * share * stillToCome();
     goal.worth = std::max(time_left_ - (goal.glance_time >= 0.0 ? goal.glance_time : goal.time), 0.0) * goal.value_old;
     goal.score = (goal.worth - goal.price) / time_left_;
@@ -683,10 +683,6 @@ Eigen::Matrix3d HelixUsablePlanner::drifted(const Eigen::Matrix3d& covariance, c
     return there;
 }
 
-double HelixUsablePlanner::steadyRate() const {
-    return config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : rate_;
-}
-
 double HelixUsablePlanner::noteSurface(const std::vector<Eigen::Matrix3d>& marginals) {
     double change = 0.0;
     surface_before_.resize(marginals.size(), 0.0);
@@ -699,6 +695,16 @@ double HelixUsablePlanner::noteSurface(const std::vector<Eigen::Matrix3d>& margi
         share_before_[k] = share;
     }
     return change;
+}
+
+double HelixUsablePlanner::shareLately() const {
+    double all = 0.0, sure = 0.0;
+    for (std::size_t k = 0; k < surface_before_.size(); ++k) {
+        const double surface = std::pow(config_.lately, explored_ - motion_of_[k]) * surface_before_[k];
+        all += surface;
+        sure += surface * share_before_[k];
+    }
+    return all > 0.0 ? sure / all : 1.0;
 }
 
 double HelixUsablePlanner::behind(double time, double surface) const {
@@ -1016,6 +1022,8 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         surfels_ = surface_.meanVerticalSurfels();
         surface_.prepareViews();
         st.usable_share = usable_now_ / std::max<double>(1.0, static_cast<double>(surface_.units()));
+        share_lately_ = shareLately();
+        st.share_lately = share_lately_;
         st.head_deviation = head_deviation_;
     }
     st.kappa = kappa();
@@ -1102,21 +1110,17 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
             evaluate(backend, z, path_now, since_length, lengths[k], goals[k]);
         }
     }
-    rate_ = surfacePerGain() * best_gain_rate;
-    best_behind_ = 0.0;
-    if (std::any_of(explorer.begin(), explorer.end(), [](const HelixMotionGoal& g) { return g.gain < 0.0; })) {
-        // Another explorer may show little on its way to more. Its time is worth
-        // what the map has grown by, not what this one goal shows.
-        rate_ = std::max(rate_, steadyRate());
-        best_behind_ = kInfinity;
-        for (const HelixMotionGoal& g : goals) {
-            best_behind_ = std::min(best_behind_, behind(g.time, newSurface(g)));
-        }
-    }
-    // The same for a rule that weighs a loop against the gain per second.
-    const double worth_rate = best_behind_ > 0.0 ? rate_ / std::max(surfacePerGain(), 1e-9) : best_gain_rate;
+    // The goal at hand may show little on the way to more, or much where the robot
+    // has just turned. A second is worth what the map grows by in the long run. As
+    // long as this is not known, the best goal is the first guess.
+    rate_ = config_.steady_rate && grown_time_ > 0.0 ? grown_ / grown_time_ : surfacePerGain() * best_gain_rate;
+    behind_own_ = goals.empty() ? 0.0 : behind(goals[own].time, newSurface(goals[own]));
+    // TRACE weighs a loop against the next goal of the explorer. An explorer
+    // without a gain may show little there, so the long run counts as well.
+    const bool no_gain = std::any_of(explorer.begin(), explorer.end(), [](const HelixMotionGoal& g) { return g.gain < 0.0; });
+    const double worth_rate = no_gain ? std::max(best_gain_rate, rate_ / std::max(surfacePerGain(), 1e-9)) : best_gain_rate;
     st.gain_rate = best_gain_rate;
-    st.rate = steadyRate();
+    st.rate = rate_;
     for (std::size_t i = 0; i < goals.size(); ++i) {
         HelixMotionGoal& g = goals[i];
         g.surface = newSurface(g);
@@ -1446,7 +1450,7 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         }
     }
     list(promised);
-    o << ", \"growth\": " << steadyRate() << ", \"to_come\": " << stillToCome();
+    o << ", \"to_come\": " << stillToCome();
     o << "}";
     return o.str();
 }

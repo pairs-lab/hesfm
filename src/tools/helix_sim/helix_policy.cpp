@@ -636,6 +636,7 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "look_share") config.look_share = number;
         else if (key == "explore_rate") config.explore_rate = number != 0.0;
         else if (key == "usable_only") config.usable_only = number != 0.0;
+        else if (key == "lately") config.lately = std::min(number, 1.0);
         else if (key == "know_time") config.know_time = number != 0.0;
         else if (key == "followers") config.followers = static_cast<int>(number);
         else {
@@ -1023,6 +1024,7 @@ std::string HelixPolicy::cycleJson() const {
         o << ", \"goal_rule\": {\"explorer_goals\": " << s.explorer_goals
           << ", \"revisit_views\": " << s.revisit_views << ", \"revisit_goals\": " << s.revisit_goals
           << ", \"usable_share\": " << fixed(s.usable_share, 4)
+          << ", \"share_lately\": " << fixed(s.share_lately, 4)
           << ", \"head_deviation\": " << fixed(s.head_deviation, 4)
           << ", \"kappa\": " << fixed(s.kappa, 2) << ", \"success\": " << fixed(s.success, 3)
           << ", \"glance_views\": " << s.glance_views << ", \"glance_goals\": " << s.glance_goals
@@ -1150,6 +1152,7 @@ std::string HelixPolicy::describeJson() const {
           << ", \"rerank\": " << (r.rerank ? "true" : "false")
           << ", \"explore_rate\": " << (r.explore_rate ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
+          << ", \"lately\": " << fixed(r.lately, 3)
           << ", \"steady_rate\": " << (r.steady_rate ? "true" : "false")
           << ", \"side_view\": " << (r.side_view ? "true" : "false")
           << ", \"glance\": " << (r.glance ? "true" : "false") << ", \"glance_all\": " << (r.glance_all ? "true" : "false")
