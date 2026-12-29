@@ -2123,7 +2123,7 @@ int runRun(Args& args) {
             std::fprintf(stderr, "error: --goal-rule works with the HELIX policies only\n");
             return 2;
         }
-        helix->setGoalRule(rule_config, *localization, executor_config.budget_time);
+        helix->setGoalRule(rule_config, *localization);
         if (!host_arg.empty()) {
             std::unique_ptr<Policy> host = makePolicy(host_arg, host_options, &error);
             if (host == nullptr) {

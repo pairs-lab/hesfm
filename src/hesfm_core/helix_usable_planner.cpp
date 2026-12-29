@@ -488,14 +488,13 @@ void HelixUsablePlanner::promise(HelixMotionGoal& goal, bool quick) const {
     }
     some = std::max(some, 1e-12);
     goal.success = config_.may_fail ? (1.0 - none) / (1.0 + doubt_) : 1.0;
-    goal.value_old = goal.success * back / some;
+    goal.worth = goal.success * back / some;
     goal.trace_drop = byGraph() ? trace_now_ - trace / some : 0.0;
     goal.log_det_drop = byGraph() ? log_det_now_ - log_det / some : 0.0;
 }
 
 void HelixUsablePlanner::weigh(HelixMotionGoal& goal) const {
-    goal.worth = goal.value_old * std::max(1.0 - goal.time / time_left_, 0.0);
-    goal.price = pace_ * std::min(goal.delay, time_left_);
+    goal.price = pace_ * goal.delay;
     goal.score = goal.worth - goal.price;
 }
 
@@ -650,7 +649,7 @@ void HelixUsablePlanner::goOn(HelixMotionGoal& goal, const Next* next) const {
             delay += goal.time_next - next->time;
         }
     }
-    goal.delay = config_.look_share * delay;
+    goal.delay = delay;
 }
 
 double HelixUsablePlanner::expectedShare(const HelixLocalizer& backend) {
@@ -677,7 +676,7 @@ void HelixUsablePlanner::evaluate(const HelixLocalizer& backend, double z, doubl
     }
     goal.loops = 0;
     goal.success = 1.0;
-    goal.value_old = goal.worth = goal.price = 0.0;
+    goal.worth = goal.price = 0.0;
     goal.trace_drop = goal.log_det_drop = 0.0;
     if (!loops.empty()) {
         promise(goal, true);
@@ -705,7 +704,7 @@ bool HelixUsablePlanner::due() const {
 
 void HelixUsablePlanner::score(HelixMotionGoal& g) const {
     g.score = g.source >= 0 ? g.gain / std::max(g.time, 1e-6)
-                            : g.success * g.trace_drop / std::max(g.delay, config_.look_share);
+                            : g.success * g.trace_drop / std::max(g.delay, 1.0);
 }
 
 void HelixUsablePlanner::compromise(std::vector<HelixMotionGoal>& goals) const {
@@ -755,7 +754,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
                                                       const std::vector<HelixMotionGoal>& explorer,
                                                       const std::vector<HelixMotionGoal>& views,
                                                       HelixUsablePlannerStats* stats,
-                                                      double time_left, double since, const FramesGain& gain) {
+                                                      double since, const FramesGain& gain) {
     settle(backend);
     robot_ = robot;
     HelixUsablePlannerStats local;
@@ -835,7 +834,6 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     if (accurate) {
         forecast_.set(accuracy_, held_.weight, centre_, table_, byGraph());
     }
-    time_left_ = config_.know_time && time_left > 0.0 ? time_left : kInfinity;
     st.due = accurate && due();
     const long num_goals = static_cast<long>(goals.size());
     std::vector<std::vector<double>> lengths(goals.size());
@@ -928,7 +926,7 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
     const auto worthOf = [&](const HelixMotionGoal& g) {
         return config_.rule == HelixGoalRule::TRACE    ? g.success * g.trace_drop
                : config_.rule == HelixGoalRule::PARETO ? g.success * g.log_det_drop
-                                                       : g.value_old;
+                                                       : g.worth;
     };
     /// Keep the motions for which `good` holds after `work` on them, side by side.
     const auto filter = [&](const std::function<bool(HelixMotionGoal&)>& work) {
@@ -990,9 +988,9 @@ std::vector<HelixMotionGoal> HelixUsablePlanner::rank(const HelixLocalizer& back
         // half of what the best one does.
         double worth = 0.0;
         for (const HelixMotionGoal& g : kept) {
-            worth = std::max(worth, g.value_old);
+            worth = std::max(worth, g.worth);
         }
-        filter([&](HelixMotionGoal& g) { return g.delay <= config_.max_delay && g.value_old >= 0.5 * worth; });
+        filter([&](HelixMotionGoal& g) { return g.delay <= config_.max_delay && g.worth >= 0.5 * worth; });
     }
     st.revisit_goals = static_cast<int>(kept.size());
     for (const HelixMotionGoal& g : kept) {
@@ -1069,7 +1067,7 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         }
         o << (values.empty() ? "[]" : "]");
     };
-    o << "{\"time_left\": " << (std::isfinite(time_left_) ? time_left_ : -1.0) << ", \"pace\": " << pace_ << ", \"units\": " << surface_.units()
+    o << "{\"pace\": " << pace_ << ", \"units\": " << surface_.units()
       << ", \"usable\": " << usable_now_ << ", \"keyframes\": [";
     // x, y, yaw, weight, centre, probability now and then, position covariance now and then
     const int n = accuracy_.size() == surface_.size() ? surface_.size() : 0;
@@ -1082,15 +1080,14 @@ std::string HelixUsablePlanner::explainJson(const std::vector<HelixMotionGoal>& 
         list({p.x, p.y, p.yaw, held_.weight[static_cast<std::size_t>(k)], c.x(), c.y(), table_(helixPointCovariance(p, now, c)),
               table_(helixPointCovariance(p, then, c)), now(0, 0), now(0, 1), now(1, 1), then(0, 0), then(0, 1), then(1, 1)});
     }
-    // source, pose, time, delay, old surface that comes back, loops, views of old places, success, worth, price, score, length,
-    // the explorer's goal after it
+    // source, pose, time, delay, worth, loops, views of old places, success, price, score, length, the explorer's goal after it
     o << "], \"motions\": [";
     for (std::size_t i = 0; i < ranked.size(); ++i) {
         const HelixMotionGoal& g = ranked[i];
         o << (i > 0 ? ", " : "");
-        list({static_cast<double>(g.source), g.pose.x, g.pose.y, g.pose.yaw, g.time, g.delay, g.value_old,
-              static_cast<double>(g.loops), static_cast<double>(g.promised.size()), g.success, g.worth, g.price, g.score,
-              g.length, g.pose_next.x, g.pose_next.y, g.pose_next.yaw});
+        list({static_cast<double>(g.source), g.pose.x, g.pose.y, g.pose.yaw, g.time, g.delay, g.worth,
+              static_cast<double>(g.loops), static_cast<double>(g.promised.size()), g.success, g.price, g.score, g.length,
+              g.pose_next.x, g.pose_next.y, g.pose_next.yaw});
     }
     // the frames of the explorer's best goal, after its place in the list
     o << "], \"path\": ";

@@ -136,8 +136,7 @@ std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
 
 /// Apply "key=value;key=value" to a goal rule: rule, tolerance, interval,
 /// max_delay, max_deviation, trace_factor, priority, max_views, judged, revisit_spacing,
-/// path_margin, min_overlap, q_xy, q_psi, q_turn, may_fail, usable_only, memory,
-/// know_time, look_share.
+/// path_margin, min_overlap, q_xy, q_psi, q_turn, may_fail, usable_only, memory.
 bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& config,
                    std::string& error);
 
@@ -166,9 +165,8 @@ public:
     /// Rank the goals by usable map per second, or by one of its baselines
     /// (hesfm::HelixUsablePlanner), with the uncertainty of this localisation
     /// layer, which must outlive the policy. Call it before the first plan().
-    /// `mission_time` [s] is the time budget (0: none).
     void setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
-                     const LocalizationLayer& localization, double mission_time);
+                     const LocalizationLayer& localization);
 
     /// Another explorer of the simulator chooses the goals. The goal rule looks
     /// back on the way to the first one of them, the others wait behind it in
@@ -207,7 +205,6 @@ private:
     const EstimatedMap* estimated_ = nullptr;
     int builds_ = 0;               ///< of that map, as the rule knows it
     std::ostream* explain_ = nullptr;
-    double mission_time_ = 0.0;
     hesfm::HelixUsablePlannerStats rule_stats_;
     std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_
     int revisits_ = 0;                            ///< executed goals of the revisit search

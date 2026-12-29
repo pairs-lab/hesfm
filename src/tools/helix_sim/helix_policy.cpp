@@ -620,10 +620,8 @@ bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& con
         else if (key == "may_fail") config.may_fail = number != 0.0;
         else if (key == "interval") config.interval = number;
         else if (key == "max_delay") config.max_delay = number;
-        else if (key == "look_share") config.look_share = number;
         else if (key == "usable_only") config.usable_only = number != 0.0;
         else if (key == "memory") config.memory = std::min(number, 1.0);
-        else if (key == "know_time") config.know_time = number != 0.0;
         else {
             error = "--goal-rule: unknown key \"" + key + "\"";
             return false;
@@ -765,10 +763,9 @@ std::vector<Goal> HelixPolicy::plan(const PolicyInput& input) {
 }
 
 void HelixPolicy::setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
-                              const LocalizationLayer& localization, double mission_time) {
+                              const LocalizationLayer& localization) {
     rule_ = std::make_unique<hesfm::HelixUsablePlanner>(rule);
     localization_ = &localization;
-    mission_time_ = mission_time;
     // The rule wants every refined goal, and the first pass for its revisits.
     config_.planner.lattice_keep_first_pass = true;
     config_.planner.max_goals = config_.planner.lattice_refine;
@@ -879,7 +876,7 @@ void HelixPolicy::applyGoalRule(const PolicyInput& input, const hesfm::HelixMapV
         return poses;
     };
     ranked_ = rule_->rank(localization_->backend(), occupancy, robot, input.pose.z, explorer, views, &rule_stats_,
-                          std::max(0.0, mission_time_ - now), now - localization_->time(),
+                          now - localization_->time(),
                           [&](const std::vector<hesfm::HelixPlanarPose>& frames) {
                               return planner_.framesGain(map, &occupancy, posesOf(frames), mask.empty() ? nullptr : &mask);
                           });
@@ -1019,7 +1016,6 @@ std::string HelixPolicy::cycleJson() const {
               << ", \"time\": " << fixed(g.time, 3) << ", \"frames\": " << g.frames.size()
               << ", \"loops\": " << g.loops << ", \"views\": " << g.promised.size()
               << ", \"success\": " << fixed(g.success, 3)
-              << ", \"value_old\": " << fixed(g.value_old, 2)
               << ", \"time_next\": " << fixed(g.time_next, 3)
               << ", \"delay\": " << fixed(g.delay, 3)
               << ", \"worth\": " << fixed(g.worth, 1) << ", \"price\": " << fixed(g.price, 1)
@@ -1108,8 +1104,6 @@ std::string HelixPolicy::describeJson() const {
           << ", \"min_overlap\": " << fixed(r.min_overlap, 3)
           << ", \"interval\": " << fixed(r.interval, 1)
           << ", \"max_delay\": " << fixed(r.max_delay, 2)
-          << ", \"look_share\": " << fixed(r.look_share, 3)
-          << ", \"know_time\": " << (r.know_time ? "true" : "false")
           << ", \"may_fail\": " << (r.may_fail ? "true" : "false")
           << ", \"usable_only\": " << (r.usable_only ? "true" : "false")
           << ", \"memory\": " << fixed(r.memory, 3)
