@@ -5475,6 +5475,17 @@ TEST(HelixSimDrift, TurnsAddNoiseToTheHeadingOnly) {
     EXPECT_EQ(step(0, 2), 0.0);
 }
 
+// A vehicle drifts a little while it turns on the spot. Its turns count as no
+// way, so the path of a frame can be shorter than that of the frame before.
+TEST(HelixSimDrift, AStepBackOfThePathAddsNoNoise) {
+    DriftConfig config;
+    config.q_xy = 3e-4;
+    config.q_psi = 2.5e-5;
+    config.q_turn = 6.6e-5;
+    EXPECT_TRUE(config.step(-0.2, 0.3).isApprox(config.step(0.0, 0.3)));
+    EXPECT_GE(config.step(-0.2, 0.0).diagonal().minCoeff(), 0.0);
+}
+
 TEST(HelixSimDrift, ConstantErrorsGrowWithTheWayAndLeaveTheNoiseAlone) {
     DriftConfig noise, constant, both;
     noise.q_xy = both.q_xy = 3e-4;

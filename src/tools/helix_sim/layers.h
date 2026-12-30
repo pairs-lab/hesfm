@@ -67,6 +67,7 @@
 
 #include <Eigen/Geometry>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -90,7 +91,10 @@ struct DriftConfig {
     double bias_psi = 0.0;
 
     /// Covariance of the noise of a step of `ds` metres with a turn of `dyaw`.
+    /// The turns of a real vehicle count as no way although it drifts a little
+    /// in them, so its way can step back, which adds no noise.
     Eigen::Matrix3d step(double ds, double dyaw) const {
+        ds = std::max(ds, 0.0);
         return Eigen::Vector3d(q_xy * ds, q_xy * ds, q_psi * ds + q_turn * std::fabs(dyaw)).asDiagonal();
     }
 };
