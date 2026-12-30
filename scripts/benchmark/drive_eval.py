@@ -371,7 +371,7 @@ class Senses:
     def __init__(self, town, folder, every=1):
         from rellis_precompute import EvidentialSegmenter
         self.town, self.folder, self.every, self.n, self.clock, self.photos = town, folder, every, 0, Clock(), {}
-        town.open_eyes(8)                                                                  # one step of the simulator serves all robots
+        town.open_eyes(1)                                                                  # more pairs are not faster and need 2 GB more memory
         self.network = EvidentialSegmenter(NETWORK.format(town.name), "cuda:0", True, 1.0)
         self.network.torch.backends.cudnn.benchmark = False
         name_classes(folder)
