@@ -84,6 +84,19 @@ places where a robot cannot drive.
 | EBS, tuned | <ins>10.2</ins> | 8.6 | <ins>83.4</ins> | 97.1 | 4.7 | <ins>18.2</ins> | 21.7 | **83.1** | 99.1 | 6.0 |
 | **HESFM (ours)** | **9.4** | **3.7** | **86.2** | **98.4** | <ins>4.1</ins> | **16.2** | **2.2** | <ins>82.9</ins> | **99.3** | <ins>5.8</ins> |
 
+**Driving in simulation.** A robot that has to stay on sidewalks builds its map while it drives, and it plans on the risk of
+this map. It drives 31 missions in each of three towns of CARLA that its network has not seen, in percent of all missions.
+Two robots frame the maps. One knows only heights, and the other one uses HESFM with the true classes.
+
+| Map of the robot | 64 rings, arrived ↑ | contact ↓ | stopped ↓ | SPL ↑ | 16 rings, arrived ↑ | contact ↓ | stopped ↓ | SPL ↑ |
+|---|---|---|---|---|---|---|---|---|
+| Heights only | 37.6 | 48.4 | 14.0 | 37.0 | 44.1 | 43.0 | 12.9 | 39.4 |
+| True classes | 93.5 | 0.0 | 6.5 | 91.2 | 89.2 | 0.0 | 10.8 | 84.9 |
+| No kernel | <ins>76.3</ins> | 19.4 | **4.3** | <ins>74.9</ins> | 59.1 | 37.6 | **3.2** | 55.8 |
+| S-BKI, tuned | 75.3 | <ins>12.9</ins> | <ins>11.8</ins> | 72.7 | 65.6 | 18.3 | <ins>16.1</ins> | 60.8 |
+| EBS, tuned | <ins>76.3</ins> | **4.3** | 19.4 | 73.3 | <ins>69.9</ins> | <ins>8.6</ins> | 21.5 | <ins>67.5</ins> |
+| **HESFM (ours)** | **80.6** | **4.3** | 15.1 | **77.8** | **79.6** | **3.2** | 17.2 | **74.5** |
+
 ## Installation
 
 Tested on Ubuntu 20.04 with ROS Noetic, an RTX 4070 Ti and CUDA 12.
@@ -149,6 +162,29 @@ rosrun hesfm hesfm_benchmark --frames <network output of 00000> --config config/
 
 The settings of each dataset are in `config/benchmark_<dataset>.yaml`, and `method_flags` in the script
 lists what each row changes. `hesfm_benchmark --help` explains the runner behind it.
+
+### Drive in simulation
+
+A robot builds its map in [CARLA](https://carla.org) 0.9.15 while it drives on the sidewalks of a town, and it plans on the
+risk of this map. `drive_eval.py` counts how often it arrives, touches a hazard or stops. It surveys the true ground of a
+town before the first drive. The Python environment needs the client of CARLA.
+
+```bash
+./CarlaUE4.sh -RenderOffScreen -nosound                        # in a second terminal, in the folder of CARLA
+P=~/.venvs/edl-train/bin/python
+for t in Town01 Town02 Town03 Town04 Town05; do $P scripts/benchmark/carla_images.py render $t --out images; done
+$P scripts/benchmark/carla_images.py fold Town01 --out images  # the network of a town learns from the images of the others
+$P scripts/training/train_segformer_evidential.py --data-root images/without_Town01 --dataset kitti360 \
+    --kitti360-label-map strict --backbone nvidia/mit-b2 --num-classes 11 --crop-size 512 512 --ds-factor 1.0 \
+    --scale-jitter-min 1.0 --scale-jitter-max 1.25 --batch-size 2 --grad-accum 4 --lr 6e-5 --epochs 4 \
+    --class-weights inv_sqrt --class-weight-cap 20 \
+    --edl-mode vanilla --evidence softplus --edl-form log --kl-max 0.5 --anneal-frac 0.5 --amp --val-every 4 \
+    --init checkpoints/kitti360_urban11_b2/best.pth --out-dir checkpoints/carla_without_Town01
+$P scripts/benchmark/drive_eval.py Town01 --ground sidewalk --missions 31 --out Town01.json --keep Town01 \
+    --methods heights,no_kernel,s_bki_tuned,ebs_tuned,hesfm,true_labels       # --rings 16 for the sparse LiDAR
+$P scripts/benchmark/drive_eval.py --merge Town01.json Town03.json Town05.json
+$P scripts/tools/drive_figure.py Town01_0.npz --out drive.pdf
+```
 
 ### Calibrate a recorded sequence
 
