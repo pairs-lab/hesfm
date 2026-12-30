@@ -93,12 +93,29 @@ def test_a_doorstep_is_paved_and_a_stair_is_an_obstacle():
     assert (t["kind"][:, 20:23] == cw.PAVED).all() and not t["block"].any()
 
 
+def test_a_low_wall_is_an_obstacle_even_if_it_is_tagged_as_ground():
+    rise = np.arange(0.2, 0.7, cw.LAYER)
+    t = cw.columns(_hits((range(30), range(40), [0.2], 1), (range(30), [20], rise, cw.PAVED), (range(0, 30, 2), [20], [-0.1], cw.PAVED),
+                         (range(30), [30], [0.45], cw.PAVED)), SHAPE)                      # half of the wall goes on below the sidewalk
+    assert t["block"][:, 20].all() and t["block"].sum() == 30                              # a rise of a quarter of a meter is none
+
+
 def test_twigs_that_hang_over_a_sidewalk_give_way():
     leaf, thing = cw.NAMES.index("vegetation"), cw.HAZARD
     t = cw.columns(_hits((range(30), range(40), [0.0], 1), ([5], [5], [0.6, 1.5], leaf), ([5], [10], [0.2, 1.5], leaf), ([5], [15], [0.6], thing),
                          ([5], [20], [1.9], thing), ([5], [25], [2.1], thing)), SHAPE)
     assert t["block"][5, [5, 10, 15, 20, 25]].tolist() == [False, True, True, False, False]
     assert t["hangs"][5, [5, 10, 15, 20, 25]].tolist() == [True, False, False, True, False] and t["hangs"].sum() == 2
+
+
+def test_what_is_above_a_robot_is_no_obstacle_even_if_no_ray_has_hit_the_ground():
+    leaf, wall, holes = cw.NAMES.index("vegetation"), cw.NAMES.index("building"), [10, 20, 30]
+    ground = ([r for r in range(30) if r != 5], range(40), [0.0], 1), ([5], [c for c in range(40) if c not in holes], [0.0], 1)
+    t = cw.columns(_hits(*ground, ([5], [10], [2.5, 4.0], leaf), ([5], [20], [0.6, 1.2], leaf), ([5], [30], [0.6, 3.0], wall)), SHAPE)
+    assert t["kind"][5, holes].tolist() == [255, 255, wall]                                # a crown, a twig and a wall
+    assert t["block"][5, 30] and t["block"].sum() == 1 and t["hangs"][5, 20] and t["hangs"].sum() == 1
+    m = cw.mend(t)
+    assert m["kind"][5, holes].tolist() == [1, 1, wall] and m["block"].sum() == 1 and m["hangs"][5, 20] and m["hangs"].sum() == 1
 
 
 def test_columns_without_a_hit_are_unseen_until_they_are_mended():

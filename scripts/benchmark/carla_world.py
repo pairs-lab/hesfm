@@ -362,9 +362,11 @@ def columns(hits, shape, level=0.0, tall=1.8, step=0.15, low=0.3, space=0.2):
     ground  its height [m], NaN where nothing was hit. It is the highest layer of a class of the ground within half a meter above the foot
             of the column, because roads go on below some sidewalks
     kind    class of the ground, the most frequent one within `step` of its height. A thing that is less than `step` higher than the ground
-            next to it, like the doorstep of a house, is PAVED, but water is not
+            next to it, like the doorstep of a house, is PAVED, but water is not. It is 255 where nothing was hit, or only something above
+            a robot, such as the crown of a tree
     block   the robot hits something. A thing that is no ground stands in the column between `step` and `tall` above the ground, or the
-            ground is more than 0.3 m higher than next to it. Twigs give way, so vegetation counts only where it reaches down to `low`
+            ground rises 0.3 m or more above the ground next to it, like a stair or the low wall of a pier. Twigs give way, so vegetation
+            counts only where it reaches down to `low`
     hangs   twigs hang there, or something ends less than `space` above the robot. It hits nothing, but its map may close the place
     """
     at, layer, kind = hits >> 18, (hits >> 4) & ((1 << 14) - 1), hits & 15
@@ -375,21 +377,24 @@ def columns(hits, shape, level=0.0, tall=1.8, step=0.15, low=0.3, space=0.2):
     seen = top < 1 << 14
     on = flat & (layer < top[at] + 0.5 / LAYER)
     np.maximum.at(top, at[on], layer[on])
-    above = (layer - top[at]) * LAYER
-    count = np.zeros((len(top), 16), int)
-    np.add.at(count, (at[np.abs(above) < step], kind[np.abs(above) < step]), 1)
-    block = (top.reshape(shape) - ndimage.minimum_filter(top.reshape(shape), 3) > 0.3 / LAYER).ravel() & seen
+    bare, close, count = np.zeros(len(top), bool), np.abs(layer - top[at]) * LAYER < step, np.zeros((len(top), 16), int)
+    bare[at[flat & (layer == top[at])]] = True                                             # columns in which a ray has hit the ground
+    np.add.at(count, (at[close], kind[close]), 1)
+    floor = ndimage.maximum_filter(np.where(bare, top, -1).reshape(shape), int(2 / SIDE) + 1)                        # the highest within a meter
+    floor = floor[tuple(ndimage.distance_transform_edt(floor < 0, return_distances=False, return_indices=True))].ravel()
+    base = np.where(bare, top, np.minimum(top, floor))                                     # things stand on it, also where only they were hit
+    above, rises = (layer - base[at]) * LAYER, layer - ndimage.minimum_filter(base.reshape(shape), 3).ravel()[at]
+    block = np.zeros(len(top), bool)
+    block[at[flat & (rises > 0.3 / LAYER) & (rises < tall / LAYER)]] = True
     thing = (above >= step) & (above < tall + space) & ~flat
     block[at[thing & (above < tall) & ((kind != NAMES.index("vegetation")) | (above < low))]] = True
     hangs = np.zeros(len(top), bool)
     hangs[at[thing]] = True
-    kind, top, block, hangs = np.where(seen, count.argmax(1), 255).astype(np.uint8).reshape(shape), *(v.reshape(shape) for v in (top, block, hangs))
-    floor = ndimage.maximum_filter(np.where(np.isin(kind, GROUND), top, -1), int(2 / SIDE) + 1)                      # the highest within a meter
-    floor = floor[tuple(ndimage.distance_transform_edt(floor < 0, return_distances=False, return_indices=True))]
-    lies, thing = (top - floor) * LAYER < step, ~np.isin(kind, (*GROUND, WATER, 255))
-    kind[thing & lies & ~block] = PAVED
-    block |= thing & ~lies
-    return dict(ground=np.where(kind < 255, top * LAYER - 100, np.nan), block=block, hangs=hangs & ~block, kind=kind)
+    lies, kind = (top - floor) * LAYER < step, np.where(seen, count.argmax(1), 255).astype(np.uint8)
+    kind[~lies & ~block] = 255
+    kind[~np.isin(kind, (*GROUND, WATER, 255)) & ~block] = PAVED
+    out = dict(ground=np.where(kind < 255, top * LAYER - 100, np.nan), block=block, hangs=hangs & ~block, kind=kind)
+    return {k: v.reshape(shape) for k, v in out.items()}
 
 
 def reach(truth, streets, body=0.4):
@@ -422,7 +427,8 @@ def mend(truth, near=2):
     """Columns that no ray has hit get what the nearest seen one holds, if it is at most two columns away."""
     away, (i, j) = ndimage.distance_transform_edt(truth["kind"] == 255, return_indices=True)
     small = away <= near
-    return dict(truth, **{k: np.where(small, truth[k][i, j], truth[k]) for k in ("ground", "kind", "block", "hangs")})
+    out = {k: np.where(small, truth[k][i, j], truth[k]) for k in ("ground", "kind", "block")}
+    return dict(truth, **out, hangs=(truth["hangs"] | small & truth["hangs"][i, j]) & ~out["block"])
 
 
 def apart(a, b):

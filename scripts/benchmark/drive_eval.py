@@ -324,13 +324,16 @@ def touched(truth, ground, at, layer):
     return dict(what=name, risk=float(np.nanmax(told)) if np.isfinite(told).any() else None)
 
 
-def true_classes(label, xyz, usable, box):
-    """The labels of the robot with true classes. For it, a thing without a class is an obstacle, like a fence. Road and lawn that count as
-    free in the true ground, such as a manhole cover, are sidewalk."""
+def true_classes(label, xyz, usable, wall, ground, box):
+    """The labels of the robot with true classes. For it, a thing without a class is an obstacle, like a fence, and so is ground that rises
+    above the height `wall` of its column, like a stair. `wall` is infinite where no obstacle stands. What counts as free in the true ground
+    is sidewalk, such as a manhole cover, which is road in the simulator, or a carpet, which is a thing."""
     at = ((xyz[:, 1::-1] - (box[1], box[0])) / SIDE).astype(int)
-    inside, free = np.all((at >= 0) & (at < usable.shape), 1), np.zeros(len(at), bool)
-    free[inside] = usable[tuple(at[inside].T)]
-    return np.select([label == 11, (label == 12) | free & np.isin(label, (0, 7))], [3, 1], label)
+    inside, (free, stair, flat) = np.all((at >= 0) & (at < usable.shape), 1), np.zeros((3, len(at)), bool)
+    at, z = tuple(at[inside].T), xyz[inside, 2]
+    free[inside], stair[inside], flat[inside] = usable[at], z > wall[at], usable[at] & np.isinf(wall[at]) & (z < ground[at] + 0.15)
+    obstacle = (label == 11) & ~flat | stair & np.isin(label, (0, 1, 7, NAMELESS))
+    return np.select([obstacle, np.isin(label, (11, NAMELESS)) | free & np.isin(label, (0, 7))], [3, 1], label)
 
 
 def floor(truth):
@@ -386,7 +389,7 @@ class Senses:
                 self.clock("full GPU")
         raise MemoryError("the GPU stays full")
 
-    def frames(self, places, seeds, kinds, box, settle, usable, ground):
+    def frames(self, places, seeds, kinds, box, settle, usable, wall, ground):
         """Files with what a robot sees from each place, one for every wanted kind of labels, the network's (False) or the true ones."""
         self.clock("other")
         views, files = self.town.look(places, seeds, settle), []
@@ -397,7 +400,7 @@ class Senses:
             for true in wanted:
                 if true:
                     alpha = np.ones((len(p), 11), np.float32)
-                    alpha[np.arange(len(p)), np.minimum(true_classes(label, p, usable, box), 10)] += 99.0
+                    alpha[np.arange(len(p)), np.minimum(true_classes(label, p, usable, wall, ground, box), 10)] += 99.0
                 else:
                     alpha = self.evidence(view)
                     self.clock("network")
@@ -417,6 +420,7 @@ def drive(senses, truth, ground, mission, methods, seed, pool, keep=None, log=pr
     part = {k: truth[k][cut] for k in ("ground", "kind", "block")}
     allowed = (*ground, NAMELESS)
     danger, usable, ground_at = widest(hazard(part, allowed).astype(float), 1.0, disc(BODY, SIDE)) >= 0.5, ~forbidden(part, allowed), floor(part)
+    wall = np.where(part["block"], ndimage.minimum_filter(ground_at, 3) + 0.15, np.inf)    # above it, ground in an obstacle is no ground
     way, lead, goal = mission["way"] - lo, mission["lead"] - lo, mission["goal"] - lo
     x0, y0 = truth["x0"] + lo[1] * SIDE, truth["y0"] + lo[0] * SIDE
     level = part["ground"][tuple(way.T)]
@@ -440,7 +444,7 @@ def drive(senses, truth, ground, mission, methods, seed, pool, keep=None, log=pr
             if k not in frames:
                 new.setdefault(k[:3], []).append(k[3])
         files = senses.frames([(*world(k), k[2] * np.pi / 12, height(k)) for k in new], [[seed, *k] for k in new], list(new.values()), box,
-                              1 if frames else 12, usable, ground_at)
+                              1 if frames else 12, usable, wall, ground_at)
         frames.update(zip([(*k, kind) for k, kinds in new.items() for kind in kinds], files))
         for (r, _, _), k in zip(wanted, keys):
             r.model.add(frames[k])

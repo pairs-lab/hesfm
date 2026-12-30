@@ -206,9 +206,14 @@ def test_heights_close_a_wall_and_a_curb_only_with_a_low_limit():
 def test_the_true_classes_agree_with_the_true_ground():
     usable = np.ones((10, 20), bool)
     usable[:, 10:] = False                                                                 # a road
-    xyz = np.array([[0.5, 0.5, 0], [2.5, 0.5, 0], [0.5, 0.5, 1], [0.5, 0.5, 0], [2.5, 0.5, 0], [9.0, 0.5, 0], [0.5, 0.5, 0]])
-    label = np.array([0, 0, 2, 7, 11, 0, 12])
-    assert de.true_classes(label, xyz + (3, -9, 0), usable, [3, -9, -2, 7, -7, 6]).tolist() == [1, 0, 2, 1, 3, 0, 1]
+    wall = np.where(np.arange(20) == 7, 0.15, np.inf) * np.ones((10, 1))                   # a stair in one column
+    xyz = np.array([[0.5, 0.5, 0], [2.5, 0.5, 0], [0.5, 0.5, 1], [0.5, 0.5, 0], [2.5, 0.5, 0], [9.0, 0.5, 0], [0.5, 0.5, 0], [1.5, 0.5, 0], [1.5, 0.5, 0.3],
+                    [1.5, 0.5, 0.3]])
+    label = np.array([0, 0, 2, 7, 11, 0, 12, 1, 1, 6])
+    ground, box = np.zeros((10, 20)), [3, -9, -2, 7, -7, 6]
+    assert de.true_classes(label, xyz + (3, -9, 0), usable, wall, ground, box).tolist() == [1, 0, 2, 1, 3, 0, 1, 1, 3, 6]
+    carpet = np.array([[0.5, 0.5, 0.05], [0.5, 0.5, 0.3], [1.5, 0.5, 0.05], [2.5, 0.5, 0.05]]) + (3, -9, 0)              # free, too high, at a stair, on the road
+    assert de.true_classes(np.full(4, 11), carpet, usable, wall, ground, box).tolist() == [1, 3, 3, 3]
 
 
 def test_points_below_the_town_are_left_out():
@@ -257,7 +262,7 @@ class Drawn:
         self.truth, self.folder, self.n, self.clock, self.photos = truth, folder, 0, de.Clock(), {}
         de.name_classes(folder)
 
-    def frames(self, places, seeds, kinds, box, settle, usable, ground):
+    def frames(self, places, seeds, kinds, box, settle, usable, wall, ground):
         files = []
         i, j = np.indices(self.truth["kind"].shape)
         xyz = np.stack([self.truth["x0"] + (j + 0.5) * de.SIDE, self.truth["y0"] + (i + 0.5) * de.SIDE, self.truth["ground"]], -1).reshape(-1, 3)
