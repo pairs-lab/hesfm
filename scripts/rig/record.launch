@@ -1,0 +1,36 @@
+<launch>
+  <!-- Velodyne VLP-16, RealSense D455 and its IMU into one bag, see README.md
+         roslaunch record.launch record:=false          look at the sensors first
+         roslaunch record.launch bag:=/data/campus      writes /data/campus_<date>.bag until Ctrl-C -->
+  <arg name="bag"    default="/data/recording"/>
+  <arg name="record" default="true"/>
+  <arg name="fps"    default="15"/>         <!-- images per second -->
+  <arg name="depth"  default="false"/>      <!-- also depth images, for RGB-D maps indoors -->
+  <arg name="camera" default="true"/>
+  <arg name="pcap"   default=""/>           <!-- packets from a file instead of the LiDAR, to test without it -->
+
+  <!-- the time of a point counts from the first packet of its scan -->
+  <include file="$(find velodyne_pointcloud)/launch/VLP16_points.launch">
+    <arg name="timestamp_first_packet" value="true"/>
+    <arg name="pcap"                   value="$(arg pcap)"/>
+  </include>
+
+  <group if="$(arg camera)">
+    <param name="/camera/color/image_raw/compressed/jpeg_quality" value="95"/>
+    <include file="$(find realsense2_camera)/launch/rs_camera.launch">
+      <arg name="color_width"      value="1280"/>
+      <arg name="color_height"     value="800"/>
+      <arg name="color_fps"        value="$(arg fps)"/>
+      <arg name="enable_depth"     value="$(arg depth)"/>
+      <arg name="align_depth"      value="$(arg depth)"/>
+      <arg name="enable_gyro"      value="true"/>
+      <arg name="enable_accel"     value="true"/>
+      <arg name="unite_imu_method" value="linear_interpolation"/>
+    </include>
+  </group>
+
+  <arg name="topics" value="/velodyne_packets /velodyne_points /camera/imu /camera/color/camera_info /camera/color/image_raw/compressed /tf_static"/>
+  <arg name="more"   value="$(eval ' /camera/aligned_depth_to_color/camera_info /camera/aligned_depth_to_color/image_raw/compressedDepth' if depth else '')"/>
+  <node if="$(arg record)" pkg="rosbag" type="record" name="record" output="screen" required="true"
+        args="--tcpnodelay -b 2048 -o $(arg bag) $(arg topics)$(arg more)"/>
+</launch>

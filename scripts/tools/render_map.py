@@ -2,15 +2,15 @@
 """Render a dumped HESFM map as publication figures.
 
 Input is the CSV written by `hesfm_benchmark --dump-map`:
-    x,y,z,label,conf,vacuity,conflict
+    x,y,z,label,conf,vacuity,conflict,f_trav,f_obs,nav_cost,...
 
 Produces a top-down orthographic view, which is what the BKI mapping papers show
-for RELLIS (see E2-BKI's whole-view figure). Three panels are available and they
-are the paper's argument in pictures:
+for RELLIS (see E2-BKI's whole-view figure). Four panels are available:
 
     semantic   the class map, the thing every baseline shows
     vacuity    how uncertain each cell is, which the baselines cannot show
     conflict   where observations disagree, i.e. the class boundaries
+    risk       what a planner reads, from green (free) to red (blocked)
 
 Rendering is painter's-algorithm: cells are sorted by height so the topmost
 surface wins, which for a ground vehicle gives a clean bird's-eye map without
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 
 import numpy as np
 
@@ -47,8 +48,11 @@ CLASS_RGB = np.array([
 
 def load(path: str) -> dict:
     a = np.loadtxt(path, delimiter=",", skiprows=1, dtype=np.float64)
-    return dict(xyz=a[:, :3], label=a[:, 3].astype(int),
-                conf=a[:, 4], vac=a[:, 5], conflict=a[:, 6])
+    d = dict(xyz=a[:, :3], label=a[:, 3].astype(int),
+             conf=a[:, 4], vac=a[:, 5], conflict=a[:, 6])
+    if a.shape[1] > 9:
+        d["risk"] = a[:, 9] / 100.0
+    return d
 
 
 def _project(xyz: np.ndarray, view: str, elev: float, azim: float):
@@ -91,6 +95,8 @@ def topdown(ax, d: dict, mode: str, res: float, clip: float,
         v = d["conflict"][order]
         hi = np.percentile(v, clip) if clip < 100 else v.max()
         c = plt.get_cmap("viridis")(np.clip(v / max(hi, 1e-9), 0, 1))
+    elif mode == "risk":
+        c = plt.get_cmap("RdYlGn_r")(np.clip(d["risk"][order], 0, 1))
     else:
         raise ValueError(mode)
 
@@ -107,8 +113,14 @@ def topdown(ax, d: dict, mode: str, res: float, clip: float,
 
 
 def main() -> int:
+    global CLASS_NAMES, CLASS_RGB
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
+    ap.add_argument("--classes", choices=["offroad7", "urban11"], default="offroad7",
+                    help="classes of the network, urban11 is the one of KITTI-360")
+    ap.add_argument("--max-height", type=float, default=None,
+                    help="leave out cells more than this above the lowest cell below them (m), "
+                         "so that tree crowns do not hide the ground")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--prefix", default="map")
     ap.add_argument("--modes", default="semantic,vacuity,conflict")
@@ -132,6 +144,18 @@ def main() -> int:
     a = ap.parse_args()
 
     d = load(a.csv)
+    if a.classes == "urban11":
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        from datasets.kitti360_urban11 import URBAN11_NAMES, URBAN11_PALETTE
+        CLASS_NAMES, CLASS_RGB = list(URBAN11_NAMES), np.array(URBAN11_PALETTE, dtype=float) / 255.0
+
+    if a.max_height is not None:
+        ij = np.round(d["xyz"][:, :2] / a.res).astype(np.int64)
+        _, column = np.unique(ij - ij.min(0), axis=0, return_inverse=True)
+        lowest = np.full(column.max() + 1, np.inf)
+        np.minimum.at(lowest, column, d["xyz"][:, 2])
+        m = d["xyz"][:, 2] - lowest[column] <= a.max_height
+        d = {k: v[m] for k, v in d.items()}
 
     if a.crop:
         x0, x1, y0, y1 = (float(v) for v in a.crop.split(","))

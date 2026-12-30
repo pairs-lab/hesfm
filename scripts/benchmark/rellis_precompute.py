@@ -28,7 +28,11 @@ runner against ``benchmark.gt_source`` of the config):
   image_projection  the image annotation (pylon_camera_node_label_id) read at
                     the projected pixel.  The two disagree on ~26 % of the
                     projected returns (rellis_lidar.load_vel2os1), so numbers
-                    from the two sources are NOT comparable with each other.
+                    from the two sources are NOT comparable with each other;
+  labeled_images    for recordings of our own rig (scripts/rig), of which few or
+                    no images are labeled.  An annotated image holds the class
+                    ids of the network, 255 = no label, and frames without one
+                    are kept and carry no reference.
 
 A frames directory is single-source: the settings that shape the .hbf payload
 (checkpoint, scale, lidar, extrinsic convention, range gate, gt source) are
@@ -76,7 +80,7 @@ from benchmark import rellis_lidar as rl  # noqa: E402
 from benchmark.frame_format import (  # noqa: E402
     frame_filename, index_path, make_index, read_frame, write_frame, write_index)
 
-GT_SOURCES = ("lidar_label", "image_projection")
+GT_SOURCES = ("lidar_label", "image_projection", "labeled_images")
 
 # index.json keys that describe how the .hbf payload was produced.  A frames
 # directory may only be extended with identical values -- reusing frames that
@@ -361,16 +365,20 @@ def read_existing_index(out_dir: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def gt_at_pixels(label_id_png: str, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """offroad7 gt of the image annotation at the projected pixels (--gt-source
-    image_projection).  ``pylon_camera_node_label_id`` stores RELLIS ontology
-    ids, the same space the LiDAR .label uses."""
+def gt_at_pixels(label_id_png: str, u: np.ndarray, v: np.ndarray,
+                 num_classes: Optional[int] = None) -> np.ndarray:
+    """gt of the image annotation at the projected pixels.  The files of RELLIS-3D
+    store ontology ids, the same space the LiDAR .label uses, and give offroad7.
+    With ``num_classes`` the file stores the class ids of the network itself."""
     import cv2
     ids = cv2.imread(label_id_png, cv2.IMREAD_UNCHANGED)
     if ids is None:
         raise ValueError("cannot read {}".format(label_id_png))
     if ids.ndim == 3:
         ids = ids[..., 0]
+    if num_classes is not None:
+        ids = ids[v, u]
+        return np.where(ids < num_classes, ids, rl.OFFROAD7_IGNORE_INDEX).astype(np.uint8)
     return rl.ontology_to_offroad7(ids[v, u].astype(np.int64))
 
 
@@ -516,7 +524,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         ".label through the RELLIS ontology (default, = "
                         "config/benchmark_rellis.yaml benchmark.gt_source); "
                         "image_projection = pylon_camera_node_label_id at the "
-                        "projected pixel. The two disagree on ~26%% of the returns "
+                        "projected pixel; labeled_images = own recordings, the "
+                        "png holds class ids of the network and may be missing. "
+                        "The first two disagree on ~26%% of the returns "
                         "and are not comparable with each other; the choice is "
                         "recorded in index.json and checked by hesfm_benchmark.")
     p.add_argument("--start", type=int, default=0)
@@ -688,7 +698,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prov["checkpoint_val_ece"] = seg.ck.get("ece")
         prov["checkpoint_dataset"] = seg.ck.get("dataset")
         prov["checkpoint_backbone"] = seg.ck.get("backbone")
-        if num_classes != 7:
+        if num_classes != 7 and args.gt_source != "labeled_images":
             warnings.warn(f"checkpoint has {num_classes} classes; the gt is offroad7 -- "
                           "accuracy statistics will be meaningless")
     ckpt_name = prov["checkpoint"]
@@ -793,9 +803,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         n_img = int(mask.sum())
         if gt_all is not None:
             gt = gt_all[mask]
+        elif args.gt_source == "labeled_images" and not ref.label_id:
+            gt = np.full(n_img, rl.OFFROAD7_IGNORE_INDEX, dtype=np.uint8)
         else:
             try:
-                gt = gt_at_pixels(ref.label_id, u, v)
+                gt = gt_at_pixels(ref.label_id, u, v, num_classes if args.gt_source == "labeled_images" else None)
             except ValueError as e:
                 skip("bad-image-label", str(e))
                 continue

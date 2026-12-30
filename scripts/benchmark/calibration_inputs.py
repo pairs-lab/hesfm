@@ -92,6 +92,7 @@ def main(argv=None) -> int:
     p.add_argument("--every", type=int, default=5, help="use one frame in n")
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--min-range", type=float, default=1.0, help="nearest point in m")
+    p.add_argument("--scale", type=float, default=None, help="image scale of the network, default 0.5 for rellis and 1 for kitti360")
     p.add_argument("--device", default="cuda:0")
     args = p.parse_args(argv)
 
@@ -101,7 +102,7 @@ def main(argv=None) -> int:
     if not frames:
         print("no frames selected", file=sys.stderr)
         return 2
-    network = rp.EvidentialSegmenter(args.checkpoint, args.device, scale=0.5 if args.dataset == "rellis" else 1.0)
+    network = rp.EvidentialSegmenter(args.checkpoint, args.device, scale=args.scale or (0.5 if args.dataset == "rellis" else 1.0))
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     rows, cols, classes = size[1] // BLOCK, size[0] // BLOCK, network.num_classes
     beliefs = np.lib.format.open_memmap(args.out + ".npy", "w+", np.float16, (len(frames), classes, rows, cols))

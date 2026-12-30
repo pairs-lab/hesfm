@@ -1,0 +1,22 @@
+# The rig, a VLP-16 above a RealSense D455. Edit it once after mounting, see README.md.
+
+# Place and direction of the LiDAR, seen from the lens of the color camera. Measure the place to 1 cm with a ruler and
+# the angles to 2 degrees with a level or a phone, then calibrate_rig.py finds the exact angles.
+lidar:
+  forward: 0.00       # m, positive if the LiDAR is in front of the camera
+  left: 0.00          # m, positive if it is to the left of the camera
+  up: 0.12            # m, positive if it is above the camera (center of the LiDAR, not its base)
+  tilt: 12.0          # degrees, positive if it looks further down than the camera
+  turn: 0.0           # degrees, positive if it looks further to the left
+  roll: 0.0           # degrees, positive if it leans to the right
+
+# How much the stamps of a sensor are late against the IMU, in seconds. check_recording.py measures it.
+delay:
+  lidar: 0.0
+  camera: 0.0
+
+topics:
+  lidar: /velodyne_points
+  imu: /camera/imu
+  image: /camera/color/image_raw/compressed
+  camera_info: /camera/color/camera_info

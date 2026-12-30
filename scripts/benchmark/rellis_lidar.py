@@ -37,7 +37,7 @@ published a new calibration (camera matrix, lens, one rotation per sequence)
 and new scan poses, one at mid-sweep and one at the time of the image.
 ``load_sequence_calib(..., release=<folder with the unpacked archives>)`` reads
 them.  The returns are then brought to the time of the image before they are
-projected.
+projected.  Recordings of our own rig have the same layout, see scripts/rig.
 
 Author: Anonymous Authors
 """
@@ -459,7 +459,9 @@ def load_sequence_calib(seq_dir: str, lidar: str = "os1",
     if release:
         import yaml
         with open(os.path.join(camera_dir, "pylon_camera_info.yaml")) as f:
-            calib.dist = np.array(yaml.safe_load(f)["distortion_coefficients"]["data"], dtype=np.float64)
+            info = yaml.safe_load(f)
+        calib.dist = np.array(info["distortion_coefficients"]["data"], dtype=np.float64)
+        calib.img_w, calib.img_h = int(info.get("image_width", img_w)), int(info.get("image_height", img_h))
         calib.image_poses = load_poses(find_in_release(release, seq, "poses_image.txt"))
     return calib
 

@@ -20,6 +20,7 @@ if _SCRIPTS not in sys.path:
 
 from benchmark import rellis_lidar as rl       # noqa: E402
 from benchmark import rellis_precompute as rp  # noqa: E402
+from benchmark.frame_format import read_frame  # noqa: E402
 
 
 # --- fixtures ----------------------------------------------------------------
@@ -269,6 +270,11 @@ def test_release_of_2026():
         assert a.K[0, 0] == 2800 and np.array_equal(a.dist, rl.DIST_COEFF) and a.image_poses is None
         assert np.array_equal(a.at_image_time(np.ones((1, 3)), 1), np.ones((1, 3)))
         b = rl.load_sequence_calib(old, release=new)
+        assert (b.img_w, b.img_h) == (rl.IMG_W, rl.IMG_H)                       # the file of the test names no size
+        with open(rl.find_in_release(new, "pylon_camera_info.yaml"), "a") as f:
+            f.write("\nimage_width: 1280\nimage_height: 800\n")
+        c = rl.load_sequence_calib(old, release=new)
+        assert (c.img_w, c.img_h) == (1280, 800) and np.array_equal(b.dist, c.dist)
         assert b.K[0, 0] == 2825 and b.K[1, 2] == 633 and np.allclose(b.dist, [-0.1, -0.07, 0.001, -0.003, 0.0])
         for calib, place in ((a, 1.0), (b, 2.0)):          # the file holds the place of the camera
             assert np.allclose(rl.transform_points(calib.T_os1_cam, np.array([[place, 0.0, 0.0]])), 0.0)
@@ -316,6 +322,33 @@ def test_frames_of_two_calibrations_are_not_mixed():
             for other in ((), ("--release", new), ("--correction", found)):
                 if other != options:
                     assert run(out, 2, *other) == 3, (out, other)
+
+
+def test_frames_without_labels_are_kept_for_own_recordings():
+    """Only the second image is annotated. Both frames go into the map, one of them has a reference."""
+    import cv2
+    with tempfile.TemporaryDirectory() as d:
+        old, _ = _two_releases(d)
+        for folder in (rl.IMAGE_DIR, rl.LABEL_ID_DIR, rl.LIDAR_DIRS["os1"][0]):
+            os.makedirs(os.path.join(old, folder), exist_ok=True)
+        for i in range(2):
+            name = f"frame{i:06d}-158179167{i}_408"
+            cv2.imwrite(os.path.join(old, rl.IMAGE_DIR, name + ".jpg"), np.zeros((rl.IMG_H, rl.IMG_W, 3), np.uint8))
+            if i:
+                cv2.imwrite(os.path.join(old, rl.LABEL_ID_DIR, name + ".png"), np.full((rl.IMG_H, rl.IMG_W), 3, np.uint8))
+            np.array([[8, 0.1 * k, 0.1, 1] for k in range(5)], dtype=np.float32).tofile(rl.scan_paths(old, "os1", i)[0])
+        for source, frames in (("image_projection", [1]), ("labeled_images", [0, 1])):
+            out = os.path.join(d, source)
+            assert rp.main(["--data-root", os.path.join(d, "data"), "--seq", "00002", "--no-model", "--quiet",
+                            "--frames", "all", "--gt-source", source, "--out", out]) == 0
+            with open(os.path.join(out, "index.json")) as f:
+                index = json.load(f)
+            assert [r["index"] for r in index["frames"]] == frames and index["gt_source"] == source
+            for r in index["frames"]:
+                gt = read_frame(os.path.join(out, r["file"]))["gt"]
+                # id 3 is grass (5) in the files of RELLIS-3D and class 3 in our own
+                want = rl.OFFROAD7_IGNORE_INDEX if r["index"] == 0 else 5 if source == "image_projection" else 3
+                assert len(gt) == 5 and (gt == want).all()
 
 
 # --- frame pairing -----------------------------------------------------------

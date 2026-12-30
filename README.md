@@ -200,6 +200,12 @@ rosrun hesfm hesfm_calibrate /tmp/seq2.bin /tmp/seq2.npy --json /tmp/seq2.json  
 ~/.venvs/edl-train/bin/python scripts/benchmark/rellis_precompute.py ... --correction /tmp/seq2.json   # new network output
 ```
 
+### Record your own data
+
+A Velodyne VLP-16, a RealSense D455 and a Jetson on one plate record all that the map needs, carried by hand or on a cart.
+The [guide of the rig](scripts/rig/README.md) leads from the mounting to the finished map. It comes with a Docker image, a
+check to run right after a recording, LiDAR-inertial odometry and a calibration without a target.
+
 ## Run on a robot
 
 The mapper needs the network output, the pose in TF, and either a depth image registered to the camera or motion-compensated
@@ -269,6 +275,7 @@ the test data.
 | `src/tools/hesfm_benchmark.cpp`, `src/tools/hesfm_calibrate.cpp` | offline mapping benchmark and calibration of a recorded sequence |
 | `scripts/evidential/`, `scripts/training/`, `scripts/datasets/` | evidential heads, trainer, dataset loaders |
 | `scripts/benchmark/` | network output, scoring and the script that reproduces the tables |
+| `scripts/rig/` | recording and processing of own data with a hand-held rig |
 | `scripts/tools/` | figures of the paper, export tools, Gazebo worlds of HELIX |
 | `test/`, `scripts/benchmark/tests/` | C++ and Python tests |
 
