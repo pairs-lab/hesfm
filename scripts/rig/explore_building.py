@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Flies the explorer alone and HELIX in a building of recording_to_building.py, in simulation.
+Flies the explorer alone and PLUM in a building of recording_to_building.py, in simulation.
 
     explore_building.py <folder> <name> [--starts 3] [--drift medium] [--tolerance 0.05]
 
 <folder> is the --out of recording_to_building.py. The first call also finds the surface that a robot can see at all and picks the
 places to start, which takes a minute or two. Prints how much of this surface is seen and how much is usable, and draws the paths.
 
-The robot is the simulated quadrotor of the HELIX tests: depth camera with 87 x 58 degrees and 4.5 m, 1.2 m above the floor, pitched
+The robot is the simulated quadrotor of the PLUM tests: depth camera with 87 x 58 degrees and 4.5 m, 1.2 m above the floor, pitched
 down 20 degrees, 2.3 m/s. Its odometry drifts as chosen, and the pose graph closes loops by registering the depth images. Every flown
 path is replayed with 8 other draws of the drift. A surface is usable if it is seen and placed within the tolerance.
 
@@ -35,7 +35,7 @@ DRIFT = {"low": (2e-4, 7.5e-6, 1.97e-5), "medium": (3e-4, 2.5e-5, 6.58e-5), "hig
 EXPLORER = ["enable_lattice=true", "rate_utility=true", "path_frame_period=1.0", "unknown_decay=0.5", "bonus_vacuity=0", "w_risk=0", "w_3d=0",
             "body_collision=lethal_only", "lattice_hit_weight=0.15", "lattice_novelty=0.1", "lattice_cache=true",
             "lattice_refine=400"]   # goals offered per decision, 40 in the paper. A scan has holes, behind them many goals are out of reach
-RULES = {"explorer": "passive", "HELIX": "usable"}
+RULES = {"explorer": "passive", "PLUM": "usable"}
 
 
 def settings(folder, half):
@@ -53,7 +53,7 @@ def settings(folder, half):
 
 
 def picture(mesh, flights, file, cell=0.04):
-    """The paths of the first start over the walls, side by side. A ring marks where HELIX looked back."""
+    """The paths of the first start over the walls, side by side. A ring marks where PLUM looked back."""
     m = np.asarray(mesh.vertices)[np.asarray(mesh.faces)].mean(1)
     walls = m[np.abs(m[:, 2] - 1.2) < 0.3][:, :2]
     lo, n = walls.min(0) - 0.5, np.ceil((np.ptp(walls, axis=0) + 1) / cell).astype(int)
@@ -63,7 +63,7 @@ def picture(mesh, flights, file, cell=0.04):
         at = lambda p: np.c_[(p[:, 0] - lo[0]) / cell, n[1] - 1 - (p[:, 1] - lo[1]) / cell].astype(np.int32)
         u = at(walls)
         img[u[:, 1], u[:, 0]] = 60
-        color = (123, 137, 0) if name == "HELIX" else (150, 90, 40)
+        color = (123, 137, 0) if name == "PLUM" else (150, 90, 40)
         cv2.polylines(img, [at(steps).reshape(-1, 1, 2)], False, color, 2, cv2.LINE_AA)
         cv2.circle(img, tuple(int(v) for v in at(steps[:1])[0]), 6, color, -1, cv2.LINE_AA)
         for p in at(cycles) if len(cycles) else []:
@@ -107,7 +107,7 @@ def main():
                "--config", config, "--starts", os.path.join(cache, name, "starts.yaml"), "--tag", a.drift, "--budget-time-s", str(time),
                "--wall-cap-s", "0", "--mapper-set", "benchmark.light_map=true", "--estimated-map",
                "--loc", f"q_xy={q[0]};q_psi={q[1]};q_turn={q[2]};draw={1000 + start};replays=8",
-               "--goal-rule", f"rule={RULES[rule]}" + (f";tolerance={a.tolerance}" if rule == "HELIX" else "")]
+               "--goal-rule", f"rule={RULES[rule]}" + (f";tolerance={a.tolerance}" if rule == "PLUM" else "")]
         for s in EXPLORER:
             cmd += ["--set", "helix." + s]
         r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, OMP_NUM_THREADS="1"))

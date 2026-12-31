@@ -11,7 +11,7 @@ recording into frames with poses, which the scripts of this repository read like
 | 4 calibrate | PC, once after mounting | `calibrate_rig.py` | exact angles between LiDAR and camera |
 | 5 map | PC | `rellis_precompute.py`, `hesfm_benchmark` | labels, risk and vacuity of every cell |
 | 6 run time | Jetson | `hesfm_benchmark` | time that the map needs per scan |
-| 7 explore | PC | `recording_to_building.py`, `explore_building.py` | HELIX explores a simulated copy of the recorded floor |
+| 7 explore | PC | `recording_to_building.py`, `explore_building.py` | PLUM explores a simulated copy of the recorded floor |
 
 ## Build the rig
 
@@ -116,7 +116,7 @@ commands into new folders.
 ## Explore a recorded floor in simulation
 
 An explorer chooses its own way, so a recording along one path cannot test it. A recording of a whole floor can. It becomes a
-building of the simulator, and HELIX explores this building as if it had never seen it.
+building of the simulator, and PLUM explores this building as if it had never seen it.
 
 Record one floor with five or more rooms in 8 to 15 minutes, and add `depth:=true` to the launch file.
 
@@ -137,7 +137,7 @@ python3 scripts/rig/explore_building.py ~/recordings/buildings floor
 ```
 
 The first command draws `floor.png` with the space that the robot can reach. If a room is missing there, record it again. The second
-one prints the usable map of the explorer alone and of HELIX and draws both paths. A mesh of a survey scanner or a phone works as
+one prints the usable map of the explorer alone and of PLUM and draws both paths. A mesh of a survey scanner or a phone works as
 well (`recording_to_building.py floor.ply --name floor --out ...`), and `--box` cuts out a part and closes it with a fence.
 
 ## Measure the run time on the Jetson
@@ -175,7 +175,7 @@ rosrun hesfm hesfm_benchmark --frames /data/frames/00000 --config src/hesfm/conf
 | depth images of `process_recording.py` | 12 images through the ROS transport into a bag | read back without a changed pixel |
 | `recording_to_building.py` | a simulated walk of the rig (depth with lens and noise, 16 rings with 2 cm noise) through a known building of 133 m2 | surface 1.3 cm off (median), 91 % within 5 cm, 128 m2 free |
 | `recording_to_building.py` | five recordings each of a home and of a corridor in [OpenLORIS-Scene](https://lifelong-robotic-vision.github.io/dataset/scene.html) | rooms and corridors complete, 39 s and 51 s on a PC. The furniture splits the small home into six parts, and the robot stays in one of them |
-| `explore_building.py` | the building of the simulated walk | explorer and HELIX finish their missions from both starts |
+| `explore_building.py` | the building of the simulated walk | explorer and PLUM finish their missions from both starts |
 | D455, Jetson | | not tested yet, but all packages of the image exist for ARM |
 
 The odometry is [FAST-LIO2](https://github.com/hku-mars/FAST_LIO). `calibrate_rig.py` compares reflectivity and brightness like

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-A recorded place -> a building in which HELIX flies in simulation.
+A recorded place -> a building in which PLUM flies in simulation.
 
     recording_to_building.py <recording> --name my_floor --out <folder>
 
@@ -244,7 +244,7 @@ def clean(V, F, through, hit, lo, path, floor, box=None):
 # ── the building ─────────────────────────────────────────────────────────────
 
 def write_building(V, F, seeds, name, out):
-    """The files of a scan. V has the floor at z = 0. Labels are only wall, floor and ceiling, HELIX does not use them."""
+    """The files of a scan. V has the floor at z = 0. Labels are only wall, floor and ceiling, PLUM does not use them."""
     n, _ = normals_areas(V, F)
     z = V[F].mean(1)[:, 2]
     label, part = np.ones(len(V), int), np.zeros(len(V), int)

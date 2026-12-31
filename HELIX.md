@@ -5,6 +5,15 @@ semantic-uncertainty and frontier goals on the evidential map that the [HESFM ma
 builds. This page holds its offline exploration benchmark and its Gazebo worlds. Installation and the
 Python environment are those of the main README.
 
+The papers describe two planners of this code.
+
+| Planner | What it does | How to run it |
+|---|---|---|
+| WISE | flies to the viewpoint whose whole motion shows the most per second | `--policy abl_p3p4` with the lattice switches of [experiment 2](#mission-time-protocol-experiment-2) |
+| PLUM | runs on top of WISE and returns to old places when their loop closures give back more usable map than they cost | the same with `--goal-rule "rule=usable"` |
+
+HELIX-T in the older results below is the first version of WISE, which still had landmark goals.
+
 - [Exploration benchmark on ScanNet](#helix-exploration-benchmark-scannet)
 - [Usable map, when to go back](#usable-map-when-to-go-back)
 - [Gazebo worlds of three difficulty levels](#gazebo-worlds-of-three-difficulty-levels)
@@ -149,7 +158,7 @@ the clock, the lead over the frontier baselines vanishes.
 
 ### Published baselines and multi-room buildings (experiment 3)
 
-Four published exploration planners run on the same map, executor and clock as HELIX-T. Each port
+Four published exploration planners run on the same map, executor and clock as WISE. Each port
 keeps the decision of its method and replaces only the platform (camera, flight height, the clock
 speeds in its cost, the executor).
 
@@ -169,7 +178,7 @@ every lattice viewpoint and recomputes only those whose view the frames since th
 changed; the lattice is scored in parallel (`OMP_NUM_THREADS`) and merged in a fixed order. The
 decisions are identical to the full computation (`--set helix.lattice_cache_check=true` recomputes and
 compares every reused value). A bit mask of the known free voxels, always on, speeds up every ray and is
-exact as well. Median planning time per cycle of HELIX-T without the landmark tiers (`abl_p3p4`) on an
+exact as well. Median planning time per cycle of WISE (`abl_p3p4`) on an
 Intel i7-13700KF:
 
 | Scene | Direct ray casting | + bit mask | + cache | + cache, 4 threads |
@@ -210,14 +219,14 @@ touch /dev/shm/flight/stop                                      # ends the node
 ```
 
 The comparison was registered before it ran: every baseline got up to four configurations on the
-validation buildings (its published defaults among them), HELIX-T none, and the twelve test buildings
+validation buildings (its published defaults among them), WISE none, and the twelve test buildings
 ran once (5 starts x 2 seeds). Coverage AUC over the mission time, mean over the buildings, higher is
-better; the difference is HELIX-T minus the method, paired by building, with a 95 % Student-t interval
+better; the difference is WISE minus the method, paired by building, with a 95 % Student-t interval
 and Holm-corrected p over the four published planners.
 
-| Method | Coverage AUC | Final coverage | HELIX-T - method [95 % CI] | p (Holm) | Buildings HELIX-T ahead |
+| Method | Coverage AUC | Final coverage | WISE - method [95 % CI] | p (Holm) | Buildings WISE ahead |
 |---|---|---|---|---|---|
-| HELIX-T (no landmark tiers) | **0.607** | **0.844** | – | – | – |
+| WISE | **0.607** | **0.844** | – | – | – |
 | FUEL | 0.429 | 0.645 | +0.179 [+0.126, +0.232] | < 0.001 | 12/12 |
 | SSMI | 0.405 | 0.680 | +0.203 [+0.162, +0.243] | < 0.001 | 12/12 |
 | NBVP | 0.340 | 0.565 | +0.267 [+0.231, +0.304] | < 0.001 | 12/12 |
@@ -225,7 +234,7 @@ and Holm-corrected p over the four published planners.
 | Random walk (reference) | 0.386 | 0.593 | +0.221 [+0.189, +0.254] | – | 12/12 |
 | Nearest frontier (reference) | 0.287 | 0.573 | +0.321 [+0.312, +0.329] | – | 12/12 |
 
-Planning is free on this clock for every method. HELIX-T plans in a median of 1.4 s per cycle on four
+Planning is free on this clock for every method. WISE plans in a median of 1.4 s per cycle on four
 threads (10 s on one loaded thread); with the four-thread planning time charged on the clock it still
 leads every baseline in every building (post-hoc rescoring), but at single-thread speed FUEL leads.
 FUEL and FALCON end their own missions early in most episodes: the pitched camera never sees above
@@ -234,7 +243,7 @@ FUEL and FALCON end their own missions early in most episodes: the pitched camer
 ## Usable map, when to go back
 
 The odometry of a robot drifts, so part of its map ends up in the wrong place. A surface is usable when it has been seen and lies
-within a tolerance of its true place, 5 cm here. HELIX counts exploring and closing loops in this unit. It flies back to old
+within a tolerance of its true place, 5 cm here. PLUM counts exploring and closing loops in this unit. It flies back to old
 surface when the loop closures there are expected to return more usable surface than exploring would have found in the same time,
 and otherwise it moves exactly like its explorer. The rule has no weight, no threshold and no timer.
 
@@ -250,7 +259,7 @@ lets the explorer plan on the drifting map, and `--host fuel_style` or `nearest_
 | `rule=` | Goes back | Parameter |
 |---|---|---|
 | `passive` | never, the explorer alone | |
-| `usable` | HELIX, when the usable map gains more than it loses | |
+| `usable` | PLUM, when the usable map gains more than it loses | |
 | `timer` | after a fixed time | `interval` [s] |
 | `detour` | when it delays the exploration by less than a bound | `max_delay` [s] |
 | `threshold` | when the pose is less certain than a bound | `max_deviation` [m] |
