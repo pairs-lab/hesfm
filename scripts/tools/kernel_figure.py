@@ -4,7 +4,8 @@
 (a) Distance from a visible surface to the nearest return of ONE frame, against range, for each sensor.
     The scans just before and after a frame sample the same surfaces from almost the same place, so
     their points tell how far the frame's own returns are from the surface.
-(b) One scan mapped without a kernel and with the kernels of S-BKI, EBS and HESFM.
+(b) One photo, and its scan in the photo with the classes that the network gives to the returns.
+(c)-(f) This scan mapped without a kernel and with the kernels of S-BKI, EBS and HESFM.
 
     kernel_figure.py --runs ~/hesfm_runs/paper --scan 00000:400 --out paper/figures/qualitative/kernel_reach.pdf
 
@@ -17,6 +18,7 @@ import os
 import subprocess
 import sys
 
+import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -29,6 +31,7 @@ PKG = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [os.path.join(PKG, "scripts", "benchmark"), HERE]
 from frame_format import read_frame                                   # noqa: E402
 from render_map import CLASS_RGB, DISPLAY_NAMES, LEGEND_CLASSES       # noqa: E402
+from scenes import ACCENT, crop, lighter, open_scene                  # noqa: E402
 
 plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
                      "mathtext.fontset": "stix", "pdf.fonttype": 42, "font.size": 8, "axes.linewidth": 0.6})
@@ -115,7 +118,7 @@ def one_scan(a, seq, pos):
                            + [x for kv in flags for x in ("--set", kv)], cwd=PKG, check=True, stdout=subprocess.DEVNULL)
         cells = np.loadtxt(csv, delimiter=",", skiprows=1)
         maps[name] = (cells[:, :3], cells[:, 3].astype(int))
-    return read_frame(link), maps
+    return read_frame(link), maps, frame["index"]
 
 
 def top_view(xyz, label, origin, yaw, box, cell=0.2, px=0.05):
@@ -138,24 +141,46 @@ def paint(lab):
     return np.where((lab >= 0)[..., None], CLASS_RGB[np.maximum(lab, 0)], 1.0)
 
 
-def draw(a, gap, scan, maps):
+def in_photo(name, i, scan, aspect, width=700):
+    """Part of photo i, and the same part with the returns of the scan in the colors of their classes."""
+    scene = open_scene(name)
+    photo, (u, v) = crop(scene.photo(i), aspect, y=0.9)
+    s = width / photo.shape[1]
+    small = lighter(cv2.resize(photo, (width, int(round(s * photo.shape[0]))), interpolation=cv2.INTER_AREA))
+    fine = 4                                                          # dots are drawn larger and then made smaller, so their edges are smooth
+    pale = 255 - 0.6 * (255 - 0.5 * small - 0.5 * small.mean(2, keepdims=True))
+    big = cv2.resize(np.rint(pale).astype(np.uint8), None, fx=fine, fy=fine)
+    seen, uv, depth = scene.project(i, scan["xyz"].astype(float))
+    for k in np.argsort(-depth):                                      # the closest one on top
+        color = 255 * CLASS_RGB[scan["alpha"][seen[k]].argmax()]
+        cv2.circle(big, tuple(int(q) for q in np.rint(fine * s * (uv[k] - (u, v)))), int(2.5 * fine), tuple(float(c) for c in color), -1)
+    return small, cv2.resize(big, small.shape[1::-1], interpolation=cv2.INTER_AREA)
+
+
+def draw(a, gap, scan, maps, photos):
     ray = scan["xyz"] - scan["origin"]
     ray = ray[:, :2] / np.linalg.norm(ray[:, :2], axis=1)[:, None]
     yaw = np.arctan2(*np.median(ray, axis=0)[::-1])
     box, zoom = (2.4, 31.2, -8.6, 9.7), (3.0, 9.0, -3.2, 2.2)
 
-    fig = plt.figure(figsize=(7.16, 2.22))
-    ax = fig.add_axes([0.048, 0.165, 0.262, 0.75])
+    W, top, foot, between = 7.16, 0.17, 0.17, 0.045                   # inches
+    plot, wide, x0 = 1.50, 1.37, 0.33                                 # widths of (a) and of the photos, and where (a) starts
+    first = x0 + plot + 0.10
+    pw = (W - first - wide - 4 * between) / 4
+    ph = pw * (box[1] - box[0]) / (box[3] - box[2])
+    H = top + ph + foot
+    fig = plt.figure(figsize=(W, H))
+    ax = fig.add_axes([x0 / W, (foot + 0.10) / H, plot / W, (ph - 0.18) / H])
     for name, d in gap.items():
         ax.plot(d["range"], d["gap95"], lw=1.1, color=SENSORS[name][5], label=SENSORS[name][4])
     r = np.linspace(0, 40, 401)
-    ax.plot(r, np.clip(SLOPE * r, LOWER, UPPER), color="#D55E00", lw=2.0, zorder=5)
-    ax.plot(r[SLOPE * r < LOWER], SLOPE * r[SLOPE * r < LOWER], color="#D55E00", lw=0.9, ls=(0, (2, 1.5)), zorder=5)
+    ax.plot(r, np.clip(SLOPE * r, LOWER, UPPER), color=ACCENT, lw=2.0, zorder=5)
+    ax.plot(r[SLOPE * r < LOWER], SLOPE * r[SLOPE * r < LOWER], color=ACCENT, lw=0.9, ls=(0, (2, 1.5)), zorder=5)
     ax.axhline(S_BKI, color="0.45", lw=0.9, ls=(0, (4, 2)))
     ax.axhline(EBS, color="0.45", lw=0.9, ls=(0, (1, 1.5)))
-    ax.text(39.5, S_BKI - 0.03, "S-BKI reach", ha="right", va="top", color="0.35", fontsize=7)
+    ax.text(39.5, S_BKI - 0.06, "S-BKI reach", ha="right", va="top", color="0.35", fontsize=7)
     ax.text(0.5, EBS + 0.02, "EBS reach", ha="left", va="bottom", color="0.35", fontsize=7)
-    ax.text(24.5, UPPER + 0.03, "HESFM reach", ha="right", va="bottom", color="#D55E00", fontsize=7.5)
+    ax.text(24.5, UPPER + 0.03, "HESFM reach", ha="right", va="bottom", color=ACCENT, fontsize=7.5)
     ax.set(xlim=(0, 40), ylim=(0, 1.5), xlabel="range [m]", ylabel="distance [m]")
     ax.set_yticks([0, 0.5, 1.0, 1.5])
     ax.tick_params(length=2, width=0.5, pad=2)
@@ -163,31 +188,44 @@ def draw(a, gap, scan, maps):
     ax.yaxis.labelpad = 2
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
-    ax.legend(frameon=False, fontsize=6.8, loc="upper left", bbox_to_anchor=(-0.01, 1.06), handlelength=1.3, labelspacing=0.15,
-              borderaxespad=0.1, ncol=2, columnspacing=0.9)
-    fig.text(0.004, 0.955, "(a)", fontsize=8.5, fontweight="bold", va="center")
+    fig.legend(*ax.get_legend_handles_labels(), frameon=False, fontsize=7, loc="upper left", bbox_to_anchor=((x0 - 0.05) / W, 1.0),
+               handlelength=1.2, labelspacing=0.15, handletextpad=0.4, borderpad=0, borderaxespad=0.15, ncol=2, columnspacing=1.0)
 
-    left, width, step = 0.335, 0.160, 0.1665
+    def title(x, tag, text="", color="k"):
+        fig.text(x / W, 1 - 0.55 * top / H, f"({tag})", fontsize=8.5, fontweight="bold", va="center")
+        fig.text((x + 0.19) / W, 1 - 0.55 * top / H, text, fontsize=8.5, va="center", color=color)
+    title(0.03, "a")
+    title(first, "b", "photo and scan")
+    half = (ph - between) / 2
+    for k, image in enumerate(in_photo("rellis/" + photos[0], photos[1], scan, wide / half)):
+        p = fig.add_axes([first / W, (foot + (1 - k) * (half + between)) / H, wide / W, half / H])
+        p.imshow(image, interpolation="none", aspect="auto")
+        p.set_xticks([])
+        p.set_yticks([])
+        for q in p.spines.values():
+            q.set_linewidth(0.5)
     seen = np.zeros(len(CLASS_RGB))
     for k, (name, (xyz, label)) in enumerate(maps.items()):
-        p = fig.add_axes([left + k * step, 0.095, width, 0.82])
+        x = first + wide + between + k * (pw + between)
+        p = fig.add_axes([x / W, foot / H, pw / W, ph / H])
         view = top_view(xyz, label, scan["origin"], yaw, box)
         seen += np.bincount(view[view >= 0], minlength=len(seen))
         p.imshow(paint(view), interpolation="nearest", aspect="equal", extent=(box[3], box[2], box[0], box[1]))
         p.add_patch(plt.Rectangle((zoom[3], zoom[0]), zoom[2] - zoom[3], zoom[1] - zoom[0], fill=False, ec="k", lw=0.7))
-        inset = fig.add_axes([left + k * step + 0.002, 0.60, 0.072, 0.30])
+        iw = 0.45 * pw
+        ih = iw * (zoom[1] - zoom[0]) / (zoom[3] - zoom[2])
+        inset = fig.add_axes([(x + 0.015) / W, (foot + ph - 0.015 - ih) / H, iw / W, ih / H])
         inset.imshow(paint(top_view(xyz, label, scan["origin"], yaw, zoom, px=0.02)), interpolation="nearest",
                      aspect="equal", extent=(zoom[3], zoom[2], zoom[0], zoom[1]))
         for q, w in ((p, 0.5), (inset, 0.8)):
             q.set_xticks([])
             q.set_yticks([])
-            for s in q.spines.values():
-                s.set_linewidth(w)
-        fig.text(left + k * step, 0.955, f"({'bcde'[k]})", fontsize=8.5, fontweight="bold", va="center")
-        fig.text(left + k * step + 0.026, 0.955, name, fontsize=8.5, va="center", color="#D55E00" if name == "HESFM" else "k")
+            for spine in q.spines.values():
+                spine.set_linewidth(w)
+        title(x, "cdef"[k], name, ACCENT if name == "HESFM" else "k")
     shown = [c for c in LEGEND_CLASSES if seen[c] > 0.002 * seen.sum()]
     handles = [plt.Rectangle((0, 0), 1, 1, fc=CLASS_RGB[c], ec="0.3", lw=0.3) for c in shown]
-    fig.legend(handles, [DISPLAY_NAMES[c] for c in shown], loc="lower center", bbox_to_anchor=(0.668, -0.025), ncol=len(shown),
+    fig.legend(handles, [DISPLAY_NAMES[c] for c in shown], loc="lower center", bbox_to_anchor=((first + W) / 2 / W, -0.03), ncol=len(shown),
                frameon=False, fontsize=7.2, handlelength=0.9, handleheight=0.9, columnspacing=1.2, handletextpad=0.4)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     fig.savefig(a.out, dpi=600)
@@ -197,7 +235,7 @@ def draw(a, gap, scan, maps):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--runs", default=os.path.expanduser("~/hesfm_runs/paper"))
-    p.add_argument("--scan", default="00000:400", help="sequence:position of the RELLIS-3D frame of panels b to e")
+    p.add_argument("--scan", default="00000:400", help="sequence:position of the RELLIS-3D frame of panels b to f")
     p.add_argument("--bin", default=os.path.join(PKG, "..", "..", "devel", "lib", "hesfm", "hesfm_benchmark"))
     p.add_argument("--cache", default=os.path.expanduser("~/hesfm_runs/figures/kernel"))
     p.add_argument("--out", required=True)
@@ -218,7 +256,8 @@ def main():
         near = np.array(gap[name]["range"]) <= 25
         print(f"{name}: the 95th percentile is {ratio[near].min():.3f} to {ratio[near].max():.3f} of the range up to 25 m")
     seq, pos = a.scan.split(":")
-    draw(a, gap, *one_scan(a, seq, int(pos)))
+    scan, maps, image = one_scan(a, seq, int(pos))
+    draw(a, gap, scan, maps, (seq, image))
     print("wrote", a.out)
 
 

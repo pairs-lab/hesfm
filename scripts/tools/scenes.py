@@ -47,6 +47,20 @@ def transform(T, xyz):
     return xyz @ T[:3, :3].T + T[:3, 3]
 
 
+def crop(photo, aspect, x=0.5, y=0.5):
+    """The largest part of a photo with this ratio of width to height, and its first column and row. Of what is cut, the share x lies on
+    the left and the share y at the top."""
+    h, w = photo.shape[:2]
+    cw, ch = min(w, int(round(h * aspect))), min(h, int(round(w / aspect)))
+    u, v = int(round(x * (w - cw))), int(round(y * (h - ch)))
+    return photo[v:v + ch, u:u + cw], (u, v)
+
+
+def lighter(photo):
+    """A little brighter, as print makes dark photos darker."""
+    return np.rint(255 * (photo / 255.0) ** 0.8).astype(np.uint8)
+
+
 def orbit(center, distance, azim, elev, view_angle=33.0):
     """A camera that looks at a point from this distance [m], with 0 = from -y and positive = from +x."""
     a, e = np.radians(azim), np.radians(elev)

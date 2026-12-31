@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Does the map know where it is wrong? Doubt and risk of the maps on RELLIS-3D.
 
-Left, one place from above: the label of HESFM, its wrong labels, the doubt of a baseline and of HESFM (1 minus
-the probability of the label), and the risk. Right, averaged over the five folds: the accuracy that remains when the
-most doubtful places are left out, and the hazards found against false alarms.
+Left, one place in a photo and from above: the label of HESFM, its wrong labels, the doubt of a baseline and of HESFM
+(1 minus the probability of the label), and the risk, which is also drawn into the photo. Dashed lines bound the view of
+the camera. Right, averaged over the five folds: the accuracy that remains when the most doubtful places are left out,
+and the hazards found against false alarms.
 
     doubt_figure.py --out paper/figures/qualitative/doubt.pdf [--window 00003:x:y]
 
 The place is the window along the drives that shows the most classes. Among those with as many classes, the
 doubt of HESFM ranks its wrong labels better than the doubt of the baseline by the largest margin of AUROC there.
-The ranking is printed.
+The ranking is printed. The photo is the one whose own scan fills most of the place.
 """
 import argparse
 import glob
@@ -17,13 +18,16 @@ import json
 import os
 import sys
 
+import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.patheffects import withStroke
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scenes import ACCENT, COLUMNS, MAPS, RUNS, TITLES, open_scene                  # noqa: E402
+from scenes import ACCENT, COLUMNS, MAPS, RUNS, TITLES, Splat, crop, open_scene     # noqa: E402
+from frame_format import read_frame                                                 # noqa: E402
 
 plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
                      "mathtext.fontset": "stix", "pdf.fonttype": 42, "font.size": 7.5, "axes.linewidth": 0.5,
@@ -53,6 +57,32 @@ def from_above(xyz, keep, lower, size):
     order = np.argsort(xyz[ok, 2])
     out[code[order]] = ok[order]                                            # the highest one is written last
     return out.reshape(h, w)
+
+
+def photo_of(scene, lower):
+    """The image whose own scan fills most of the place."""
+    n, center, best = np.rint(np.array(SIZE) / PIXEL).astype(int), lower + np.array(SIZE) / 2, (0, None)
+    for f in scene.index["frames"]:
+        if np.linalg.norm(scene.pose(f["index"])[:2, 3] - center) < 40.0:
+            ij = np.floor((read_frame(os.path.join(scene.frames_dir, f["file"]))["xyz"][:, :2] - lower) / PIXEL).astype(int)
+            ij = ij[((ij >= 0) & (ij < n)).all(1)]
+            best = max(best, (len(np.unique(ij[:, 1] * n[0] + ij[:, 0])), f["index"]))
+    print(f"photo {best[1]}, whose scan fills {100 * best[0] / n.prod():.0f} % of the place")
+    return best[1]
+
+
+def in_photo(scene, i, xyz, rgb, aspect, width=700, strength=0.55):
+    """Part of photo i, the same part with the colors of the voxels over its gray values, and the two directions that bound it on the ground."""
+    photo, (u, v) = crop(scene.photo(i), aspect)
+    K, _, T = scene.camera(i)
+    s = width / photo.shape[1]
+    size = (width, int(round(s * photo.shape[0])))
+    at, _ = Splat(xyz, scene.voxel)([[s * K[0, 0], 0, s * (K[0, 2] - u)], [0, s * K[1, 1], s * (K[1, 2] - v)], [0, 0, 1]], T, size)
+    at = at.cpu().numpy()
+    small = cv2.resize(photo, size, interpolation=cv2.INTER_AREA) / 255.0
+    over = np.where((at >= 0)[..., None], strength * rgb[np.maximum(at, 0)] + (1 - strength) * small.mean(2, keepdims=True), small)
+    sides = [T[:3, :3].T @ np.linalg.solve(K, [c, K[1, 2], 1.0]) for c in (u, u + photo.shape[1])]
+    return small, over, [d[:2] / np.linalg.norm(d[:2]) for d in sides]
 
 
 def histograms(runs, method, name=None):
@@ -121,7 +151,8 @@ def main():
         print("draw it with --window", a.window)
         return
 
-    pick = from_above(xyz, known, best[0][2], SIZE)
+    lower = np.array(best[0][2])
+    pick = from_above(xyz, known, lower, SIZE)
     empty = pick < 0
 
     def paint(rgb):
@@ -131,20 +162,33 @@ def main():
     label = cells["hesfm"][at["hesfm"], 3].astype(int)
     grey = np.array([0.88, 0.88, 0.88])
     viridis, risk = plt.get_cmap("viridis"), plt.get_cmap("RdYlGn_r")
-    panels = [("reference", colors[truth]), ("label, HESFM", colors[label]),
-              ("wrong labels, HESFM", np.where(wrong["hesfm"][:, None], np.array([0.8, 0.1, 0.1]), grey)),
-              ("doubt, " + TITLES[base[0]], viridis(doubt[base[0]])[:, :3]), ("doubt, HESFM", viridis(doubt["hesfm"])[:, :3]),
-              ("risk, HESFM", risk(cells["hesfm"][at["hesfm"], 9] / 100)[:, :3])]
+    danger = risk(cells["hesfm"][at["hesfm"], 9] / 100)[:, :3]
 
     W, gap, top, foot = 7.16, 0.05, 0.16, 0.20
-    pw = 1.42
+    pw, side = 1.33, 1.50                                                   # of a view from above and of a photo
     ph = pw * SIZE[1] / SIZE[0]
     H = 2 * (ph + top) + foot
+    answered = at["hesfm"] >= 0
+    frame = photo_of(scene, lower)
+    photo, over, view = in_photo(scene, frame, xyz[answered], danger[answered], side / ph)
+    eye = scene.pose(frame)[:2, 3]
+    panels = [("photo", photo), ("reference", paint(colors[truth])), ("label, HESFM", paint(colors[label])),
+              ("wrong labels, HESFM", paint(np.where(wrong["hesfm"][:, None], np.array([0.8, 0.1, 0.1]), grey))),
+              ("risk in the photo", over), ("risk, HESFM", paint(danger)),
+              ("doubt, " + TITLES[base[0]], paint(viridis(doubt[base[0]])[:, :3])), ("doubt, HESFM", paint(viridis(doubt["hesfm"])[:, :3]))]
     fig = plt.figure(figsize=(W, H))
-    for k, (title, rgb) in enumerate(panels):
-        r, c = divmod(k, 3)
-        ax = fig.add_axes([c * (pw + gap) / W, 1 - (r * (ph + top) + top + ph) / H, pw / W, ph / H])
-        ax.imshow(paint(rgb), interpolation="nearest")
+    for k, (title, image) in enumerate(panels):
+        r, c = divmod(k, 4)
+        x, w = (0, side) if c == 0 else (side + gap + (c - 1) * (pw + gap), pw)
+        ax = fig.add_axes([x / W, 1 - (r * (ph + top) + top + ph) / H, w / W, ph / H])
+        if c == 0:
+            ax.imshow(image, interpolation="none", aspect="auto")
+        else:
+            ax.imshow(image, interpolation="nearest", extent=(lower[0], lower[0] + SIZE[0], lower[1], lower[1] + SIZE[1]))
+        if c == 1:                                                          # what the photo shows
+            for d in view:
+                ax.plot(*np.stack([eye, eye + 60 * d], 1), color="k", lw=0.8, ls=(0, (3, 1.5)), path_effects=[withStroke(linewidth=1.8, foreground="w")])
+            ax.set(xlim=(lower[0], lower[0] + SIZE[0]), ylim=(lower[1], lower[1] + SIZE[1]))
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_title(title, fontsize=8, pad=2.5)
@@ -154,8 +198,8 @@ def main():
     fig.legend([plt.Rectangle((0, 0), 1, 1, fc=colors[k], ec="0.3", lw=0.3) for k in shown], [scene.names[k] for k in shown],
                loc="lower left", bbox_to_anchor=(-0.004, -0.012), ncol=len(shown), frameon=False, fontsize=7, handlelength=0.9,
                handleheight=0.9, columnspacing=0.8, handletextpad=0.3, borderpad=0.3)
-    for k, (name, cmap) in enumerate((("doubt", viridis), ("risk", risk))):
-        x = (2 * (pw + gap) - 0.02 + k * 0.76)
+    end = side + 3 * (pw + gap)
+    for name, cmap, x in (("risk", risk, side + gap + pw + 0.05), ("doubt", viridis, end - 0.72)):
         bar = fig.add_axes([(x + 0.37) / W, (y + 0.015) / H, 0.24 / W, 0.075 / H])
         bar.imshow(np.linspace(0, 1, 64)[None], cmap=cmap, aspect="auto")
         bar.set_xticks([])
@@ -163,9 +207,8 @@ def main():
         fig.text((x + 0.35) / W, (y + 0.05) / H, name + " 0", ha="right", va="center", fontsize=7)
         fig.text((x + 0.63) / W, (y + 0.05) / H, "1", ha="left", va="center", fontsize=7)
 
-    x0 = 3 * (pw + gap) + 0.33
-    cw = (W - x0 - 0.50) / 2
-    axes = [fig.add_axes([(x0 + k * (cw + 0.40)) / W, 0.31 / H, cw / W, (H - 0.31 - top) / H]) for k in range(2)]
+    x0 = end + 0.36
+    axes = [fig.add_axes([x0 / W, 1 - (k * (ph + top) + top + ph - 0.13) / H, (W - x0 - 0.10) / W, (ph - 0.13) / H]) for k in range(2)]
     share = np.linspace(0, 1, 501)                                          # of the map kept, of the hazards found
     for m in base + ["hesfm"]:
         accuracy, alarms = [], []                                           # one curve per fold, their mean is drawn
