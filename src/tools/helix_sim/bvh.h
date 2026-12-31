@@ -4,7 +4,7 @@
  * @author Anonymous Authors
  * @date 2026
  *
- * Median-split BVH, depth-first node layout, near-child-first traversal.
+ * BVH split by the surface area heuristic, depth-first node layout, near-child-first traversal.
  * Triangle data is stored in single precision (as in the mesh files); all ray
  * arithmetic is done in double precision, so a ray through a shared edge does
  * not leak between two triangles.

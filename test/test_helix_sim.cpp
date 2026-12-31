@@ -20,6 +20,7 @@
 #include "helix_sim/baselines.h"
 #include "helix_sim/helix_policy.h"
 #include "helix_sim/layers.h"
+#include "helix_sim/localization.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -2665,6 +2666,126 @@ TEST(HelixSimCoverage, OnlyObservableVoxelsCount) {
     EXPECT_EQ(tracker.numInRangeHits(), 5);
     EXPECT_EQ(tracker.numHitsNotObservable(), 1);
     EXPECT_EQ(tracker.numHitsOutsideGt(), 1);
+}
+
+TEST(HelixSimUsable, AMapInTwoPartsIsPlacedByTheLargerOne) {
+    // Each part is accurate in itself. The best place for all of the map suits neither.
+    using hesfm::HelixPlanarPose;
+    const VoxelSet set = makeFloorSet(0, 200, 0, 40);  // 10 m x 2 m
+    const HelixPlanarPose errors[2] = {HelixPlanarPose(0.4, -0.2, 0.3), HelixPlanarPose(-0.5, 0.1, -0.2)};
+    for (const double share : {0.6, 0.35, 1.0}) {  // of the first part
+        std::vector<SeenFrame> frames;
+        std::vector<HelixPlanarPose> estimates;
+        for (int k = 0; k < 30; ++k) {
+            const bool first = k < 17;
+            SeenFrame frame;
+            frame.pose = HelixPlanarPose(0.3 * k, 1.0, 0.1 * k);
+            for (std::size_t v = 0; v < set.size(); ++v) {
+                if ((set.voxels[v].ix < share * 200.0 - 0.5) == first) {
+                    frame.hits.push_back(static_cast<int32_t>(v));
+                }
+            }
+            estimates.push_back(errors[first ? 0 : 1].compose(frame.pose));
+            frames.push_back(frame);
+        }
+        UsableCoverage usable(set);
+        EXPECT_LT(usable.shares(frames, frames.size(), estimates, {0.05}).front(), 0.05);
+        const double placed = usable.placedShare(usable.placement(0.05), 0.05);
+        const double larger = std::max(share, 1.0 - share);
+        EXPECT_GE(placed, larger - 1e-9);
+        EXPECT_LT(placed, larger + 0.02);  // a few voxels of the other part come to lie right
+    }
+}
+
+TEST(HelixSimUsable, TheStandardScoresForgiveASlideAndTheUsableShareDoesNot) {
+    using hesfm::HelixPlanarPose;
+    const VoxelSet set = makeFloorSet(0, 200, 0, 40);  // 10 m x 2 m
+    std::vector<SeenFrame> frames(2);
+    frames[0].pose = HelixPlanarPose(1.0, 1.0, 0.3);
+    frames[1].pose = HelixPlanarPose(8.0, 1.0, 2.0);
+    for (std::size_t v = 0; v < set.size(); ++v) {
+        if (set.voxels[v].ix < 160) {  // the last 2 m stay unseen
+            frames[set.voxels[v].ix < 80 ? 0 : 1].hits.push_back(static_cast<int32_t>(v));
+        }
+    }
+    const MapScores scores(set);
+    std::vector<HelixPlanarPose> estimates = {frames[0].pose, frames[1].pose};
+    const MapScores::Score exact = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(exact.completion, 0.8, 0.006);  // the first unseen row lies within 5 cm
+    EXPECT_DOUBLE_EQ(exact.precision, 1.0);
+    // The floor of the second view slides 0.5 m to the right. Its points still lie on the floor.
+    estimates[1].x += 0.5;
+    const MapScores::Score slid = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(slid.completion, 0.8, 0.012);  // a gap of 0.5 m in the middle, 0.5 m more at the end
+    EXPECT_DOUBLE_EQ(slid.precision, 1.0);
+    UsableCoverage usable(set);
+    usable.shares(frames, 2, estimates, {0.05});
+    EXPECT_NEAR(usable.placedShare(usable.placement(0.05), 0.05), 0.4, 1e-9);
+    // It leaves the floor by 1 m at the side, half of its points are wrong.
+    estimates[1].x -= 0.5;
+    estimates[1].y += 1.0;
+    const MapScores::Score apart = scores.scores(frames, 2, estimates, {0.05}).front();
+    EXPECT_NEAR(apart.completion, 0.6, 0.015);  // the rows next to the edges lie within 5 cm
+    EXPECT_NEAR(apart.precision, 0.75, 0.012);
+}
+
+TEST(HelixSimUsable, TheOptionsOfTheLocalization) {
+    LocalizationConfig config;
+    std::string error;
+    EXPECT_EQ(config.first_draw, 0U);
+    ASSERT_TRUE(parseLocalization("q_xy=3e-4;bias_scale=0.01;bias_psi=8.7e-4;draw=7;replays=8;first_draw=700", config, error)) << error;
+    EXPECT_DOUBLE_EQ(config.drift.q_xy, 3e-4);
+    EXPECT_DOUBLE_EQ(config.drift.bias_scale, 0.01);
+    EXPECT_DOUBLE_EQ(config.drift.bias_psi, 8.7e-4);
+    EXPECT_EQ(config.draw, 7U);
+    EXPECT_EQ(config.replays, 8);
+    EXPECT_EQ(config.first_draw, 700U);
+    EXPECT_FALSE(parseLocalization("bias=1", config, error));
+}
+
+TEST(HelixSimUsable, TheTrajectoryErrorIsTheLeastOverAllFrames) {
+    using hesfm::HelixPlanarPose;
+    SimRng rng(11);
+    std::vector<SeenFrame> frames(40);
+    std::vector<HelixPlanarPose> exact, noisy;
+    const HelixPlanarPose motion(3.0, -2.0, 2.5);
+    for (SeenFrame& f : frames) {
+        f.pose = HelixPlanarPose(rng.uniform(-5.0, 5.0), rng.uniform(-3.0, 3.0), rng.uniform(-3.0, 3.0));
+        exact.push_back(motion.compose(f.pose));
+        noisy.push_back(exact.back());
+        noisy.back().x += rng.uniform(-0.3, 0.3);
+        noisy.back().y += rng.uniform(-0.3, 0.3);
+    }
+    EXPECT_NEAR(fitTrajectory(frames, exact).error, 0.0, 1e-6);
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const HelixPlanarPose p = fitTrajectory(frames, exact).motion.compose(exact[i]);
+        EXPECT_NEAR(p.distanceTo(frames[i].pose), 0.0, 1e-9);
+        EXPECT_NEAR(hesfm::helixWrapAngle(p.yaw - frames[i].pose.yaw), 0.0, 1e-9);
+    }
+    // The first estimates belong to the first frames.
+    EXPECT_NEAR(fitTrajectory(frames, {exact[0], exact[1], exact[2]}).error, 0.0, 1e-6);
+    // Against a search over the angle, the best shift takes the means off.
+    double best = 1e9;
+    for (double yaw = -2.6; yaw < -2.4; yaw += 1e-5) {
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        double mx = 0.0, my = 0.0, sq = 0.0;
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            const double dx = c * noisy[i].x - s * noisy[i].y - frames[i].pose.x;
+            const double dy = s * noisy[i].x + c * noisy[i].y - frames[i].pose.y;
+            mx += dx / 40.0;
+            my += dy / 40.0;
+            sq += (dx * dx + dy * dy) / 40.0;
+        }
+        best = std::min(best, std::sqrt(sq - mx * mx - my * my));
+    }
+    const TrajectoryFit fit = fitTrajectory(frames, noisy);
+    EXPECT_NEAR(fit.error, best, 1e-6);
+    double sq = 0.0;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        sq += std::pow(fit.motion.compose(noisy[i]).distanceTo(frames[i].pose), 2) / 40.0;
+    }
+    EXPECT_NEAR(std::sqrt(sq), best, 1e-6);
+    EXPECT_GT(best, 0.1);
 }
 
 TEST(HelixSimCoverage, MapCoverageAndVacuityOfAHalfMappedFloor) {
@@ -5325,6 +5446,76 @@ TEST(HelixSimDrift, ZeroDriftIsExactAndTurnsAddNoDrift) {
     EXPECT_NEAR(drift.estimate().y, before.y + 0.1, 1e-12);
     EXPECT_NEAR(drift.estimate().yaw, before.yaw, 1e-15);
     EXPECT_EQ(drift.corrections(), 1);
+}
+
+TEST(HelixSimDrift, TurnsAddNoiseToTheHeadingOnly) {
+    DriftConfig config;
+    config.q_turn = 4e-4;
+    OdometryDrift drift(config, 21);
+    RobotPose previous = drift.advance(makeRobot(1.0, 2.0, 0.0), 0.0);
+    const int n = 20000;
+    std::vector<double> dpsi;
+    for (int k = 1; k <= n; ++k) {
+        // Half a radian to the left and back, across the end of the circle too.
+        const double turn = k % 2 == 1 ? 0.5 : -0.5;
+        const RobotPose e = drift.advance(makeRobot(1.0, 2.0, k % 2 == 1 ? 0.5 : 0.0), 0.0);
+        dpsi.push_back(wrapAngle(e.yaw - previous.yaw - turn));
+        previous = e;
+        ASSERT_NEAR(e.x, 1.0, 1e-9);
+        ASSERT_NEAR(e.y, 2.0, 1e-9);
+    }
+    EXPECT_NEAR(variance(dpsi, nullptr), 0.5 * config.q_turn, 0.04 * 0.5 * config.q_turn);
+    // What the back end is told is the covariance of this noise.
+    config.q_xy = 0.02;
+    config.q_psi = 1e-3;
+    const Eigen::Matrix3d step = config.step(2.0, -0.5);
+    EXPECT_NEAR(step(0, 0), 0.04, 1e-15);
+    EXPECT_NEAR(step(1, 1), 0.04, 1e-15);
+    EXPECT_NEAR(step(2, 2), 2e-3 + 2e-4, 1e-15);
+    EXPECT_EQ(step(0, 2), 0.0);
+}
+
+// A vehicle drifts a little while it turns on the spot. Its turns count as no
+// way, so the path of a frame can be shorter than that of the frame before.
+TEST(HelixSimDrift, AStepBackOfThePathAddsNoNoise) {
+    DriftConfig config;
+    config.q_xy = 3e-4;
+    config.q_psi = 2.5e-5;
+    config.q_turn = 6.6e-5;
+    EXPECT_TRUE(config.step(-0.2, 0.3).isApprox(config.step(0.0, 0.3)));
+    EXPECT_GE(config.step(-0.2, 0.0).diagonal().minCoeff(), 0.0);
+}
+
+TEST(HelixSimDrift, ConstantErrorsGrowWithTheWayAndLeaveTheNoiseAlone) {
+    DriftConfig noise, constant, both;
+    noise.q_xy = both.q_xy = 3e-4;
+    noise.q_psi = both.q_psi = 2.5e-5;
+    constant.bias_scale = both.bias_scale = 0.01;
+    constant.bias_psi = both.bias_psi = 8.7e-4;
+    double scale = 0.0, turn = 0.0;
+    const int seeds = 4000;
+    for (int seed = 0; seed < seeds; ++seed) {
+        OdometryDrift a(noise, seed), b(constant, seed), c(both, seed);
+        RobotPose p;
+        for (OdometryDrift* d : {&a, &b, &c}) {
+            d->advance(p, 0.0);
+        }
+        for (int i = 1; i <= 20; ++i) {
+            p.x = 0.5 * i;
+            for (OdometryDrift* d : {&a, &b, &c}) {
+                d->advance(p, 0.5 * i);
+            }
+            // The heading has both errors, one on top of the other.
+            EXPECT_NEAR(c.drift().yaw, a.drift().yaw + b.drift().yaw, 1e-12);
+        }
+        scale += std::pow(b.estimate().x / 10.0 - 1.0, 2) / seeds;
+        turn += std::pow(b.yawError() / 10.0, 2) / seeds;
+        // On a straight line the constant errors bend the way into an arc, d and h after 10 m.
+        const double k = b.yawError() / 10.0, s = b.estimate().x;
+        EXPECT_NEAR(b.estimate().y, 0.5 * k * s * 10.0, 0.06 * std::fabs(k) * 100.0 + 1e-6);
+    }
+    EXPECT_NEAR(std::sqrt(scale), 0.01, 5e-4);
+    EXPECT_NEAR(std::sqrt(turn), 8.7e-4, 4e-5);
 }
 
 TEST(HelixSimDrift, LandmarkFrameConversionRoundTrip) {

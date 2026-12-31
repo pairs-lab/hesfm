@@ -53,11 +53,14 @@
 #include "helix_sim/layers.h"
 #include "helix_sim/policies.h"
 #include "helix_sim/sim_config.h"
+#include "helix_sim/localization.h"
 
 #include "hesfm/helix_planner.h"
+#include "hesfm/helix_usable_planner.h"
 
 #include <array>
 #include <map>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -131,6 +134,13 @@ std::string targetMemoryJson(const hesfm::HelixTargetMemory& memory);
 std::string targetMemoryResultJson(const hesfm::HelixTargetMemory& memory,
                                    long long blocked_clusters);
 
+/// Apply "key=value;key=value" to a goal rule: rule, tolerance, interval,
+/// max_delay, max_deviation, trace_factor, priority, max_views, revisit_spacing,
+/// path_margin, min_overlap, q_xy, q_psi, q_turn, usable_only, memory, nearest,
+/// cell, delay_weight.
+bool parseGoalRule(const std::string& text, hesfm::HelixUsablePlannerConfig& config,
+                   std::string& error);
+
 /// A copy of `map` in which the vacuity of every cell is its entropy.
 /// Cells are inserted in sorted key order.
 hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map);
@@ -138,6 +148,8 @@ hesfm::HelixMapView entropySignalView(const hesfm::HelixMapView& map);
 // =============================================================================
 // Policy
 // =============================================================================
+
+class EstimatedMap;
 
 class HelixPolicy : public Policy {
 public:
@@ -149,6 +161,24 @@ public:
     std::string describeJson() const override;
     std::string cycleJson() const override;
     std::string cycleVolatileJson() const override;
+    bool finished() const override { return host_ != nullptr && host_->finished(); }
+
+    /// Rank the goals by usable map per second, or by one of its baselines
+    /// (hesfm::HelixUsablePlanner), with the uncertainty of this localisation
+    /// layer, which must outlive the policy. Call it before the first plan().
+    void setGoalRule(const hesfm::HelixUsablePlannerConfig& rule,
+                     const LocalizationLayer& localization);
+
+    /// Another explorer of the simulator chooses the goals. The goal rule looks
+    /// back on the way to the first one of them, the others wait behind it in
+    /// their own order. Call it after setGoalRule().
+    void setHost(std::unique_ptr<Policy> host) { host_ = std::move(host); }
+
+    /// The policy plans on this map (estimated_map.h), not on the one with the
+    /// true poses: the goal rule then takes its poses.
+    void setEstimatedMap(const EstimatedMap& map) { estimated_ = &map; }
+    /// Write what stands behind every decision of the goal rule, for figures.
+    void setExplain(std::ostream& out) { explain_ = &out; }
 
     const HelixPolicyConfig& config() const { return config_; }
     const hesfm::HelixPlanner& planner() const { return planner_; }
@@ -157,8 +187,32 @@ public:
     const std::vector<hesfm::HelixCandidate>& lastCandidates() const { return candidates_; }
 
 private:
+    /// The goals of the host as candidates_.
+    void askHost(const PolicyInput& input);
+    /// The goal of the host that the executor would fly: its first one that is not where the robot is.
+    int nextOfHost(const PolicyInput& input) const;
+    /// Pass on what became of the goals of the host.
+    void tellHost(const CycleFeedback& feedback);
+    /// Replace candidates_ by the ranking of the goal rule.
+    void applyGoalRule(const PolicyInput& input, const hesfm::HelixMapView& map,
+                       const hesfm::HelixOccupancy& occupancy);
+
     HelixPolicyConfig config_;
     hesfm::HelixPlanner planner_;
+
+    // ---- goal rule ----
+    std::unique_ptr<hesfm::HelixUsablePlanner> rule_;
+    const LocalizationLayer* localization_ = nullptr;
+    const EstimatedMap* estimated_ = nullptr;
+    int builds_ = 0;               ///< of that map, as the rule knows it
+    std::ostream* explain_ = nullptr;
+    hesfm::HelixUsablePlannerStats rule_stats_;
+    std::vector<hesfm::HelixMotionGoal> ranked_;  ///< in the order of candidates_
+    int revisits_ = 0;                            ///< executed goals of the revisit search
+    double revisit_time_ = 0.0;                   ///< [s] predicted time of those
+    std::unique_ptr<Policy> host_;
+    std::vector<Goal> host_goals_;                ///< of the last planning step
+    std::vector<int> host_index_;                 ///< of candidates_ in host_goals_, -1 for a revisit
 
     // ---- last planning step ----
     hesfm::HelixPlanStats stats_;

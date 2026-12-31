@@ -476,34 +476,49 @@ void computeObservable(const Scene& scene, const Bvh& bvh, const NavGrid& grid,
     }
     const std::vector<Eigen::Vector2d> viewpoints = observableViewpoints(grid, config);
     report.num_viewpoints = static_cast<int>(viewpoints.size());
-    Renderer renderer(scene, bvh, config.camera);
     RenderOptions options;
     options.noise.enabled = false;
     options.max_trace_range = config.camera.range_max;
-    RenderedFrame frame;
-    for (const auto& vp : viewpoints) {
-        for (int k = 0; k < config.num_yaws; ++k) {
-            const double yaw = 2.0 * kPi * k / config.num_yaws;
-            renderer.render(makeBodyPose(vp.x(), vp.y(), config.z_flight, yaw), options, frame);
-            ++report.num_frames;
-            const int n = frame.numPixels();
-            for (int p = 0; p < n; ++p) {
-                if (frame.in_range[p] == 0) {
-                    continue;
+    // Flags are joined and counts are summed, so the threads do not matter.
+#pragma omp parallel
+    {
+        Renderer renderer(scene, bvh, config.camera);
+        RenderedFrame frame;
+        ObservableReport own;
+        std::vector<uint8_t> flags(set.voxels.size(), 0);
+#pragma omp for schedule(dynamic, 8)
+        for (int i = 0; i < static_cast<int>(viewpoints.size()); ++i) {
+            const Eigen::Vector2d& vp = viewpoints[static_cast<std::size_t>(i)];
+            for (int k = 0; k < config.num_yaws; ++k) {
+                const double yaw = 2.0 * kPi * k / config.num_yaws;
+                renderer.render(makeBodyPose(vp.x(), vp.y(), config.z_flight, yaw), options, frame);
+                ++own.num_frames;
+                const int n = frame.numPixels();
+                for (int p = 0; p < n; ++p) {
+                    if (frame.in_range[p] == 0) {
+                        continue;
+                    }
+                    ++own.num_in_range_hits;
+                    const bool back = frame.backface[p] != 0;
+                    own.num_backface_hits += back ? 1 : 0;
+                    const int idx = set.findPoint(frame.point_true[p]);
+                    if (idx < 0) {
+                        ++own.num_hits_outside_vgt;
+                        continue;
+                    }
+                    uint8_t& f = flags[static_cast<std::size_t>(idx)];
+                    f = static_cast<uint8_t>(f | kVoxelObservable | (back ? 0 : kVoxelObservableFront));
                 }
-                ++report.num_in_range_hits;
-                const bool back = frame.backface[p] != 0;
-                report.num_backface_hits += back ? 1 : 0;
-                const int idx = set.findPoint(frame.point_true[p]);
-                if (idx < 0) {
-                    ++report.num_hits_outside_vgt;
-                    continue;
-                }
-                uint8_t& flags = set.voxels[idx].flags;
-                flags = static_cast<uint8_t>(flags | kVoxelObservable);
-                if (!back) {
-                    flags = static_cast<uint8_t>(flags | kVoxelObservableFront);
-                }
+            }
+        }
+#pragma omp critical
+        {
+            report.num_frames += own.num_frames;
+            report.num_in_range_hits += own.num_in_range_hits;
+            report.num_backface_hits += own.num_backface_hits;
+            report.num_hits_outside_vgt += own.num_hits_outside_vgt;
+            for (std::size_t v = 0; v < flags.size(); ++v) {
+                set.voxels[v].flags = static_cast<uint8_t>(set.voxels[v].flags | flags[v]);
             }
         }
     }

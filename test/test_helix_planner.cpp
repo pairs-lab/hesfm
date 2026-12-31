@@ -3141,6 +3141,39 @@ TEST(HelixPlannerLatticeCache, AnyThreadCountGivesTheSameGoals) {
 #endif
 }
 
+TEST(HelixPlannerLattice, TheGainOfFramesIsTheOneOfTheGoals) {
+    Hall h;
+    const HelixPlannerConfig config = cacheTestConfig();
+    HelixPlanner planner(config);
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> ux(-7.5, 7.5), uy(-1.5, 1.5), uyaw(-M_PI, M_PI);
+    for (int step = 0; step < 3; ++step) {
+        HelixMapChanges changes;
+        for (int f = 0; f < 2; ++f) {
+            applyFrame(h, rng, Eigen::Vector3d(ux(rng), uy(rng), kRobotZ), uyaw(rng), changes);
+        }
+        planner.noteMapChanges(changes);
+        const std::vector<HelixCandidate> goals = planner.plan(h.view, &h.occ, h.robot, {}, step);
+        ASSERT_FALSE(goals.empty());
+        HelixFreeMask mask;
+        mask.build(h.view, h.occ);
+        for (const HelixCandidate& c : goals) {
+            const std::vector<Eigen::Isometry3d> frames = planner.utility().pathFrames(h.robot, c.pose);
+            const double expected = config.utility.weights.w_ig *
+                                    (c.terms.ig_unknown + config.lattice_hit_weight * (c.terms.ig - c.terms.ig_unknown));
+            EXPECT_DOUBLE_EQ(planner.framesGain(h.view, &h.occ, frames), expected);
+            EXPECT_DOUBLE_EQ(planner.framesGain(h.view, &h.occ, frames, &mask), expected);
+            // Frames that show the same again add nothing.
+            std::vector<Eigen::Isometry3d> twice = frames;
+            twice.insert(twice.end(), frames.begin(), frames.end());
+            EXPECT_NEAR(planner.framesGain(h.view, &h.occ, twice), expected, 1e-12);
+        }
+        planner.noteGoalAttempt(goals.front());
+        h.robot = goals.front().pose;
+    }
+    EXPECT_EQ(planner.framesGain(h.view, &h.occ, {}), 0.0);
+}
+
 TEST(HelixUtilitySplit, ThePartsGiveTheWholeBitForBit) {
     const Scene s = fullScene();
     HelixUtilityConfig config;

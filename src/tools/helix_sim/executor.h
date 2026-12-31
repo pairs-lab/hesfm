@@ -285,6 +285,7 @@ struct CycleRecord {
     // ---- volatile ----
     double ms_snapshot = 0.0;
     double ms_plan = 0.0;
+    double ms_plan_cpu = 0.0;  ///< processor time of all threads
     double ms_select = 0.0;
     double ms_frames = 0.0;
 };

@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "hesfm/helix_usable_planner.h"
 #include "helix_sim/baselines.h"
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
@@ -1678,6 +1679,26 @@ TEST(HelixTimeFrames, AMoveHasAFrameAtEveryTickOfTheClock) {
     EXPECT_NEAR(m.length, 4.0, 1e-12);
     EXPECT_NEAR(m.turn, pi / 2.0, 1e-12);
     EXPECT_EQ(m.cut, MotionCut::NONE);
+}
+
+TEST(HelixTimeFrames, ThePlannerCountsWithTheFramesOfTheExecutor) {
+    const ExecutorConfig c = timedConfig();
+    const RobotPose from;
+    const std::vector<Eigen::Vector2d> path = {Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(3.0, 0.0),
+                                               Eigen::Vector2d(3.0, 3.0)};
+    hesfm::HelixUsablePlannerConfig rule;
+    rule.overhead = 2.0;
+    rule.speed = 2.0;
+    rule.yaw_rate = 2.0;
+    const hesfm::HelixUsablePlanner planner(rule);
+    const MotionPlan flown = planMotion(from, path, -0.5, std::numeric_limits<double>::infinity(), c, kNoTimeLimit, 10.25);
+    const std::vector<hesfm::HelixPlanarPose> frames = planner.motionFrames(path, 0.0, -0.5, 0.25);
+    ASSERT_EQ(frames.size() + 1, flown.frames.size());
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        EXPECT_NEAR(frames[i].x, flown.frames[i].x, 1e-9);
+        EXPECT_NEAR(frames[i].y, flown.frames[i].y, 1e-9);
+        EXPECT_NEAR(wrapAngle(frames[i].yaw - flown.frames[i].yaw), 0.0, 1e-9);
+    }
 }
 
 TEST(HelixTimeFrames, ATurnOnTheSpotHasFramesAndTheBudgetCutsItsShare) {

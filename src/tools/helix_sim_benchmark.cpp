@@ -61,11 +61,13 @@
 #include "helix_sim/bvh.h"
 #include "helix_sim/camera.h"
 #include "helix_sim/episode.h"
+#include "helix_sim/estimated_map.h"
 #include "helix_sim/executor.h"
 #include "helix_sim/flight_link.h"
 #include "helix_sim/helix_policy.h"
 #include "helix_sim/json_min.h"
 #include "helix_sim/layers.h"
+#include "helix_sim/localization.h"
 #include "helix_sim/mapper_adapter.h"
 #include "helix_sim/metrics.h"
 #include "helix_sim/navgrid.h"
@@ -1637,6 +1639,17 @@ int usageRun() {
         "  --flight-link <folder> closed loop: a vehicle flies every motion and its frames,\n"
         "                         times and poses replace those of the clock; the folder is\n"
         "                         shared with scripts/flight/helix_flight_node.py\n"
+        "  --loc <k=v;..>         localise every frame with a pose graph and report the usable\n"
+        "                         coverage: q_xy, q_psi (odometry noise per metre), q_turn (per radian), draw,\n"
+        "                         sequential, loops, covariance_scale, time_step\n"
+        "  --goal-rule <k=v;..>   rank the goals by usable map per second (needs --loc):\n"
+        "                         rule=passive|usable|threshold|trace|pareto, tolerance, ...\n"
+        "  --host <policy>        with --goal-rule: this policy explores, the rule only looks back\n"
+        "                         on the way to its goals (fuel_style, nearest_frontier, ...)\n"
+        "  --host-set <k=v,..>    parameters of that policy, as in --policy-set\n"
+        "  --explain <jsonl>      write what stands behind every decision of the goal rule\n"
+        "  --estimated-map        the policy plans on a map built with the poses of the back\n"
+        "                         end instead of the true ones (needs --loc and the light map)\n"
         "  --no-noise             disable depth noise and dropout\n"
         "  --tag <text>           appended to the output file names\n"
         "  --label-source <s>     auto | ply | rebuilt (auto)\n"
@@ -1731,6 +1744,12 @@ int runRun(Args& args) {
     const bool first_hit = args.flag("first-hit");
     const std::string first_hit_close_arg = args.str("first-hit-close");
     std::vector<double> close_ranges;
+    const std::string loc_arg = args.str("loc");
+    const std::string rule_arg = args.str("goal-rule");
+    const bool estimated_map = args.flag("estimated-map");
+    const std::string explain_path = args.str("explain");
+    const std::string host_arg = args.str("host");
+    const std::string host_set = args.str("host-set");
 
     if (!args.error().empty() || !args.firstUnknown().empty()) {
         std::fprintf(stderr, "error: %s\n",
@@ -1795,7 +1814,43 @@ int runRun(Args& args) {
             return 2;
         }
     }
+    // ---- localisation layer and goal rule ----
+    LocalizationConfig loc_config;
+    hesfm::HelixUsablePlannerConfig rule_config;
+    if (!loc_arg.empty() && !parseLocalization(loc_arg, loc_config, error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
+    }
+    if (!rule_arg.empty()) {
+        rule_config.overhead = config.goal_overhead_s;
+        rule_config.speed = config.speed_m_s;
+        rule_config.yaw_rate = config.yaw_rate_rad_s;
+        rule_config.frame_period = config.frame_period_s > 0.0 ? config.frame_period_s : 1.0;
+        rule_config.q_xy = loc_config.believed * loc_config.drift.q_xy;
+        rule_config.q_psi = loc_config.believed * loc_config.drift.q_psi;
+        rule_config.q_turn = loc_config.believed * loc_config.drift.q_turn;
+        if (loc_arg.empty()) {
+            error = "--goal-rule needs --loc";
+        } else {
+            parseGoalRule(rule_arg, rule_config, error);
+            rule_config.explain = !explain_path.empty();
+        }
+        if (!error.empty()) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 2;
+        }
+    }
+    if (estimated_map && loc_arg.empty()) {
+        std::fprintf(stderr, "error: --estimated-map needs --loc\n");
+        return 2;
+    }
     // ---- shared layers and planner overrides ----
+    if (!loc_arg.empty()) {
+        // The object layer drifts like the odometry of the localisation layer.
+        config.drift_q_xy = loc_config.drift.q_xy;
+        config.drift_q_psi_per_q_xy =
+            loc_config.drift.q_xy > 0.0 ? loc_config.drift.q_psi / loc_config.drift.q_xy : 0.0;
+    }
     if (!drift_arg.empty()) {
         char* end = nullptr;
         const double q = std::strtod(drift_arg.c_str(), &end);
@@ -1900,25 +1955,27 @@ int runRun(Args& args) {
         config.semantic.pool_seed = seed;
     }
 
-    PolicyOptions policy_options;
-    policy_options.config = &config;
-    {
-        std::stringstream all(policy_set);
+    PolicyOptions policy_options, host_options;
+    policy_options.config = host_options.config = &config;
+    const auto readParams = [](const char* option, const std::string& text, PolicyOptions& options) {
+        std::stringstream all(text);
         std::string item;
         while (std::getline(all, item, ',')) {
             const std::size_t eq = item.find('=');
             if (eq == std::string::npos || eq == 0) {
-                std::fprintf(stderr, "error: --policy-set wants key=value, got \"%s\"\n",
-                             item.c_str());
-                return 2;
+                std::fprintf(stderr, "error: %s wants key=value, got \"%s\"\n", option, item.c_str());
+                return false;
             }
-            if (policy_options.params.count(item.substr(0, eq)) != 0) {
-                std::fprintf(stderr, "error: --policy-set sets %s twice\n",
-                             item.substr(0, eq).c_str());
-                return 2;
+            if (options.params.count(item.substr(0, eq)) != 0) {
+                std::fprintf(stderr, "error: %s sets %s twice\n", option, item.substr(0, eq).c_str());
+                return false;
             }
-            policy_options.params[item.substr(0, eq)] = item.substr(eq + 1);
+            options.params[item.substr(0, eq)] = item.substr(eq + 1);
         }
+        return true;
+    };
+    if (!readParams("--policy-set", policy_set, policy_options) || !readParams("--host-set", host_set, host_options)) {
+        return 2;
     }
     std::unique_ptr<Policy> policy = makePolicy(policy_name, policy_options, &error);
     if (!policy) {
@@ -2054,7 +2111,47 @@ int runRun(Args& args) {
     // The shared layers: every method gets the same ones.
     SimLayers layers(layers_config, drift_seed, &scene);
     episode.addObserver(&layers);
-    Executor executor(executor_config, grid, episode, renderer, *policy, SimRng(policy_seed));
+    std::unique_ptr<LocalizationLayer> localization;
+    if (!loc_arg.empty()) {
+        localization = std::make_unique<LocalizationLayer>(loc_config, voxels);
+        episode.addObserver(localization.get());
+    }
+    std::ofstream explain;
+    if (!rule_arg.empty()) {
+        HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get());
+        if (helix == nullptr) {
+            std::fprintf(stderr, "error: --goal-rule works with the HELIX policies only\n");
+            return 2;
+        }
+        helix->setGoalRule(rule_config, *localization);
+        if (!host_arg.empty()) {
+            std::unique_ptr<Policy> host = makePolicy(host_arg, host_options, &error);
+            if (host == nullptr) {
+                std::fprintf(stderr, "error: --host: %s\n", error.c_str());
+                return 2;
+            }
+            helix->setHost(std::move(host));
+        }
+        if (rule_config.explain) {
+            explain.open(explain_path);
+            helix->setExplain(explain);
+        }
+    }
+    std::unique_ptr<EstimatedMap> own_map;
+    if (estimated_map) {
+        if (!mapper.light_map) {
+            std::fprintf(stderr, "error: --estimated-map needs benchmark.light_map=true\n");
+            return 2;
+        }
+        own_map = std::make_unique<EstimatedMap>(EstimatedMapConfig(), mapper, bounds, layers_config,
+                                                 *localization, *policy);
+        episode.addObserver(own_map.get());
+        if (HelixPolicy* helix = dynamic_cast<HelixPolicy*>(policy.get())) {
+            helix->setEstimatedMap(*own_map);
+        }
+    }
+    Policy& flying = own_map ? static_cast<Policy&>(*own_map) : *policy;
+    Executor executor(executor_config, grid, episode, renderer, flying, SimRng(policy_seed));
     executor.setPoseEstimator(&layers);
     executor.setPlanningLayers(&layers);
     std::unique_ptr<FolderFlightLink> flight;
@@ -2088,6 +2185,9 @@ int runRun(Args& args) {
         std::fprintf(stderr, "flight ended: %s\n", executor.flightError().c_str());
     }
     const EpisodeResult result = episode.finish();
+    if (localization) {
+        localization->finish();
+    }
     if (!writeEpisodeMapDumps(episode, dump_map, map_dumps.get())) {
         return 1;
     }
@@ -2110,11 +2210,11 @@ int runRun(Args& args) {
         const hesfm::HelixOccupancy& occupancy = layers.occupancy();
         const bool have_footprint =
             grid.footprint.size() == static_cast<std::size_t>(grid.numCells());
-        for (const auto& voxel : occupancy.voxels()) {
-            if (occupancy.state(voxel.first) != hesfm::HelixOccState::FREE) {
-                continue;
+        occupancy.forEachVoxel([&](const hesfm::HelixVoxelKey& key, float) {
+            if (occupancy.state(key) != hesfm::HelixOccState::FREE) {
+                return;
             }
-            const Eigen::Vector3d centre = occupancy.centerOf(voxel.first);
+            const Eigen::Vector3d centre = occupancy.centerOf(key);
             int i = 0;
             int j = 0;
             const bool outside = have_footprint && (!grid.cellOf(centre.x(), centre.y(), i, j) ||
@@ -2125,7 +2225,7 @@ int runRun(Args& args) {
             free_all.outside += outside ? 1U : 0U;
             free_band.free += in_band ? 1U : 0U;
             free_band.outside += (in_band && outside) ? 1U : 0U;
-        }
+        });
     }
 
     Provenance provenance;
@@ -2206,6 +2306,12 @@ int runRun(Args& args) {
                       static_cast<unsigned long long>(drift_seed));
         js << buf;
         js << "  \"layers\": " << layers.resultJson() << ",\n";
+        if (localization) {
+            js << "  \"localization\": " << localization->resultJson(result.time_range) << ",\n";
+            if (own_map) {
+                js << "  \"estimated_map\": " << own_map->resultJson() << ",\n";
+            }
+        }
         js << "  \"free_space_footprint\": {\"free_voxels\": " << free_all.free
            << ", \"outside_footprint\": " << free_all.outside
            << ", \"band_free_voxels\": " << free_band.free
@@ -2304,6 +2410,14 @@ int runRun(Args& args) {
                 layers.stats().final_position_error, layers.stats().landmarks_confirmed,
                 layers.stats().max_published_variance, layers.stats().loop_closure_events,
                 layers.stats().robot_corrections);
+    if (localization) {
+        const std::vector<double> auc = localization->usableAuc(result.time_range);
+        std::printf("localization: usable coverage AUC");
+        for (std::size_t j = 0; j < auc.size(); ++j) {
+            std::printf(" %.4f (%.2f m)", auc[j], loc_config.eps[j]);
+        }
+        std::printf(", %.0f ms\n", localization->ms());
+    }
     std::printf("result: %s.json\n", stem.c_str());
     return result.snapshot_matches ? 0 : 1;
 }
@@ -2327,6 +2441,9 @@ int usage() {
 namespace helix_sim {
 
 int benchmarkMain(int argc, char** argv) {
+    // Eigen splits a matrix product by the caches of the core it runs on, and one processor may have two kinds of cores.
+    // With fixed sizes the sums, and so the flights, are the same on all of them.
+    Eigen::setCpuCacheSizes(48 << 10, 2 << 20, 30 << 20);
     if (argc < 2) {
         return usage();
     }

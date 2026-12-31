@@ -534,7 +534,7 @@ def inside_point(clr: np.ndarray, g: gl.Grid, centre, normal, lo: float = 0.6, h
 def build(name: str, args, cat: Dict[str, dict]) -> dict:
     cfg = LEVELS[name]
     rooms = {k: ModelRoom(k, *cfg["sizes"][k]) for k, _, _ in gl.level_rooms(cfg)}
-    theme = {k: k for k in rooms}                        # a room's key is its type
+    theme = {k: k.split(".")[0] for k in rooms}          # a room's key is its type (type.2: the second one)
     lay = gl.layout(name, cfg, rooms)
     placed: List[gl.Placed] = lay["placed"]
     g = gl.Grid([p.rect for p in placed] + lay["corridors"] + lay["extra"], pad=WALL + 4)

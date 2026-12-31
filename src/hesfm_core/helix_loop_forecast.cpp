@@ -1,0 +1,284 @@
+/**
+ * @file helix_loop_forecast.cpp
+ * @brief What do these loop closures bring back? Asked for hundreds of motions per decision.
+ * @author Anonymous Authors
+ * @date 2026
+ */
+
+#include "hesfm/helix_loop_forecast.h"
+
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <cmath>
+
+namespace hesfm {
+
+namespace {
+
+constexpr int kBlock = 64;  ///< keyframes at a time, so that their numbers stay in the cache
+
+/// Displacement of the pose `to` by an error of the pose `from`.
+Eigen::Matrix3d leverOf(const HelixPlanarPose& from, const HelixPlanarPose& to) {
+    Eigen::Matrix3d j = Eigen::Matrix3d::Identity();
+    j(0, 2) = -(to.y - from.y);
+    j(1, 2) = to.x - from.x;
+    return j;
+}
+
+/// G with G G^T = m, for a positive semidefinite m.
+Eigen::Matrix3d rootOf(const Eigen::Matrix3d& m) {
+    Eigen::Matrix3d g = Eigen::Matrix3d::Zero();
+    for (int c = 0; c < 3; ++c) {
+        const double left = m(c, c) - g.row(c).head(c).squaredNorm();
+        if (left <= 1e-12 * m(c, c)) {
+            continue;  // the axes before this one say it all
+        }
+        g(c, c) = std::sqrt(left);
+        for (int r = c + 1; r < 3; ++r) {
+            g(r, c) = (0.5 * (m(r, c) + m(c, r)) - g.row(r).head(c).dot(g.row(c).head(c))) / g(c, c);
+        }
+    }
+    return g;
+}
+
+}  // namespace
+
+void HelixLoopForecast::set(const HelixAccuracyModel& model, const std::vector<double>& weights,
+                            const std::vector<Eigen::Vector2d>& centres, const HelixToleranceTable& table,
+                            bool poses, double landmark_noise) {
+    model_ = &model;
+    table_ = &table;
+    poses_ = poses;
+    landmark_variance_ = landmark_noise * landmark_noise;
+    std::vector<int> with;
+    for (int k = 0; k < model.size(); ++k) {
+        if (weights[static_cast<std::size_t>(k)] > 1e-9) {
+            with.push_back(k);
+        }
+    }
+    const long rows = static_cast<long>(with.size());
+    const long columns = 3L * model.size();
+    Eigen::ArrayXd ax(rows), ay(rows);
+    weight_.resize(rows);
+    for (long r = 0; r < rows; ++r) {
+        const int k = with[static_cast<std::size_t>(r)];
+        const Eigen::Vector2d& c = centres[static_cast<std::size_t>(k)];
+        ax(r) = -(c.y() - model.pose(k).y);
+        ay(r) = c.x() - model.pose(k).x;
+        weight_(r) = weights[static_cast<std::size_t>(k)];
+    }
+    const Eigen::MatrixXd& s = model.covariance();
+    x_.resize(rows, columns);
+    y_.resize(rows, columns);
+#pragma omp parallel for schedule(static)
+    for (long c = 0; c < columns; ++c) {
+        const double* of = s.data() + c * s.rows();
+        for (long r = 0; r < rows; ++r) {
+            const double* e = of + 3L * with[static_cast<std::size_t>(r)];
+            x_(r, c) = e[0] + ax(r) * e[2];
+            y_(r, c) = e[1] + ay(r) * e[2];
+        }
+    }
+    xx_.resize(rows);
+    xy_.resize(rows);
+    yy_.resize(rows);
+    for (long r = 0; r < rows; ++r) {
+        const long c = 3L * with[static_cast<std::size_t>(r)];
+        xx_(r) = x_(r, c) + ax(r) * x_(r, c + 2);
+        xy_(r) = x_(r, c + 1) + ay(r) * x_(r, c + 2);
+        yy_(r) = y_(r, c + 1) + ay(r) * y_(r, c + 2);
+    }
+    Eigen::ArrayXd share(rows);
+    table.within(xx_.data(), xy_.data(), yy_.data(), share.data(), static_cast<int>(rows));
+    usable_ = (weight_ * share).sum();
+    landmarks_ = landmarksOf(weight_.data(), xx_.data(), xy_.data(), yy_.data(), static_cast<int>(rows));
+}
+
+double HelixLoopForecast::landmarksOf(const double* weight, const double* xx, const double* xy, const double* yy,
+                                      int count) const {
+    double sum = 0.0;
+    for (int i = 0; i < count && landmark_variance_ > 0.0; ++i) {
+        sum += weight[i] * std::log((xx[i] + landmark_variance_) * (yy[i] + landmark_variance_) - xy[i] * xy[i]);
+    }
+    return sum;
+}
+
+HelixLoopForecast::Errors HelixLoopForecast::errorsOf(const std::vector<HelixPlanarPose>& frames,
+                                                      const std::vector<Eigen::Matrix3d>& odometry,
+                                                      const std::vector<HelixPredictedLoop>& loops) const {
+    Errors out;
+    const Eigen::MatrixXd& s = model_->covariance();
+    const int newest = model_->size() - 1;
+    const HelixPlanarPose& start = model_->pose(newest);
+    // ---- what the motion adds to the error until every frame ----
+    std::vector<Eigen::Matrix3d> noise;
+    Eigen::Matrix3d sum = Eigen::Matrix3d::Zero();
+    for (std::size_t f = 0; f < frames.size(); ++f) {
+        const HelixPlanarPose& at = f > 0 ? frames[f - 1] : start;
+        const Eigen::Matrix3d step = leverOf(at, frames[f]);
+        Eigen::Matrix3d turn = Eigen::Matrix3d::Identity();
+        turn.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(at.yaw).toRotationMatrix();
+        sum = step * sum * step.transpose() + turn * odometry[f] * turn.transpose();
+        noise.push_back(sum);
+    }
+    // ---- the keyframes that the loops are about ----
+    out.about.assign(1, newest);
+    std::vector<long> place;
+    for (const HelixPredictedLoop& l : loops) {
+        const auto known = std::find(out.about.begin() + 1, out.about.end(), l.keyframe);
+        place.push_back(known - out.about.begin());
+        if (known == out.about.end()) {
+            out.about.push_back(l.keyframe);
+        }
+    }
+    const long q = 3L * static_cast<long>(out.about.size());
+    Eigen::MatrixXd known(q, q);
+    for (long a = 0; a < q; a += 3) {
+        for (long b = 0; b < q; b += 3) {
+            known.block<3, 3>(a, b) = s.block<3, 3>(3 * out.about[static_cast<std::size_t>(a / 3)],
+                                                    3 * out.about[static_cast<std::size_t>(b / 3)]);
+        }
+    }
+    // ---- the error of every loop ----
+    const long count = static_cast<long>(loops.size());
+    out.coefficients.setZero(q, 3 * count);
+    std::vector<Eigen::Matrix3d> jt;
+    for (long l = 0; l < count; ++l) {
+        const HelixPredictedLoop& loop = loops[static_cast<std::size_t>(l)];
+        const HelixPlanarPose& from = model_->pose(loop.keyframe);
+        const HelixPlanarPose& to = frames[static_cast<std::size_t>(loop.frame)];
+        Eigen::Matrix3d ji, jf;
+        helixFactorError(from, to, from.between(to), &ji, &jf);
+        out.coefficients.block<3, 3>(0, 3 * l) = leverOf(start, to).transpose() * jf.transpose();
+        out.coefficients.block<3, 3>(3 * place[static_cast<std::size_t>(l)], 3 * l) = ji.transpose();
+        jt.push_back(jf);
+    }
+    const Eigen::MatrixXd of = known * out.coefficients;
+    out.covariance = out.coefficients.transpose() * of;
+    for (long l = 0; l < count; ++l) {
+        const std::size_t later = static_cast<std::size_t>(loops[static_cast<std::size_t>(l)].frame);
+        for (long k = 0; k <= l; ++k) {
+            const std::size_t first = static_cast<std::size_t>(loops[static_cast<std::size_t>(k)].frame);
+            const Eigen::Matrix3d both = jt[static_cast<std::size_t>(l)] * leverOf(frames[first], frames[later]) *
+                                         noise[first] * jt[static_cast<std::size_t>(k)].transpose();
+            out.covariance.block<3, 3>(3 * l, 3 * k) += both;
+        }
+    }
+    return out;
+}
+
+HelixLoopForecast::Outcome HelixLoopForecast::close(const std::vector<HelixPlanarPose>& frames,
+                                                    const std::vector<Eigen::Matrix3d>& odometry,
+                                                    const std::vector<HelixPredictedLoop>& loops) const {
+    const Errors errors = errorsOf(frames, odometry, loops);
+    Outcome out;
+    // ---- the loops, one after another ----
+    // What loop a tells beyond the ones before it, scaled to unit variance, is
+    // w_a. cross(a, b) = cov(z_a, w_b), and w_a changes a keyframe k by
+    // S(k, Q) v_a.
+    const long q = errors.coefficients.rows();
+    std::vector<Eigen::Matrix3d> cross;  // row after row, a (a - 1) / 2 before row a
+    std::vector<Eigen::Matrix3d> scale;
+    Eigen::MatrixXd v(q, 3 * static_cast<long>(loops.size()));
+    for (int l = 0; l < static_cast<int>(loops.size()); ++l) {
+        const std::size_t a = out.closed.size();
+        const std::size_t row = a * (a - (a > 0 ? 1 : 0)) / 2;
+        cross.resize(row + a);
+        Eigen::Matrix3d p = errors.covariance.block<3, 3>(3 * l, 3 * l);
+        for (std::size_t b = 0; b < a; ++b) {
+            Eigen::Matrix3d c = errors.covariance.block<3, 3>(3 * l, 3 * out.closed[b]);
+            const std::size_t row_b = b * (b - (b > 0 ? 1 : 0)) / 2;
+            for (std::size_t e = 0; e < b; ++e) {
+                c.noalias() -= cross[row + e] * cross[row_b + e].transpose();
+            }
+            cross[row + b].noalias() = c * scale[b];
+            p.noalias() -= cross[row + b] * cross[row + b].transpose();
+        }
+        if (!model_->passes(p)) {
+            continue;
+        }
+        const Eigen::Matrix3d g = rootOf(loops[static_cast<std::size_t>(l)].information);
+        const Eigen::LLT<Eigen::Matrix3d> inside(Eigen::Matrix3d::Identity() + g.transpose() * p * g);
+        const Eigen::Matrix3d u = inside.matrixL().solve(g.transpose()).transpose();
+        Eigen::Matrix<double, Eigen::Dynamic, 3> of = errors.coefficients.middleCols<3>(3 * l);
+        for (std::size_t b = 0; b < a; ++b) {
+            of.noalias() -= v.middleCols<3>(3 * static_cast<long>(b)) * cross[row + b].transpose();
+        }
+        v.middleCols<3>(3 * static_cast<long>(a)).noalias() = of * u;
+        scale.push_back(u);
+        out.closed.push_back(l);
+    }
+    const long count = static_cast<long>(out.closed.size());
+    out.usable = count > 0 ? 0.0 : usable_;
+    out.landmarks = count > 0 ? 0.0 : landmarks_;
+
+    // ---- the surface of every keyframe ----
+    // All loops at once: x^T M x with the symmetric M = V V^T.
+    const Eigen::MatrixXd all = v.leftCols(3 * count) * v.leftCols(3 * count).transpose();
+    const long rows = weight_.size();
+    for (long first = 0; first < rows && count > 0; first += kBlock) {
+        const int n = static_cast<int>(std::min<long>(kBlock, rows - first));
+        double xx[kBlock], xy[kBlock], yy[kBlock], share[kBlock];
+        std::copy_n(xx_.data() + first, n, xx);
+        std::copy_n(xy_.data() + first, n, xy);
+        std::copy_n(yy_.data() + first, n, yy);
+        const auto column = [&](const Eigen::MatrixXd& m, long c) {
+            return m.data() + (3L * errors.about[static_cast<std::size_t>(c / 3)] + c % 3) * m.rows() + first;
+        };
+        for (long p = 0; p < q; ++p) {
+            const double* xp = column(x_, p);
+            const double* yp = column(y_, p);
+            double tx[kBlock], ty[kBlock];
+            const double half = 0.5 * all(p, p);
+#pragma omp simd
+            for (int i = 0; i < n; ++i) {
+                tx[i] = half * xp[i];
+                ty[i] = half * yp[i];
+            }
+            for (long r = 0; r < p; ++r) {
+                const double* xr = column(x_, r);
+                const double* yr = column(y_, r);
+                const double m = all(r, p);
+#pragma omp simd
+                for (int i = 0; i < n; ++i) {
+                    tx[i] += m * xr[i];
+                    ty[i] += m * yr[i];
+                }
+            }
+#pragma omp simd
+            for (int i = 0; i < n; ++i) {
+                xx[i] -= 2.0 * xp[i] * tx[i];
+                xy[i] -= xp[i] * ty[i] + yp[i] * tx[i];
+                yy[i] -= 2.0 * yp[i] * ty[i];
+            }
+        }
+        table_->within(xx, xy, yy, share, n);
+        const double* w = weight_.data() + first;
+        double usable = 0.0;
+#pragma omp simd reduction(+ : usable)
+        for (int i = 0; i < n; ++i) {
+            usable += w[i] * share[i];
+        }
+        out.usable += usable;
+        out.landmarks += landmarksOf(w, xx, xy, yy, n);
+    }
+
+    // ---- the poses of all keyframes ----
+    if (poses_) {
+        const Eigen::MatrixXd& s = model_->covariance();
+        Eigen::MatrixXd columns(s.rows(), q);  // S(:, Q)
+        for (long a = 0; a < q; a += 3) {
+            columns.middleCols<3>(a) = s.middleCols<3>(3 * errors.about[static_cast<std::size_t>(a / 3)]);
+        }
+        const Eigen::MatrixXd change = columns * v.leftCols(3 * count);
+        out.trace = s.trace() - change.squaredNorm();
+        for (int k = 0; k < model_->size(); ++k) {
+            const auto of = change.middleRows<3>(3L * k);
+            out.log_det += helixLogDeterminant(model_->marginal(k) - of * of.transpose()) / model_->size();
+        }
+    }
+    return out;
+}
+
+}  // namespace hesfm

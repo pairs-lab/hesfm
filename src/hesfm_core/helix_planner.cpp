@@ -207,29 +207,6 @@ CacheSector makeSector(const Eigen::Vector2d& apex, bool pointed, double lo, dou
     return s;
 }
 
-/// Euclidean distance from @p p to the sector (0 inside).
-double distanceToSector(const CacheSector& s, const Eigen::Vector2d& p) {
-    const Eigen::Vector2d v = p - s.apex;
-    const double r = v.norm();
-    if (s.full || !(r > 0.0)) {
-        return std::max(0.0, r - s.range);
-    }
-    const double mid = 0.5 * (s.lo + s.hi);
-    const double half = 0.5 * (s.hi - s.lo);
-    if (std::fabs(wrapAngle(std::atan2(v.y(), v.x()) - mid)) <= half) {
-        return std::max(0.0, r - s.range);
-    }
-    // Angularly outside: the nearest point lies on one of the two edges (the
-    // nearest point of the arc is an edge's end).
-    double best = std::numeric_limits<double>::infinity();
-    for (const double a : {s.lo, s.hi}) {
-        const Eigen::Vector2d e(std::cos(a), std::sin(a));
-        const double t = std::min(std::max(v.dot(e), 0.0), s.range);
-        best = std::min(best, (v - t * e).norm());
-    }
-    return best;
-}
-
 /// Calls fn(ix, iy) for every coarse cell whose centre is within
 /// @p dilation + half a cell diagonal of the sector: a superset of the cells
 /// that meet the sector dilated by @p dilation. Row by row, ix ascending.
@@ -257,9 +234,21 @@ void forEachCellNearSector(const CacheSector& s, double dilation, Fn&& fn) {
     }
     const int ix0 = cacheIndex(x_lo - reach), ix1 = cacheIndex(x_hi + reach);
     const int iy0 = cacheIndex(y_lo - reach), iy1 = cacheIndex(y_hi + reach);
+    // The sector is narrower than a half turn. A point between its two edges
+    // is near when it is near the arc, any other point when it is near an edge.
+    const Eigen::Vector2d first(std::cos(s.lo), std::sin(s.lo));
+    const Eigen::Vector2d last(std::cos(s.hi), std::sin(s.hi));
+    const double far = (s.range + reach) * (s.range + reach);
+    const double near = reach * reach;
+    const auto toEdge = [&](const Eigen::Vector2d& v, const Eigen::Vector2d& edge) {
+        return (v - std::min(std::max(v.dot(edge), 0.0), s.range) * edge).squaredNorm();
+    };
     for (int iy = iy0; iy <= iy1; ++iy) {
         for (int ix = ix0; ix <= ix1; ++ix) {
-            if (distanceToSector(s, Eigen::Vector2d(cacheCentre(ix), cacheCentre(iy))) <= reach) {
+            const Eigen::Vector2d v = Eigen::Vector2d(cacheCentre(ix), cacheCentre(iy)) - s.apex;
+            const bool between = s.full || (first.x() * v.y() - first.y() * v.x() >= 0.0 &&
+                                            v.x() * last.y() - v.y() * last.x() >= 0.0);
+            if (between ? v.squaredNorm() <= far : std::min(toEdge(v, first), toEdge(v, last)) <= near) {
                 fn(ix, iy);
             }
         }
@@ -1179,6 +1168,23 @@ std::vector<HelixCandidate> HelixPlanner::frontierCandidates(
 // Viewpoint lattice
 // =============================================================================
 
+double HelixPlanner::framesGain(const HelixMapView& map, const HelixOccupancy* occ,
+                                const std::vector<Eigen::Isometry3d>& poses,
+                                const HelixFreeMask* free_mask) const {
+    std::vector<HelixUtility::RayStats> frames;
+    frames.reserve(poses.size());
+    for (const Eigen::Isometry3d& pose : poses) {
+        frames.push_back(utility_.castRays(map, pose, occ, free_mask));
+    }
+    double unknown = 0.0;
+    const double ig =
+        frames.empty() ? 0.0
+                       : utility_.informationGain(frames, map, unknown_.enabled() ? &unknown_ : nullptr, &unknown, nullptr,
+                                                  search_prior_.enabled() ? &search_prior_ : nullptr);
+    return utility_.config().weights.w_ig * ((config_.enable_p4 ? unknown : 0.0) +
+                                             (config_.enable_p3 ? config_.lattice_hit_weight * (ig - unknown) : 0.0));
+}
+
 std::vector<Eigen::Vector3d> HelixPlanner::unknownPointsOf(const HelixMapView& map,
                                                            const HelixOccupancy* occ,
                                                            const Eigen::Isometry3d& robot_pose,
@@ -1684,6 +1690,9 @@ std::vector<HelixCandidate> HelixPlanner::latticeGoals(const HelixMapView& map,
                    std::make_move_iterator(r.candidates.end()));
     }
     std::sort(out.begin(), out.end(), rankedBefore);
+    if (config_.lattice_keep_first_pass) {
+        first_pass_ = out;
+    }
     st.ms_lattice_first = elapsedMs(t_first);
 
     // Second pass on the best ones: the frames along the move.

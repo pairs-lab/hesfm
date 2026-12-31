@@ -30,7 +30,8 @@
  *
  * Drift model. Between two frames the robot travels ds metres. The odometry
  * integrates the true relative motion and adds a zero-mean Gaussian error:
- * variance q_xy ds on x and on y, q_psi ds on the yaw. So E = (G o T) + noise
+ * variance q_xy ds on x and on y, q_psi ds on the yaw, and q_turn |dyaw| more on
+ * the yaw when the robot turns by dyaw. So E = (G o T) + noise
  * and G is updated to match. This is the dead-reckoning model behind the
  * covariance growth of hesfm::HelixObjectMap (Q_k + s2psi_k J_k J_k^T). With
  * q = 0, G is the identity and E equals T exactly.
@@ -66,6 +67,7 @@
 
 #include <Eigen/Geometry>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -81,6 +83,20 @@ namespace helix_sim {
 struct DriftConfig {
     double q_xy = 0.0;   ///< [m^2/m] variance per axis per metre travelled
     double q_psi = 0.0;  ///< [rad^2/m] yaw variance per metre travelled
+    double q_turn = 0.0; ///< [rad^2/rad] yaw variance per radian turned
+    /// Errors that stay the same during a mission and that no planner models,
+    /// drawn once per seed: standard deviations of the scale of the way and of
+    /// the turn per metre [rad/m].
+    double bias_scale = 0.0;
+    double bias_psi = 0.0;
+
+    /// Covariance of the noise of a step of `ds` metres with a turn of `dyaw`.
+    /// The turns of a real vehicle count as no way although it drifts a little
+    /// in them, so its way can step back, which adds no noise.
+    Eigen::Matrix3d step(double ds, double dyaw) const {
+        ds = std::max(ds, 0.0);
+        return Eigen::Vector3d(q_xy * ds, q_xy * ds, q_psi * ds + q_turn * std::fabs(dyaw)).asDiagonal();
+    }
 };
 
 /// The protocol drift of a simulator configuration.
@@ -109,7 +125,7 @@ public:
     /// The robot is now at `true_pose`, `path_length` metres into the
     /// episode. Returns the pose estimate. The first call sets the start:
     /// the estimate equals the truth there. Three normals are drawn per call
-    /// with a positive distance and a positive q; none otherwise.
+    /// with noise (a positive distance or turn and a positive q); none otherwise.
     RobotPose advance(const RobotPose& true_pose, double path_length);
 
     /// Loop closure: move the position estimate by (-cx, -cy).
@@ -127,8 +143,13 @@ public:
     int corrections() const { return corrections_; }
 
 private:
+    /// The estimate of the present position becomes `e`, and the heading gains `dyaw`.
+    void moveTo(const Eigen::Vector3d& e, double dyaw);
+
     DriftConfig config_;
     SimRng rng_;
+    double scale_ = 0.0;   ///< constant errors of this seed
+    double turn_ = 0.0;    ///< [rad/m]
     PlanarTransform drift_;
     RobotPose truth_;
     bool started_ = false;

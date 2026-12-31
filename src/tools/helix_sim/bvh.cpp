@@ -1,6 +1,6 @@
 /**
  * @file bvh.cpp
- * @brief Median-split BVH and ray-triangle intersection (see bvh.h).
+ * @brief BVH split by surface area and ray-triangle intersection (see bvh.h).
  * @author Anonymous Authors
  * @date 2026
  */
@@ -19,6 +19,17 @@ namespace helix_sim {
 namespace {
 
 constexpr int kStackSize = 128;
+constexpr int kNumBins = 16;        ///< bins of the centroids per axis when a node is split
+constexpr int kMaxSplitDepth = 64;  ///< below it the median is taken, so the tree stays shallow
+
+inline int binOf(float centroid, float low, float width) {
+    return std::min(kNumBins - 1, std::max(0, static_cast<int>(kNumBins * ((centroid - low) / width))));
+}
+
+inline double halfArea(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi) {
+    const Eigen::Vector3d d = (hi - lo).cast<double>();
+    return d.x() * d.y() + d.y() * d.z() + d.z() * d.x();
+}
 
 inline Eigen::Vector3d toDouble(const float* p) {
     return Eigen::Vector3d(static_cast<double>(p[0]), static_cast<double>(p[1]),
@@ -109,15 +120,76 @@ int Bvh::buildNode(int begin, int end, int depth, int max_leaf_size,
         return index;
     }
 
+    // Split where the expected number of triangle tests is smallest (surface area heuristic over
+    // bins of the centroids). A median split keeps large walls and small furniture in one box.
     int axis = 0;
     (chi - clo).maxCoeff(&axis);
-    const int mid = begin + count / 2;
-    std::nth_element(tri_id_.begin() + begin, tri_id_.begin() + mid, tri_id_.begin() + end,
-                     [&centroids, axis](int32_t a, int32_t b) {
-                         const float ca = centroids[a][axis];
-                         const float cb = centroids[b][axis];
-                         return ca < cb || (ca == cb && a < b);
-                     });
+    int mid = begin + count / 2;
+    int split_axis = -1, split_bin = 0;
+    if (depth < kMaxSplitDepth) {
+        double best = std::numeric_limits<double>::infinity();
+        for (int a = 0; a < 3; ++a) {
+            const float width = chi[a] - clo[a];
+            if (!(width > 0.0f)) {
+                continue;
+            }
+            std::array<Eigen::Vector3f, kNumBins> bin_lo, bin_hi;
+            std::array<int, kNumBins> bin_count{};
+            bin_lo.fill(Eigen::Vector3f::Constant(big));
+            bin_hi.fill(Eigen::Vector3f::Constant(-big));
+            for (int i = begin; i < end; ++i) {
+                const int id = tri_id_[i];
+                const std::size_t b = static_cast<std::size_t>(binOf(centroids[id][a], clo[a], width));
+                ++bin_count[b];
+                for (int k = 0; k < 3; ++k) {
+                    bin_lo[b] = bin_lo[b].cwiseMin(vertices[faces[id][k]]);
+                    bin_hi[b] = bin_hi[b].cwiseMax(vertices[faces[id][k]]);
+                }
+            }
+            std::array<double, kNumBins> right_cost{};
+            Eigen::Vector3f box_lo = Eigen::Vector3f::Constant(big), box_hi = -box_lo;
+            int num = 0;
+            for (int b = kNumBins - 1; b > 0; --b) {
+                box_lo = box_lo.cwiseMin(bin_lo[b]);
+                box_hi = box_hi.cwiseMax(bin_hi[b]);
+                num += bin_count[b];
+                right_cost[b] = num > 0 ? num * halfArea(box_lo, box_hi) : -1.0;
+            }
+            box_lo = Eigen::Vector3f::Constant(big);
+            box_hi = -box_lo;
+            num = 0;
+            for (int b = 1; b < kNumBins; ++b) {  // bins below b go to the left
+                box_lo = box_lo.cwiseMin(bin_lo[b - 1]);
+                box_hi = box_hi.cwiseMax(bin_hi[b - 1]);
+                num += bin_count[b - 1];
+                if (num == 0 || right_cost[b] < 0.0) {
+                    continue;
+                }
+                const double cost = num * halfArea(box_lo, box_hi) + right_cost[b];
+                if (cost < best) {
+                    best = cost;
+                    split_axis = a;
+                    split_bin = b;
+                }
+            }
+        }
+    }
+    if (split_axis >= 0) {
+        axis = split_axis;
+        const float low = clo[axis], width = chi[axis] - clo[axis];
+        const auto it = std::stable_partition(
+            tri_id_.begin() + begin, tri_id_.begin() + end, [&](int32_t id) {
+                return binOf(centroids[id][axis], low, width) < split_bin;
+            });
+        mid = static_cast<int>(it - tri_id_.begin());
+    } else {
+        std::nth_element(tri_id_.begin() + begin, tri_id_.begin() + mid, tri_id_.begin() + end,
+                         [&centroids, axis](int32_t a, int32_t b) {
+                             const float ca = centroids[a][axis];
+                             const float cb = centroids[b][axis];
+                             return ca < cb || (ca == cb && a < b);
+                         });
+    }
 
     buildNode(begin, mid, depth + 1, max_leaf_size, centroids, vertices, faces);
     const int right = buildNode(mid, end, depth + 1, max_leaf_size, centroids, vertices, faces);

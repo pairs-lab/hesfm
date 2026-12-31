@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -675,6 +676,88 @@ TEST(HelixOccupancy, CastRay) {
 // ===========================================================================
 // Determinism
 // ===========================================================================
+
+TEST(HelixVoxelBlocks, HoldsTheValuesOfAMap) {
+    // Near voxels, negative ones, and some that are too far away for the table.
+    std::mt19937 rng(5);
+    std::uniform_int_distribution<int> near(-70, 90);
+    std::uniform_int_distribution<int> far(-2000000, 2000000);
+    HelixVoxelBlocks<int, 3> blocks(-1);
+    std::unordered_map<Key, int, HelixVoxelKeyHash> map;
+    std::vector<Key> keys;
+    for (int i = 0; i < 20000; ++i) {
+        Key key;
+        const bool away = i % 50 == 0;
+        key.x = away ? far(rng) : near(rng);
+        key.y = away ? far(rng) : near(rng);
+        key.z = away ? far(rng) : near(rng) / 4;
+        keys.push_back(key);
+        if (i % 3 == 0) {
+            blocks.at(key) = i;
+            map[key] = i;
+        }
+        const Key& other = keys[rng() % keys.size()];
+        const int* value = blocks.find(other);
+        const auto it = map.find(other);
+        ASSERT_EQ(value == nullptr ? -1 : *value, it == map.end() ? -1 : it->second);
+    }
+    std::size_t held = 0;
+    for (std::size_t b = 0; b < blocks.corners().size(); ++b) {
+        for (std::size_t k = 0; k < HelixVoxelBlocks<int, 3>::kVolume; ++k) {
+            held += blocks.cube(b)[k] >= 0 ? 1 : 0;
+        }
+    }
+    EXPECT_EQ(held, map.size());
+    HelixVoxelBlocks<int, 3> moved(std::move(blocks));
+    EXPECT_EQ(*moved.find(keys[0]), 0);
+    EXPECT_EQ(blocks.find(keys[0]), nullptr);
+    blocks.at(keys[0]) = 7;
+    blocks = std::move(moved);
+    EXPECT_EQ(*blocks.find(keys[0]), 0);
+    EXPECT_EQ(moved.find(keys[0]), nullptr);
+    blocks.clear();
+    EXPECT_EQ(blocks.find(keys[0]), nullptr);
+}
+
+TEST(HelixOccupancy, RaysSideBySideMarkWhatSingleRaysVisit) {
+    // The dense path walks along many rays at once, the sparse one follows
+    // helixTraverseVoxels() ray by ray. Rays of all lengths, some of them along
+    // an axis, nearly so, or through the edges of the voxels.
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+    HelixOccupancyConfig config;
+    HelixOccupancyConfig sparse = config;
+    sparse.max_dense_scan_voxels = 0;
+    HelixOccupancy a(config);
+    HelixOccupancy b(sparse);
+    for (int scan = 0; scan < 40; ++scan) {
+        Eigen::Vector3d origin(3.0 * uniform(rng), 3.0 * uniform(rng), uniform(rng));
+        if (scan % 4 == 0) {
+            origin = (origin * 10.0).array().round() / 10.0;
+        }
+        std::vector<Eigen::Vector3d> hits, directions;
+        const int rays = 1 + scan * 13;
+        for (int r = 0; r < rays; ++r) {
+            Eigen::Vector3d d(uniform(rng), uniform(rng), 0.5 * uniform(rng));
+            if (r % 11 == 0) {
+                d = Eigen::Vector3d(d.x() > 0.0 ? 1.0 : -1.0, r % 2 == 0 ? 0.0 : 1.0, 0.0);
+            }
+            if (r % 11 == 1) {
+                d[r % 3] = std::pow(10.0, -4.0 - 10.0 * std::fabs(uniform(rng))) * uniform(rng);
+            }
+            if (r % 3 == 0) {
+                directions.push_back(d);
+            } else {
+                hits.push_back(origin + 6.0 * std::fabs(uniform(rng)) * d);
+            }
+        }
+        a.integrateScan(origin, hits, directions, 4.5);
+        b.integrateScan(origin, hits, directions, 4.5);
+    }
+    EXPECT_GT(a.size(), 10000u);
+    EXPECT_EQ(a.size(), b.size());
+    EXPECT_TRUE(sameDump(dump(a), dump(b)));
+}
 
 TEST(HelixOccupancy, Determinism) {
     // Two identical builds give the same grid and the same frontier list.

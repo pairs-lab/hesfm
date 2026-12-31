@@ -205,6 +205,17 @@ target_sources(hesfm_core PRIVATE
   src/hesfm_core/helix_objects.cpp
 )
 
+## HELIX localisation back end (pose graph, surfel registration) and the
+## planner for usable map (ROS-free, Eigen only)
+target_sources(hesfm_core PRIVATE
+  src/hesfm_core/helix_pose_graph.cpp
+  src/hesfm_core/helix_registration.cpp
+  src/hesfm_core/helix_localizer.cpp
+  src/hesfm_core/helix_usable_map.cpp
+  src/hesfm_core/helix_loop_forecast.cpp
+  src/hesfm_core/helix_usable_planner.cpp
+)
+
 ## HELIX object layer node (labelled cloud -> hesfm/ObjectLandmarkArray)
 add_executable(helix_object_layer_node
   src/nodes/helix_object_layer_node.cpp
@@ -420,6 +431,8 @@ add_library(hesfm_helix_sim STATIC
   src/tools/helix_sim/executor.cpp
   src/tools/helix_sim/policies.cpp
   src/tools/helix_sim/layers.cpp
+  src/tools/helix_sim/localization.cpp
+  src/tools/helix_sim/estimated_map.cpp
   src/tools/helix_sim/helix_policy.cpp
   src/tools/helix_sim/baselines.cpp
   src/tools/helix_sim/ssmi_policy.cpp
@@ -475,6 +488,17 @@ target_link_libraries(helix_sim_benchmark
 
 install(TARGETS helix_sim_benchmark
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+## Localisation of recorded episodes (drift draws, back end, usable coverage)
+add_executable(helix_loc_replay
+  src/tools/helix_loc_replay.cpp
+)
+
+target_link_libraries(helix_loc_replay
+  hesfm_helix_sim
+  hesfm_core
+  ${catkin_LIBRARIES}
 )
 
 ## ==========================================================================
@@ -658,6 +682,20 @@ if(CATKIN_ENABLE_TESTING)
   ## HELIX sparse object landmark layer (detector, tracker, drift growth)
   catkin_add_gtest(test_helix_objects test/test_helix_objects.cpp)
   target_link_libraries(test_helix_objects
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  catkin_add_gtest(test_helix_localizer test/test_helix_localizer.cpp)
+  target_link_libraries(test_helix_localizer
+    hesfm_core
+    ${catkin_LIBRARIES}
+    ${GTEST_LIBRARIES}
+  )
+
+  catkin_add_gtest(test_helix_usable test/test_helix_usable.cpp)
+  target_link_libraries(test_helix_usable
     hesfm_core
     ${catkin_LIBRARIES}
     ${GTEST_LIBRARIES}

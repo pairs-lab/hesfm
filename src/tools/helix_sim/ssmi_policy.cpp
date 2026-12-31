@@ -407,16 +407,16 @@ BandGrids projectBand(const hesfm::HelixOccupancy& occupancy, double z_lo, doubl
         const double z = (k.z + 0.5) * g.res;
         return z >= z_lo - 1e-9 && z <= z_hi + 1e-9;
     };
-    for (const auto& kv : occupancy.voxels()) {
-        if (!inBand(kv.first)) {
-            continue;
+    occupancy.forEachVoxel([&](const hesfm::HelixVoxelKey& key, float) {
+        if (!inBand(key)) {
+            return;
         }
         ++g.band_voxels;
-        min_x = std::min(min_x, kv.first.x);
-        max_x = std::max(max_x, kv.first.x);
-        min_y = std::min(min_y, kv.first.y);
-        max_y = std::max(max_y, kv.first.y);
-    }
+        min_x = std::min(min_x, key.x);
+        max_x = std::max(max_x, key.x);
+        min_y = std::min(min_y, key.y);
+        max_y = std::max(max_y, key.y);
+    });
     // Two frontier cells of unknown around the known band.
     const int margin = 2 * g.ratio;
     g.x0 = floorDiv(min_x - margin, g.ratio) * g.ratio;
@@ -424,13 +424,13 @@ BandGrids projectBand(const hesfm::HelixOccupancy& occupancy, double z_lo, doubl
     const int x1 = (floorDiv(max_x + margin, g.ratio) + 1) * g.ratio;
     const int y1 = (floorDiv(max_y + margin, g.ratio) + 1) * g.ratio;
     g.fine = cv::Mat::zeros(y1 - g.y0, x1 - g.x0, CV_8U);
-    for (const auto& kv : occupancy.voxels()) {
-        if (!inBand(kv.first)) {
-            continue;
+    occupancy.forEachVoxel([&](const hesfm::HelixVoxelKey& key, float value) {
+        if (!inBand(key)) {
+            return;
         }
-        uint8_t& cell = g.fine.at<uint8_t>(kv.first.y - g.y0, kv.first.x - g.x0);
-        cell = std::max(cell, kv.second > threshold ? kOccupiedCell : kFreeCell);
-    }
+        uint8_t& cell = g.fine.at<uint8_t>(key.y - g.y0, key.x - g.x0);
+        cell = std::max(cell, value > threshold ? kOccupiedCell : kFreeCell);
+    });
     g.coarse = cv::Mat::zeros(g.fine.rows / g.ratio, g.fine.cols / g.ratio, CV_8U);
     for (int r = 0; r < g.fine.rows; ++r) {
         const uint8_t* row = g.fine.ptr<uint8_t>(r);
@@ -611,12 +611,12 @@ private:
     }
 
     int compute(const hesfm::HelixVoxelKey& key) {
-        const auto it = occupancy_.voxels().find(key);
-        if (it == occupancy_.voxels().end()) {
+        const float* log_odds = occupancy_.find(key);
+        if (log_odds == nullptr) {
             return 0;  // never touched: SSMI's unknown voxel
         }
         const hesfm::HelixOccupancyConfig& c = occupancy_.config();
-        const double s = ssmi::scaleOccupancy(static_cast<double>(it->second),
+        const double s = ssmi::scaleOccupancy(static_cast<double>(*log_odds),
                                               static_cast<double>(c.log_odds_min),
                                               static_cast<double>(c.log_odds_max));
         double chi[ssmi::kSlots + 1];
@@ -630,7 +630,7 @@ private:
             return static_cast<int>(terms_.size() - 1);
         }
         uint32_t bits = 0;
-        std::memcpy(&bits, &it->second, sizeof(bits));
+        std::memcpy(&bits, log_odds, sizeof(bits));
         const auto known = by_log_odds_.find(bits);
         if (known != by_log_odds_.end()) {
             return known->second;
@@ -1241,11 +1241,11 @@ SsmiMoveInformation SsmiPolicy::scoreFrames(const PolicyInput& input,
 
 void SsmiPolicy::recordHits(const hesfm::HelixOccupancy& occupancy) {
     const float threshold = occupancy.config().occupied_threshold;
-    for (const auto& kv : occupancy.voxels()) {
-        if (kv.second > threshold) {
-            hit_voxels_.insert(kv.first);
+    occupancy.forEachVoxel([&](const hesfm::HelixVoxelKey& key, float value) {
+        if (value > threshold) {
+            hit_voxels_.insert(key);
         }
-    }
+    });
 }
 
 std::vector<Goal> SsmiPolicy::plan(const PolicyInput& input) {
