@@ -104,6 +104,13 @@ SemanticMap::SemanticMap()
 
 SemanticMap::SemanticMap(const MapConfig& config)
     : config_(checked(config)), traversable_classes_(DEFAULT_TRAVERSABLE_CLASSES) {
+    // A table that doubles on the way stops the map for a moment, 0.1 s at 1.5 million cells. This one starts
+    // with a bucket for every cell of the grid, but takes 32 MB at most.
+    int nx, ny, nz;
+    config_.getGridSize(nx, ny, nz);
+    double cells = std::min(std::max(0.0, static_cast<double>(nx) * ny * nz), 4194304.0);
+    if (config_.max_cells > 0) cells = std::min(cells, static_cast<double>(config_.max_cells));
+    cells_.reserve(static_cast<size_t>(cells));
     recountLabels();
 }
 
@@ -310,15 +317,19 @@ void SemanticMap::update(const std::vector<GaussianPrimitive>& primitives,
         auto it = cells_.find(hash);
         if (it == cells_.end()) continue;
         finalizeCell(it->second, doorway_active, /*update_dynamic=*/true);
+        markDirty(hash, it->second);
     }
     if (learnsBaseRate()) renewBaseRates();
-
-    // Accumulate dirty hashes for incremental publish
-    dirty_hashes_.insert(modified_hashes.begin(), modified_hashes.end());
 
     total_observations_ += primitives.size();
 
     enforceMaxCells();
+}
+
+void SemanticMap::markDirty(size_t hash, MapCell& cell) {
+    if (cell.dirty) return;
+    cell.dirty = true;
+    dirty_hashes_.push_back(hash);
 }
 
 void SemanticMap::enforceMaxCells() {
@@ -347,6 +358,13 @@ void SemanticMap::enforceMaxCells() {
             }
         }
         recountLabels();
+
+        // The list of changed cells forgets the removed ones. Otherwise a cell that comes back would enter it
+        // again, and the list would grow without end where nobody reads it.
+        dirty_hashes_.clear();
+        for (const auto& [h, c] : cells_) {
+            if (c.dirty) dirty_hashes_.push_back(h);
+        }
     }
 }
 
@@ -711,8 +729,7 @@ void SemanticMap::integratePoints(const std::vector<SemanticPoint>& points,
                 cell->ix = c[0]; cell->iy = c[1]; cell->iz = c[2];
                 cell->position = config_.indexToPosition(c[0], c[1], c[2]);
             }
-            cell->dirty = true;
-            dirty_hashes_.insert(hash);
+            markDirty(hash, *cell);
         }
     }
     const double keep = config_.evidential_ema_decay;

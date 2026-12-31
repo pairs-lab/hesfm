@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1661,6 +1662,35 @@ TEST(SemanticMap, OnlyChangedCellsAreSentAgain) {
     const auto again = map.popDirtyViews();
     EXPECT_FALSE(again.empty());
     for (const auto& v : again) EXPECT_LT(v.x, 2.0f);
+}
+
+TEST(SemanticMap, ACellIsSentOnceHoweverOftenItChanged) {
+    // With a limit of 12 cells, every scan loses its unsure cells again and the next one makes them anew.
+    for (const char* evidence : {"points", "primitives", "both"}) {
+        for (const size_t limit : {size_t{0}, size_t{12}}) {
+            MapConfig cfg = pointMapConfig();
+            cfg.evidence = evidence;
+            cfg.max_cells = limit;
+            SemanticMap map(cfg);
+            const SemanticPoint sure = pointWithEvidence(kCell, {0, 9, 0}), unsure = pointWithEvidence(Vector3d(4.1, 0.1, 0.1), {1, 0, 1});
+            GaussianPrimitive blob;
+            blob.centroid = unsure.position;
+            blob.covariance = 0.01 * Matrix3d::Identity();
+            blob.class_probabilities = {0.4, 0.2, 0.4};
+            blob.uncertainty = 0.6;
+            for (int scan = 0; scan < 3; ++scan) {
+                if (cfg.evidence != "primitives") map.integratePoints({sure, unsure}, Vector3d::Zero());
+                if (cfg.evidence != "points") map.update({blob}, AdaptiveKernel());
+            }
+            std::set<std::tuple<float, float, float>> places;
+            const auto sent = map.popDirtyViews();
+            for (const auto& v : sent) places.insert({v.x, v.y, v.z});
+            EXPECT_FALSE(sent.empty()) << evidence << ", limit " << limit;
+            EXPECT_EQ(places.size(), sent.size()) << evidence << ", limit " << limit;
+            EXPECT_EQ(sent.size(), map.getNumCells()) << evidence << ", limit " << limit;
+            EXPECT_TRUE(map.popDirtyViews().empty()) << evidence << ", limit " << limit;
+        }
+    }
 }
 
 TEST(SemanticMap, AnOldOpinionKeepsTheSharesOfItsConflict) {

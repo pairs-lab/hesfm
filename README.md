@@ -97,6 +97,19 @@ Two robots frame the maps. One knows only heights, and the other one uses HESFM 
 | EBS, tuned | <ins>76.3</ins> | **4.3** | 19.4 | 73.3 | <ins>69.9</ins> | <ins>8.6</ins> | 21.5 | <ins>67.5</ins> |
 | **HESFM (ours)** | **80.6** | **4.3** | 15.1 | **77.8** | **79.6** | **3.2** | 17.2 | **74.5** |
 
+**Run time**, in milliseconds to add one frame to the map on an Intel Core i7-13700KF with eight threads, averaged over six runs.
+At one image and one scan every 100 ms, HESFM with the network on an RTX 4070 Ti takes 58 ms from the sensors to the
+updated map, and 99 % of the frames stay below 85 ms.
+
+| Method | RELLIS-3D, mean ↓ | slowest frame ↓ | ScanNet, mean ↓ | slowest frame ↓ |
+|---|---|---|---|---|
+| No kernel | **1.1** | **2** | **3.1** | **8** |
+| S-BKI | <ins>3.2</ins> | <ins>7</ins> | <ins>5.4</ins> | <ins>16</ins> |
+| S-BKI, tuned | 6.9 | 14 | 72.9 | 176 |
+| EBS | 15.1 | 30 | 18.8 | 51 |
+| EBS, tuned | 9.0 | 18 | 67.7 | 167 |
+| **HESFM (ours)** | 14.5 | 32 | 27.4 | 85 |
+
 ## Installation
 
 Tested on Ubuntu 20.04 with ROS Noetic, an RTX 4070 Ti and CUDA 12.
@@ -149,6 +162,7 @@ scripts/benchmark/reproduce.sh kitti360                        # also: scannet, 
 scripts/benchmark/reproduce.sh rellis_2026                     # corrected files of December 2026, also rellis_3d_2026 (3D annotation)
 scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution one_view class_rate uniform_rate counts log_odds   # ablation
 STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, every 50th frame
+~/.venvs/edl-train/bin/python scripts/benchmark/run_time.py --live        # time per frame, on an idle machine
 ```
 
 The path test plans on the risk of finished maps and checks the paths against the annotation.
@@ -274,7 +288,7 @@ the test data.
 | `src/nodes/`, `src/nodelets/`, `launch/` | ROS nodes and launch files |
 | `src/tools/hesfm_benchmark.cpp`, `src/tools/hesfm_calibrate.cpp` | offline mapping benchmark and calibration of a recorded sequence |
 | `scripts/evidential/`, `scripts/training/`, `scripts/datasets/` | evidential heads, trainer, dataset loaders |
-| `scripts/benchmark/` | network output, scoring and the script that reproduces the tables |
+| `scripts/benchmark/` | network output, scoring, run time and the script that reproduces the tables |
 | `scripts/rig/` | recording and processing of own data with a hand-held rig |
 | `scripts/tools/` | figures of the paper, export tools, Gazebo worlds of HELIX |
 | `test/`, `scripts/benchmark/tests/` | C++ and Python tests |

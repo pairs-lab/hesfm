@@ -26,7 +26,6 @@
 #include "hesfm/functional.h"
 #include <array>
 #include <unordered_map>
-#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -495,8 +494,8 @@ private:
     /// Mutex for thread safety
     mutable std::shared_mutex mutex_;
     
-    /// Dirty cell hashes — populated during update(), consumed by popDirtyViews()
-    std::unordered_set<size_t> dirty_hashes_;
+    /// Hashes of the cells that changed since the last popDirtyViews(). MapCell::dirty lets a cell in only once.
+    std::vector<size_t> dirty_hashes_;
 
     /// Statistics
     size_t total_observations_ = 0;
@@ -598,6 +597,9 @@ private:
 
     /// Class evidence of a cell, started empty or recovered from the probabilities of a loaded map.
     void ensureBelief(MapCell& cell) const;
+
+    /// Put a changed cell on the list of popDirtyViews(). Caller holds the write lock.
+    void markDirty(size_t hash, MapCell& cell);
 
     /// Prune the least confident cells above MapConfig::max_cells. Caller holds the write lock.
     void enforceMaxCells();
