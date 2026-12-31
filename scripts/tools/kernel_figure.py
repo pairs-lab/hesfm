@@ -46,6 +46,7 @@ SENSORS = {
 }
 SLOPE, LOWER, UPPER = 0.04, 0.3, 1.0             # of HESFM at 0.2 m cells
 S_BKI, EBS = 0.3, 0.3 * np.e                     # released kernel lengths [m]
+BOX, ZOOM = (2.4, 31.2, -8.6, 9.7), (3.0, 9.0, -3.2, 2.2)   # part of the scan in the maps and in their insets [m]
 
 
 def fixed(length):
@@ -141,6 +142,32 @@ def paint(lab):
     return np.where((lab >= 0)[..., None], CLASS_RGB[np.maximum(lab, 0)], 1.0)
 
 
+def heading(scan):
+    """Direction from above in which the camera of this scan looks. It points up in the maps."""
+    ray = (scan["xyz"] - scan["origin"])[:, :2]
+    return np.arctan2(*np.median(ray / np.linalg.norm(ray, axis=1)[:, None], axis=0)[::-1])
+
+
+def panel(fig, rect, cells, scan):
+    """One map from above with its inset, in the rectangle (x, y, w, h) of the figure. Returns the pixels of each class."""
+    (x, y, w, h), (W, H), yaw = rect, fig.get_size_inches(), heading(scan)
+    p = fig.add_axes(rect)
+    view = top_view(*cells, scan["origin"], yaw, BOX)
+    p.imshow(paint(view), interpolation="nearest", aspect="equal", extent=(BOX[3], BOX[2], BOX[0], BOX[1]))
+    p.add_patch(plt.Rectangle((ZOOM[3], ZOOM[0]), ZOOM[2] - ZOOM[3], ZOOM[1] - ZOOM[0], fill=False, ec="k", lw=0.7))
+    iw, gap = 0.45 * w, 0.015                                         # the gap to the frame in inches
+    ih = iw * W / H * (ZOOM[1] - ZOOM[0]) / (ZOOM[3] - ZOOM[2])
+    inset = fig.add_axes([x + gap / W, y + h - gap / H - ih, iw, ih])
+    inset.imshow(paint(top_view(*cells, scan["origin"], yaw, ZOOM, px=0.02)), interpolation="nearest",
+                 aspect="equal", extent=(ZOOM[3], ZOOM[2], ZOOM[0], ZOOM[1]))
+    for q, width in ((p, 0.5), (inset, 0.8)):
+        q.set_xticks([])
+        q.set_yticks([])
+        for spine in q.spines.values():
+            spine.set_linewidth(width)
+    return np.bincount(view[view >= 0], minlength=len(CLASS_RGB))
+
+
 def in_photo(name, i, scan, aspect, width=700):
     """Part of photo i, and the same part with the returns of the scan in the colors of their classes."""
     scene = open_scene(name)
@@ -158,16 +185,11 @@ def in_photo(name, i, scan, aspect, width=700):
 
 
 def draw(a, gap, scan, maps, photos):
-    ray = scan["xyz"] - scan["origin"]
-    ray = ray[:, :2] / np.linalg.norm(ray[:, :2], axis=1)[:, None]
-    yaw = np.arctan2(*np.median(ray, axis=0)[::-1])
-    box, zoom = (2.4, 31.2, -8.6, 9.7), (3.0, 9.0, -3.2, 2.2)
-
     W, top, foot, between = 7.16, 0.17, 0.17, 0.045                   # inches
     plot, wide, x0 = 1.50, 1.37, 0.33                                 # widths of (a) and of the photos, and where (a) starts
     first = x0 + plot + 0.10
     pw = (W - first - wide - 4 * between) / 4
-    ph = pw * (box[1] - box[0]) / (box[3] - box[2])
+    ph = pw * (BOX[1] - BOX[0]) / (BOX[3] - BOX[2])
     H = top + ph + foot
     fig = plt.figure(figsize=(W, H))
     ax = fig.add_axes([x0 / W, (foot + 0.10) / H, plot / W, (ph - 0.18) / H])
@@ -205,23 +227,9 @@ def draw(a, gap, scan, maps, photos):
         for q in p.spines.values():
             q.set_linewidth(0.5)
     seen = np.zeros(len(CLASS_RGB))
-    for k, (name, (xyz, label)) in enumerate(maps.items()):
+    for k, (name, cells) in enumerate(maps.items()):
         x = first + wide + between + k * (pw + between)
-        p = fig.add_axes([x / W, foot / H, pw / W, ph / H])
-        view = top_view(xyz, label, scan["origin"], yaw, box)
-        seen += np.bincount(view[view >= 0], minlength=len(seen))
-        p.imshow(paint(view), interpolation="nearest", aspect="equal", extent=(box[3], box[2], box[0], box[1]))
-        p.add_patch(plt.Rectangle((zoom[3], zoom[0]), zoom[2] - zoom[3], zoom[1] - zoom[0], fill=False, ec="k", lw=0.7))
-        iw = 0.45 * pw
-        ih = iw * (zoom[1] - zoom[0]) / (zoom[3] - zoom[2])
-        inset = fig.add_axes([(x + 0.015) / W, (foot + ph - 0.015 - ih) / H, iw / W, ih / H])
-        inset.imshow(paint(top_view(xyz, label, scan["origin"], yaw, zoom, px=0.02)), interpolation="nearest",
-                     aspect="equal", extent=(zoom[3], zoom[2], zoom[0], zoom[1]))
-        for q, w in ((p, 0.5), (inset, 0.8)):
-            q.set_xticks([])
-            q.set_yticks([])
-            for spine in q.spines.values():
-                spine.set_linewidth(w)
+        seen += panel(fig, (x / W, foot / H, pw / W, ph / H), cells, scan)
         title(x, "cdef"[k], name, ACCENT if name == "HESFM" else "k")
     shown = [c for c in LEGEND_CLASSES if seen[c] > 0.002 * seen.sum()]
     handles = [plt.Rectangle((0, 0), 1, 1, fc=CLASS_RGB[c], ec="0.3", lw=0.3) for c in shown]
