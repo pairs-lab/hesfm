@@ -174,7 +174,7 @@ rosrun hesfm hesfm_benchmark --frames /data/frames/00000 --config src/hesfm/conf
 | map and run time | the garden, in the same image on a PC | the mapper builds and runs in the image and gives the same 2.4 million cells as outside of it |
 | depth images of `process_recording.py` | 12 images through the ROS transport into a bag | read back without a changed pixel |
 | `recording_to_building.py` | a simulated walk of the rig (depth with lens and noise, 16 rings with 2 cm noise) through a known building of 133 m2 | surface 1.3 cm off (median), 91 % within 5 cm, 128 m2 free |
-| `recording_to_building.py` | five recordings each of a home and of a corridor in [OpenLORIS-Scene](https://lifelong-robotic-vision.github.io/dataset/scene.html) | rooms and corridors complete, 39 s and 51 s on a PC. In the small home the robot gets stuck between the furniture |
+| `recording_to_building.py` | five recordings each of a home and of a corridor in [OpenLORIS-Scene](https://lifelong-robotic-vision.github.io/dataset/scene.html) | rooms and corridors complete, 39 s and 51 s on a PC. The furniture splits the small home into six parts, and the robot stays in one of them |
 | `explore_building.py` | the building of the simulated walk | explorer and HELIX finish their missions from both starts |
 | D455, Jetson | | not tested yet, but all packages of the image exist for ARM |
 

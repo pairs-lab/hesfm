@@ -33,7 +33,8 @@ CONFIG = os.path.join(HERE, "..", "..", "config")
 FILES = ("helix_sim_scannet_time.yaml", "helix_sim_mapper.yaml", "helix_params.yaml", "helix_objects.yaml")
 DRIFT = {"low": (2e-4, 7.5e-6, 1.97e-5), "medium": (3e-4, 2.5e-5, 6.58e-5), "high": (1.25e-2, 1.875e-4, 4.93e-4)}   # m2/m, rad2/m, rad2/rad
 EXPLORER = ["enable_lattice=true", "rate_utility=true", "path_frame_period=1.0", "unknown_decay=0.5", "bonus_vacuity=0", "w_risk=0", "w_3d=0",
-            "body_collision=lethal_only", "lattice_hit_weight=0.15", "lattice_novelty=0.1", "lattice_cache=true"]
+            "body_collision=lethal_only", "lattice_hit_weight=0.15", "lattice_novelty=0.1", "lattice_cache=true",
+            "lattice_refine=400"]   # goals offered per decision, 40 in the paper. A scan has holes, behind them many goals are out of reach
 RULES = {"explorer": "passive", "HELIX": "usable"}
 
 

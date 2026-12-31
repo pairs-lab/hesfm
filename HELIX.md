@@ -6,6 +6,7 @@ builds. This page holds its offline exploration benchmark and its Gazebo worlds.
 Python environment are those of the main README.
 
 - [Exploration benchmark on ScanNet](#helix-exploration-benchmark-scannet)
+- [Usable map, when to go back](#usable-map-when-to-go-back)
 - [Gazebo worlds of three difficulty levels](#gazebo-worlds-of-three-difficulty-levels)
 
 **Run it on the robot.**
@@ -229,6 +230,38 @@ threads (10 s on one loaded thread); with the four-thread planning time charged 
 leads every baseline in every building (post-hoc rescoring), but at single-thread speed FUEL leads.
 FUEL and FALCON end their own missions early in most episodes: the pitched camera never sees above
 1.9 m, so their remaining frontiers cannot be qualified.
+
+## Usable map, when to go back
+
+The odometry of a robot drifts, so part of its map ends up in the wrong place. A surface is usable when it has been seen and lies
+within a tolerance of its true place, 5 cm here. HELIX counts exploring and closing loops in this unit. It flies back to old
+surface when the loop closures there are expected to return more usable surface than exploring would have found in the same time,
+and otherwise it moves exactly like its explorer. The rule has no weight, no threshold and no timer.
+
+```bash
+devel/lib/hesfm/helix_sim_benchmark run <options of the episode> --policy abl_p3p4 --mapper-set benchmark.light_map=true \
+    --loc "q_xy=3e-4;q_psi=2.5e-5;q_turn=6.6e-5;replays=8" --estimated-map --goal-rule "rule=usable;tolerance=0.05"
+```
+
+`--loc` gives the odometry noise (variance per metre and per radian of turning), runs the pose graph, and replays the flown path
+with new noise. The result file holds the usable coverage of every replay for tolerances of 5, 10 and 20 cm. `--estimated-map`
+lets the explorer plan on the drifting map, and `--host fuel_style` or `nearest_frontier` takes another explorer.
+
+| `rule=` | Goes back | Parameter |
+|---|---|---|
+| `passive` | never, the explorer alone | |
+| `usable` | HELIX, when the usable map gains more than it loses | |
+| `timer` | after a fixed time | `interval` [s] |
+| `detour` | when it delays the exploration by less than a bound | `max_delay` [s] |
+| `threshold` | when the pose is less certain than a bound | `max_deviation` [m] |
+| `trace` | when the weighted fall of the covariance exceeds the new surface per second | `trace_factor` |
+| `pareto` | by the front of new surface and uncertainty | `priority` |
+| `entropy` | when the entropy of path and map falls faster | |
+| `virtual` | when the uncertainty of the mapped surface falls enough per second | `delay_weight` |
+
+The back end is in `helix_localizer`, the belief and the forecast in `helix_usable_map`, the rules in `helix_usable_planner`.
+[`explore_building.py`](scripts/rig/README.md#explore-a-recorded-floor-in-simulation) does all of this for a building that you
+recorded yourself.
 
 ## Gazebo worlds of three difficulty levels
 
