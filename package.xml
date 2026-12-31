@@ -24,10 +24,6 @@
 
   <license>BSD-3-Clause</license>
 
-  <url type="website">https://github.com/pairs-lab/hesfm</url>
-  <url type="repository">https://github.com/pairs-lab/hesfm.git</url>
-  <url type="bugtracker">https://github.com/pairs-lab/hesfm/issues</url>
-
   <buildtool_depend>catkin</buildtool_depend>
 
   <!-- ==================== -->

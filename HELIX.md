@@ -8,9 +8,8 @@ HELIX is the exploration part of this package. A flying robot with a depth camer
 | **WISE** | Whole-Motion Information per Second for Exploration | Where should a robot fly next? |
 | **PLUM** | Pricing Loop Closures by the Usable Map in Autonomous Exploration | When should a robot go back to repair its map? |
 
-**The planners have their own repository, [pairs-lab/helix](https://github.com/pairs-lab/helix).** It needs no ROS, reproduces the
-tables of both papers and flies your own buildings. This page covers what lives here, the ROS node, the simulator on the
-HESFM map and the Gazebo worlds.
+The planners will also be released as a library of their own that needs no ROS. This page covers what lives here, the ROS node, the
+simulator on the HESFM map and the Gazebo worlds.
 
 ![Maps of the explorer alone and of PLUM at half of the mission](docs/images/helix_plum.jpg)
 

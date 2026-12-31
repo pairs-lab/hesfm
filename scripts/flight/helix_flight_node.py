@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fly the motions of `helix_sim_benchmark run ... --flight-link <folder>` with the PAIRS UAV stack (closed loop).
+"""Fly the motions of `helix_sim_benchmark run ... --flight-link <folder>` with the MRS UAV System (closed loop).
 
 The benchmark writes motion_<n>.json, this node flies the motion, records what the camera saw at the ticks of the mission clock,
 and answers with flown_<n>.json and flown_<n>.bin (see src/tools/helix_sim/flight_link.h). Straight motions and turns are sent as one
@@ -14,9 +14,11 @@ between that frame and the world is measured before the first motion.
 
 usage: helix_flight_node.py <folder> [--uav uav1] [--camera /uav1/helix_cam] [--mount 0.15 0 -0.02] [--hfov-deg 90]
        [--frame ground_truth_origin] [--bent path|chain] [--deviation 0.1] [--blend 0.5]
+       [--messages mrs_msgs]
 Ends when the file <folder>/stop appears. Writes <folder>/flight_log.jsonl (one line per motion) and <folder>/truth.csv (10 Hz)."""
 import argparse
 import bisect
+import importlib
 import json
 import math
 import os
@@ -28,8 +30,6 @@ import rospy
 import rosservice
 import tf2_ros
 from nav_msgs.msg import Odometry
-from pairs_msgs.msg import ControlManagerDiagnostics, Reference
-from pairs_msgs.srv import PathSrv, PathSrvRequest
 from sensor_msgs.msg import Image
 
 POS_TOL, YAW_TOL = 0.10, 0.10  # [m], [rad]: arrival, as in the measurement of the clock
@@ -37,6 +37,7 @@ POS_TOL, YAW_TOL = 0.10, 0.10  # [m], [rad]: arrival, as in the measurement of t
 ap = argparse.ArgumentParser()
 ap.add_argument("folder")
 ap.add_argument("--uav", default="uav1")
+ap.add_argument("--messages", default="mrs_msgs", help="package of the messages, for a port of the system")
 ap.add_argument("--camera", default="/uav1/helix_cam")
 ap.add_argument("--mount", type=float, nargs=3, default=[0.15, 0.0, -0.02], help="[m] camera in the frame of the vehicle")
 ap.add_argument("--hfov-deg", type=float, default=90.0)
@@ -46,6 +47,8 @@ ap.add_argument("--deviation", type=float, default=0.10, help="[m] --bent path: 
 ap.add_argument("--blend", type=float, default=0.5, help="[m] --bent chain: distance to a corner at which the next reference is sent")
 ap.add_argument("--straight", type=float, default=0.02, help="[m] a path this close to its chord is straight")
 args = ap.parse_args()
+msgs, srvs = (importlib.import_module(f"{args.messages}.{kind}") for kind in ("msg", "srv"))
+ControlManagerDiagnostics, Reference, PathSrv, PathSrvRequest = msgs.ControlManagerDiagnostics, msgs.Reference, srvs.PathSrv, srvs.PathSrvRequest
 
 
 def wrap(a):

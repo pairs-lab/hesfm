@@ -117,7 +117,7 @@ Tested on Ubuntu 20.04 with ROS Noetic, an RTX 4070 Ti and CUDA 12.
 ```bash
 # 1. workspace
 mkdir -p ~/hesfm_ws/src && cd ~/hesfm_ws/src
-git clone https://github.com/pairs-lab/hesfm.git
+git clone <address of this repository> hesfm
 
 # 2. system packages
 sudo apt install ros-noetic-desktop-full ros-noetic-pcl-ros ros-noetic-cv-bridge ros-noetic-nodelet \
