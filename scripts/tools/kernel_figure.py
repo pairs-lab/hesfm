@@ -7,16 +7,20 @@
 (b) One photo, and its scan in the photo with the classes that the network gives to the returns.
 (c)-(f) This scan mapped without a kernel and with the kernels of S-BKI, EBS and HESFM.
 
-    kernel_figure.py --runs ~/hesfm_runs/paper --scan 00000:400 --out paper/figures/qualitative/kernel_reach.pdf
+    kernel_figure.py rank [--seqs 00003] --out scans.json
+    kernel_figure.py draw --scan 00003:10 --scores scans.json --out paper/figures/qualitative/kernel_reach.pdf
 
 --runs is the folder of scripts/benchmark/reproduce.sh, which holds the network outputs. The
-measurement and the one-scan maps are kept in --cache, so drawing again is fast.
+measurement and the one-scan maps are kept in --cache, so drawing again is fast. `rank` maps every
+30th frame alone, scores it on the surface ahead of the robot, and lists the scans with the largest
+margin of HESFM over the better baseline in correct labels. With --scores, the maps show their share.
 """
 import argparse
 import json
 import os
 import subprocess
 import sys
+import tempfile
 
 import cv2
 import matplotlib
@@ -45,7 +49,7 @@ SENSORS = {
                 25, 2, (0.6, 6), "ScanNet", "#E69F00"),
 }
 SLOPE, LOWER, UPPER = 0.04, 0.3, 1.0             # of HESFM at 0.2 m cells
-S_BKI, EBS = 0.3, 0.3 * np.e                     # released kernel lengths [m]
+S_BKI, EBS = 0.5, 0.6                            # best constant radii on the development folds of RELLIS-3D [m]
 BOX, ZOOM = (2.4, 31.2, -8.6, 9.7), (3.0, 9.0, -3.2, 2.2)   # part of the scan in the maps and in their insets [m]
 
 
@@ -56,6 +60,7 @@ def fixed(length):
 
 KERNELS = {"no kernel": ["map.reach_min=-1"], "S-BKI": fixed(S_BKI) + ["map.fusion=counts", "map.one_hot=true"],
            "EBS": fixed(EBS), "HESFM": []}
+METHODS = dict(zip(KERNELS, ("no_kernel", "s_bki_tuned", "ebs_tuned", "hesfm")))
 
 
 def sampling_gap(runs, name):
@@ -94,7 +99,7 @@ def sampling_gap(runs, name):
     return out
 
 
-def one_scan(a, seq, pos):
+def one_scan(a, seq, pos, kernels=KERNELS):
     """Maps of a single frame, one per kernel, and the frame itself."""
     src = os.path.join(a.runs, "rellis", "frames", seq)
     with open(os.path.join(src, "index.json")) as fh:
@@ -109,8 +114,9 @@ def one_scan(a, seq, pos):
     if not os.path.lexists(link):
         os.symlink(os.path.realpath(os.path.join(src, frame["file"])), link)
     maps = {}
-    for name, flags in KERNELS.items():
-        folder = os.path.join(work, name.replace(" ", "_"))
+    for name, flags in kernels.items():
+        reach = [f.split("=")[1] for f in flags if "reach_max" in f]
+        folder = os.path.join(work, "_".join([name.replace(" ", "_")] + reach))
         csv = os.path.join(folder, "map_final.csv")
         if not os.path.exists(csv):
             os.makedirs(folder, exist_ok=True)
@@ -120,6 +126,47 @@ def one_scan(a, seq, pos):
         cells = np.loadtxt(csv, delimiter=",", skiprows=1)
         maps[name] = (cells[:, :3], cells[:, 3].astype(int))
     return read_frame(link), maps, frame["index"]
+
+
+def score(truth, label):
+    """Share of right labels, mIoU over the classes with at least one percent of the surface, and share without a label."""
+    iou = [((truth == k) & (label == k)).sum() / ((truth == k) | (label == k)).sum() for k in np.unique(truth) if (truth == k).mean() > 0.01]
+    return dict(right=float((truth == label).mean()), miou=float(np.mean(iou)), unknown=float((label < 0).mean()))
+
+
+def rank(a):
+    """Every --step-th frame alone in the map of each kernel, and the finished maps, scored on the surface ahead of the robot."""
+    methods, found = METHODS, []
+
+    def labels(scene, cells, xyz):
+        at = scene.answer(cells, xyz)
+        return np.where(at >= 0, cells[at, 3], -1).astype(int)
+    for seq in a.seqs.split(","):
+        scene = open_scene("rellis/" + seq)
+        xyz, truth = scene.surface()
+        order = np.argsort(xyz[:, 0])
+        xyz, truth = xyz[order], truth[order]
+        finished = {m: labels(scene, scene.map(m), xyz) for m in methods.values()}
+        for pos in range(a.first, len(scene.index["frames"]), a.step):
+            with tempfile.TemporaryDirectory() as a.cache:
+                scan, maps, _ = one_scan(a, seq, pos)
+            yaw, reach = heading(scan), np.hypot(BOX[1], BOX[3])
+            i = np.arange(*np.searchsorted(xyz[:, 0], scan["origin"][0] + np.array([-reach, reach])))
+            c, s = np.cos(yaw), np.sin(yaw)
+            fwd, left = ((xyz[i, :2] - scan["origin"][:2]) @ np.array([[c, -s], [s, c]])).T
+            ahead, near = ((fwd >= b[0]) & (fwd < b[1]) & (left >= b[2]) & (left < b[3]) for b in (BOX, ZOOM))
+            if near.sum() < 200:
+                continue
+            one = {methods[m]: labels(scene, np.column_stack(cells), xyz[i]) for m, cells in maps.items()}
+            found.append(dict(scan=f"{seq}:{pos}", **{m: dict(ahead=score(truth[i][ahead], one[m][ahead]), near=score(truth[i][near], one[m][near]),
+                              near_finished=score(truth[i][near], finished[m][i][near])) for m in one}))
+    with open(a.out, "w") as fh:
+        json.dump(found, fh, indent=1)
+    lead = {d["scan"]: [d["hesfm"][part]["right"] - max(d[m][part]["right"] for m in ("s_bki_tuned", "ebs_tuned")) for part in ("ahead", "near")] for d in found}
+    for d in sorted(found, key=lambda d: -lead[d["scan"]][0])[:a.top]:
+        print(f"{d['scan']}  margin {100 * lead[d['scan']][0]:+.1f} points ahead, {100 * lead[d['scan']][1]:+.1f} near,  right labels " +
+              " ".join(f"{m} {100 * d[m]['ahead']['right']:.0f} %" for m in methods.values()))
+    print(f"{len(found)} scans, HESFM first in {100 * np.mean([v[0] > 0 for v in lead.values()]):.0f} %")
 
 
 def top_view(xyz, label, origin, yaw, box, cell=0.2, px=0.05):
@@ -184,7 +231,7 @@ def in_photo(name, i, scan, aspect, width=700):
     return small, cv2.resize(big, small.shape[1::-1], interpolation=cv2.INTER_AREA)
 
 
-def draw(a, gap, scan, maps, photos):
+def draw(a, gap, scan, maps, photos, share):
     W, top, foot, between = 7.16, 0.17, 0.17, 0.045                   # inches
     plot, wide, x0 = 1.50, 1.37, 0.33                                 # widths of (a) and of the photos, and where (a) starts
     first = x0 + plot + 0.10
@@ -231,7 +278,9 @@ def draw(a, gap, scan, maps, photos):
         x = first + wide + between + k * (pw + between)
         seen += panel(fig, (x / W, foot / H, pw / W, ph / H), cells, scan)
         title(x, "cdef"[k], name, ACCENT if name == "HESFM" else "k")
-    shown = [c for c in LEGEND_CLASSES if seen[c] > 0.002 * seen.sum()]
+        if share:
+            fig.text((x + 0.03) / W, (foot + 0.03) / H, f"{share[METHODS[name]]['ahead']['right']:.0%}".replace("%", " %"), fontsize=8.5, va="bottom")
+    shown = [c for c in LEGEND_CLASSES if seen[c] > 0.001 * seen.sum()]
     handles = [plt.Rectangle((0, 0), 1, 1, fc=CLASS_RGB[c], ec="0.3", lw=0.3) for c in shown]
     fig.legend(handles, [DISPLAY_NAMES[c] for c in shown], loc="lower center", bbox_to_anchor=((first + W) / 2 / W, -0.03), ncol=len(shown),
                frameon=False, fontsize=7.2, handlelength=0.9, handleheight=0.9, columnspacing=1.2, handletextpad=0.4)
@@ -242,13 +291,21 @@ def draw(a, gap, scan, maps, photos):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["rank", "draw"])
     p.add_argument("--runs", default=os.path.expanduser("~/hesfm_runs/paper"))
-    p.add_argument("--scan", default="00000:400", help="sequence:position of the RELLIS-3D frame of panels b to f")
+    p.add_argument("--scan", default="00003:10", help="sequence:position of the RELLIS-3D frame of panels b to f")
+    p.add_argument("--seqs", default="00000,00001,00002,00003,00004")
+    p.add_argument("--first", type=int, default=10, help="position of the first frame in the ranking")
+    p.add_argument("--step", type=int, default=30, help="frames from one to the next in the ranking")
+    p.add_argument("--top", type=int, default=5, help="scans listed")
+    p.add_argument("--scores", help="output of rank, for the share of the surface in the maps that is labeled correctly")
     p.add_argument("--bin", default=os.path.join(PKG, "..", "..", "devel", "lib", "hesfm", "hesfm_benchmark"))
     p.add_argument("--cache", default=os.path.expanduser("~/hesfm_runs/figures/kernel"))
     p.add_argument("--out", required=True)
     a = p.parse_args()
     a.runs, a.cache = os.path.abspath(a.runs), os.path.abspath(a.cache)
+    if a.command == "rank":
+        return rank(a)
     os.makedirs(a.cache, exist_ok=True)
     path = os.path.join(a.cache, "sampling_gap.json")
     gap = {}
@@ -265,7 +322,11 @@ def main():
         print(f"{name}: the 95th percentile is {ratio[near].min():.3f} to {ratio[near].max():.3f} of the range up to 25 m")
     seq, pos = a.scan.split(":")
     scan, maps, image = one_scan(a, seq, int(pos))
-    draw(a, gap, scan, maps, (seq, image))
+    share = None
+    if a.scores:
+        with open(a.scores) as fh:
+            share = next(d for d in json.load(fh) if d["scan"] == a.scan)
+    draw(a, gap, scan, maps, (seq, image), share)
     print("wrote", a.out)
 
 

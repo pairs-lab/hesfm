@@ -31,7 +31,9 @@ RUNS = os.path.expanduser(os.environ.get("RUNS", "~/hesfm_runs/paper"))
 MAPS = os.path.expanduser(os.environ.get("MAPS", "~/hesfm_runs/final/maps"))
 DATA = os.path.expanduser(os.environ.get("DATA", "~/hesfm_dataset"))
 CACHE = os.path.join(os.path.dirname(MAPS), "surface")
-TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI", "s_bki_tuned": "S-BKI (tuned)", "ebs": "EBS", "ebs_tuned": "EBS (tuned)", "hesfm": "HESFM"}
+# S-BKI and EBS are the maps with the best constant radius on the development data
+TITLES = {"no_kernel": "no kernel", "s_bki": "S-BKI, released radius", "s_bki_tuned": "S-BKI", "ebs": "EBS, released radius", "ebs_tuned": "EBS",
+          "hesfm": "HESFM"}
 ACCENT = "#D55E00"                                                                       # the color of HESFM
 COLUMNS = ["x", "y", "z", "label", "conf", "vacuity", "conflict", "f_trav", "f_obs", "nav_cost", "weight",
            "point", "space", "time", "shape", "measured"]
@@ -197,11 +199,14 @@ class Scene:
 
     def answer(self, cells, xyz):
         origin = np.mod(cells[0, :3].astype(float) - self.cell / 2, self.cell)           # a map starts its grid at the first pose
-        have = keys(cells[:, :3].astype(float), self.cell, origin)
+        near = np.flatnonzero(((cells[:, :3] > xyz.min(0) - self.cell) & (cells[:, :3] < xyz.max(0) + self.cell)).all(1))
+        if not len(near):
+            return np.full(len(xyz), -1)
+        have = keys(cells[near, :3].astype(float), self.cell, origin)
         order = np.argsort(have)
         want = keys(xyz, self.cell, origin)
         at = order[np.minimum(np.searchsorted(have[order], want), len(have) - 1)]
-        return np.where(have[at] == want, at, -1)
+        return np.where(have[at] == want, near[at], -1)
 
     def project(self, i, xyz):
         """Indices of the points inside image i, their pixels and their depths."""

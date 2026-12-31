@@ -2,7 +2,7 @@
 """Figure of the four sources of doubt: the situation behind each one, and the same place of a map below it.
 
     sources_figure.py --scene rellis/00000 --maps <folder with hesfm_<sequence>/map_final.csv> \\
-        --window -50,-18,46,34 --out paper/figures/qualitative/sources.pdf
+        --window=-50,-18,46,34 --out paper/figures/qualitative/sources.pdf
 
 The map comes from hesfm_benchmark --dump-map, whose columns point, space and time hold the three parts of the conflict.
 """
@@ -17,11 +17,28 @@ import numpy as np
 from matplotlib.patches import Circle, FancyArrowPatch, Polygon, Rectangle, Wedge
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from doubt_figure import from_above                                    # noqa: E402
 from scenes import MAPS, open_scene                                    # noqa: E402
 
+plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
+                     "mathtext.fontset": "stix", "pdf.fonttype": 42, "font.size": 7.5, "axes.linewidth": 0.5})
 COLUMN = {"vacuity": 5, "point": 11, "space": 12, "time": 13}          # of map_final.csv
 INK, SOIL, GRASS, PALE = "0.15", "#994C00", "#6FE04A", "#F2F2F2"
+PIXEL = 0.2                                                           # of the map from above [m]
+
+
+def from_above(xyz, keep, lower, size):
+    """Per pixel the highest voxel that is at most 2.5 m above the lowest one, -1 where there is none."""
+    w, h = (int(round(v / PIXEL)) for v in size)
+    ij = np.floor((xyz[:, :2] - lower) / PIXEL + 1e-3).astype(int)
+    ok = np.flatnonzero(keep & (ij >= 0).all(1) & (ij[:, 0] < w) & (ij[:, 1] < h))
+    code = ij[ok, 1] * w + ij[ok, 0]
+    ground = np.full(w * h, np.inf)
+    np.minimum.at(ground, code, xyz[ok, 2])
+    ok, code = ok[xyz[ok, 2] < ground[code] + 2.5], code[xyz[ok, 2] < ground[code] + 2.5]
+    out = np.full(w * h, -1)
+    order = np.argsort(xyz[ok, 2])
+    out[code[order]] = ok[order]                                            # the highest one is written last
+    return out.reshape(h, w)
 
 
 def ground(ax, colors):

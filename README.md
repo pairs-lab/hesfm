@@ -1,4 +1,4 @@
-# HESFM: Hierarchical Evidential Semantic-Functional Mapping
+# HESFM: Hierarchical Evidential Semantic-Functional Mapping From Pixel to Plan
 
 **Under review, 2026** · Paper (under review) · Video (with the submission) · [Exploration with HELIX](HELIX.md)
 
@@ -26,8 +26,8 @@ The package is written in C++ for ROS Noetic and runs with LiDARs and RGB-D came
 ## Results
 
 All rows of the second block get the same network output, so they compare the mappers alone. S-BKI and
-EBS are rebuilt after their released code. Their tuned versions use the constant radius that scored best on
-development data of each dataset, while HESFM keeps one setting everywhere.
+EBS are rebuilt after their released code. They use the constant radius that scored best on development data
+of each dataset, while HESFM keeps one setting everywhere.
 
 **RELLIS-3D**, average over the five folds, IoU per class in percent.
 
@@ -41,12 +41,10 @@ development data of each dataset, while HESFM keeps one setting everywhere.
 | EBS | <ins>39.8</ins> | 8.2 | 55.0 | 15.6 | 74.4 | <ins>77.6</ins> | <ins>45.1</ins> | <ins>80.9</ins> | <ins>13.2</ins> |
 | E²-BKI | **44.8** | <ins>10.7</ins> | **57.9** | 16.1 | **75.3** | **79.2** | **47.3** | **83.5** | **13.0** |
 | *Identical input* | | | | | | | | | |
-| No kernel | 43.7 | 17.3 | 29.5 | 25.1 | 73.9 | 72.5 | 43.7 | 77.8 | 8.5 |
-| S-BKI | 44.1 | 21.8 | 43.8 | **25.9** | 79.5 | 83.4 | 49.7 | 88.0 | 11.5 |
-| S-BKI, tuned | <ins>44.7</ins> | 26.5 | <ins>47.4</ins> | 24.7 | <ins>80.0</ins> | 84.4 | 51.3 | <ins>89.0</ins> | 10.9 |
-| EBS | 43.3 | **31.5** | 47.1 | 20.5 | 79.7 | 84.3 | 51.1 | <ins>89.0</ins> | 8.5 |
-| EBS, tuned | 44.1 | <ins>30.2</ins> | **47.6** | 23.3 | 79.9 | <ins>84.5</ins> | <ins>51.6</ins> | <ins>89.0</ins> | <ins>8.4</ins> |
-| **HESFM (ours)** | **45.8** | 29.7 | 46.4 | <ins>25.5</ins> | **80.2** | **85.0** | **52.1** | **89.3** | **8.1** |
+| No kernel | 43.7 | 17.3 | 29.5 | <ins>25.1</ins> | 73.9 | 72.5 | 43.7 | 77.8 | 8.5 |
+| S-BKI | <ins>44.7</ins> | 26.5 | <ins>47.4</ins> | 24.7 | <ins>80.0</ins> | 84.4 | 51.3 | <ins>89.0</ins> | 10.9 |
+| EBS | 44.1 | **30.2** | **47.6** | 23.3 | 79.9 | <ins>84.5</ins> | <ins>51.6</ins> | <ins>89.0</ins> | <ins>8.4</ins> |
+| **HESFM (ours)** | **45.8** | <ins>29.7</ins> | 46.4 | **25.5** | **80.2** | **85.0** | **52.1** | **89.3** | **8.1** |
 
 **RELLIS-3D with the corrected files.** In December 2026 the authors of the dataset published a new calibration and new
 poses. The mIoU of every map rises by about 7 to 8 points.
@@ -54,10 +52,8 @@ poses. The mIoU of every map rises by about 7 to 8 points.
 | Method | mIoU ↑ | Acc ↑ | Brier ↓ | wrong labels, AUROC ↑ | hazards, FPR95 ↓ | 3D annotation, mIoU ↑ | 3D annotation, Acc ↑ |
 |---|---|---|---|---|---|---|---|
 | No kernel | 50.6 | 82.2 | 7.4 | <ins>86.3</ins> | 13.8 | 39.8 | 78.2 |
-| S-BKI | 57.1 | 90.3 | 9.4 | 79.0 | 9.4 | 44.5 | 85.8 |
-| S-BKI, tuned | 59.1 | <ins>91.0</ins> | 8.9 | 82.8 | <ins>8.8</ins> | 46.9 | **86.7** |
-| EBS | 58.8 | <ins>91.0</ins> | 6.9 | 85.9 | 9.0 | <ins>47.4</ins> | **86.7** |
-| EBS, tuned | <ins>59.4</ins> | <ins>91.0</ins> | <ins>6.8</ins> | 85.9 | 9.0 | 47.3 | <ins>86.6</ins> |
+| S-BKI | 59.1 | <ins>91.0</ins> | 8.9 | 82.8 | <ins>8.8</ins> | 46.9 | **86.7** |
+| EBS | <ins>59.4</ins> | <ins>91.0</ins> | <ins>6.8</ins> | 85.9 | 9.0 | <ins>47.3</ins> | <ins>86.6</ins> |
 | **HESFM (ours)** | **60.3** | **91.3** | **6.5** | **88.0** | **7.8** | **47.6** | **86.7** |
 
 **Other datasets**, identical input. HESFM keeps the setting that it has on RELLIS-3D.
@@ -65,11 +61,14 @@ poses. The mIoU of every map rises by about 7 to 8 points.
 | Method | KITTI-360 mIoU | KITTI-360 Acc | ScanNet mIoU | ScanNet Acc | STONE mIoU | STONE IoU<sub>occ</sub> |
 |---|---|---|---|---|---|---|
 | No kernel | 47.0 | 68.1 | 39.4 | 63.6 | 36.3 | 63.6 |
-| S-BKI | 54.2 | 83.1 | 39.5 | 67.9 | **38.1** | **70.3** |
-| S-BKI, tuned | <ins>56.7</ins> | <ins>85.7</ins> | 42.7 | <ins>72.0</ins> | **38.1** | **70.3** |
-| EBS | 56.4 | 85.6 | <ins>43.8</ins> | <ins>72.0</ins> | 29.8 | 53.6 |
-| EBS, tuned | 56.1 | 85.3 | <ins>43.8</ins> | **72.5** | <ins>38.0</ins> | 69.6 |
+| S-BKI | <ins>56.7</ins> | <ins>85.7</ins> | 42.7 | <ins>72.0</ins> | **38.1** | **70.3** |
+| EBS | 56.1 | 85.3 | <ins>43.8</ins> | **72.5** | <ins>38.0</ins> | 69.6 |
 | **HESFM (ours)** | **56.9** | **86.1** | **43.9** | **72.5** | 37.9 | <ins>69.9</ins> |
+
+![Maps of S-BKI, EBS and HESFM from sparse input](docs/images/hesfm_sparse.jpg)
+
+*Maps from every 100th frame of RELLIS-3D and every 20th frame of KITTI-360. Below its labels, each map is compared with the
+reference, in paler colors where it is less sure. The number is its share of correct labels.*
 
 **Uncertainty and hazards**, identical input. The expected calibration error (ECE) compares the confidence with the share of
 correct labels, the AUROC tells how well the confidence finds wrong labels, and AP and FPR95 how well the risk finds
@@ -78,11 +77,14 @@ places where a robot cannot drive.
 | Method | KITTI-360 Brier ↓ | ECE ↓ | AUROC ↑ | AP ↑ | FPR95 ↓ | ScanNet Brier ↓ | ECE ↓ | AUROC ↑ | AP ↑ | FPR95 ↓ |
 |---|---|---|---|---|---|---|---|---|---|---|
 | No kernel | 10.7 | 11.1 | **86.2** | 61.5 | 24.1 | 19.1 | 20.3 | 82.3 | 88.9 | 17.6 |
-| S-BKI | 14.1 | 7.1 | 80.4 | 94.3 | 4.9 | 29.8 | 17.0 | 78.6 | 96.9 | 10.8 |
-| S-BKI, tuned | 13.3 | <ins>4.3</ins> | 82.4 | <ins>98.0</ins> | **3.9** | 27.9 | <ins>7.2</ins> | 81.3 | <ins>99.2</ins> | **5.1** |
-| EBS | 10.4 | 9.0 | 82.9 | 96.3 | 5.2 | 18.3 | 20.5 | 82.8 | 97.7 | 6.9 |
-| EBS, tuned | <ins>10.2</ins> | 8.6 | <ins>83.4</ins> | 97.1 | 4.7 | <ins>18.2</ins> | 21.7 | **83.1** | 99.1 | 6.0 |
+| S-BKI | 13.3 | <ins>4.3</ins> | 82.4 | <ins>98.0</ins> | **3.9** | 27.9 | <ins>7.2</ins> | 81.3 | <ins>99.2</ins> | **5.1** |
+| EBS | <ins>10.2</ins> | 8.6 | <ins>83.4</ins> | 97.1 | 4.7 | <ins>18.2</ins> | 21.7 | **83.1** | 99.1 | 6.0 |
 | **HESFM (ours)** | **9.4** | **3.7** | **86.2** | **98.4** | <ins>4.1</ins> | **16.2** | **2.2** | <ins>82.9</ins> | **99.3** | <ins>5.8</ins> |
+
+![Confidence of S-BKI, EBS and HESFM in two rooms](docs/images/hesfm_confidence.jpg)
+
+*Two rooms of ScanNet in which the network takes a part of the floor for a table (rings). S-BKI is sure of the wrong label, EBS
+doubts the correct labels as well, and HESFM doubts mainly the wrong one. Right, all rooms.*
 
 **Driving in simulation.** A robot that has to stay on sidewalks builds its map while it drives, and it plans on the risk of
 this map. It drives 31 missions in each of three towns of CARLA that its network has not seen, in percent of all missions.
@@ -93,8 +95,8 @@ Two robots frame the maps. One knows only heights, and the other one uses HESFM 
 | Heights only | 37.6 | 48.4 | 14.0 | 37.0 | 44.1 | 43.0 | 12.9 | 39.4 |
 | True classes | 93.5 | 0.0 | 6.5 | 91.2 | 89.2 | 0.0 | 10.8 | 84.9 |
 | No kernel | <ins>76.3</ins> | 19.4 | **4.3** | <ins>74.9</ins> | 59.1 | 37.6 | **3.2** | 55.8 |
-| S-BKI, tuned | 75.3 | <ins>12.9</ins> | <ins>11.8</ins> | 72.7 | 65.6 | 18.3 | <ins>16.1</ins> | 60.8 |
-| EBS, tuned | <ins>76.3</ins> | **4.3** | 19.4 | 73.3 | <ins>69.9</ins> | <ins>8.6</ins> | 21.5 | <ins>67.5</ins> |
+| S-BKI | 75.3 | <ins>12.9</ins> | <ins>11.8</ins> | 72.7 | 65.6 | 18.3 | <ins>16.1</ins> | 60.8 |
+| EBS | <ins>76.3</ins> | **4.3** | 19.4 | 73.3 | <ins>69.9</ins> | <ins>8.6</ins> | 21.5 | <ins>67.5</ins> |
 | **HESFM (ours)** | **80.6** | **4.3** | 15.1 | **77.8** | **79.6** | **3.2** | 17.2 | **74.5** |
 
 **Run time**, in milliseconds to add one frame to the map on an Intel Core i7-13700KF with eight threads, averaged over six runs.
@@ -104,11 +106,9 @@ updated map, and 99 % of the frames stay below 85 ms.
 | Method | RELLIS-3D, mean ↓ | slowest frame ↓ | ScanNet, mean ↓ | slowest frame ↓ |
 |---|---|---|---|---|
 | No kernel | **1.1** | **2** | **3.1** | **8** |
-| S-BKI | <ins>3.2</ins> | <ins>7</ins> | <ins>5.4</ins> | <ins>16</ins> |
-| S-BKI, tuned | 6.9 | 14 | 72.9 | 176 |
-| EBS | 15.1 | 30 | 18.8 | 51 |
-| EBS, tuned | 9.0 | 18 | 67.7 | 167 |
-| **HESFM (ours)** | 14.5 | 32 | 27.4 | 85 |
+| S-BKI | <ins>6.9</ins> | <ins>14</ins> | 72.9 | 176 |
+| EBS | 9.0 | 18 | 67.7 | 167 |
+| **HESFM (ours)** | 14.5 | 32 | <ins>27.4</ins> | <ins>85</ins> |
 
 ## Installation
 
@@ -157,13 +157,15 @@ One command runs the network once per sequence, builds the map of every method a
 Finished maps are kept, so an interrupted run continues where it stopped. A map is built again when its settings change.
 
 ```bash
-scripts/benchmark/reproduce.sh rellis                          # main table: no_kernel s_bki s_bki_tuned ebs ebs_tuned hesfm
+scripts/benchmark/reproduce.sh rellis                          # main table
 scripts/benchmark/reproduce.sh kitti360                        # also: scannet, stone, rellis_3d (3D annotation)
 scripts/benchmark/reproduce.sh rellis_2026                     # corrected files of December 2026, also rellis_3d_2026 (3D annotation)
 scripts/benchmark/reproduce.sh rellis fixed_reach no_dilution one_view class_rate uniform_rate counts log_odds   # ablation
 STRIDE=50 scripts/benchmark/reproduce.sh rellis                # sparse input, every 50th frame
 ~/.venvs/edl-train/bin/python scripts/benchmark/run_time.py --live        # time per frame, on an idle machine
 ```
+
+The tables show `s_bki_tuned` as S-BKI and `ebs_tuned` as EBS. The rows `s_bki` and `ebs` keep the released radii of 1.5 and 4.1 cells.
 
 The path test plans on the risk of finished maps and checks the paths against the annotation.
 
@@ -304,7 +306,7 @@ the test data.
 
 ```bibtex
 @article{anonymous2026hesfm,
-  title  = {From Semantic to Affordances: Hierarchical Evidential Semantic-Functional Mapping},
+  title  = {HESFM: Hierarchical Evidential Semantic-Functional Mapping From Pixel to Plan},
   author = {Anonymous Authors},
   year   = {2026},
   note   = {Under review}

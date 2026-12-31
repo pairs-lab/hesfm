@@ -1,237 +1,142 @@
 #!/usr/bin/env python3
-"""Does the map know where it is wrong? Doubt and risk of the maps on RELLIS-3D.
+"""Does the map know where it is wrong? The confidence of the maps in one place per row, and on a whole dataset.
 
-Left, one place in a photo and from above: the label of HESFM, its wrong labels, the doubt of a baseline and of HESFM
-(1 minus the probability of the label), and the risk, which is also drawn into the photo. Dashed lines bound the view of
-the camera. Right, averaged over the five folds: the accuracy that remains when the most doubtful places are left out,
-and the hazards found against false alarms.
+    doubt_figure.py rank scannet/scene0568_00 scannet/scene0549_00 ... --size 5:4
+    doubt_figure.py draw scannet/scene0568_00:3.1:2.8:0:5:4 ... --out paper/figures/qualitative/doubt.pdf --json place.json
 
-    doubt_figure.py --out paper/figures/qualitative/doubt.pdf [--window 00003:x:y]
+A row shows a photo of a place and the maps on the measured surface. A correct label is blue and a wrong one is red, the paler the
+less the map is sure of it. So the best map is blue where it is correct and white where it is wrong. The ring marks the part of the
+place that decides the comparison, in the photo and in every map. The curves compare, over all recordings of the dataset --curve,
+the probability of a label with the share of correct labels. A place is named as in map_grid.py.
 
-The place is the window along the drives that shows the most classes. Among those with as many classes, the
-doubt of HESFM ranks its wrong labels better than the doubt of the baseline by the largest margin of AUROC there.
-The ranking is printed. The photo is the one whose own scan fills most of the place.
+`rank` moves the place along each drive (or over each room) and lists where the first method lowers most, in percent of the best
+of the others, the squared error between the probability of the label and its truth, one or zero. It takes the voxels that every
+map knows.
 """
-import argparse
 import glob
 import json
 import os
-import sys
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patheffects import withStroke
+from matplotlib.patches import Ellipse
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scenes import ACCENT, COLUMNS, MAPS, RUNS, TITLES, Splat, crop, open_scene     # noqa: E402
-from frame_format import read_frame                                                 # noqa: E402
+from map_grid import RIGHT, UNKNOWN, WRONG, load, options, panel, photo_of, pictures, rank, save, split, verdict
+from scenes import ACCENT, TITLES, crop, transform
 
-plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Times New Roman", "Times", "DejaVu Serif"],
-                     "mathtext.fontset": "stix", "pdf.fonttype": 42, "font.size": 7.5, "axes.linewidth": 0.5,
-                     "xtick.major.width": 0.5, "ytick.major.width": 0.5, "xtick.major.size": 2, "ytick.major.size": 2})
-COLORS = {"no_kernel": "0.6", "s_bki": "#0072B2", "s_bki_tuned": "#0072B2", "ebs": "#009E73", "ebs_tuned": "#009E73", "hesfm": ACCENT}
-SIZE, PIXEL = (20.0, 14.6), 0.2                                             # of the place and of its picture [m]
-
-
-def auroc(score, positive):
-    """Area under the ROC curve, ties count half."""
-    values, back = np.unique(score, return_inverse=True)
-    pos = np.bincount(back, weights=positive, minlength=len(values))
-    neg = np.bincount(back, weights=~positive, minlength=len(values))
-    return float((pos * (neg.cumsum() - neg / 2)).sum() / (pos.sum() * neg.sum()))
+RUNS = os.path.expanduser("~/hesfm_runs/final")
+COLORS = {"s_bki_tuned": "#0072B2", "ebs_tuned": "#009E73", "hesfm": ACCENT}
 
 
-def from_above(xyz, keep, lower, size):
-    """Per pixel the highest voxel that is at most 2.5 m above the lowest one, -1 where there is none."""
-    w, h = (int(round(v / PIXEL)) for v in size)
-    ij = np.floor((xyz[:, :2] - lower) / PIXEL + 1e-3).astype(int)
-    ok = np.flatnonzero(keep & (ij >= 0).all(1) & (ij[:, 0] < w) & (ij[:, 1] < h))
-    code = ij[ok, 1] * w + ij[ok, 0]
-    ground = np.full(w * h, np.inf)
-    np.minimum.at(ground, code, xyz[ok, 2])
-    ok, code = ok[xyz[ok, 2] < ground[code] + 2.5], code[xyz[ok, 2] < ground[code] + 2.5]
-    out = np.full(w * h, -1)
-    order = np.argsort(xyz[ok, 2])
-    out[code[order]] = ok[order]                                            # the highest one is written last
-    return out.reshape(h, w)
+def squared_error(truth, labels, sure, classes=None):
+    """Of the confidence of every map, in percent and negative, so that more is better."""
+    return [-100 * ((p - (q == truth)) ** 2).mean() for q, p in zip(labels, sure)]
 
 
-def photo_of(scene, lower):
-    """The image whose own scan fills most of the place."""
-    n, center, best = np.rint(np.array(SIZE) / PIXEL).astype(int), lower + np.array(SIZE) / 2, (0, None)
-    for f in scene.index["frames"]:
-        if np.linalg.norm(scene.pose(f["index"])[:2, 3] - center) < 40.0:
-            ij = np.floor((read_frame(os.path.join(scene.frames_dir, f["file"]))["xyz"][:, :2] - lower) / PIXEL).astype(int)
-            ij = ij[((ij >= 0) & (ij < n)).all(1)]
-            best = max(best, (len(np.unique(ij[:, 1] * n[0] + ij[:, 0])), f["index"]))
-    print(f"photo {best[1]}, whose scan fills {100 * best[0] / n.prod():.0f} % of the place")
-    return best[1]
+def reliability(runs, dataset, method, bins=10):
+    """Mean probability and share of right labels [%] of the labels in each bin of the probability, with all recordings in one."""
+    wrong, right = 0, 0
+    for path in glob.glob(os.path.join(runs, dataset, method, "*.json")):
+        with open(path) as fh:
+            h = json.load(fh)["aggregate"]["score_histograms"]["maxprob"]            # of the doubt, one minus the probability
+        wrong, right = wrong + np.array(h["positive"], float)[::-1], right + np.array(h["negative"], float)[::-1]
+    p = (np.arange(len(right)) + 0.5) / len(right)
+    parts = [k for k in np.array_split(np.arange(len(p)), bins) if (wrong + right)[k].sum() > 0.005 * (wrong + right).sum()]
+    n = [(wrong + right)[k].sum() for k in parts]
+    return [100 * ((wrong + right) * p)[k].sum() / v for k, v in zip(parts, n)], [100 * right[k].sum() / v for k, v in zip(parts, n)]
 
 
-def in_photo(scene, i, xyz, rgb, aspect, width=700, strength=0.55):
-    """Part of photo i, the same part with the colors of the voxels over its gray values, and the two directions that bound it on the ground."""
-    photo, (u, v) = crop(scene.photo(i), aspect)
-    K, _, T = scene.camera(i)
-    s = width / photo.shape[1]
-    size = (width, int(round(s * photo.shape[0])))
-    at, _ = Splat(xyz, scene.voxel)([[s * K[0, 0], 0, s * (K[0, 2] - u)], [0, s * K[1, 1], s * (K[1, 2] - v)], [0, 0, 1]], T, size)
-    at = at.cpu().numpy()
-    small = cv2.resize(photo, size, interpolation=cv2.INTER_AREA) / 255.0
-    over = np.where((at >= 0)[..., None], strength * rgb[np.maximum(at, 0)] + (1 - strength) * small.mean(2, keepdims=True), small)
-    sides = [T[:3, :3].T @ np.linalg.solve(K, [c, K[1, 2], 1.0]) for c in (u, u + photo.shape[1])]
-    return small, over, [d[:2] / np.linalg.norm(d[:2]) for d in sides]
+def deciding(xyz, truth, labels, sure, voxel):
+    """The largest connected part of the place in which the squared error of the first map is a quarter lower than that of the second."""
+    ours, other = ((p - (q == truth)) ** 2 for q, p in zip(labels[:2], sure[:2]))
+    at = np.flatnonzero((other - ours > 0.25) & (labels[1] >= 0))
+    pairs = cKDTree(xyz[at]).query_pairs(2.5 * voxel, output_type="ndarray")
+    part = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(len(at), len(at))))[1]
+    return at[part == np.bincount(part).argmax()]
 
 
-def histograms(runs, method, name=None):
-    """(positive, negative) counts per score bin of every fold. Without a name, of the doubt that finds the wrong
-    labels of the method best."""
-    if name is None:
-        scores = json.load(open(os.path.join(runs, method + ".json")))["scores"]
-        name = max(("vacuity", "conflict", "total", "maxprob"), key=lambda k: scores[k]["auroc"])
-        print(f"{method}: doubt = {name}, AUROC {scores[name]['auroc']:.3f}")
-    docs = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(runs, method, "0000?.json")))]
-    return [[np.array(d["aggregate"]["score_histograms"][name][s], float) for s in ("positive", "negative")] for d in docs]
+def ring(ax, uv, shape):
+    """A dashed ellipse around pixels of an image of this shape, drawn on axes that show the whole image."""
+    uv = (np.asarray(uv, float) + 0.5) * [ax.get_xlim()[1] - ax.get_xlim()[0], ax.get_ylim()[0] - ax.get_ylim()[1]] / [shape[1], shape[0]] - 0.5
+    spread, axes = np.linalg.eigh(np.cov(uv.T))
+    for color, lw, ls in (("w", 2.0, "-"), ("k", 0.9, (0, (3, 1.5)))):
+        ax.add_patch(Ellipse(uv.mean(0), *(4.7 * np.sqrt(spread)), angle=np.degrees(np.arctan2(*axes[::-1, 0])), fill=False, color=color, lw=lw, ls=ls))
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--maps", default=MAPS)
-    p.add_argument("--runs", default=os.path.join(RUNS, "rellis"))
-    p.add_argument("--baselines", default="s_bki_tuned,ebs_tuned", help="in the curves, and the first one in the maps")
-    p.add_argument("--window", default="", help="sequence:x:y of the lower left corner instead of the rule")
-    p.add_argument("--seqs", default="00000,00001,00002,00003,00004")
-    p.add_argument("--filled", type=float, default=0.75, help="share of the place that has a surface")
-    p.add_argument("--classes", type=int, default=4, help="that cover at least 2 % of the place each")
-    p.add_argument("--out", required=True)
-    a = p.parse_args()
-    base = a.baselines.split(",")
+def describe(scene, truth, labels, sure, methods, part):
+    """What the maps say in the whole place and in its deciding part."""
+    count = lambda v: {scene.names[k]: round(100 * float((v == k).mean()), 1) for k in np.argsort(-np.bincount(v[v >= 0]))[:3] if (v == k).any()}
+    return {m: dict(squared_error=-e, right=100 * float((q == truth).mean()), sure_wrong=100 * float(((q != truth) & (p > 0.5)).mean()),
+                    unsure_right=100 * float(((q == truth) & (p <= 0.5)).mean()), confidence_of_right=100 * float(p[q == truth].mean()),
+                    part_confidence=100 * float(p[part].mean()),
+                    part_right=100 * float((q[part] == truth[part]).mean()), part_labels=count(q[part]), part_truth=count(truth[part]))
+            for m, q, p, e in zip(methods, labels, sure, squared_error(truth, labels, sure))}
 
-    best = []
-    for seq in [a.window.split(":")[0]] if a.window else a.seqs.split(","):
-        scene = open_scene("rellis/" + seq)
-        colors, K = scene.colors, len(scene.names)
-        xyz, truth = scene.surface()
-        cells = {m: scene.map(m, a.maps) for m in ("hesfm", base[0])}
-        at = {m: scene.answer(cells[m], xyz) for m in cells}
-        known = (at["hesfm"] >= 0) & (at[base[0]] >= 0)
-        wrong = {m: cells[m][at[m], 3].astype(int) != truth for m in at}
-        doubt = {m: 1 - cells[m][at[m], COLUMNS.index("conf")] for m in at}
-        if a.window:
-            corners = [np.array([float(v) for v in a.window.split(":")[1:]])]
-        else:                                                               # windows whose ground is seen almost everywhere
-            step = 3.0
-            ij = np.floor((xyz[known, :2] - xyz[:, :2].min(0)) / PIXEL).astype(int)
-            seen = np.zeros(ij.max(0) + 1, bool)
-            seen[ij[:, 0], ij[:, 1]] = True
-            S = np.pad(seen.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
-            w, h, n = (int(round(v / PIXEL)) for v in SIZE + (step,))
-            full = (S[w:, h:] - S[:-w, h:] - S[w:, :-h] + S[:-w, :-h])[::n, ::n] / (w * h)
-            corners = [xyz[:, :2].min(0) + step * np.array(k) for k in np.argwhere(full > a.filled)]
-        for c in corners:
-            inside = known & (xyz[:, 0] >= c[0]) & (xyz[:, 0] < c[0] + SIZE[0]) & (xyz[:, 1] >= c[1]) & (xyz[:, 1] < c[1] + SIZE[1])
-            share = wrong["hesfm"][inside].mean()
-            classes = int((np.bincount(truth[inside], minlength=8) > 0.02 * inside.sum()).sum())
-            if not a.window and (classes < a.classes or not 0.05 < share < 0.25):
-                continue
-            some = np.flatnonzero(inside)[::1 if a.window else 5]           # every fifth voxel ranks as well as all
-            q = {m: auroc(doubt[m][some], wrong[m][some]) for m in at}
-            best.append((q["hesfm"] - q[base[0]], seq, tuple(c), q, share, classes))
-        if a.window:
-            break
-    best.sort(key=lambda b: (-b[5], -b[0]))
-    for b in best[:12]:
-        print("AUROC margin %+.3f  %s  corner %.1f %.1f  hesfm %.3f baseline %.3f  wrong %.1f %%  %d classes"
-              % (b[0], b[1], *b[2], b[3]["hesfm"], b[3][base[0]], 100 * b[4], b[5]))
-    if not a.window:
-        print(f"{len(best)} windows, HESFM ahead in {100 * np.mean([b[0] > 0 for b in best]):.0f} %")
-        a.window = ":".join([best[0][1]] + [f"{v:.1f}" for v in best[0][2]])
-        print("draw it with --window", a.window)
-        return
 
-    lower = np.array(best[0][2])
-    pick = from_above(xyz, known, lower, SIZE)
-    empty = pick < 0
-
-    def paint(rgb):
-        img = rgb[np.maximum(pick, 0)]
-        img[empty] = 1.0
-        return img[::-1]
-    label = cells["hesfm"][at["hesfm"], 3].astype(int)
-    grey = np.array([0.88, 0.88, 0.88])
-    viridis, risk = plt.get_cmap("viridis"), plt.get_cmap("RdYlGn_r")
-    danger = risk(cells["hesfm"][at["hesfm"], 9] / 100)[:, :3]
-
-    W, gap, top, foot = 7.16, 0.05, 0.16, 0.20
-    pw, side = 1.33, 1.50                                                   # of a view from above and of a photo
-    ph = pw * SIZE[1] / SIZE[0]
-    H = 2 * (ph + top) + foot
-    answered = at["hesfm"] >= 0
-    frame = photo_of(scene, lower)
-    photo, over, view = in_photo(scene, frame, xyz[answered], danger[answered], side / ph)
-    eye = scene.pose(frame)[:2, 3]
-    panels = [("photo", photo), ("reference", paint(colors[truth])), ("label, HESFM", paint(colors[label])),
-              ("wrong labels, HESFM", paint(np.where(wrong["hesfm"][:, None], np.array([0.8, 0.1, 0.1]), grey))),
-              ("risk in the photo", over), ("risk, HESFM", paint(danger)),
-              ("doubt, " + TITLES[base[0]], paint(viridis(doubt[base[0]])[:, :3])), ("doubt, HESFM", paint(viridis(doubt["hesfm"])[:, :3]))]
-    fig = plt.figure(figsize=(W, H))
-    for k, (title, image) in enumerate(panels):
-        r, c = divmod(k, 4)
-        x, w = (0, side) if c == 0 else (side + gap + (c - 1) * (pw + gap), pw)
-        ax = fig.add_axes([x / W, 1 - (r * (ph + top) + top + ph) / H, w / W, ph / H])
-        if c == 0:
-            ax.imshow(image, interpolation="none", aspect="auto")
-        else:
-            ax.imshow(image, interpolation="nearest", extent=(lower[0], lower[0] + SIZE[0], lower[1], lower[1] + SIZE[1]))
-        if c == 1:                                                          # what the photo shows
-            for d in view:
-                ax.plot(*np.stack([eye, eye + 60 * d], 1), color="k", lw=0.8, ls=(0, (3, 1.5)), path_effects=[withStroke(linewidth=1.8, foreground="w")])
-            ax.set(xlim=(lower[0], lower[0] + SIZE[0]), ylim=(lower[1], lower[1] + SIZE[1]))
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ax.set_title(title, fontsize=8, pad=2.5)
-
-    y = 0.035                                                               # classes and scales below the pictures
-    shown = [k for k in range(K) if max((truth[inside] == k).mean(), (label[inside] == k).mean()) > 0.002]
-    fig.legend([plt.Rectangle((0, 0), 1, 1, fc=colors[k], ec="0.3", lw=0.3) for k in shown], [scene.names[k] for k in shown],
-               loc="lower left", bbox_to_anchor=(-0.004, -0.012), ncol=len(shown), frameon=False, fontsize=7, handlelength=0.9,
-               handleheight=0.9, columnspacing=0.8, handletextpad=0.3, borderpad=0.3)
-    end = side + 3 * (pw + gap)
-    for name, cmap, x in (("risk", risk, side + gap + pw + 0.05), ("doubt", viridis, end - 0.72)):
-        bar = fig.add_axes([(x + 0.37) / W, (y + 0.015) / H, 0.24 / W, 0.075 / H])
-        bar.imshow(np.linspace(0, 1, 64)[None], cmap=cmap, aspect="auto")
-        bar.set_xticks([])
-        bar.set_yticks([])
-        fig.text((x + 0.35) / W, (y + 0.05) / H, name + " 0", ha="right", va="center", fontsize=7)
-        fig.text((x + 0.63) / W, (y + 0.05) / H, "1", ha="left", va="center", fontsize=7)
-
-    x0 = end + 0.36
-    axes = [fig.add_axes([x0 / W, 1 - (k * (ph + top) + top + ph - 0.13) / H, (W - x0 - 0.10) / W, (ph - 0.13) / H]) for k in range(2)]
-    share = np.linspace(0, 1, 501)                                          # of the map kept, of the hazards found
-    for m in base + ["hesfm"]:
-        accuracy, alarms = [], []                                           # one curve per fold, their mean is drawn
-        for bad, good in histograms(a.runs, m):
-            kept = (bad + good).cumsum()
-            accuracy.append(np.interp(share, kept / kept[-1], good.cumsum() / np.maximum(kept, 1)))
-        for hit, false in histograms(a.runs, m, "hazard"):
-            alarms.append(np.interp(share, np.r_[0, hit[::-1].cumsum() / hit.sum()], np.r_[0, false[::-1].cumsum() / false.sum()]))
-        axes[0].plot(100 * share, 100 * np.mean(accuracy, 0), color=COLORS[m], lw=1.1, label=TITLES[m])
-        axes[1].plot(100 * np.mean(alarms, 0), 100 * share, color=COLORS[m], lw=1.1)
-        print(f"{m}: accuracy of the whole map {100 * np.mean(accuracy, 0)[-1]:.1f}, false alarms at 95 % of the hazards {100 * np.mean(alarms, 0)[475]:.1f}")
-    axes[0].set(xlim=(40, 100), ylim=(87, 100), xlabel="map kept (%)", ylabel="accuracy (%)")
-    axes[1].set(xlim=(0, 30), ylim=(70, 100), xlabel="false alarms (%)", ylabel="hazards found (%)")
-    axes[0].legend(frameon=False, fontsize=7, handlelength=1.3, loc="lower left", borderpad=0.1, labelspacing=0.25)
-    for ax in axes:
-        ax.grid(lw=0.3, color="0.85")
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.tick_params(labelsize=7, pad=1.5)
-        ax.xaxis.labelpad = ax.yaxis.labelpad = 1.5
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    fig.savefig(a.out, dpi=450)
-    fig.savefig(os.path.splitext(a.out)[0] + ".png", dpi=250)
+def draw(a, methods):
+    rows, facts = [], {}
+    for name in a.names:
+        whole, (name, place, folder) = name, split(name)
+        scene, xyz, truth, labels, sure = load(name, methods, os.path.join(a.maps, folder), place)
+        part = deciding(xyz, truth, labels, sure, scene.voxel)
+        frame = photo_of(scene, xyz[part])
+        mask = np.isin(np.arange(len(xyz)), part)[:, None]
+        *images, spot = pictures(scene, xyz, truth, place, [(verdict(q, truth, p), None, 0.6) for q, p in zip(labels, sure)] + [(1.0 - mask * np.ones(3), None, 0.0)])
+        photo, (_, uv, _) = scene.photo(frame), scene.project(frame, transform(np.linalg.inv(scene.upright), xyz[part]))
+        edge = [int(0.03 * v) for v in photo.shape[:2]]                              # the undistorted photo of a room has a black edge
+        rows.append((photo[edge[0]:-edge[0], edge[1]:-edge[1]], np.asarray(uv) - edge[::-1], images, np.argwhere(spot[..., 0] < 128)[:, ::-1]))
+        facts[whole] = dict(photo=int(frame), voxels=len(xyz), part=100 * len(part) / len(xyz), maps=describe(scene, truth, labels, sure, methods, part))
+    facts["curves"] = {m: reliability(a.runs, a.curve, m) for m in methods}
+    order = [methods.index(m) for m in methods[1:] + methods[:1]]                    # ours last
+    gap, width, head, side = 0.05, 7.16, 0.17, 1.52                                  # inches, the last one for the curves
+    pw = (width - side - gap * len(order)) / (1 + len(order))
+    heights = [pw * r[2][0].shape[0] / r[2][0].shape[1] for r in rows]
+    fig = plt.figure(figsize=(width, head + sum(h + gap for h in heights)))
+    H = y = fig.get_figheight()
+    y -= head
+    for c, t in enumerate(["photo"] + [TITLES[methods[k]] for k in order]):
+        fig.text((c * (pw + gap) + pw / 2) / width, 1 - 0.55 * head / H, t, ha="center", va="center", fontsize=8.5, color=ACCENT if c == len(order) else "k")
+    for (photo, uv, images, spot), ph in zip(rows, heights):
+        h = min(ph, pw * photo.shape[0] / photo.shape[1])
+        photo, corner = crop(photo, pw / h)
+        ring(panel(fig, 0, y - ph + (ph - h) / 2, pw, h, photo, frame=True), uv - corner, photo.shape)
+        for c, k in enumerate(order, 1):
+            ring(panel(fig, c * (pw + gap), y - ph, pw, ph, images[k]), spot, images[k].shape)
+        y -= ph + gap
+    s = 1.10
+    x = width - s - 0.08
+    ax = fig.add_axes([x / width, (H - head - s) / H, s / width, s / H])
+    ax.plot([0, 100], [0, 100], color="0.5", lw=0.7, ls=(0, (4, 2)))
+    for k, at in zip([methods.index(m) for m in ("ebs_tuned", "hesfm", "s_bki_tuned") if m in methods], (31, 19, 7)):       # from the upper to the lower curve
+        ax.plot(*facts["curves"][methods[k]], "o-", ms=2, lw=1.1, color=COLORS[methods[k]])
+        ax.text(96, at, TITLES[methods[k]], color=COLORS[methods[k]], fontsize=7.5, ha="right", va="center")
+    ax.set(xlim=(0, 100), ylim=(0, 100), xticks=[0, 50, 100], yticks=[0, 50, 100])
+    ax.set_xlabel("confidence (%)", fontsize=7.5, labelpad=1)
+    ax.set_ylabel("correct labels (%)", fontsize=7.5, labelpad=-4)
+    ax.tick_params(labelsize=7, length=2, width=0.5, pad=1.5)
+    for q in ax.spines.values():
+        q.set_linewidth(0.5)
+    y = H - head - s - 0.48                                                          # the key of the colors, below the curves
+    for k, (name, color) in enumerate((("correct label", RIGHT), ("wrong label", WRONG))):
+        ramp = 1 - np.linspace(0, 1, 64)[None, :, None] * (1 - np.array(color))
+        panel(fig, x + 0.30, y - 0.14 * k, s - 0.30, 0.09, np.rint(255 * ramp).astype(np.uint8))
+        fig.text((x + 0.26) / width, (y - 0.14 * k + 0.04) / H, name, ha="right", va="center", fontsize=7.5)
+    for at, t in ((0.30, "0"), (0.15 + s / 2, "confidence"), (s, "1")):
+        fig.text((x + at) / width, (y - 0.24) / H, t, ha="center", va="center", fontsize=7)
+    panel(fig, x + 0.30, y - 0.43, 0.14, 0.09, np.full((8, 8, 3), np.rint(255 * np.array(UNKNOWN)), np.uint8))
+    fig.text((x + 0.26) / width, (y - 0.39) / H, "unknown", ha="right", va="center", fontsize=7.5)
+    save(fig, a.out, facts, a.json)
 
 
 if __name__ == "__main__":
-    main()
+    p = options(__doc__)
+    p.add_argument("--runs", default=RUNS)
+    p.add_argument("--curve", default="scannet", help="dataset of the curves")
+    args = p.parse_args()
+    if args.command == "rank":
+        rank(args, args.methods.split(","), squared_error, known=True, relative=True)
+    else:
+        draw(args, args.methods.split(","))

@@ -5,8 +5,8 @@
 
 One row per mission, from the files that ../benchmark/drive_eval.py --keep writes. A map shows the risk of every column, white where it
 knows nothing. The line is the way of the robot from the first place where it decides on its own. The photo is the one that the robot with
-HESFM takes halfway along its way, and a blue fan on the true ground marks where. Without a file <name>_<mission>_photos.npz the photos
-are left out.
+HESFM takes after two thirds of its way (--at), and a blue fan on the true ground marks where. Without a file <name>_<mission>_photos.npz the
+photos are left out.
 """
 import argparse
 import json
@@ -58,14 +58,14 @@ def ends_of(file, methods):
     return {m: runs[m]["end"] for m in methods}
 
 
-def halfway(file, d, robot="hesfm"):
-    """The photo that the robot takes halfway along its way, and its place and heading."""
+def on_the_way(file, d, share, robot="hesfm"):
+    """The photo that the robot takes after this share of its way, and its place and heading."""
     file, way, pose = file[:-4] + "_photos.npz", d["path_" + robot], d["pose_" + robot]
     if not os.path.exists(file):
         return None
     driven = np.r_[0, np.cumsum(np.hypot(*np.diff(way, axis=0).T))]
     at = [np.abs(way - p).sum(1).argmin() for p in pose[:, :2]]
-    k = int(np.abs(driven[at] - driven[-1] / 2).argmin())
+    k = int(np.abs(driven[at] - share * driven[-1]).argmin())
     photos = np.load(file)                                                                      # first those on the way to the start
     return cv2.imdecode(photos[f"arr_{len(photos.files) - len(pose) + k}"], 1)[..., ::-1], pose[k]
 
@@ -82,10 +82,10 @@ def part(ways, shape, pad, aspect=0.0):
     return lo, np.minimum(lo + want, shape)
 
 
-def draw(files, methods, out, around, labels):
+def draw(files, methods, out, around, labels, share):
     gap, width, head, key, left = 0.05, 7.16, 0.17, 0.20, 0.14 if labels else 0.0               # inches
     data = [np.load(file) for file in files]
-    photos = [halfway(file, d) for file, d in zip(files, data)]
+    photos = [on_the_way(file, d, share) for file, d in zip(files, data)]
     side = 1.28 if all(photos) else 0.0                                                         # width of a photo
     first = left + side + gap * bool(side)                                                      # where the maps start
     pw = (width - first - gap * len(methods)) / (1 + len(methods))
@@ -166,9 +166,10 @@ def main():
     p.add_argument("--methods", default="heights,s_bki_tuned,ebs_tuned,hesfm", help="ours last")
     p.add_argument("--around", type=float, default=6.0, help="ground shown around the ways [m]")
     p.add_argument("--labels", help="names of the rows, separated by commas")
+    p.add_argument("--at", type=float, default=2 / 3, help="where the photo is taken, as a share of the way")
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    draw(a.files, a.methods.split(","), a.out, a.around, a.labels)
+    draw(a.files, a.methods.split(","), a.out, a.around, a.labels, a.at)
 
 
 if __name__ == "__main__":
