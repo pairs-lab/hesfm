@@ -14,6 +14,7 @@ Writes the layout of the RELLIS-3D files of December 2026, one folder per record
     <out>/<seq>/os1_cloud_node_kitti_bin/000000.bin      points of a scan, x forward, y left, z up
     <out>/<seq>/poses_mid.txt, poses_image.txt           pose of the scan and pose at the time of its image
     <out>/<seq>/transforms.yaml                          camera in the frame of the scans
+    <out>/<seq>/depth/000000.png                         depth image on the pixels of the photo, 16 bit in mm, if recorded (depth:=true)
     <out>/<seq>/check_*.jpg, path.jpg, summary.json      pictures and numbers to look at first
 Needs ROS Noetic with fast_lio in the workspace, the image of scripts/rig/Dockerfile has both. README.md has the next steps.
 
@@ -224,6 +225,20 @@ def odometry(bag, rig, T_imu_lidar, voxel, scans_dir, work):
     return np.array([clouds[i] for i in keep]), np.array([at[clouds[i]] for i in keep]), keep
 
 
+def depth_images(bag, topic, times, delay, folder, most=0.02):
+    """Keeps for each time the nearest depth image as it was recorded, 16 bit in mm. Returns how many there are."""
+    best = {}
+    for _, m, _ in bag.read_messages(topics=[topic]):
+        s = m.header.stamp.to_sec() - delay
+        i, start = int(np.argmin(np.abs(times - s))), m.data.find(b"\x89PNG")   # the transport puts a header before the image
+        off = abs(times[i] - s)
+        if start >= 0 and off <= min(most, best.get(i, most)):
+            os.makedirs(folder, exist_ok=True)
+            open(os.path.join(folder, f"{i:06d}.png"), "wb").write(m.data[start:])
+            best[i] = off
+    return len(best)
+
+
 # ── what the user looks at first ─────────────────────────────────────────────
 
 def overlay(image, points, T_cam, K, D):
@@ -361,6 +376,8 @@ def main():
             pic, n = overlay(cv2.imdecode(np.frombuffer(jpg, np.uint8), 1), y, T_cam_scan, K, D)
             cv2.imwrite(os.path.join(seq, f"check_{i:06d}.jpg"), pic)
             seen.append(n)
+    depth = depth_images(bag, T.get("depth", "/camera/aligned_depth_to_color/image_raw/compressedDepth"), shots[pick[use]], rig["delay"]["camera"],
+                         os.path.join(seq, "depth"))
     for name, poses in (("poses_mid.txt", mid), ("poses_image.txt", at_image)):
         np.savetxt(os.path.join(seq, name), poses[:, :3].reshape(-1, 12), fmt="%.9f")
     q, c = to_quaternion(R_imu_scan.T @ T_imu_cam[:3, :3]), R_imu_scan.T @ T_imu_cam[:3, 3]
@@ -375,7 +392,7 @@ def main():
     summary = {"recording": os.path.basename(a.bag), "frames": len(use), "seconds": round(float(t[use[-1]] - t[use[0]]), 1),
                "path_m": round(float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()), 1),
                "end_to_start_m": round(float(np.linalg.norm(path[-1] - path[0])), 2),
-               "points_on_image": int(np.mean(seen)), "scans_without_image": int(len(t) - len(use)), "lidar": rig["lidar"]}
+               "points_on_image": int(np.mean(seen)), "scans_without_image": int(len(t) - len(use)), "depth_images": depth, "lidar": rig["lidar"]}
     json.dump(summary, open(os.path.join(seq, "summary.json"), "w"), indent=1)
     shutil.rmtree(work)
     print("\n".join(f"{k:20s} {v}" for k, v in summary.items()))

@@ -11,6 +11,7 @@ recording into frames with poses, which the scripts of this repository read like
 | 4 calibrate | PC, once after mounting | `calibrate_rig.py` | exact angles between LiDAR and camera |
 | 5 map | PC | `rellis_precompute.py`, `hesfm_benchmark` | labels, risk and vacuity of every cell |
 | 6 run time | Jetson | `hesfm_benchmark` | time that the map needs per scan |
+| 7 explore | PC | `recording_to_building.py`, `explore_building.py` | HELIX explores a simulated copy of the recorded floor |
 
 ## Build the rig
 
@@ -112,6 +113,33 @@ Without labels every score is `nan`. To score the map, label some images by hand
 2 building, 3 fence, 4 pole, 5 sign, 6 vegetation, 7 terrain, 8 person, 9 car, 10 truck) or 255 for no label. Then run the same
 commands into new folders.
 
+## Explore a recorded floor in simulation
+
+An explorer chooses its own way, so a recording along one path cannot test it. A recording of a whole floor can. It becomes a
+building of the simulator, and HELIX explores this building as if it had never seen it.
+
+Record one floor with five or more rooms in 8 to 15 minutes, and add `depth:=true` to the launch file.
+
+| | What to do | Why |
+|---|---|---|
+| 1 | Hold the camera at 1.2 m and tilt it down about 20 degrees | it sees the floor and the furniture |
+| 2 | Open the doors between the rooms wide, close doors to the outside and curtains | the robot needs 0.6 m to pass, and everything it can reach must be recorded |
+| 3 | Walk slowly (0.5 m/s), turn once around in every room, look behind tables and into corners | what you do not see is missing in the building |
+| 4 | Nobody walks in front of the camera | people leave traces that block the way |
+| 5 | End where you started, in a loop if the floor has one | the odometry can close its path |
+
+```bash
+python3 /rig/process_recording.py /data/floor_<date>.bag --out /data/rig --seq 00001 --voxel 0.2      # in the image, as above
+source ~/hesfm_ws/devel/setup.bash                                                                   # on the PC from here on
+pip install numpy scipy opencv-python pyyaml trimesh vdbfusion
+python3 scripts/rig/recording_to_building.py ~/recordings/rig/00001 --name floor --out ~/recordings/buildings
+python3 scripts/rig/explore_building.py ~/recordings/buildings floor
+```
+
+The first command draws `floor.png` with the space that the robot can reach. If a room is missing there, record it again. The second
+one prints the usable map of the explorer alone and of HELIX and draws both paths. A mesh of a survey scanner or a phone works as
+well (`recording_to_building.py floor.ply --name floor --out ...`), and `--box` cuts out a part and closes it with a fence.
+
 ## Measure the run time on the Jetson
 
 Copy `~/recordings/frames` to the Jetson. Choose the highest power mode that `sudo nvpmodel -q --verbose` lists and run
@@ -144,6 +172,10 @@ rosrun hesfm hesfm_benchmark --frames /data/frames/00000 --config src/hesfm/conf
 | `calibrate_rig.py` | the same, against its surveyed angles | 0.2 degrees left of 1.5 degrees |
 | `calibrate_rig.py` | three sequences of RELLIS-3D with 64 rings | 0.06, 0.14 and 0.25 degrees from the published angles, the last one rejected by the script itself |
 | map and run time | the garden, in the same image on a PC | the mapper builds and runs in the image and gives the same 2.4 million cells as outside of it |
+| depth images of `process_recording.py` | 12 images through the ROS transport into a bag | read back without a changed pixel |
+| `recording_to_building.py` | a simulated walk of the rig (depth with lens and noise, 16 rings with 2 cm noise) through a known building of 133 m2 | surface 1.3 cm off (median), 91 % within 5 cm, 128 m2 free |
+| `recording_to_building.py` | five recordings each of a home and of a corridor in [OpenLORIS-Scene](https://lifelong-robotic-vision.github.io/dataset/scene.html) | rooms and corridors complete, 39 s and 51 s on a PC. In the small home the robot gets stuck between the furniture |
+| `explore_building.py` | the building of the simulated walk | explorer and HELIX finish their missions from both starts |
 | D455, Jetson | | not tested yet, but all packages of the image exist for ARM |
 
 The odometry is [FAST-LIO2](https://github.com/hku-mars/FAST_LIO). `calibrate_rig.py` compares reflectivity and brightness like
