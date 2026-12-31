@@ -88,7 +88,7 @@ def draw(files, methods, out, around, labels, share):
     photos = [on_the_way(file, d, share) for file, d in zip(files, data)]
     side = 1.28 if all(photos) else 0.0                                                         # width of a photo
     first = left + side + gap * bool(side)                                                      # where the maps start
-    pw = (width - first - gap * len(methods)) / (1 + len(methods))
+    pw = (width - 0.005 - first - gap * len(methods)) / (1 + len(methods))                      # the last frame stays inside the figure
     rows = []
     for file, d in zip(files, data):
         ways, shape, pad = np.concatenate([d["way"]] + [d["path_" + m] for m in methods]), d["block"].shape, int(around / SIDE)
@@ -134,10 +134,10 @@ def draw(files, methods, out, around, labels, share):
                 ax.add_patch(Wedge((col, row), 6.5 / SIDE, to - VIEW / 2, to + VIEW / 2, **FAN, zorder=1.5))
             ax.plot(line[:, 1], line[:, 0], color="w", lw=2.0, solid_capstyle="round")
             ax.plot(line[:, 1], line[:, 0], color="k", lw=0.9, solid_capstyle="round")
-            ax.plot(*line[0][::-1], "o", ms=3.6, mfc="w", mec="k", mew=0.8)
             ax.plot(*goal[::-1], "*", ms=7.0, mfc="#FFD21F", mec="k", mew=0.5)
             if end in MARKS:
                 ax.plot(*line[-1][::-1], MARKS[end][0], ms=5.5, mfc=MARKS[end][1], mec="w", mew=0.6)
+            ax.plot(*line[0][::-1], "o", ms=3.6, mfc="w", mec="k", mew=0.8)
             ax.set_xlim(-0.5, image.shape[1] - 0.5)
             ax.set_ylim(-0.5, image.shape[0] - 0.5)
         y -= gap

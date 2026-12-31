@@ -67,8 +67,8 @@ poses. The mIoU of every map rises by about 7 to 8 points.
 
 ![Maps of S-BKI, EBS and HESFM from sparse input](docs/images/hesfm_sparse.jpg)
 
-*Maps from every 100th frame of RELLIS-3D and every 20th frame of KITTI-360. Below its labels, each map is compared with the
-reference, in paler colors where it is less sure. The number is its share of correct labels.*
+*Maps from every 100th frame of RELLIS-3D and every 20th frame of KITTI-360, with the boxed part enlarged. Below its labels,
+each map is compared with the reference, in paler colors where it is less sure.*
 
 **Uncertainty and hazards**, identical input. The expected calibration error (ECE) compares the confidence with the share of
 correct labels, the AUROC tells how well the confidence finds wrong labels, and AP and FPR95 how well the risk finds

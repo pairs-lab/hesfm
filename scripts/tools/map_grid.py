@@ -7,9 +7,10 @@
 A place is a rectangle around x:y whose long side points along the drive, at the angle azimuth. Two more numbers change its
 length and its depth. `@stride100` takes the maps from the folder stride100 below --maps.
 
-Every place has two lines. The upper one shows a photo and the labels of the maps, where a voxel that a map does not know is
-left out. The lower one shows the reference, and on the same surface what is correct (blue), wrong (red) and unknown (gray) in
-each map. The paler a color, the less sure the map is of its label. The number is the share of correct labels.
+Every place has two lines. The upper one shows a photo, the reference and the labels of the maps, where a voxel that a map does
+not know is left out. The lower one compares every map with the reference, correct labels in blue, wrong ones in red and unknown
+voxels in gray. The paler a color, the less sure the map is of its label. The number is the share of correct labels. The box marks
+the part that the zoom enlarges, where the first method has the largest lead over the best of the others in correct labels.
 
 `rank` moves the rectangle along each drive (or over each room) and lists the places by the margin of the first method over the
 best of the others in mean IoU, over the classes that cover at least one percent of the place. An unknown voxel counts as wrong.
@@ -34,6 +35,7 @@ plt.rcParams.update({"font.family": "serif", "font.serif": ["Nimbus Roman", "Tim
 # per dataset: length and depth of a place, step of the ranking, height shown above the ground [m], angle of the view
 PLACE = {"rellis": (30.0, 15.0, 2.0, 4.0, 52.0), "kitti360": (44.0, 26.0, 3.0, 5.0, 52.0), "scannet": (6.0, 5.0, 0.5, 1.9, 62.0)}
 RIGHT, WRONG, UNKNOWN = (0.13, 0.40, 0.67), (0.80, 0.07, 0.10), (0.90, 0.90, 0.90)
+ZOOM = (0.28, 0.5, 0.54)                                                # width of the enlarged part and of its zoom, as shares of a map, and between them height to width of the part
 
 
 def split(name):
@@ -185,13 +187,13 @@ def pictures(scene, xyz, truth, place, paints, size=(1500, 1000), fine=2):
 
 
 def panel(fig, x, y, w, h, image, frame=False, width=720):
-    """An image in a rectangle [inches from the lower left corner]. A photo gets a frame and loses what does not fit."""
-    W, H = fig.get_size_inches()
+    """An image in a rectangle [inches from the lower left corner]. A photo gets a frame inside this rectangle and loses what does not fit."""
+    (W, H), e = fig.get_size_inches(), 0.003 * frame
     if frame:
         image, _ = crop(image, w / h, y=0.6)
     if image.shape[1] > width:
         image = cv2.resize(image, (width, int(round(width * image.shape[0] / image.shape[1]))), interpolation=cv2.INTER_AREA)
-    ax = fig.add_axes([x / W, y / H, w / W, h / H])
+    ax = fig.add_axes([(x + e) / W, (y + e) / H, (w - 2 * e) / W, (h - 2 * e) / H])
     ax.imshow(image, interpolation="none", aspect="auto")
     ax.set(xticks=[], yticks=[])
     for s in ax.spines.values():
@@ -207,6 +209,26 @@ def key(fig, x, y, colors, names, ncol=None, loc="center"):
                handletextpad=0.3, borderpad=0, borderaxespad=0)
 
 
+def zoomed(hits):
+    """The box (column, row, width, height) in which the first map has the largest lead over the best of the others, from the share of
+    correct labels at every pixel, one channel per map."""
+    w = int(ZOOM[0] * hits.shape[1])
+    h = int(ZOOM[1] * w)
+    S = np.pad(hits.cumsum(0).cumsum(1), ((1, 0), (1, 0), (0, 0)))
+    hits = S[h:, w:] - S[:-h, w:] - S[h:, :-w] + S[:-h, :-w]
+    row, col = np.unravel_index(int(np.argmax(hits[..., 0] - hits[..., 1:].max(-1))), hits.shape[:2])
+    return int(col), int(row), w, h
+
+
+def corner_for(ink, box, above):
+    """The upper corner in which the zoom hides the least of the place and not the box, as the share of the width at which it starts. The
+    zoom rises above the map by this share of the height of the map."""
+    w = int(ZOOM[2] * ink.shape[1])
+    h = int(w * box[3] / box[2] - above * ink.shape[0])
+    hides = {u: ink[:h, u:u + w].mean() + (box[1] < h and u < box[0] + box[2] and box[0] < u + w) for u in (0, ink.shape[1] - w)}
+    return min(hides, key=hides.get) / ink.shape[1]
+
+
 def draw(a, methods):
     used, rows, facts = {}, [], {}
     for name in a.names:
@@ -214,34 +236,51 @@ def draw(a, methods):
         scene, xyz, truth, labels, sure = load(name, methods, os.path.join(a.maps, folder), place)
         frame = photo_of(scene, xyz, used.setdefault(name, []))
         used[name].append(frame)
+        right, blank = np.stack([q == truth for q in labels], 1), np.stack([q < 0 for q in labels], 1)
         paints = [(scene.colors[truth],)] + [(scene.colors[np.maximum(q, 0)], q >= 0) for q in labels]
-        images = pictures(scene, xyz, truth, place, paints + [(verdict(q, truth, p), None, 0.5) for q, p in zip(labels, sure)])
-        share = [100 * float((q == truth).mean()) for q in labels]
-        facts[whole] = dict(photo=int(frame), voxels=len(xyz), maps={m: dict(right=v, unknown=100 * float((q < 0).mean())) for m, q, v in zip(methods, labels, share)})
-        rows.append((scene, scene.photo(frame), images, share, [k for k in range(len(scene.names)) if max((q == k).mean() for q in [truth] + labels) > 0.004]))
+        *images, hits, holes = pictures(scene, xyz, truth, place, paints + [(verdict(q, truth, p), None, 0.5) for q, p in zip(labels, sure)] + [(1.0 - v, None, 0.0) for v in (right, blank)])
+        box = zoomed(1 - hits / 255.0)
+        share = 100 * right.mean(0)
+        cut = slice(box[1], box[1] + box[3]), slice(box[0], box[0] + box[2])
+        inside = [100 * (1 - v[cut] / 255.0).sum((0, 1)) / (images[0][cut] < 250).any(2).sum() for v in (hits, holes)]
+        facts[whole] = dict(photo=int(frame), voxels=len(xyz), maps={m: dict(right=float(share[k]), unknown=100 * float(blank[:, k].mean())) for k, m in enumerate(methods)},
+                            zoom=dict(box=box, maps={m: dict(right=float(inside[0][k]), unknown=float(inside[1][k])) for k, m in enumerate(methods)}))
+        rows.append((scene, scene.photo(frame), images, box, share, [k for k in range(len(scene.names)) if max((q == k).mean() for q in [truth] + labels) > 0.004]))
     order = [methods.index(m) for m in methods[1:] + methods[:1]]       # ours last
-    gap, width, head, foot = 0.05, 7.16, 0.17, 0.17                     # inches
+    gap, width, head, line = 0.05, 7.16, 0.17, 0.153                    # inches, the last one from line to line of the keys
     left = 0.14 if a.labels else 0.0                                    # room for the name of a place
-    pw = (width - left - gap * len(order)) / (1 + len(order))
+    pw = (width - left - gap * (1 + len(order))) / (2 + len(order))
     heights = [pw * r[2][0].shape[0] / r[2][0].shape[1] for r in rows]
-    fig = plt.figure(figsize=(width, head + sum(2 * h + 2 * gap + foot for h in heights) + foot))
-    y = fig.get_figheight() - head
-    for c, t in enumerate(["photo and reference"] + [TITLES[methods[k]] for k in order]):
-        fig.text((left + c * (pw + gap) + pw / 2) / width, 1 - 0.55 * head / fig.get_figheight(), t, ha="center", va="center", fontsize=8.5,
-                 color=ACCENT if c == len(order) else "k")
-    for (scene, photo, images, share, shown), ph, tag in zip(rows, heights, (a.labels or "").split(",") + [""] * len(rows)):
-        fig.text(0.5 * left / width, (y - ph) / fig.get_figheight(), tag, rotation=90, ha="center", va="center", fontsize=7.5)
-        panel(fig, left, y - ph, pw, ph, photo, frame=True)
-        panel(fig, left, y - 2 * ph - gap, pw, ph, images[0])
-        for c, k in enumerate(order, 1):
+    space, rise = 0.10, 0.14                                            # above the lower line for the shares and between two places, above the upper line for the zoom
+    fig = plt.figure(figsize=(width, head + sum(2 * (h + gap + space) + rise for h in heights) - space - gap))
+    H = y = fig.get_figheight()
+    y -= head
+    for c, t in enumerate(["photo", "reference"] + [TITLES[methods[k]] for k in order]):
+        fig.text((left + c * (pw + gap) + pw / 2) / width, 1 - 0.55 * head / H, t, ha="center", va="center", fontsize=8.5,
+                 color=ACCENT if c == 1 + len(order) else "k")
+    for (scene, photo, images, box, share, shown), ph, tag in zip(rows, heights, (a.labels or "").split(",") + [""] * len(rows)):
+        up, low = y - rise - ph, y - rise - 2 * ph - gap - space        # the two lines start here
+        fig.text(0.5 * left / width, (y + low) / 2 / H, tag, rotation=90, ha="center", va="center", fontsize=7.5)
+        panel(fig, left, up, pw, ph + rise, photo, frame=True)
+        start, part = corner_for((images[0] < 250).any(2), box, rise / ph), [v / images[0].shape[1] for v in box]
+        for c, k in enumerate([0] + [1 + k for k in order], 1):
             x = left + c * (pw + gap)
-            panel(fig, x, y - ph, pw, ph, images[1 + k])
-            ax = panel(fig, x, y - 2 * ph - gap, pw, ph, images[1 + len(methods) + k])
-            ax.text(0.0, 1.0, f"{share[k]:.0f} %", transform=ax.transAxes, ha="left", va="top", fontsize=8.5)
-        y -= 2 * (ph + gap)
-        key(fig, width / 2, y - foot / 2 + 0.02, scene.colors[shown], [scene.names[k] for k in shown])
-        y -= foot
-    key(fig, width / 2, y - foot / 2 + 0.02, [RIGHT, WRONG, UNKNOWN], ["correct label", "wrong label", "unknown"])
+            lines = [(up, images[k])] + ([(low, images[k + len(methods)])] if k else [])
+            for at, image in lines:
+                ax = panel(fig, x, at, pw, ph, image)
+                n = ax.get_xlim()[1] - ax.get_xlim()[0]
+                ax.add_patch(plt.Rectangle([v * n - 0.5 for v in part[:2]], part[2] * n, part[3] * n, fill=False, ec="k", lw=0.7))
+            enlarged = images[k][box[1]:box[1] + box[3], box[0]:box[0] + box[2]]
+            zw, zh = ZOOM[2] * pw, ZOOM[2] * pw * box[3] / box[2]
+            for s in panel(fig, x + min(start * pw, pw - zw - 0.005), y - zh, zw, zh, enlarged).spines.values():      # its line stays inside the figure
+                s.set(visible=True, linewidth=0.7)
+            if k:
+                fig.text(x / width, (low + ph + 0.02) / H, f"{share[k - 1]:.0f} % correct", ha="left", va="center", fontsize=8)
+        middle = low + ph / 2                                           # the keys fill the two free places of the lower line
+        key(fig, left + pw / 2, middle, scene.colors[shown], [scene.names[k] for k in shown], ncol=2)
+        fig.text((left + 1.5 * pw + gap) / width, (middle + 1.5 * line) / H, "compared with the reference", ha="center", va="center", fontsize=7.5)
+        key(fig, left + 1.5 * pw + gap, middle - 0.5 * line, [RIGHT, WRONG, UNKNOWN], ["correct label", "wrong label", "unknown"], ncol=1)
+        y = low - gap - space
     save(fig, a.out, facts, a.json)
 
 

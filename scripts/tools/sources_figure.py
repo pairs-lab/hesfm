@@ -119,12 +119,12 @@ def main():
         return image[::-1]
     shown = pick[pick >= 0]
     viridis = plt.get_cmap("viridis")
-    W, gap, icon, top = 7.16, 0.05, 0.62, 0.13
-    pw = (W - 5 * gap) / 6
+    W, gap, icon, top, edge = 7.16, 0.05, 0.62, 0.13, 0.003             # inches, the last one keeps the outer frames inside the figure
+    pw = (W - 2 * edge - 5 * gap) / 6
     ph = pw * h / w
     H = icon + top + ph + 0.30
     fig = plt.figure(figsize=(W, H))
-    axes = [fig.add_axes([k * (pw + gap) / W, 0.30 / H, pw / W, ph / H]) for k in range(6)]
+    axes = [fig.add_axes([(edge + k * (pw + gap)) / W, 0.30 / H, pw / W, ph / H]) for k in range(6)]
     titles = ["label $\\hat{y}$", "vacuity $u$", "inside a point $\\delta_{\\mathrm{pt}}$", "between points $\\delta_{\\mathrm{sp}}$",
               "between frames $\\delta_{\\mathrm{tm}}$", "wrong labels"]
     axes[0].imshow(paint(scene.colors[label]), interpolation="nearest")
@@ -133,7 +133,7 @@ def main():
         v = cell[:, COLUMN[name]]
         high = max(0.05, float(np.ceil(np.percentile(v[shown], 98) * 20) / 20))
         axes[k].imshow(paint(viridis(np.clip(v / high, 0, 1))[:, :3]), interpolation="nearest")
-        left = k * (pw + gap)
+        left = edge + k * (pw + gap)
         situation(fig.add_axes([(left + pw / 2 - 0.36) / W, (0.30 + ph + top) / H, 0.72 / W, (icon - 0.01) / H]), name)
         bar = fig.add_axes([(left + pw / 2 - 0.25) / W, 0.13 / H, 0.5 / W, 0.075 / H])
         bar.imshow(np.linspace(0, 1, 64)[None], cmap=viridis, aspect="auto")

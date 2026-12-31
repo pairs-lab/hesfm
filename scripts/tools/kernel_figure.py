@@ -235,7 +235,7 @@ def draw(a, gap, scan, maps, photos, share):
     W, top, foot, between = 7.16, 0.17, 0.17, 0.045                   # inches
     plot, wide, x0 = 1.50, 1.37, 0.33                                 # widths of (a) and of the photos, and where (a) starts
     first = x0 + plot + 0.10
-    pw = (W - first - wide - 4 * between) / 4
+    pw = (W - 0.005 - first - wide - 4 * between) / 4                 # the last frame stays inside the figure
     ph = pw * (BOX[1] - BOX[0]) / (BOX[3] - BOX[2])
     H = top + ph + foot
     fig = plt.figure(figsize=(W, H))
